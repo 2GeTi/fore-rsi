@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Pre-session credential probes and foreground interactive sign-in helpers for agent CLIs."""
+"""Default harness detection, role permission flags, cached auth probes, and interactive sign-in."""
+
+from __future__ import annotations
 
 import asyncio
 import getpass
 import json
 import os
 import sys
+import threading
 import time
+import tomllib
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from loguru import logger
@@ -29,6 +36,7 @@ from forersi.agent_runtimes.account_profiles import (
     inspect_local_harness_account,
     prepare_staged_login_directory,
     remove_isolated_profile_storage,
+    resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
 from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
@@ -39,29 +47,31 @@ from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budg
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
     "CANCELLED_SIGN_IN",
+    "DEFAULT_HARNESS_DETECTION_ORDER",
     "HARNESS_SUPPORTED_EFFORTS",
-    "STANDBY_HARNESS_MODELS",
     "cached_account_auth_probe",
+    "clear_auth_probe_cache",
     "default_effort_for_harness_model",
     "default_harness_allocation_model",
     "default_harness_effort",
     "default_harness_model",
+    "detect_default_harness",
     "has_fast_local_harness_credentials",
     "normalize_and_validate_harness_model_effort",
     "prompt_login_choice",
     "prompt_secret",
+    "role_tool_permission_flags",
     "run_auth_probe",
     "run_interactive_login",
     "run_isolated_or_default_sign_in",
 ]
 
 CANCELLED_SIGN_IN = "forersi: Sign-in was not completed; session was not started."
-AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
-STANDBY_HARNESS_MODELS: tuple[tuple[CanonicalHarness, str, str], ...] = (
-    ("codex", "gpt-5.4", "gpt-5.4"),
-    ("claude", "claude-opus-4-6", "claude-sonnet-4-6"),
-    ("antigravity", "gemini-4-neon", "gemini-4-neon"),
-    ("pi", "gpt-5.4", "gpt-5.4"),
+DEFAULT_HARNESS_DETECTION_ORDER: tuple[CanonicalHarness, ...] = (
+    "antigravity",
+    "claude",
+    "codex",
+    "pi",
 )
 HARNESS_SUPPORTED_EFFORTS: dict[CanonicalHarness, frozenset[ReasoningEffort]] = {
     "antigravity": frozenset({"low", "medium", "high", "xhigh"}),
@@ -69,6 +79,65 @@ HARNESS_SUPPORTED_EFFORTS: dict[CanonicalHarness, frozenset[ReasoningEffort]] = 
     "codex": frozenset({"minimal", "low", "medium", "high", "xhigh"}),
     "pi": frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"}),
 }
+
+_AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
+_PROCESS_PROBE_TTL_SECONDS = 15.0
+_MAX_PROCESS_PROBE_CACHE_ENTRIES = 64
+_CLAUDE_READ_ONLY_TOOLS: tuple[str, ...] = ("Read", "Glob", "Grep", "LS")
+_CLAUDE_WRITE_TOOLS: tuple[str, ...] = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit")
+_CLAUDE_WEB_TOOLS: tuple[str, ...] = ("WebSearch", "WebFetch")
+_CLAUDE_SUBAGENT_TOOLS: tuple[str, ...] = ("Task", "Agent")
+
+
+@dataclass(slots=True)
+class _InFlightAuthProbe:
+    """Refcounted in-flight subprocess probe shared across concurrent same-key callers."""
+
+    task: asyncio.Task[tuple[int, str, str]]
+    waiters: int = 0
+
+
+_PROCESS_PROBE_CACHE_LOCK = threading.Lock()
+_AUTH_PROBE_RESULT_CACHE: OrderedDict[tuple[object, ...], tuple[float, tuple[int, str, str]]] = (
+    OrderedDict()
+)
+_IN_FLIGHT_AUTH_PROBES: dict[tuple[int, tuple[object, ...]], _InFlightAuthProbe] = {}
+
+
+# -------------------------------------------------------------------------
+# Default harness detection, model/effort resolution, and tool permissions
+# -------------------------------------------------------------------------
+
+
+def detect_default_harness(
+    base_env: Mapping[str, str] | None = None,
+) -> CanonicalHarness | None:
+    """Return the first locally installed and authenticated harness when `--harness` is omitted.
+
+    Inspects `antigravity`, `claude`, `codex`, and `pi` in order using `<3ms` local binary and
+    credential checks without spawning subprocesses, honoring explicit `base_env` overrides when
+    supplied.
+    """
+    env_home = _resolve_env_home(base_env)
+    for harness in DEFAULT_HARNESS_DETECTION_ORDER:
+        snapshot = inspect_local_harness_account(
+            harness,
+            home=env_home,
+            ambient_env=base_env,
+        )
+        if snapshot.cli_installed and snapshot.signed_in:
+            return harness
+    return None
+
+
+def default_harness_model(
+    harness: str,
+    *,
+    session_directory: Path | None = None,
+) -> str | None:
+    """Return `None` when `--model` is omitted so each CLI uses its own native default model."""
+    del harness, session_directory
+    return None
 
 
 def default_harness_effort(harness: str) -> ReasoningEffort:
@@ -107,83 +176,114 @@ def default_effort_for_harness_model(
     return default_harness_effort(norm)
 
 
-def _is_agy_api_key_mode(session_directory: Path | None = None) -> bool:
-    """Return whether Antigravity is running in `GEMINI_API_KEY` mode for `session_directory`."""
-    if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
-        return False
-    return describe_session_auth("antigravity", session_directory).mode == "api_key"
-
-
-def default_harness_model(
-    harness: str,
-    *,
-    session_directory: Path | None = None,
-) -> str | None:
-    """Return ForeRSI's default entry model when `--model` is omitted (`gemini-4-neon` on `agy` OAuth/ADC)."""
-    if normalize_budget_harness_key(harness) == "antigravity" and not _is_agy_api_key_mode(
-        session_directory
-    ):
-        return "gemini-4-neon"
-    return None
-
-
 def default_harness_allocation_model(
     harness: str,
     *,
     session_directory: Path | None = None,
-) -> str:
-    """Return a concrete non-Opus fallback model slug for `harness` when no donor or `--model` exists."""
-    norm = normalize_budget_harness_key(harness)
-    if norm == "antigravity":
-        return "gemini-2.5-pro" if _is_agy_api_key_mode(session_directory) else "gemini-4-neon"
-    if norm == "pi":
-        from forersi.agent_runtimes.session_profiles import (
-            healthy_family_canonical_slugs,
-            summarize_session_model_family_readiness,
-        )
+) -> str | None:
+    """Return the user's locally configured CLI default model for `harness`, or `None` for native default."""
+    del session_directory
+    return _read_configured_cli_model(normalize_budget_harness_key(harness))
 
-        rows = summarize_session_model_family_readiness(
-            session_directory,
-            default_harness="pi",
-        )
-        for short_harness, family, healthy_n, _, _, is_api_key in rows:
-            if short_harness != "pi" or healthy_n <= 0:
-                continue
-            slugs = healthy_family_canonical_slugs(
-                "pi",
-                family,
-                is_api_key=is_api_key,
-                default_harness="pi",
+
+def role_tool_permission_flags(
+    harness: str,
+    *,
+    writable: bool,
+    extra_allowed: Sequence[str] = (),
+    extra_disallowed: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Derive native CLI tool permission flags from role capability (`writable` vs read-only).
+
+    Single source of truth across harness adapters:
+    - `claude`: pairs `--permission-mode dontAsk` with explicit `--allowedTools` (and
+      `--disallowedTools` when needed) so zero-config environments never deadlock on writes
+      or shell commands and never use `--dangerously-skip-permissions`, while read-only roles
+      keep `Read,Glob,Grep,LS` to inspect firsthand artifacts.
+    - `codex`: selects `--sandbox workspace-write` vs `--sandbox read-only`.
+    - `pi`: passes `--no-approve`, restricting read-only roles to `--tools read,grep,find,ls`.
+    - `antigravity`: enables `--sandbox` for read-only roles and leaves writable defaults clean.
+    """
+    norm = normalize_budget_harness_key(harness)
+    if norm == "claude":
+        base_allowed = (
+            (
+                *_CLAUDE_READ_ONLY_TOOLS,
+                *_CLAUDE_WRITE_TOOLS,
+                *_CLAUDE_WEB_TOOLS,
+                *_CLAUDE_SUBAGENT_TOOLS,
             )
-            if slugs:
-                return slugs[0]
-    for candidate_harness, _, pool_model in STANDBY_HARNESS_MODELS:
-        if candidate_harness == norm:
-            return pool_model
-    return "gpt-5.4"
+            if writable
+            else _CLAUDE_READ_ONLY_TOOLS
+        )
+        disallowed = tuple(
+            dict.fromkeys(
+                (
+                    *(() if writable else _CLAUDE_WRITE_TOOLS),
+                    *(s.strip() for s in extra_disallowed if s and s.strip()),
+                )
+            )
+        )
+        disallowed_set = set(disallowed)
+        allowed = tuple(
+            t
+            for t in dict.fromkeys(
+                (*base_allowed, *(s.strip() for s in extra_allowed if s and s.strip()))
+            )
+            if t not in disallowed_set
+        )
+        return (
+            "--permission-mode",
+            "dontAsk",
+            *([f"--allowedTools={','.join(allowed)}"] if allowed else ()),
+            *([f"--disallowedTools={','.join(disallowed)}"] if disallowed else ()),
+        )
+    if norm == "codex":
+        return ("--sandbox", "workspace-write" if writable else "read-only")
+    if norm == "pi":
+        return ("--no-approve",) if writable else ("--no-approve", "--tools", "read,grep,find,ls")
+    return () if (norm != "antigravity" or writable) else ("--sandbox",)
 
 
 def normalize_and_validate_harness_model_effort(
     harness: str,
-    model: str,
+    model: str | None,
     effort: ReasoningEffort | None,
     *,
     default_effort: ReasoningEffort | None = None,
     allowed_models: Sequence[str] = (),
     session_directory: Path | None = None,
     home: Path | None = None,
-) -> tuple[str, ReasoningEffort | None]:
+) -> tuple[str | None, ReasoningEffort | None]:
     """Canonicalize and validate `(harness, model, effort)` before admitting a team allocation.
 
-    Called at `submit_task` intake (both Layer-1 and Layer-2 inner role validation) so display names
-    normalize into executable slugs, standalone models never inherit unsupported `--effort`, and
-    invalid `(harness, model, effort)` combinations fail immediately in-turn regardless of whether
-    `cost_budget` is set.
+    When `model` is `None` (or omitted), preserves `None` so the native CLI uses its own default
+    model while still validating/resolving `effort`.
     """
     norm_harness = normalize_budget_harness_key(harness)
+    supported_efforts = HARNESS_SUPPORTED_EFFORTS.get(
+        norm_harness,  # type: ignore[arg-type]
+        HARNESS_SUPPORTED_EFFORTS["pi"],
+    )
     clean_model = " ".join((model or "").strip().split())
     if not clean_model:
-        raise ValueError(f"Model name for harness {norm_harness!r} cannot be empty.")
+        if effort is not None:
+            if effort not in supported_efforts:
+                supported_text = ", ".join(sorted(supported_efforts))
+                raise ValueError(
+                    f"Harness {norm_harness!r} does not support effort {effort!r} "
+                    f"(supported: {supported_text})."
+                )
+            return None, effort
+        inherited = default_effort if default_effort in supported_efforts else None
+        return None, (
+            inherited
+            or default_effort_for_harness_model(
+                norm_harness,
+                None,
+                session_directory=session_directory,
+            )
+        )
 
     if norm_harness == "antigravity":
         from forersi.agent_runtimes.antigravity.customizations import (
@@ -211,7 +311,6 @@ def normalize_and_validate_harness_model_effort(
             "gemini-",
             "claude-",
             "google/",
-            "google-ai-ultra/",
             "google-gemini-cli/",
             "anthropic/",
             "openai-codex/",
@@ -219,7 +318,7 @@ def normalize_and_validate_harness_model_effort(
     ):
         raise ValueError(
             f"Model {clean_model!r} belongs to another vendor/harness and cannot run on `codex`; "
-            "pass a Codex-compatible model slug (such as `gpt-5.4` or `gpt-5.3-codex-spark`)."
+            "pass a Codex-compatible model slug configured for your account."
         )
     if norm_harness == "claude" and (
         lower_model.startswith(
@@ -233,7 +332,6 @@ def normalize_and_validate_harness_model_effort(
                 "openai/",
                 "openai-codex/",
                 "google/",
-                "google-ai-ultra/",
                 "google-gemini-cli/",
             )
         )
@@ -241,13 +339,9 @@ def normalize_and_validate_harness_model_effort(
     ):
         raise ValueError(
             f"Model {clean_model!r} belongs to another vendor/harness and cannot run on `claude`; "
-            "pass a Claude model slug (such as `claude-sonnet-4-6` or `claude-haiku-4-5`)."
+            "pass a Claude model slug configured for your account."
         )
 
-    supported_efforts = HARNESS_SUPPORTED_EFFORTS.get(
-        norm_harness,  # type: ignore[arg-type]
-        HARNESS_SUPPORTED_EFFORTS["pi"],
-    )
     if norm_harness == "pi" and ":" in clean_model:
         base_candidate, _, suffix = clean_model.rpartition(":")
         norm_suffix = suffix.strip().lower()
@@ -270,8 +364,32 @@ def normalize_and_validate_harness_model_effort(
         return clean_model, effort
 
     inherited = default_effort if default_effort in supported_efforts else None
-    resolved_effort = inherited or default_harness_effort(norm_harness)
-    return clean_model, resolved_effort
+    return clean_model, (inherited or default_harness_effort(norm_harness))
+
+
+# -------------------------------------------------------------------------
+# Cached credential probes and interactive sign-in helpers
+# -------------------------------------------------------------------------
+
+
+def has_fast_local_harness_credentials(
+    harness_key: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[bool, bool]:
+    """Return `(cli_installed, has_local_credentials)` in `<3ms` without spawning subprocesses."""
+    snapshot = inspect_local_harness_account(
+        harness_key,
+        home=_resolve_env_home(base_env),
+        ambient_env=base_env,
+    )
+    return (snapshot.cli_installed, snapshot.signed_in)
+
+
+def clear_auth_probe_cache() -> None:
+    """Clear the short-lived in-process probe cache after interactive login or profile mutation."""
+    with _PROCESS_PROBE_CACHE_LOCK:
+        _AUTH_PROBE_RESULT_CACHE.clear()
 
 
 async def cached_account_auth_probe(
@@ -280,27 +398,24 @@ async def cached_account_auth_probe(
     watched_paths: Sequence[Path],
     probe: Callable[[], Awaitable[bool]],
 ) -> bool:
-    """Reuse a recent verified account-auth result when binary and config file mtimes are unchanged.
-
-    Avoids multi-second remote network checks (such as `agy models` ~2.1s or Node CLI cold starts)
-    on repeat `standby` / `resume` / `run` opens while immediately re-probing whenever the CLI
-    binary or local credential/settings files change on disk or the 30-minute TTL expires.
-    """
+    """Reuse a recent verified account-auth result when binary and config file mtimes are unchanged."""
     resolved_exec = executable.resolve()
-    exec_mtime_ns = stat_mtime_ns(resolved_exec)
+    exec_mtime_ns = _stat_mtime_ns(resolved_exec)
     if exec_mtime_ns < 0:
         return await probe()
-    resolved_watched = tuple(path.expanduser() for path in watched_paths)
-    watched_mtimes = {str(path): stat_mtime_ns(path) for path in resolved_watched}
+    watched_mtimes = {
+        str(path.expanduser()): _stat_mtime_ns(path.expanduser()) for path in watched_paths
+    }
     cache_key = f"{harness}:{resolved_exec}"
+    now = time.time()
+
     cache_file = user_state_dir() / AUTH_PROBE_CACHE_FILENAME
     entries = read_json_object(cache_file) or {}
-    now = time.time()
     cached = entries.get(cache_key)
     if (
         isinstance(cached, dict)
         and isinstance(verified_at := cached.get("verified_at"), (int, float))
-        and 0.0 <= now - float(verified_at) <= AUTH_PROBE_CACHE_TTL_SECONDS
+        and 0.0 <= now - float(verified_at) <= _AUTH_PROBE_CACHE_TTL_SECONDS
         and cached.get("executable_mtime_ns") == exec_mtime_ns
         and cached.get("watched_mtimes") == watched_mtimes
     ):
@@ -313,10 +428,10 @@ async def cached_account_auth_probe(
             "executable_mtime_ns": exec_mtime_ns,
             "watched_mtimes": watched_mtimes,
         }
-        write_auth_probe_cache(cache_file, entries)
+        _write_auth_probe_cache(cache_file, entries)
     elif cache_key in entries:
         entries.pop(cache_key, None)
-        write_auth_probe_cache(cache_file, entries)
+        _write_auth_probe_cache(cache_file, entries)
     return ok
 
 
@@ -325,41 +440,80 @@ async def run_auth_probe(
     *,
     environment: Mapping[str, str] | None = None,
     timeout_seconds: float = 15.0,
+    use_cache: bool = True,
 ) -> tuple[int, str, str]:
     """Execute a non-interactive CLI status probe and return `(returncode, stdout, stderr)`.
 
-    Called by `AgentRuntime.ensure_authenticated` implementations before opening a workflow
-    session. Detaches `stdin` (`DEVNULL`) so an unauthenticated CLI cannot hang waiting for input,
-    and terminates and reaps the child process if `timeout_seconds` expires or the task is cancelled.
+    Coalesces concurrent identical probes on the same event loop and memoizes successful/offline
+    results for `_PROCESS_PROBE_TTL_SECONDS` (cleared on sign-in or profile changes) so startup
+    never re-spawns identical CLI status probes back-to-back.
     """
     merged_environment = (
-        None
+        dict(os.environ)
         if environment is None
         else (dict(environment) if "PATH" in environment else {**os.environ, **environment})
     )
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        env=merged_environment,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
+    if not use_cache or not command:
+        return await _execute_auth_probe_subprocess(
+            command,
+            environment=None if environment is None else merged_environment,
+            timeout_seconds=timeout_seconds,
+        )
+
+    env_payload = "\0".join(f"{k}={v}" for k, v in sorted(merged_environment.items())).encode(
+        "utf-8", errors="surrogateescape"
     )
+    cache_key: tuple[object, ...] = (
+        tuple(command),
+        _stat_mtime_ns(Path(command[0])),
+        sha256(env_payload).hexdigest(),
+    )
+    now_mono = time.monotonic()
+    with _PROCESS_PROBE_CACHE_LOCK:
+        cached = _AUTH_PROBE_RESULT_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) <= _PROCESS_PROBE_TTL_SECONDS:
+            _AUTH_PROBE_RESULT_CACHE.move_to_end(cache_key)
+            return cached[1]
+        if cached is not None:
+            _AUTH_PROBE_RESULT_CACHE.pop(cache_key, None)
+
+    loop_key = (id(asyncio.get_running_loop()), cache_key)
+    in_flight = _IN_FLIGHT_AUTH_PROBES.get(loop_key)
+    if in_flight is None:
+        task = asyncio.create_task(
+            _execute_auth_probe_subprocess(
+                command,
+                environment=None if environment is None else merged_environment,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+        in_flight = _InFlightAuthProbe(task=task)
+        _IN_FLIGHT_AUTH_PROBES[loop_key] = in_flight
+
+    in_flight.waiters += 1
     try:
-        async with asyncio.timeout(timeout_seconds):
-            stdout, stderr = await process.communicate()
-    except BaseException:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.terminate()
-            await process.wait()
-        raise
-    assert process.returncode is not None
-    return (
-        process.returncode,
-        stdout.decode("utf-8", errors="replace"),
-        stderr.decode("utf-8", errors="replace"),
-    )
+        result = await asyncio.shield(in_flight.task)
+    finally:
+        in_flight.waiters -= 1
+        if in_flight.waiters == 0:
+            if _IN_FLIGHT_AUTH_PROBES.get(loop_key) is in_flight:
+                _IN_FLIGHT_AUTH_PROBES.pop(loop_key, None)
+            if not in_flight.task.done():
+                in_flight.task.cancel()
+                with suppress(BaseException):
+                    await in_flight.task
+
+    if result[0] == 0 or (
+        "--offline" in command
+        or "--no-refresh" in command
+        or merged_environment.get("PI_OFFLINE", "").strip() == "1"
+    ):
+        with _PROCESS_PROBE_CACHE_LOCK:
+            _AUTH_PROBE_RESULT_CACHE[cache_key] = (time.monotonic(), result)
+            _AUTH_PROBE_RESULT_CACHE.move_to_end(cache_key)
+            while len(_AUTH_PROBE_RESULT_CACHE) > _MAX_PROCESS_PROBE_CACHE_ENTRIES:
+                _AUTH_PROBE_RESULT_CACHE.popitem(last=False)
+    return result
 
 
 async def run_interactive_login(
@@ -368,12 +522,7 @@ async def run_interactive_login(
     environment: Mapping[str, str] | None = None,
     stdin_text: str | None = None,
 ) -> int:
-    """Run a backend's native login or trust command attached to the operator's terminal.
-
-    Called by `AgentRuntime.ensure_authenticated` implementations when `run_auth_probe` reports
-    missing credentials. Inherits the foreground TTY unless `stdin_text` supplies a one-shot secret
-    over a pipe (e.g., `codex login --with-api-key`), and terminates the subprocess on cancellation.
-    """
+    """Run a backend's native login or trust command attached to the operator's terminal."""
     merged_environment = (
         None
         if environment is None
@@ -398,6 +547,7 @@ async def run_interactive_login(
             await process.wait()
         raise
     finally:
+        clear_auth_probe_cache()
         with suppress(OSError):
             (user_state_dir() / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
 
@@ -438,11 +588,7 @@ async def prompt_login_choice(
 
 
 async def prompt_secret(prompt: str) -> str:
-    """Read a non-empty API key from the operator's terminal without echoing or writing to disk.
-
-    Called by `ensure_authenticated` in Codex and Antigravity runtimes. Empty input, `EOF`, or
-    `Ctrl+C` raises `SystemExit(CANCELLED_SIGN_IN)` before any session state is created.
-    """
+    """Read a non-empty API key from the operator's terminal without echoing or writing to disk."""
     try:
         value = (await asyncio.to_thread(getpass.getpass, prompt, sys.stderr)).strip()
     except (EOFError, KeyboardInterrupt):
@@ -451,12 +597,6 @@ async def prompt_secret(prompt: str) -> str:
     if not value:
         raise SystemExit(CANCELLED_SIGN_IN)
     return value
-
-
-def has_fast_local_harness_credentials(harness_key: str) -> tuple[bool, bool]:
-    """Return `(cli_installed, has_local_credentials)` in `<3ms` without spawning subprocesses."""
-    snapshot = inspect_local_harness_account(harness_key)
-    return (snapshot.cli_installed, snapshot.signed_in)
 
 
 async def run_isolated_or_default_sign_in(
@@ -499,6 +639,7 @@ async def run_isolated_or_default_sign_in(
         write_active_profile_marker(harness_name, "default")
         return True
     finally:
+        clear_auth_probe_cache()
         state_dir = user_state_dir()
         for name in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
             with suppress(OSError):
@@ -511,7 +652,112 @@ async def run_isolated_or_default_sign_in(
             remove_isolated_profile_storage(harness_name, staging_dir)
 
 
-def stat_mtime_ns(path: Path) -> int:
+# -------------------------------------------------------------------------
+# Internal helpers (CLI config reading and subprocess execution)
+# -------------------------------------------------------------------------
+
+
+def _is_agy_api_key_mode(session_directory: Path | None = None) -> bool:
+    """Return whether Antigravity is running in `GEMINI_API_KEY` mode for `session_directory`."""
+    if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
+        return False
+    return describe_session_auth("antigravity", session_directory).mode == "api_key"
+
+
+def _resolve_env_home(base_env: Mapping[str, str] | None) -> Path | None:
+    """Extract an explicit home directory override from `base_env`, if present."""
+    if base_env is None:
+        return None
+    raw_home = (base_env.get("USERPROFILE") if os.name == "nt" else None) or base_env.get("HOME")
+    if raw_home and raw_home.strip():
+        return Path(raw_home.strip()).expanduser()
+    return None
+
+
+def _read_configured_cli_model(normalized_harness: str) -> str | None:
+    """Read an explicitly configured local CLI default model without fabricating static fallbacks."""
+    cfg_dir = resolve_profile_config_dir(normalized_harness)
+    default_dir = default_harness_config_dir(normalized_harness)
+    candidates = (cfg_dir, default_dir) if cfg_dir != default_dir else (cfg_dir,)
+
+    if normalized_harness == "codex":
+        for directory in candidates:
+            if (cfg_toml := directory / "config.toml").is_file():
+                with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
+                    raw = tomllib.loads(cfg_toml.read_text(encoding="utf-8")).get("model")
+                    if isinstance(raw, str) and raw.strip():
+                        return raw.strip()
+        return None
+
+    if normalized_harness == "claude":
+        for env_key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL"):
+            if value := os.environ.get(env_key, "").strip():
+                return value
+        for directory in candidates:
+            settings = read_json_object(directory / "settings.json") or {}
+            raw_env = settings.get("env")
+            env_block = raw_env if isinstance(raw_env, Mapping) else {}
+            for raw in (
+                settings.get("model"),
+                env_block.get("ANTHROPIC_MODEL"),
+                env_block.get("ANTHROPIC_DEFAULT_MODEL"),
+            ):
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+        return None
+
+    if normalized_harness == "pi":
+        for directory in candidates:
+            settings = read_json_object(directory / "settings.json") or {}
+            if def_model := str(settings.get("defaultModel") or "").strip():
+                def_prov = str(settings.get("defaultProvider") or "").strip()
+                return (
+                    f"{def_prov}/{def_model}" if (def_prov and "/" not in def_model) else def_model
+                )
+        return None
+
+    if normalized_harness == "antigravity":
+        for directory in candidates:
+            settings = read_json_object(directory / "settings.json") or {}
+            for raw in (settings.get("model"), settings.get("defaultModel")):
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+    return None
+
+
+async def _execute_auth_probe_subprocess(
+    command: Sequence[str],
+    *,
+    environment: Mapping[str, str] | None,
+    timeout_seconds: float,
+) -> tuple[int, str, str]:
+    """Spawn one non-interactive probe subprocess with bounded wait and guaranteed reaping."""
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        env=None if environment is None else dict(environment),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            stdout, stderr = await process.communicate()
+    except BaseException:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.terminate()
+            await process.wait()
+        raise
+    assert process.returncode is not None
+    return (
+        process.returncode,
+        stdout.decode("utf-8", errors="replace"),
+        stderr.decode("utf-8", errors="replace"),
+    )
+
+
+def _stat_mtime_ns(path: Path) -> int:
     """Return `path.stat().st_mtime_ns`, or `-1` when `path` is absent or unreadable."""
     try:
         return path.stat().st_mtime_ns
@@ -519,7 +765,7 @@ def stat_mtime_ns(path: Path) -> int:
         return -1
 
 
-def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
+def _write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
     """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
     try:
         write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))

@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -113,19 +113,31 @@ class DesktopAgyAccountStatus:
 
 
 def inspect_local_harness_account(
-    harness_key: str, *, profile_id: str | None = None, home: Path | None = None
+    harness_key: str,
+    *,
+    profile_id: str | None = None,
+    home: Path | None = None,
+    ambient_env: Mapping[str, str] | None = None,
 ) -> LocalHarnessAccountSnapshot:
     """Inspect CLI installation and credential state for `profile_id` (or active profile) in `<3ms`."""
     normalized = normalize_budget_harness_key(harness_key)
-    cli_installed = resolve_harness_cli_installed(normalized, home=home)
+    cli_installed = resolve_harness_cli_installed(normalized, home=home, env=ambient_env)
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if effective_id == SIGNED_OUT_PROFILE_ID:
         return LocalHarnessAccountSnapshot(
             normalized, cli_installed, False, False, False, "", SIGNED_OUT_PROFILE_ID
         )
-    config_dir = resolve_profile_config_dir(normalized, effective_id, home=home)
+    config_dir = (
+        default_harness_config_dir(normalized, home=home, env=ambient_env)
+        if effective_id == "default"
+        else resolve_profile_config_dir(normalized, effective_id, home=home)
+    )
     info = inspect_profile_directory(
-        normalized, config_dir, is_default=(effective_id == "default"), home=home
+        normalized,
+        config_dir,
+        is_default=(effective_id == "default"),
+        home=home,
+        ambient_env=ambient_env,
     )
     signed_in = (
         (cli_installed and info.signed_in)
@@ -337,18 +349,6 @@ def list_account_profiles(
             )
             isolated.append((profile, info.fingerprint))
 
-    if normalized == "pi":
-        isolated.sort(
-            key=lambda pair: (
-                0
-                if pair[0].config_directory is not None
-                and "google-ai-ultra"
-                in configured_pi_providers(pair[0].config_directory, include_ambient=False)
-                else 1,
-                pair[0].profile_id,
-            )
-        )
-
     results: list[SavedAccountProfile] = []
     matching_profiles = [
         profile
@@ -418,7 +418,7 @@ def list_account_profiles(
 
 
 def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
-    """Rank Pi profile compatibility (`0` for `google-ai-ultra` OAuth / exact provider, `1` for `google` API key fallback, `None` when unsupported)."""
+    """Rank Pi profile compatibility (`0` for exact provider / unconstrained, `1` for sibling Google provider, `None` when unsupported)."""
     if profile.config_directory is None:
         return 0
     providers = configured_pi_providers(
@@ -430,23 +430,21 @@ def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None
     raw = (target_model or "").strip()
     if "/" in raw:
         requested_provider = raw.split("/", 1)[0].strip().lower()
-    elif raw.lower().startswith("gemini"):
-        requested_provider = "google-ai-ultra"
     elif not raw:
         settings = read_json_object(profile.config_directory / "settings.json") or {}
         requested_provider = str(settings.get("defaultProvider") or "").strip().lower()
     else:
         requested_provider = ""
 
-    if requested_provider in ("google-ai-ultra", "google"):
-        if "google-ai-ultra" in providers:
-            return 0
-        if "google" in providers:
-            return 1
-        return None
-    if requested_provider:
-        return 0 if requested_provider in providers else None
-    return 0 if "google-ai-ultra" in providers else 1
+    if not requested_provider:
+        return 0
+    if requested_provider in providers:
+        return 0
+    if requested_provider == "google-gemini-cli" and "google" in providers:
+        return 1
+    if requested_provider == "google" and "google-gemini-cli" in providers:
+        return 1
+    return None
 
 
 def earliest_profile_quota_reset(

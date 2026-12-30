@@ -383,7 +383,7 @@ def remove_agy_workflow_storage(workflow_directory: Path, agy_directory: Path) -
                         ensure_agy_mcp_server_name(resolved_workflow, parsed[0], parsed[1])
                     )
     cleanup_agy_mcp_server_caches(mcp_names)
-    from forersi.workflow_runtimes.knowledge.skills import remove_isolated_agy_workflow_homes
+    from forersi.agent_runtimes.isolation import remove_isolated_agy_workflow_homes
 
     remove_isolated_agy_workflow_homes(resolved_workflow)
 

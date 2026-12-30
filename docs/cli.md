@@ -93,8 +93,9 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--detach` | `False` | Start a new session or `resume` a saved one in the background (accepted as a no-op on `forersi check`, which prints reports directly to standard output) |
 | `--static-only` | `False` | Valid with `forersi check` only: run zero-token static checks (`StateGraph`, `.j2` templates, FastMCP schemas, and package hygiene) and exit immediately |
 | `--allow-risk` | `False` | Valid with `forersi check` only: exit `0` instead of `3` when Layer 2 reports `RISK` findings with zero `BLOCKED` pillars |
-| `--timeout SECONDS` | None | Valid with `forersi check` only: wall-clock timeout in seconds for the Layer 2 read-only source walkthrough (uses the built-in limit when omitted) |
-| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (task session runtime, USD, and token budgets live in `--task` or the `b` / `a` Accounts & Budgets panel) |
+| `--timeout SECONDS` | None | Active runtime cap in seconds (`run` / `resume`), or wall-clock limit for the `forersi check` Layer 2 walkthrough |
+| `--budget USD` | None | Maximum cumulative USD spend (`run` / `resume` `cost_budget`), or Layer 2 spend cap for `forersi check` on `pi` |
+| `--pause-after-cost USD` | None | Valid with `run` / `resume` only: operator-only segmented spend pause threshold in USD (stored outside `<session>/`, invisible to agents) |
 
 ## Workflow and agent options
 
@@ -108,8 +109,8 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`; mentioning a skill in `--task` alone does not load it); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), isolates seats from unrelated host personal skills across all four CLI backends, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
 | `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by name or directory path across `local/knowledge/`, `knowledge/`, and `<user_config_dir>/knowledge/`. Validates nine-section `index.md` trees, merges matching `local/knowledge/` private companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and `check` walkthroughs (see [Knowledge Guide](../knowledge/README.md)) |
 | `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset or pin `<seat>=<profile>` (`<seat>=all` to unpin) by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
-| `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
-| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; `agy` defaults to `gemini-4-neon`) |
+| `--harness {pi,codex,claude,agy}` | Auto-detected | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias; omits to pick the first installed and signed-in local CLI) |
+| `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; omits to use the selected CLI's own native default model) |
 | `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the entry role or read-only walkthrough reviewer (`agy` defaults to `high`, others to `medium`) |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |

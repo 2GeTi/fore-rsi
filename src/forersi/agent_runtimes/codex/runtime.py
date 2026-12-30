@@ -74,12 +74,12 @@ from forersi.agent_runtimes.ephemeral import (
     run_headless_cli,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.isolation import stage_merged_codex_home
 from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import read_unique_lines, write_private_text
-from forersi.workflow_runtimes.knowledge.skills import stage_merged_codex_home
 
 __all__ = [
     "CodexAgentRuntime",
@@ -409,13 +409,20 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_directories = self.accessible_directories()
         self.launched_skill_directories = self.skill_directories
         self.acknowledge_profile_reload()
+        profile_env_overrides = {
+            k: v
+            for k, v in harness_launch_environment_overrides(
+                "codex", profile_id=member_profile_id
+            ).items()
+            if k != "CODEX_HOME"
+        }
         await server.start(
             await self.ensure_installed(),
             settings,
             codex_home=str(isolated_home),
             cwd=self.agent_working_directory,
             skill_roots=self.skill_directories,
-            env_overrides=self.member_session_key_overrides(),
+            env_overrides={**profile_env_overrides, **self.member_session_key_overrides()},
         )
         return server
 
@@ -1067,13 +1074,20 @@ class CodexAgentRuntime(AgentRuntime):
         )
         if local_status is not None:
             return local_status
+        is_default_home = True
+        with suppress(OSError):
+            is_default_home = (
+                profile_home.resolve() == default_harness_config_dir("codex").resolve()
+            )
         server = CodexAppServer()
         try:
             await server.start(
                 executable,
                 [],
                 codex_home=str(profile_home),
-                env_overrides={"OPENAI_API_KEY": None} if ignore_ambient_api_key else None,
+                isolation_mode=(
+                    "oauth" if (ignore_ambient_api_key or not is_default_home) else "default"
+                ),
             )
             config = (await server.request("config/read", {"cwd": str(Path.cwd())}))["config"]
             provider_name = config.get("model_provider")

@@ -50,7 +50,6 @@ CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS = frozenset({"claude-sonnet-4-6", "claude-son
 CLAUDE_1M_OPT_IN_SLUGS = CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS | CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS
 CLAUDE_1M_CAPABLE_ALIASES = (
     CLAUDE_META_ALIASES
-    | frozenset({"fable"})
     | CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES
     | CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES
 )
@@ -456,6 +455,8 @@ _CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS = frozenset(
 def build_claude_isolated_settings_payload(
     profile: Path,
     context_scope_root: Path,
+    *,
+    writable: bool | None = None,
 ) -> dict[str, object]:
     """Merge user runtime settings from `profile/settings.json` with `claudeMdExcludes` for `--setting-sources ""`.
 
@@ -464,7 +465,9 @@ def build_claude_isolated_settings_payload(
     auto-enabled MCP keys (`hooks`, `enabledPlugins`, `extraKnownMarketplaces`, `statusLine`,
     `enableAllProjectMcpServers`, `enabledMcpjsonServers`, `outputStyle`,
     `strictKnownMarketplaces`) so `--setting-sources ""` blocks host `~/.claude/skills` and repo
-    `.claude/skills` without breaking user credentials.
+    `.claude/skills` without breaking user credentials. When `writable=False`, drops host
+    `permissions.allow` and `permissions.defaultMode` so personal allowlists cannot weaken
+    read-only isolation while keeping any explicit `deny`/`ask` guards intact.
     """
     payload: dict[str, object] = {}
     settings_path = profile.expanduser() / "settings.json"
@@ -477,6 +480,15 @@ def build_claude_isolated_settings_payload(
             for key, value in raw.items():
                 if isinstance(key, str) and key not in _CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS:
                     payload[key] = value
+
+    if writable is False and isinstance(raw_perms := payload.get("permissions"), dict):
+        sanitized_perms = {
+            key: value for key, value in raw_perms.items() if key not in ("allow", "defaultMode")
+        }
+        if sanitized_perms:
+            payload["permissions"] = sanitized_perms
+        else:
+            payload.pop("permissions", None)
 
     excludes = build_claude_ancestor_exclude_patterns(context_scope_root, profile=profile)
     if excludes:

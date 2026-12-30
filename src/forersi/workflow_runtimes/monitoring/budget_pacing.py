@@ -11,11 +11,13 @@ review roles (`outer Supervisor`, `outer Watchdog`, `outer Checker`, `inner Watc
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,7 +29,7 @@ from forersi.agent_runtimes.usage.summary import (
     format_usd,
     read_saved_session_usage,
 )
-from forersi.config import WorkflowConfig
+from forersi.config import WorkflowConfig, user_state_dir
 from forersi.sessions.location import (
     is_foreign_os_path,
     read_session_workflow_record,
@@ -52,6 +54,7 @@ SIDECAR_KNOWLEDGE_ROLE_NAMES: frozenset[str] = frozenset({"knowledge"})
 NON_EXECUTION_ROLE_NAMES: frozenset[str] = OVERSIGHT_ROLE_NAMES | SIDECAR_KNOWLEDGE_ROLE_NAMES
 DEFAULT_COMBINED_COST_BUDGET_USD = 80.0
 PARENT_OUTER_SESSION_FILENAME = "parent_outer_session.json"
+OPERATOR_PAUSE_STATE_DIR_NAME = "operator_pause"
 MAX_SIBLING_OUTER_SESSION_SCAN = 128
 REFERENCE_HORIZON_SECONDS = 3600.0
 _SPEND_CONFIDENCE_TOKENS = 200_000.0
@@ -62,15 +65,20 @@ _LLM_ORCHESTRATION_OVERHEAD_SECONDS = 35.0
 __all__ = [
     "DEFAULT_COMBINED_COST_BUDGET_USD",
     "NON_EXECUTION_ROLE_NAMES",
+    "OPERATOR_PAUSE_STATE_DIR_NAME",
     "OVERSIGHT_ROLE_NAMES",
     "PARENT_OUTER_SESSION_FILENAME",
     "REFERENCE_HORIZON_SECONDS",
     "SIDECAR_KNOWLEDGE_ROLE_NAMES",
     "EffectiveSessionBudgetSnapshot",
+    "OperatorPauseState",
     "OversightSpendBreakdown",
     "ProportionalPacingSnapshot",
     "accumulate_role_spend_buckets",
+    "arm_operator_pause_after_cost",
     "canonicalize_oversight_role_label",
+    "check_and_latch_operator_pause_state",
+    "clear_triggered_operator_pause_state",
     "collect_richer_session_usage",
     "compute_oversight_spend_breakdown",
     "compute_proportional_pacing",
@@ -81,8 +89,10 @@ __all__ = [
     "format_oversight_split_clause",
     "horizon_depth_scale",
     "is_outer_supervising_session",
+    "operator_pause_state_path",
     "parent_outer_session_path",
     "read_checkpoint_json",
+    "read_operator_pause_state",
     "read_parent_outer_session_dir",
     "resolve_effective_session_budget_and_usage",
     "resolve_session_proportional_pacing",
@@ -90,6 +100,141 @@ __all__ = [
     "resolve_session_workflow_and_external_refs",
     "write_parent_outer_session_pointer",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorPauseState:
+    """Operator-only segmented spend pause threshold stored strictly under `<user_state_dir>`."""
+
+    pause_after_cost_usd: float
+    baseline_cost_usd: float
+    target_cost_usd: float
+    triggered: bool = False
+    triggered_at_cost_usd: float | None = None
+    triggered_at_utc: str | None = None
+
+
+def operator_pause_state_path(session_dir: Path) -> Path:
+    """Return `<user_state_dir>/operator_pause/<sha256>.json`, physically invisible to session agents."""
+    digest = hashlib.sha256(str(session_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[
+        :24
+    ]
+    return user_state_dir() / OPERATOR_PAUSE_STATE_DIR_NAME / f"{digest}.json"
+
+
+def _read_num(raw: Mapping[str, object], key: str) -> float | None:
+    val = raw.get(key)
+    return float(val) if isinstance(val, int | float) and not isinstance(val, bool) else None
+
+
+def read_operator_pause_state(session_dir: Path) -> OperatorPauseState | None:
+    """Read the operator-only segmented pause state for `session_dir`, or `None` when absent."""
+    state_path = operator_pause_state_path(session_dir)
+    if not state_path.is_file():
+        return None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            return None
+        pause_after = _finite_positive(_read_num(raw, "pause_after_cost_usd"))
+        target_cost = _finite_positive(_read_num(raw, "target_cost_usd"))
+        if pause_after is None or target_cost is None:
+            return None
+        trig_cost = _read_num(raw, "triggered_at_cost_usd")
+        raw_utc = raw.get("triggered_at_utc")
+        return OperatorPauseState(
+            pause_after_cost_usd=pause_after,
+            baseline_cost_usd=_finite_non_negative(_read_num(raw, "baseline_cost_usd")),
+            target_cost_usd=target_cost,
+            triggered=bool(raw.get("triggered", False)),
+            triggered_at_cost_usd=_finite_non_negative(trig_cost)
+            if trig_cost is not None
+            else None,
+            triggered_at_utc=raw_utc.strip()
+            if isinstance(raw_utc, str) and raw_utc.strip()
+            else None,
+        )
+    return None
+
+
+def _write_operator_pause_state(session_dir: Path, state: OperatorPauseState) -> Path:
+    """Persist `state` privately (`0o600`) under `<user_state_dir>/operator_pause/`."""
+    state_path = operator_pause_state_path(session_dir)
+    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {
+        "pause_after_cost_usd": round(state.pause_after_cost_usd, 6),
+        "baseline_cost_usd": round(state.baseline_cost_usd, 6),
+        "target_cost_usd": round(state.target_cost_usd, 6),
+        "triggered": state.triggered,
+        "triggered_at_cost_usd": (
+            round(state.triggered_at_cost_usd, 6)
+            if state.triggered_at_cost_usd is not None
+            else None
+        ),
+        "triggered_at_utc": state.triggered_at_utc,
+    }
+    write_private_text(state_path, json.dumps(payload, indent=2) + "\n")
+    return state_path
+
+
+def arm_operator_pause_after_cost(
+    session_dir: Path,
+    pause_after_cost_usd: float,
+    *,
+    current_cost_usd: float | None = None,
+) -> OperatorPauseState:
+    """Arm an operator-only pause segment of `pause_after_cost_usd` above current spend."""
+    delta = _finite_positive(pause_after_cost_usd)
+    if delta is None:
+        raise ValueError("--pause-after-cost must be a positive USD amount.")
+    resolved = session_dir.resolve()
+    baseline = (
+        _finite_non_negative(current_cost_usd)
+        if current_cost_usd is not None
+        else (
+            resolve_effective_session_budget_and_usage(resolved).combined_usage.total.cost_usd
+            if resolved.is_dir()
+            else 0.0
+        )
+    )
+    state = OperatorPauseState(
+        pause_after_cost_usd=delta,
+        baseline_cost_usd=baseline,
+        target_cost_usd=baseline + delta,
+    )
+    _write_operator_pause_state(session_dir, state)
+    return state
+
+
+def clear_triggered_operator_pause_state(session_dir: Path) -> None:
+    """Unlink the operator pause state file on resume once its prior segment triggered."""
+    if (existing := read_operator_pause_state(session_dir)) is not None and existing.triggered:
+        with suppress(OSError):
+            operator_pause_state_path(session_dir).unlink(missing_ok=True)
+
+
+def check_and_latch_operator_pause_state(
+    session_dir: Path,
+    *,
+    current_cost_usd: float,
+) -> OperatorPauseState | None:
+    """Latch `triggered=True` and return the state once `current_cost_usd >= target_cost_usd`."""
+    state = read_operator_pause_state(session_dir)
+    if state is None or state.triggered:
+        return None
+    observed = _finite_non_negative(current_cost_usd)
+    if observed < state.target_cost_usd:
+        return None
+    latched = OperatorPauseState(
+        pause_after_cost_usd=state.pause_after_cost_usd,
+        baseline_cost_usd=state.baseline_cost_usd,
+        target_cost_usd=state.target_cost_usd,
+        triggered=True,
+        triggered_at_cost_usd=observed,
+        triggered_at_utc=datetime.now(UTC).isoformat(),
+    )
+    _write_operator_pause_state(session_dir, latched)
+    return latched
 
 
 @dataclass(frozen=True, slots=True)

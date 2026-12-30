@@ -49,6 +49,7 @@ from forersi.agent_runtimes.authentication import (
     run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
+from forersi.agent_runtimes.isolation import build_isolated_harness_env
 from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
 from forersi.config import user_state_dir
 from forersi.utils.paths import (
@@ -67,7 +68,6 @@ __all__ = [
     "AGY_AUTH_WAIT_TIMEOUT_SECONDS",
     "AGY_HEADLESS_AUTH_LOCK_FILENAME",
     "AGY_HEADLESS_AUTH_STATE_FILENAME",
-    "agy_probe_environment",
     "can_open_agy_standby",
     "configured_agy_model_provider",
     "default_agy_installed_path",
@@ -206,10 +206,14 @@ async def ensure_agy_headless_auth(
                 cancel_check=cancel_check,
             )
             target_profile = _infer_agy_profile_id_from_environment(environment)
-            refreshed_env = apply_harness_profile_environment(
+            refreshed_env = build_isolated_harness_env(
                 "antigravity",
-                agy_probe_environment(os.environ),
-                profile_id=target_profile,
+                mode="quota_probe",
+                base_env=apply_harness_profile_environment(
+                    "antigravity",
+                    os.environ,
+                    profile_id=target_profile,
+                ),
             )
             poll_status, poll_models = await _probe_agy_account_status_with_models(
                 executable, refreshed_env
@@ -330,15 +334,6 @@ def read_cached_agy_models(
     return candidates[0][2]
 
 
-def agy_probe_environment(environment: Mapping[str, str]) -> dict[str, str]:
-    """Keep inherited IDE servers and workflow hooks out of standalone account queries."""
-    return {
-        key: value
-        for key, value in environment.items()
-        if not key.startswith(("ANTIGRAVITY_", "FORERSI_AGY_"))
-    }
-
-
 def has_fresh_agy_auth_stamp(
     executable: Path,
     *,
@@ -431,7 +426,9 @@ async def _probe_agy_account_status_with_models(
     try:
         returncode, stdout, stderr = await run_auth_probe(
             [str(executable), "models"],
-            environment=agy_probe_environment(environment),
+            environment=build_isolated_harness_env(
+                "antigravity", mode="quota_probe", base_env=environment
+            ),
             timeout_seconds=AGY_AUTH_PROBE_TIMEOUT_SECONDS,
         )
     except TimeoutError:
@@ -646,15 +643,11 @@ async def has_agy_account_login(
     if environment is None and active_account_profile_id("antigravity") == SIGNED_OUT_PROFILE_ID:
         return False
     base_env = (
-        agy_probe_environment(environment)
+        environment
         if environment is not None
-        else apply_harness_profile_environment("antigravity", agy_probe_environment(os.environ))
+        else apply_harness_profile_environment("antigravity", os.environ)
     )
-    clean_env = {
-        key: value
-        for key, value in base_env.items()
-        if key not in ("GEMINI_API_KEY", "GEMINI_API_KEYS")
-    }
+    clean_env = build_isolated_harness_env("antigravity", mode="quota_probe", base_env=base_env)
     cli_dir = _resolve_agy_cli_dir_from_environment(clean_env)
     default_dir = default_harness_config_dir("antigravity")
     is_default = True
@@ -695,10 +688,14 @@ async def _has_session_agy_account_login(
     async def _probe_one(profile_id: str | None) -> bool:
         if profile_id is None:
             return await has_agy_account_login(executable)
-        candidate_env = apply_harness_profile_environment(
+        candidate_env = build_isolated_harness_env(
             "antigravity",
-            agy_probe_environment(os.environ),
-            profile_id=profile_id,
+            mode="quota_probe",
+            base_env=apply_harness_profile_environment(
+                "antigravity",
+                os.environ,
+                profile_id=profile_id,
+            ),
         )
         return await has_agy_account_login(executable, environment=candidate_env)
 
@@ -818,7 +815,7 @@ async def run_agy_interactive_sign_in(
     environment: dict[str, str],
 ) -> bool:
     """Run interactive `agy login` scoped to `environment` and verify file-backed credentials."""
-    probe_env = agy_probe_environment(environment)
+    probe_env = build_isolated_harness_env("antigravity", mode="quota_probe", base_env=environment)
     login_args = ["login"]
     with suppress(OSError, TimeoutError):
         rc, _, _ = await run_auth_probe(

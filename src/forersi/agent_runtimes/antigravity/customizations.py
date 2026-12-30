@@ -466,7 +466,9 @@ def normalize_and_validate_agy_model_effort(
                 else agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home)
             ),
         ]
-        slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
+        slug_hint = (
+            ", ".join(f"`{slug}`" for slug in valid_slugs) or "a model slug from `agy models`"
+        )
         raise ValueError(
             f"Model {cleaned_raw!r} looks like a display label rather than an executable "
             f"Antigravity (`agy`) slug. Use a canonical slug (for example: {slug_hint})."
@@ -507,7 +509,7 @@ def normalize_and_validate_agy_model_effort(
         *agy_healthy_family_model_slugs("Gemini Flash", is_api_key=False, home=home),
         *agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home),
     ]
-    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
+    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "a model slug from `agy models`"
     raise ValueError(
         f"Model {cleaned_raw!r} is not a recognized Antigravity (`agy`) model slug. "
         f"Use a canonical `agy` slug from a healthy family (for example: {slug_hint})."

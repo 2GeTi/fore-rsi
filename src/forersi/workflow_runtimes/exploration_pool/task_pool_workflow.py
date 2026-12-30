@@ -34,7 +34,7 @@ from pydantic import Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import (
-    STANDBY_HARNESS_MODELS,
+    DEFAULT_HARNESS_DETECTION_ORDER,
     default_effort_for_harness_model,
     default_harness_allocation_model,
     default_harness_effort,
@@ -69,7 +69,7 @@ from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, monotonic_max_token_usage
 from forersi.workflow_runtimes.coordinator_loop import (
@@ -129,6 +129,10 @@ from forersi.workflow_runtimes.knowledge.store import (
     discover_persisted_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    check_and_latch_operator_pause_state,
+    clear_triggered_operator_pause_state,
+    operator_pause_state_path,
+    read_operator_pause_state,
     read_parent_outer_session_dir,
     resolve_effective_session_budget_and_usage,
 )
@@ -172,6 +176,7 @@ __all__ = [
     "SubmissionFileInput",
     "TaskPoolWorkflow",
     "TaskSubmissionInput",
+    "build_default_healthy_role_skeleton",
     "bump_operator_intent_revision",
     "commit_coordinator_task_submission",
     "coordinator_events_path",
@@ -265,6 +270,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.was_activated = False
         self.stop_requested = asyncio.Event()
         self.operator_pause_reason: str | None = None
+        self._silent_operator_pause: bool = False
         self.can_clear_task_stop = False
         self.resume_guidance_sent = False
         self.report_requested = asyncio.Event()
@@ -274,7 +280,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
-        self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
+        self.cached_standby_targets: (
+            tuple[tuple[CanonicalHarness, str | None, str | None], ...] | None
+        ) = None
         self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
         self.watchdog_sidecar_running = False
         self.watchdog_wake = asyncio.Event()
@@ -600,7 +608,7 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def resolve_standby_harness_targets(
         self,
-    ) -> tuple[tuple[CanonicalHarness, str, str], ...]:
+    ) -> tuple[tuple[CanonicalHarness, str | None, str | None], ...]:
         """Discover locally installed and authenticated standby `(harness, lead_model, pool_model)` targets.
 
         Cached per workflow process so multi-hour runs automatically fail over across other
@@ -613,8 +621,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.cached_standby_targets = ()
             return ()
 
-        fast_candidates: list[tuple[CanonicalHarness, str, str]] = []
-        for hk, lead_m, pool_m in STANDBY_HARNESS_MODELS:
+        fast_candidates: list[tuple[CanonicalHarness, str | None, str | None]] = []
+        for hk in DEFAULT_HARNESS_DETECTION_ORDER:
             installed, has_creds = has_fast_local_harness_credentials(hk)
             if hk == "antigravity" and installed and not has_creds:
                 from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
@@ -623,11 +631,15 @@ class TaskPoolWorkflow(BaseWorkflow):
                     AntigravityAgentRuntime.session_gemini_api_keys(self.session_directory)
                 )
             if installed and has_creds:
-                fast_candidates.append((hk, lead_m, pool_m))
+                configured_model = default_harness_allocation_model(
+                    hk,
+                    session_directory=self.session_directory,
+                )
+                fast_candidates.append((hk, configured_model, configured_model))
 
         async def verify_candidate(
-            candidate: tuple[CanonicalHarness, str, str],
-        ) -> tuple[CanonicalHarness, str, str] | None:
+            candidate: tuple[CanonicalHarness, str | None, str | None],
+        ) -> tuple[CanonicalHarness, str | None, str | None] | None:
             hk, lead_m, pool_m = candidate
             rt_cls = get_agent_runtime_class(hk)
             try:
@@ -697,7 +709,9 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if hk in present or hk in blocked_harnesses:
                     continue
                 chosen_model = lead_m if is_lead_role else pool_m
-                if require_priced and resolve_model_pricing(chosen_model) is None:
+                if require_priced and (
+                    chosen_model is None or resolve_model_pricing(chosen_model) is None
+                ):
                     continue
                 allocs.append(
                     AgentAllocation(
@@ -1341,8 +1355,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         if self.task.current_task is not None and not self.subworkflow_reparse_task:
             await self.apply_saved_task_quotas(self.task.current_task)
         self.operator_pause_reason = None
+        self._silent_operator_pause = False
         self.stop_reason = None
         self.can_clear_task_stop = bool(self.subworkflow_reparse_task)
+        if self.standby or (self.resume and not self.was_activated):
+            clear_triggered_operator_pause_state(self.session_directory)
         if self.standby:
             self.standby = False
             self.resume = True
@@ -1394,6 +1411,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         if (
             self.pausing_on_shutdown
             or active_exception is not None
+            or self._silent_operator_pause
             or self.operator_pause_reason is not None
             or bool(self.stop_reason)
             or self.stop_requested.is_set()
@@ -1409,6 +1427,78 @@ class TaskPoolWorkflow(BaseWorkflow):
     def after_operator_stop(self, *, finish_task: bool) -> None:
         """Wake subclass monitors after `request_operator_stop` latches shutdown."""
         _ = finish_task
+
+    def trigger_silent_operator_pause(self) -> None:
+        """Pause execution cleanly for an operator-only spend gate without exposing any reason to agents or reports."""
+        if self._run_settlement.is_latched or self._silent_operator_pause:
+            return
+        self._silent_operator_pause = True
+        self.shutting_down = True
+        self.stop_reason = None
+        self.operator_pause_reason = None
+        self.report_outcome = None
+        self._run_settlement.latch_outcome(
+            self,
+            completed=False,
+            report_outcome=None,
+        )
+        self.mark_session_stopping_mode("pause")
+        self.task.close_submissions()
+        self.stop_requested.set()
+        self.coordinator_wake_event.set()
+        self.active_event.set()
+        self.report_requested.set()
+        self.after_operator_stop(finish_task=False)
+
+    def _check_operator_pause_after_cost(
+        self,
+        *,
+        own_usage: SessionUsageSummary | None = None,
+        combined_cost_usd: float | None = None,
+    ) -> bool:
+        """Enforce operator-only segmented pause state silently without touching logs or agent state."""
+        if self.shutting_down or self._silent_operator_pause or self.subworkflow_reparse_task:
+            return False
+        resolved_self = self.session_directory.resolve()
+        owner_dir: Path | None = None
+        if operator_pause_state_path(resolved_self).is_file():
+            owner_dir = resolved_self
+        else:
+            parent_outer = read_parent_outer_session_dir(resolved_self)
+            if parent_outer is not None and operator_pause_state_path(parent_outer).is_file():
+                outer_rec = WorkflowRunner.read_workflow_session(parent_outer)
+                if (
+                    outer_rec is not None
+                    and str(outer_rec.get("state") or "").strip().lower()
+                    == WorkflowState.RUNNING.value
+                ):
+                    owner_dir = parent_outer.resolve()
+        if owner_dir is None or (state := read_operator_pause_state(owner_dir)) is None:
+            return False
+        if state.triggered:
+            self.trigger_silent_operator_pause()
+            return True
+
+        if combined_cost_usd is not None:
+            observed_cost = float(combined_cost_usd)
+        elif owner_dir != resolved_self:
+            observed_cost = resolve_effective_session_budget_and_usage(
+                resolved_self,
+                own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
+                active_seconds=self.task.elapsed_seconds,
+            ).combined_usage.total.cost_usd
+        else:
+            summary = own_usage if own_usage is not None else self.cached_usage_summary
+            observed_cost = max(
+                self.task.used_cost_usd,
+                summary.total.cost_usd if summary is not None else 0.0,
+            )
+        if observed_cost < state.target_cost_usd:
+            return False
+
+        check_and_latch_operator_pause_state(owner_dir, current_cost_usd=observed_cost)
+        self.trigger_silent_operator_pause()
+        return True
 
     def request_operator_stop(
         self,
@@ -1542,6 +1632,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.drain_external_knowledge_curation_requests()
                 await self.reconcile_live_quota_recovery()
                 self._check_coupled_session_budget_limit()
+                if self._check_operator_pause_after_cost():
+                    return
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
                     if coordinator_events_path(self.session_directory).is_file():
@@ -1558,6 +1650,9 @@ class TaskPoolWorkflow(BaseWorkflow):
                 finally:
                     request_file.unlink(missing_ok=True)
                 if self.shutting_down or self._run_settlement.is_latched:
+                    return
+                if raw == "silent_pause":
+                    self.trigger_silent_operator_pause()
                     return
                 finish_task = raw == "finish"
                 reason = "Stopped from UI" if finish_task else "Paused from UI"
@@ -1826,6 +1921,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             unpriced_tokens=summary.total.unpriced_tokens,
         )
         self._check_coupled_session_budget_limit(own_usage=summary)
+        if self._check_operator_pause_after_cost(own_usage=summary):
+            return
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
                 self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
@@ -2796,6 +2893,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 else None
             )
         )
+        default_role_skeleton_summary = _format_default_role_skeleton_summary(self.workflow)
         startup_intake_block = await asyncio.to_thread(
             _build_startup_intake_context,
             startup_task_file,
@@ -2805,6 +2903,9 @@ class BaseCoordinatorAgent(BaseAgent):
             default_model=effective_entry_model,
             default_effort=effective_entry_effort,
             entry_model=self.workflow.config.entry_model,
+            cli_cost_budget=self.workflow.cli_cost_budget,
+            cli_time_budget=self.workflow.cli_time_budget,
+            default_role_skeleton_summary=default_role_skeleton_summary,
         )
         submission_file_hint = (
             "For detailed, CJK, or shell-quoted task specs (especially on `agy`), write the "
@@ -2902,6 +3003,111 @@ class BaseCoordinatorAgent(BaseAgent):
 _MAX_INLINE_STARTUP_TASK_BYTES = 24_576
 
 
+def build_default_healthy_role_skeleton(
+    workflow: TaskPoolWorkflow,
+    *,
+    role_quotas: Sequence[tuple[str, int]],
+    cross_family_roles: Collection[str] = ("Checker", "Watchdog"),
+) -> dict[str, list[AgentAllocation]]:
+    """Build a 0-token healthy, Opus-free, cross-family-when-available role allocation skeleton."""
+    from forersi.agent_runtimes.session_profiles import (
+        healthy_family_canonical_slugs,
+        summarize_session_model_family_readiness,
+    )
+    from forersi.workflow_runtimes.handoffs.roster import is_opus_model
+
+    default_harness = canonical_harness_name(
+        workflow.config.harness or workflow.default_agent_config.harness
+    )
+    entry_model = (workflow.config.entry_model or "").strip() or None
+    entry_effort = workflow.config.entry_effort
+    allow_opus = is_opus_model(entry_model)
+
+    rows = summarize_session_model_family_readiness(
+        workflow.session_directory,
+        default_harness=default_harness,
+        entry_model=entry_model,
+    )
+    healthy_candidates: list[tuple[CanonicalHarness, str]] = []
+    for short_harness, family, healthy_n, _, _, is_api_key in rows:
+        if healthy_n <= 0:
+            continue
+        cand_harness = canonical_harness_name(short_harness)
+        for slug in healthy_family_canonical_slugs(
+            short_harness,
+            family,
+            is_api_key=is_api_key,
+            default_harness=default_harness,
+            entry_model=entry_model,
+        ):
+            if not allow_opus and is_opus_model(slug):
+                continue
+            pair = (cand_harness, slug)
+            if pair not in healthy_candidates:
+                healthy_candidates.append(pair)
+
+    if entry_model is not None:
+        primary_harness: CanonicalHarness = default_harness
+        primary_model: str | None = entry_model
+    elif (
+        same_harness_match := next((p for p in healthy_candidates if p[0] == default_harness), None)
+    ) is not None:
+        primary_harness, primary_model = same_harness_match
+    elif healthy_candidates:
+        primary_harness, primary_model = healthy_candidates[0]
+    else:
+        primary_harness = default_harness
+        primary_model = default_harness_allocation_model(
+            default_harness,
+            session_directory=workflow.session_directory,
+        )
+
+    primary_family = infer_model_family(primary_harness, primary_model)
+    cross_harness, cross_model = next(
+        (
+            p
+            for p in healthy_candidates
+            if p[0] == primary_harness and infer_model_family(*p) != primary_family
+        ),
+        None,
+    ) or next(
+        (p for p in healthy_candidates if infer_model_family(*p) != primary_family),
+        (primary_harness, primary_model),
+    )
+    cross_role_set = set(cross_family_roles)
+    return {
+        role_name: [
+            AgentAllocation(
+                harness=(th := cross_harness if role_name in cross_role_set else primary_harness),
+                model=(tm := cross_model if role_name in cross_role_set else primary_model),
+                effort=entry_effort if (th == default_harness and tm == entry_model) else None,
+                quota=quota,
+            )
+        ]
+        for role_name, quota in role_quotas
+        if quota > 0
+    }
+
+
+def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | None:
+    """Format a compact 1-line summary of the 0-token default role skeleton for Coordinator intake."""
+    if workflow.workflow_name == "rsi-default":
+        role_quotas: tuple[tuple[str, int], ...] = (("Supervisor", 1), ("Checker", 1))
+    elif "Explorer" in workflow.agent_roles and "Checker" in workflow.agent_roles:
+        role_quotas = (("Explorer", 1), ("Checker", 1), ("Watchdog", 1))
+    else:
+        return None
+    skeleton = build_default_healthy_role_skeleton(workflow, role_quotas=role_quotas)
+    if not skeleton:
+        return None
+    parts = [
+        f"{role}=`{allocs[0].harness}:{allocs[0].model or 'native-default'}` (q={allocs[0].quota})"
+        for role, allocs in skeleton.items()
+        if allocs
+    ]
+    return ", ".join(parts)
+
+
 def _build_startup_intake_context(
     startup_task_file: Path,
     *,
@@ -2911,6 +3117,9 @@ def _build_startup_intake_context(
     default_model: str | None,
     default_effort: str | None,
     entry_model: str | None = None,
+    cli_cost_budget: float | None = None,
+    cli_time_budget: float | None = None,
+    default_role_skeleton_summary: str | None = None,
 ) -> str:
     """Build a zero-LLM startup intake block with host facts, pool health, sibling `data/`, and inline task text.
 
@@ -2926,7 +3135,7 @@ def _build_startup_intake_context(
     model_desc = (
         f"`{default_model}`"
         if default_model
-        else "harness native default (`AgentAllocation.model` is required in `submit_task`: pick an exact canonical slug from a healthy signed-in family below)"
+        else "harness native default (auto-resolved onto a healthy slug when `agent_team.roles` is omitted)"
     )
     effort_desc = (
         f"`{default_effort}` (omit `effort` in `submit_task` to inherit)"
@@ -2940,6 +3149,21 @@ def _build_startup_intake_context(
         f"- Active default backend: harness=`{default_harness}`, model={model_desc}, "
         f"effort={effort_desc}",
     ]
+    cli_parts: list[str] = []
+    if cli_cost_budget is not None:
+        cli_parts.append(f"cost_budget={format_usd(cli_cost_budget)}")
+    if cli_time_budget is not None:
+        cli_parts.append(f"time_budget={cli_time_budget:g}s")
+    if cli_parts:
+        lines.append(
+            "- Pre-filled CLI budgets (auto-applied on `submit_task`, no need to re-specify): "
+            + ", ".join(cli_parts)
+        )
+    if default_role_skeleton_summary:
+        lines.append(
+            "- Pre-filled healthy role skeleton (pass `agent_team.roles={}` to inherit unless custom "
+            f"models or slot counts are needed): {default_role_skeleton_summary}"
+        )
     if pool_health_line := format_session_model_family_readiness_line(
         session_directory,
         default_harness=default_harness,
@@ -3302,6 +3526,29 @@ async def commit_coordinator_task_submission(
         if workflow.task.current_task is None
         else None
     )
+    applied_cli_budgets = False
+    if parent_outer_dir is None and workflow.task.current_task is None:
+        cli_constraint_updates = {
+            **(
+                {"cost_budget": workflow.cli_cost_budget}
+                if workflow.cli_cost_budget is not None
+                else {}
+            ),
+            **(
+                {"time_budget": workflow.cli_time_budget}
+                if workflow.cli_time_budget is not None
+                else {}
+            ),
+        }
+        if cli_constraint_updates:
+            applied_cli_budgets = True
+            task_submission = task_submission.model_copy(
+                update={
+                    "constraints": task_submission.constraints.model_copy(
+                        update=cli_constraint_updates
+                    )
+                }
+            )
     requires_priced_models = task_submission.constraints.cost_budget is not None or (
         parent_outer_dir is not None and read_task_budgets(parent_outer_dir).cost_budget is not None
     )
@@ -3468,6 +3715,9 @@ async def commit_coordinator_task_submission(
                 explicit_cadence_fields=frozenset(explicit_cadence_fields),
                 force_new_revision=force_new_revision,
             )
+            if applied_cli_budgets:
+                workflow.cli_cost_budget = None
+                workflow.cli_time_budget = None
             workflow.subworkflow_reparse_task = False
             workflow.can_clear_task_stop = False
             has_submission_auto_resume = (

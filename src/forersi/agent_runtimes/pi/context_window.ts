@@ -11,20 +11,6 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 
-// OpenAI API models publishing 1,050,000 tokens where Pi's catalog records the 272K pricing-tier boundary.
-const longContextOpenAIModels = new Set([
-  "gpt-5.4", "gpt-5.5", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
-  "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
-  "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
-]);
-
-// ChatGPT Codex subscription models publishing 872,000 max input context on chatgpt.com/backend-api.
-const longContextCodexModels = new Set([
-  "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
-  "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
-  "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
-]);
-
 type ModelSettings = {
   baseUrl?: string;
   models?: { id: string }[];
@@ -145,18 +131,17 @@ function resolveModelCapacity(
   if (customEndpoint) return capacity;
   const tiered = hasPricingTierAtOrAboveWindow(model);
 
-  if (capacity === 272_000 && (
+  if (capacity === 272_000 && tiered && (
       (model.provider === "openai" && model.api === "openai-responses" &&
        model.baseUrl === "https://api.openai.com/v1" && !context.modelRegistry.isUsingOAuth(model)) ||
       (model.provider === "azure" && model.api === "azure-openai-responses") ||
-      (model.provider === "opencode" && model.api === "openai-responses") ||
-      (model.provider === "radius" && model.api === "pi-messages")
-    ) && (longContextOpenAIModels.has(model.id) || tiered)) {
+      (model.provider === "opencode" && model.api === "openai-responses")
+    )) {
     return 1_050_000;
   }
-  if (capacity < 872_000 && model.provider === "openai-codex" && model.api === "openai-codex-responses" &&
-      model.baseUrl === "https://chatgpt.com/backend-api" &&
-      (longContextCodexModels.has(model.id) || (tiered && model.id !== "gpt-5.5"))) {
+  if (capacity < 872_000 && tiered && model.provider === "openai-codex" &&
+      model.api === "openai-codex-responses" &&
+      model.baseUrl === "https://chatgpt.com/backend-api") {
     return 872_000;
   }
   return capacity;

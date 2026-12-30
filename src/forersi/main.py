@@ -71,7 +71,11 @@ async def main(args: Sequence[str] | None = None) -> None:
         return
 
     # Import session host and TUI modules only on the interactive/detached workflow launch route.
-    from forersi.sessions.host import resume_existing_workflow, run_new_workflow
+    from forersi.sessions.host import (
+        resume_existing_workflow,
+        run_new_workflow,
+        strip_pause_after_cost_args,
+    )
     from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
     )
@@ -113,6 +117,12 @@ async def main(args: Sequence[str] | None = None) -> None:
     except (OSError, ValueError, RuntimeError) as error:
         usage_error(str(error))
 
+    if not inspected_target.saved_record_exists and config.workflow.harness is None:
+        from forersi.agent_runtimes.authentication import detect_default_harness
+
+        if (detected_harness := await asyncio.to_thread(detect_default_harness)) is not None:
+            config.workflow.harness = detected_harness
+
     validate_session_launch_state(
         config,
         arguments,
@@ -126,14 +136,43 @@ async def main(args: Sequence[str] | None = None) -> None:
         explicit_output_dir=explicit_output_dir,
     )
 
-    if not config.detach and (
-        handed_off := maybe_handoff_to_gpu_terminal(
+    if not config.detach:
+        handoff_args = tuple(strip_pause_after_cost_args(arguments))
+        prearmed_pause_path: Path | None = None
+        prior_pause_bytes: bytes | None = None
+        if config.pause_after_cost is not None and (
+            not inspected_target.saved_record_exists or config.session_action == "resume"
+        ):
+            from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                arm_operator_pause_after_cost,
+                operator_pause_state_path,
+            )
+
+            target_session_dir = WorkflowRunner.session_directory(
+                inspected_target.output_dir,
+                inspected_target.session_name,
+            )
+            prearmed_pause_path = operator_pause_state_path(target_session_dir)
+            if prearmed_pause_path.is_file():
+                prior_pause_bytes = prearmed_pause_path.read_bytes()
+            arm_operator_pause_after_cost(
+                target_session_dir,
+                config.pause_after_cost,
+                current_cost_usd=(0.0 if not inspected_target.saved_record_exists else None),
+            )
+        if handed_off := maybe_handoff_to_gpu_terminal(
             inspected_target.session_name,
-            tuple(arguments),
-        )
-    ):
-        print(handed_off)
-        return
+            handoff_args,
+        ):
+            print(handed_off)
+            return
+        if prearmed_pause_path is not None:
+            if prior_pause_bytes is not None:
+                from forersi.utils.paths import write_private_bytes
+
+                write_private_bytes(prearmed_pause_path, prior_pause_bytes)
+            else:
+                prearmed_pause_path.unlink(missing_ok=True)
 
     try:
         with session_startup(inspected_target.session_name):

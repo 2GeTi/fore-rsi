@@ -95,6 +95,8 @@ class WorkflowRunner:
         override_references: bool = False,
         auto_resume_configured: bool = False,
         elastic_slots_configured: bool = False,
+        cli_cost_budget: float | None = None,
+        cli_time_budget: float | None = None,
     ) -> None:
         """Bind `<output_dir>/<session_name>/runtime/workflow.json` and instantiate `workflow_class`."""
         self.session_name = (
@@ -223,6 +225,8 @@ class WorkflowRunner:
         self.workflow.bind_reference_sessions(self.reference_sessions)
         self.workflow.resume = resume
         self.workflow.standby = standby
+        self.workflow.cli_cost_budget = cli_cost_budget
+        self.workflow.cli_time_budget = cli_time_budget
         if resume and not standby:
             # Break import cycle with workflow_runtimes.task.
             from forersi.workflow_runtimes.exploration_pool.task import Task

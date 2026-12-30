@@ -382,12 +382,14 @@ async def test_workflow_check_cli_readonly_source_walkthrough(
         assert (ref_dir / "explorations").stat().st_mtime_ns == before_ref_exp_mtime
         assert snapshot_tree_stats(isolated_forersi_sandbox.output_dir) == before_out
 
-        # 2. Without `--task`, omitted `--harness` defaults to `pi` in an empty isolated cwd
-        #    with `--tools read,grep,find,ls`, and `BLOCKED` exits with code 1.
+        # 2. Explicit `--harness pi` runs in an empty isolated cwd with `--tools read,grep,find,ls`,
+        #    and `BLOCKED` exits with code 1.
         pi_res = isolated_forersi_sandbox.run_cli(
             [
                 "check",
                 "--detach",
+                "--harness",
+                "pi",
                 "--workflow",
                 "task-default",
                 "--output-dir",
@@ -407,6 +409,8 @@ async def test_workflow_check_cli_readonly_source_walkthrough(
             [
                 "check",
                 "--detach",
+                "--harness",
+                "pi",
                 "--workflow",
                 "task-default",
                 "--output-dir",
@@ -422,6 +426,8 @@ async def test_workflow_check_cli_readonly_source_walkthrough(
                 "check",
                 "--detach",
                 "--allow-risk",
+                "--harness",
+                "pi",
                 "--workflow",
                 "task-default",
                 "--output-dir",

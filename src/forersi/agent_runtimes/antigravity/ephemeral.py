@@ -30,14 +30,15 @@ from forersi.agent_runtimes.ephemeral import (
     iter_jsonl_dicts,
     run_headless_cli,
 )
-from forersi.agent_runtimes.usage.pricing import float_field, int_field
-from forersi.sessions.location import is_isolated_session_cwd
-from forersi.sessions.manager import immediate_sqlite_transaction
-from forersi.workflow_runtimes.knowledge.skills import (
+from forersi.agent_runtimes.isolation import (
     agy_isolated_homes_root,
+    build_isolated_harness_env,
     remove_isolated_agy_home,
     stage_isolated_agy_home,
 )
+from forersi.agent_runtimes.usage.pricing import float_field, int_field
+from forersi.sessions.location import is_isolated_session_cwd
+from forersi.sessions.manager import immediate_sqlite_transaction
 
 from .auth_gate import (
     AGY_AUTH_WAIT_TIMEOUT_SECONDS,
@@ -174,11 +175,24 @@ async def run_agy_ephemeral_subagent(
             if Path(item).exists()
         )
 
-        env = {
+        filtered_env = {
             key: value
             for key, value in environment.items()
             if not key.startswith("FORERSI_AGY_") and key != "FORERSI_MCP_ADDRESS_FILE"
         }
+        adc_enabled = filtered_env.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+        if use_gemini_key:
+            env = build_isolated_harness_env(
+                "antigravity",
+                mode="api_key",
+                base_env=filtered_env,
+                api_key=filtered_env.get("GEMINI_API_KEY"),
+                api_key_env="GEMINI_API_KEY",
+            )
+        else:
+            env = build_isolated_harness_env("antigravity", mode="oauth", base_env=filtered_env)
+            if adc_enabled:
+                env["AGY_ADC_AUTH"] = filtered_env["AGY_ADC_AUTH"]
         source_home_raw = env.get("HOME") or env.get("USERPROFILE")
         source_home = Path(source_home_raw).expanduser() if source_home_raw else host_home
         try:

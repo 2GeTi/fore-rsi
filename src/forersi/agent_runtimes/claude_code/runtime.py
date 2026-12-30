@@ -33,6 +33,7 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.authentication import (
     cached_account_auth_probe,
     prompt_login_choice,
+    role_tool_permission_flags,
     run_auth_probe,
     run_interactive_login,
 )
@@ -76,6 +77,10 @@ from forersi.agent_runtimes.installation import (
     get_or_install_cli,
     resolve_cli_executable,
 )
+from forersi.agent_runtimes.isolation import (
+    CLAUDE_SECRET_ENV_KEYS,
+    isolated_harness_cli_flags,
+)
 from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
 from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
@@ -88,8 +93,6 @@ from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_
 __all__ = [
     "ClaudeCodeAgentRuntime",
 ]
-
-READ_ONLY_WEB_TOOLS = ("WebSearch", "WebFetch")
 
 
 class ClaudeCodeAgentRuntime(AgentRuntime):
@@ -308,6 +311,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
+        permission_flags = role_tool_permission_flags(
+            "claude",
+            writable=True,
+            extra_allowed=tuple(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
+            extra_disallowed=disallowed_tools,
+        )
         self.launched_max_subagents = self.agent_config.max_subagents
         self.launched_context_settings = self.agent_config.auto_compact_tokens
         self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
@@ -316,12 +325,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.acknowledge_profile_reload()
         options = [
             *session_arguments,
-            "--permission-mode",
-            "dontAsk",
-            "--setting-sources",
-            "",
+            *permission_flags,
+            *isolated_harness_cli_flags("claude"),
             *self.claude_add_dir_args(),
-            f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
             self.session_display_name,
         ]
@@ -329,6 +335,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if settings_payload := build_claude_isolated_settings_payload(
             profile,
             self.context_scope_root,
+            writable=True,
         ):
             write_private_text(
                 settings_file,
@@ -1300,28 +1307,18 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.on_model_selection_changed()
 
     def tool_mcp_args(self) -> list[str]:
-        """Build `--mcp-config` and `--allowedTools` for ForeRSI role tools and read-only web search.
-
-        Passes `mcp__forersi__*` plus `WebSearch,WebFetch`; Claude Code evaluates `deny` and `ask`
-        rules (including managed enterprise settings) ahead of `--allowedTools`.
-        """
-        allowed_entries = [
-            *(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
-            *READ_ONLY_WEB_TOOLS,
-        ]
-        args: list[str] = []
-        if self.tools:
-            config = {
-                "mcpServers": {
-                    "forersi": {
-                        **self.tool_stdio_server(),
-                        "timeout": LOOPBACK_MCP_TIMEOUT_SECONDS * 1000,
-                    }
+        """Build `--mcp-config` for this member's loopback ForeRSI role tools."""
+        if not self.tools:
+            return []
+        config = {
+            "mcpServers": {
+                "forersi": {
+                    **self.tool_stdio_server(),
+                    "timeout": LOOPBACK_MCP_TIMEOUT_SECONDS * 1000,
                 }
             }
-            args.append(f"--mcp-config={json.dumps(config, ensure_ascii=False)}")
-        args.append(f"--allowedTools={','.join(allowed_entries)}")
-        return args
+        }
+        return [f"--mcp-config={json.dumps(config, ensure_ascii=False)}"]
 
     @classmethod
     async def is_authenticated(cls, executable: Path, environment: dict[str, str]) -> bool:
@@ -1363,9 +1360,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             except json.JSONDecodeError:
                 return False
 
-        if effective_environment.get("ANTHROPIC_API_KEY") or effective_environment.get(
-            "CLAUDE_CODE_OAUTH_TOKEN"
-        ):
+        if any(effective_environment.get(key) for key in CLAUDE_SECRET_ENV_KEYS):
             return await probe()
         watched = (
             config_dir / "settings.json",
@@ -1412,9 +1407,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             auto_compact_tokens=auto_compact_tokens,
             session_env_overrides=key_overrides,
         )
+        writable = not read_only
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
         if read_only:
-            disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
+            disallowed.extend(["WebSearch", "WebFetch"])
         skill_plugin_dir: Path | None = None
         if skill_directories:
             from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
@@ -1433,36 +1429,27 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             add_dir_args.extend(["--add-dir", str(directory)])
         if skill_plugin_dir is not None:
             add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
-        if read_only and not resolved_extra_dirs:
-            tool_args = ["--tools", "", "--disable-slash-commands"]
-        elif read_only:
-            disallowed.extend(READ_ONLY_WEB_TOOLS)
-            tool_args = [
-                *add_dir_args,
-                *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
-                "--allowedTools=Read,Glob,Grep,LS",
-                f"--disallowedTools={','.join(disallowed)}",
-            ]
-        else:
-            tool_args = [
-                *add_dir_args,
-                *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
-                f"--allowedTools={','.join(READ_ONLY_WEB_TOOLS)}",
-                f"--disallowedTools={','.join(disallowed)}",
-            ]
+        permission_flags = role_tool_permission_flags(
+            "claude",
+            writable=writable,
+            extra_disallowed=disallowed,
+        )
         cmd = [
             str(executable),
             "-p",
             "--output-format",
             "json",
             "--no-session-persistence",
-            "--permission-mode",
-            "dontAsk",
-            "--setting-sources",
-            "",
-            *tool_args,
+            *permission_flags,
+            *isolated_harness_cli_flags("claude"),
+            *add_dir_args,
+            *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
         ]
-        settings_payload = build_claude_isolated_settings_payload(profile, scope_root)
+        settings_payload = build_claude_isolated_settings_payload(
+            profile,
+            scope_root,
+            writable=writable,
+        )
         if selected_model is not None:
             cmd.extend(["--model", selected_model])
         if auto_compact_window is not None:

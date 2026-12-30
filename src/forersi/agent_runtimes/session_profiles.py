@@ -71,6 +71,7 @@ from forersi.agent_runtimes.account_profiles.quota_state import (
     CODEX_SPARK_TIER_TOKENS,
     normalize_quota_model_key,
 )
+from forersi.agent_runtimes.isolation import PAYG_API_KEY_ENV_VARS
 from forersi.agent_runtimes.quota_monitor import (
     AccountQuota,
     ProfileRunwayAssessment,
@@ -1111,33 +1112,27 @@ def summarize_session_model_family_readiness(
             gemini_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Gemini"
-                else "gemini-4-neon-high"
+                else "gemini-pro"
             )
             gemini_flash_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Gemini Flash"
-                else "gemini-4-hydrogen-high"
+                else "gemini-flash"
             )
             claude_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Claude"
-                else "claude-sonnet-5-5-high"
+                else "claude-sonnet"
             )
             probe_models: tuple[str | None, ...] = (
                 gemini_probe,
                 gemini_flash_probe,
                 claude_probe,
             )
-        elif harness_key == "codex":
-            probe_models = (
-                entry_model if (norm_default == "codex" and entry_model) else "gpt-5.4",
-            )
-        elif harness_key == "claude":
-            probe_models = (
-                entry_model if (norm_default == "claude" and entry_model) else "claude-sonnet-4-6",
-            )
+        elif harness_key in ("codex", "claude", "pi"):
+            probe_models = (entry_model if (norm_default == harness_key and entry_model) else None,)
         else:
-            probe_models = (entry_model if (norm_default == "pi" and entry_model) else None,)
+            probe_models = (None,)
 
         health = summarize_session_oauth_pool_health(
             harness_key,
@@ -1217,81 +1212,31 @@ def healthy_family_canonical_slugs(
 
         return agy_healthy_family_model_slugs(family, is_api_key=is_api_key, home=home)
 
-    if short_harness == "codex":
-        if "spark" in clean_family:
-            return ("gpt-5.3-codex-spark",)
-        configured = resolve_effective_harness_model("codex", None, home=home)
+    if short_harness in ("codex", "claude", "pi"):
+        sentinel_by_harness = {
+            "codex": CODEX_DEFAULT_MAIN_KEY,
+            "claude": CLAUDE_DEFAULT_SONNET_KEY,
+            "pi": GOOGLE_AI_ULTRA_POOL_KEY,
+        }
+        configured = resolve_effective_harness_model(short_harness, None, home=home)
         slugs: list[str] = []
-        if norm_default == "codex" and clean_entry and "spark" not in clean_entry.lower():
-            slugs.append(clean_entry)
         if (
-            configured
-            and configured != CODEX_DEFAULT_MAIN_KEY
-            and "*" not in configured
-            and classify_harness_model_quota_family("codex", configured, home=home).lower()
-            == clean_family
-        ):
-            slugs.append(configured)
-        if not slugs:
-            slugs.append("gpt-5.4")
-        return tuple(dict.fromkeys(slugs))
-
-    if short_harness == "claude":
-        if "haiku" in clean_family:
-            return ("claude-haiku-4-5",)
-        configured = resolve_effective_harness_model("claude", None, home=home)
-        slugs = []
-        if (
-            norm_default == "claude"
+            norm_default == short_harness
             and clean_entry
             and "opus" not in clean_entry.lower()
-            and "haiku" not in clean_entry.lower()
+            and classify_harness_model_quota_family(short_harness, clean_entry, home=home).lower()
+            == clean_family
         ):
             slugs.append(clean_entry)
         if (
             configured
-            and configured != CLAUDE_DEFAULT_SONNET_KEY
+            and configured != sentinel_by_harness[short_harness]
             and "*" not in configured
             and "opus" not in configured.lower()
-            and "haiku" not in configured.lower()
-        ):
-            slugs.append(configured)
-        if not slugs:
-            slugs.append("claude-sonnet-4-6")
-        return tuple(dict.fromkeys(slugs))
-
-    if short_harness == "pi":
-        configured = resolve_effective_harness_model("pi", None, home=home)
-        slugs = []
-        if norm_default == "pi" and clean_entry and "opus" not in clean_entry.lower():
-            slugs.append(clean_entry)
-        if (
-            configured
-            and configured != GOOGLE_AI_ULTRA_POOL_KEY
-            and "*" not in configured
-            and "opus" not in configured.lower()
-            and classify_harness_model_quota_family("pi", configured, home=home).lower()
+            and classify_harness_model_quota_family(short_harness, configured, home=home).lower()
             == clean_family
         ):
             slugs.append(configured)
-        if "google ultra" in clean_family:
-            slugs.extend(("google-ai-ultra/gemini-4-neon", "google-ai-ultra/gemini-4-hydrogen"))
-        elif "google flash" in clean_family:
-            slugs.append("google/gemini-2.5-flash")
-        elif "google pro" in clean_family:
-            slugs.append("google/gemini-2.5-pro")
-        elif "spark" in clean_family:
-            slugs.append("openai-codex/gpt-5.3-codex-spark")
-        elif "codex" in clean_family:
-            slugs.append("openai-codex/gpt-5.4")
-        elif "haiku" in clean_family:
-            slugs.append("anthropic/claude-haiku-4-5")
-        elif "anthropic" in clean_family or "claude" in clean_family:
-            slugs.append("anthropic/claude-sonnet-4-6")
-        elif "openai" in clean_family:
-            slugs.append("openai/gpt-5.4")
-        elif "deepseek" in clean_family:
-            slugs.append("deepseek/deepseek-reasoner")
         return tuple(dict.fromkeys(slugs))
 
     return ()
@@ -2616,12 +2561,7 @@ def _build_seat_resolution_signature(
     )
     env = os.environ
     return (
-        env.get("AGY_ADC_AUTH"),
-        env.get("GEMINI_API_KEYS"),
-        env.get("GEMINI_API_KEY"),
-        env.get("OPENAI_API_KEYS"),
-        env.get("ANTHROPIC_API_KEYS"),
-        env.get("PI_API_KEYS"),
+        *(env.get(var) for var in PAYG_API_KEY_ENV_VARS),
         tuple(_fast_stat_pair(p) for p in (*watched, *outer_watched)),
     )
 

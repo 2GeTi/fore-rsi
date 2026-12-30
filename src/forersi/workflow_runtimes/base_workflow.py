@@ -287,6 +287,8 @@ class BaseWorkflow(ABC):
     ) -> None:
         """Initialize workflow settings, storage paths, MCP hosting, role scheduling, and workgroups."""
         self.config = config
+        self.cli_cost_budget: float | None = None
+        self.cli_time_budget: float | None = None
         self.session_directory = session_directory.resolve()
         default_model = default_harness_model(
             config.harness_or_default,

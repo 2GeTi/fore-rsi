@@ -1394,7 +1394,8 @@ def find_unpriced_budget_models(
     for role_name, allocations in roles.items():
         if role_name != "Coordinator" and any(item.quota != 0 for item in allocations):
             for allocation in allocations:
-                candidates.append(allocation.model)
+                if allocation.model:
+                    candidates.append(allocation.model)
     for model_name in candidates:
         slugs = pricing_slug_candidates(model_name)
         if (

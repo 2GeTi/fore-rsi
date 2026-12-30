@@ -19,11 +19,6 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.authentication import (
-    default_effort_for_harness_model,
-    default_harness_allocation_model,
-)
 from forersi.agent_runtimes.session_profiles import seed_child_session_oauth_profiles
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig, user_pricing_path
@@ -61,6 +56,7 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
+    build_default_healthy_role_skeleton,
     normalize_and_validate_team_allocations,
     record_task_submission_intent,
     resolve_coordinator_task_submission,
@@ -325,6 +321,18 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             submission_file,
             session_directory=workflow.session_directory,
         )
+        if not parsed_outer_sub.agent_team.roles:
+            default_outer_roles = build_default_healthy_role_skeleton(
+                workflow,
+                role_quotas=(("Supervisor", 1), ("Checker", 1)),
+            )
+            parsed_outer_sub = parsed_outer_sub.model_copy(
+                update={
+                    "agent_team": parsed_outer_sub.agent_team.model_copy(
+                        update={"roles": default_outer_roles}
+                    )
+                }
+            )
         normalized_inner_roles: dict[str, list[dict[str, object]]] = {}
         scrubbed_role_map: dict[str, list[AgentAllocation]] = {}
         if inner_roles:
@@ -480,17 +488,14 @@ class SupervisorAgent(BaseAgent):
         inner_task_submission: TaskSubmissionInput = None,
         submission_file: SubmissionFileInput = None,
     ) -> dict[str, object]:
-        """Pre-stage a managed inner Task-layer session (`parent_outer_session.json`, optional `revision_1.json`, `operator_intent.md`).
+        """Pre-stage a managed inner Task-layer session (`parent_outer_session.json`, pre-seeded `revision_1.json`, `operator_intent.md`).
 
         Writes a relocatable `parent_outer_session` pointer without duplicating static budget
         constants into inner `TaskConstraints`, keeping the outer `TaskRevision` as the single
-        budget source of truth. When `inner_task_submission` or `submission_file` is supplied,
-        publishes that complete inner `TaskSubmission` into `revision_1.json` so the inner
-        `Coordinator` skips `PARSE_TASK` at zero LLM tokens. When a distinct inner `--task`
-        Markdown file is used (`inner_task_file` or declared in the outer task requirements) without
-        `inner_task_submission`, links `parent_outer_session.json` without pre-seeding
-        `revision_1.json` so `forersi run --detach --task <inner_task.md>` parses its own task
-        requirements cleanly instead of being shadowed by outer meta-supervision defaults.
+        budget source of truth. Always publishes `revision_1.json` (whether from
+        `inner_task_submission` / `submission_file`, a distinct `inner_task_file`, or the outer
+        charter + healthy role skeleton) so the managed inner `Coordinator` skips `PARSE_TASK` at
+        zero duplicate LLM tokens.
         """
         return await stage_managed_inner_session_files(
             self.workflow,
@@ -1427,50 +1432,24 @@ def _snapshot_inner_skills_and_knowledge_sync(
         snapshot_session_knowledge(inner_dir, resolved_kbs, additive=True)
 
 
-def _snapshot_outer_mounts_for_inner_parse_task_sync(
-    workflow: RsiDefaultWorkflow,
-    inner_dir: Path,
-) -> None:
-    """Snapshot outer CLI-mounted skills and non-`workflows` knowledge into `inner_dir`."""
-    if workflow.session_skills:
-        from forersi.workflow_runtimes.knowledge.skills import (
-            resolve_skill_specs,
-            snapshot_session_skills,
-        )
-
-        with suppress(OSError, ValueError):
-            resolved_outer_skills = resolve_skill_specs(
-                [s.directory for s in workflow.session_skills],
-                working_directory=workflow.working_directory,
-            )
-            if resolved_outer_skills:
-                snapshot_session_skills(inner_dir, resolved_outer_skills, additive=True)
-    extra_outer_kbs = [
-        kb for kb in workflow.session_knowledge if kb.slug != "workflows" and kb.name != "workflows"
-    ]
-    if extra_outer_kbs:
-        from forersi.workflow_runtimes.knowledge.resolver import (
-            ResolvedKnowledge,
-            is_knowledge_package_dir,
-            snapshot_session_knowledge,
-        )
-
-        with suppress(OSError, ValueError):
-            forwarded_outer_kbs = [
-                ResolvedKnowledge(
-                    slug=kb.slug,
-                    name=kb.name,
-                    description=kb.description,
-                    entry_count=kb.entry_count,
-                    source_directory=kb.directory,
-                    origin=kb.origin,
-                    local_overlay_files=kb.local_overlay_files,
-                )
-                for kb in extra_outer_kbs
-                if is_knowledge_package_dir(kb.directory)
-            ]
-            if forwarded_outer_kbs:
-                snapshot_session_knowledge(inner_dir, forwarded_outer_kbs, additive=True)
+def _derive_goal_from_task_markdown(raw_text: str, *, fallback_goal: str) -> str:
+    """Derive a concise `TaskSubmission.goal` from an independent inner task Markdown file."""
+    cleaned = raw_text.strip()
+    if not cleaned:
+        return fallback_goal
+    paragraphs = [block.strip() for block in re.split(r"\n\s*\n", cleaned) if block.strip()]
+    if not paragraphs:
+        return fallback_goal
+    selected = paragraphs[0]
+    if selected.startswith("#") and len(paragraphs) > 1:
+        heading = selected.lstrip("#").strip()
+        summary = " ".join(paragraphs[1].split())
+        selected = f"{heading}: {summary}" if heading else summary
+    else:
+        selected = " ".join(selected.split())
+    if len(selected) > 400:
+        selected = selected[:397].rstrip() + "..."
+    return selected or fallback_goal
 
 
 async def _validate_and_snapshot_inner_submission(
@@ -1550,7 +1529,7 @@ async def stage_managed_inner_session_files(
     target_workflow_spec: str | None = None,
     register_managed: bool = True,
 ) -> dict[str, object]:
-    """Pre-stage `<inner>` (`parent_outer_session.json`, optional pre-seeded `revision_1.json`, `operator_intent.md`)."""
+    """Pre-stage `<inner>` (`parent_outer_session.json`, pre-seeded `revision_1.json`, `operator_intent.md`)."""
     outer_rev = workflow.task.current_task
     if outer_rev is None:
         raise ToolError("No active outer `TaskRevision` exists yet.")
@@ -1610,7 +1589,6 @@ async def stage_managed_inner_session_files(
 
     outer_policy = workflow.effective_exploration_policy()
     explicit_outer_kb = workflow.explicit_outer_knowledge_curation_interval()
-    inner_rev_path: str | None = None
     if has_explicit_submission:
         raw_base_sub = resolve_coordinator_task_submission(
             inner_task_submission,
@@ -1645,72 +1623,19 @@ async def stage_managed_inner_session_files(
             }
         )
         prepared_sub = base_sub.model_copy(update={"constraints": delegated_constraints})
-        if explicit_inner_file is not None:
-            inner_source_task = (
-                WorkflowRunner.runtime_directory(inner_dir) / "task" / "source_task.md"
-            )
-            try:
-                raw_inner_task_text = explicit_inner_file.read_text(
-                    encoding="utf-8", errors="replace"
-                )
-                inner_source_task.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                write_private_text(inner_source_task, raw_inner_task_text)
-            except (OSError, UnicodeDecodeError) as error:
-                logger.warning(
-                    "Could not snapshot explicit inner task file {} to {}: {}",
-                    explicit_inner_file,
-                    inner_source_task,
-                    error,
-                )
-        inner_task = Task(inner_dir, auto_start_clock=False)
-        inner_rev = inner_task.publish_task(prepared_sub)
-        inner_rev_path = str(inner_rev.revision_file_path)
-        record_task_submission_intent(
-            inner_dir,
-            None,
-            inner_rev,
-            task_file=explicit_inner_file,
-        )
-        if prepared_sub.reference_benchmarks:
-            with suppress(OSError):
-                write_discovered_landmarks(inner_dir, prepared_sub.reference_benchmarks)
-    elif detected_inner_file is None:
+        source_task_file = explicit_inner_file
+    else:
+        _ = (fallback_harness, fallback_model, fallback_effort)
         outer_sub = outer_rev.task_submission
         outer_roles = outer_sub.agent_team.roles
-        resolved_harness = canonical_harness_name(
-            fallback_harness or workflow.config.harness or workflow.default_agent_config.harness
-        )
-        raw_fallback = next((list(allocs) for allocs in outer_roles.values() if allocs), None)
-        resolved_fallback_model = (
-            fallback_model
-            or workflow.config.entry_model
-            or default_harness_allocation_model(
-                resolved_harness,
-                session_directory=workflow.session_directory,
-            )
-        )
-        fallback_alloc = (
-            [
-                alloc.model_copy(update={"specialty": "", "skills": (), "knowledge": ()})
-                for alloc in raw_fallback
-            ]
-            if raw_fallback
-            else [
-                AgentAllocation(
-                    harness=resolved_harness,
-                    model=resolved_fallback_model,
-                    effort=(
-                        fallback_effort
-                        or workflow.config.entry_effort
-                        or default_effort_for_harness_model(
-                            resolved_harness,
-                            resolved_fallback_model,
-                            session_directory=workflow.session_directory,
-                        )
-                    ),
-                    quota=1,
-                )
-            ]
+        unit_count = len(outer_sub.constraints.resources.experiment_resources.units)
+        default_inner_quotas: list[tuple[str, int]] = [("Explorer", max(1, unit_count))]
+        if unit_count > 0:
+            default_inner_quotas.append(("Experimenter", unit_count))
+        default_inner_quotas.extend((("Checker", 1), ("Watchdog", 1)))
+        healthy_skeleton = build_default_healthy_role_skeleton(
+            workflow,
+            role_quotas=default_inner_quotas,
         )
         staged_roles: dict[str, list[AgentAllocation]] = {}
         for role_name, raw_allocs in workflow.checkpoint.staged_inner_roles.items():
@@ -1751,30 +1676,30 @@ async def stage_managed_inner_session_files(
                 if role_name != "Watchdog" and outer_roles.get(role_name)
             }
         )
-        if "Explorer" not in inner_roles:
-            inner_roles["Explorer"] = [alloc.model_copy() for alloc in fallback_alloc]
-        if "Checker" not in inner_roles:
-            outer_checkers = outer_roles.get("Checker")
-            inner_roles["Checker"] = [
-                alloc.model_copy(
-                    update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
-                )
-                for alloc in (outer_checkers[:1] if outer_checkers else fallback_alloc[:1])
+        for role_name, default_allocs in healthy_skeleton.items():
+            if role_name not in inner_roles:
+                inner_roles[role_name] = [alloc.model_copy() for alloc in default_allocs]
+
+        inner_goal = outer_sub.goal
+        inner_comments = list(outer_sub.task_comments)
+        source_task_file = detected_inner_file or workflow.config.task
+        if detected_inner_file is not None:
+            raw_inner_text = ""
+            with suppress(OSError, UnicodeDecodeError):
+                raw_inner_text = detected_inner_file.read_text(encoding="utf-8", errors="replace")
+            inner_goal = _derive_goal_from_task_markdown(
+                raw_inner_text,
+                fallback_goal=outer_sub.goal,
+            )
+            inner_comments = [
+                f"Authoritative inner task specification: `{detected_inner_file.resolve()}` "
+                "(mirrored verbatim in `shared/operator_intent.md` and `runtime/task/source_task.md`)."
             ]
-        if (
-            "Experimenter" not in inner_roles
-            and outer_sub.constraints.resources.experiment_resources.units
-        ):
-            unit_n = max(1, len(outer_sub.constraints.resources.experiment_resources.units))
-            inner_roles["Experimenter"] = [
-                alloc.model_copy(update={"quota": unit_n}) for alloc in fallback_alloc[:1]
-            ]
-        if "Watchdog" not in inner_roles:
-            inner_roles["Watchdog"] = [
-                alloc.model_copy(update={"quota": 1}) for alloc in fallback_alloc[:1]
-            ]
+
         raw_base_sub = outer_sub.model_copy(
             update={
+                "goal": inner_goal,
+                "task_comments": inner_comments,
                 "agent_team": AgentTeam(
                     roles=inner_roles,
                     team_comments=list(outer_sub.agent_team.team_comments),
@@ -1808,24 +1733,33 @@ async def stage_managed_inner_session_files(
             }
         )
         prepared_sub = base_sub.model_copy(update={"constraints": delegated_constraints})
-        inner_task = Task(inner_dir, auto_start_clock=False)
-        inner_rev = inner_task.publish_task(prepared_sub)
-        inner_rev_path = str(inner_rev.revision_file_path)
-        record_task_submission_intent(
-            inner_dir,
-            None,
-            inner_rev,
-            task_file=workflow.config.task,
-        )
-        if prepared_sub.reference_benchmarks:
-            with suppress(OSError):
-                write_discovered_landmarks(inner_dir, prepared_sub.reference_benchmarks)
-    else:
-        await asyncio.to_thread(
-            _snapshot_outer_mounts_for_inner_parse_task_sync,
-            workflow,
-            inner_dir,
-        )
+
+    if detected_inner_file is not None:
+        inner_source_task = WorkflowRunner.runtime_directory(inner_dir) / "task" / "source_task.md"
+        try:
+            raw_inner_task_text = detected_inner_file.read_text(encoding="utf-8", errors="replace")
+            inner_source_task.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(inner_source_task, raw_inner_task_text)
+        except (OSError, UnicodeDecodeError) as error:
+            logger.warning(
+                "Could not snapshot inner task file {} to {}: {}",
+                detected_inner_file,
+                inner_source_task,
+                error,
+            )
+
+    inner_task = Task(inner_dir, auto_start_clock=False)
+    inner_rev = inner_task.publish_task(prepared_sub)
+    inner_rev_path = str(inner_rev.revision_file_path)
+    record_task_submission_intent(
+        inner_dir,
+        None,
+        inner_rev,
+        task_file=source_task_file,
+    )
+    if prepared_sub.reference_benchmarks:
+        with suppress(OSError):
+            write_discovered_landmarks(inner_dir, prepared_sub.reference_benchmarks)
 
     cleaned_ref = target_inner_session.strip()
     if register_managed:
@@ -1843,9 +1777,7 @@ async def stage_managed_inner_session_files(
         "prepared_inner_session": inner_dir.name,
         "session_directory": str(inner_dir),
         "parent_outer_session_file": str(pointer_path),
-        "task_intake_mode": (
-            "preseeded_revision" if inner_rev_path is not None else "inner_parse_task"
-        ),
+        "task_intake_mode": "preseeded_revision",
         "inner_task_file": str(detected_inner_file) if detected_inner_file is not None else None,
         "revision_file": inner_rev_path,
         "operator_intent_file": str(inner_dir / "shared" / "operator_intent.md"),

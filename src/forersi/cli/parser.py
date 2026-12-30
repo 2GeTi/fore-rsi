@@ -76,9 +76,9 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
     """Parse common session-management invocations without importing `tyro` (~75 ms).
 
     Handles zero-flag and basic `--session` / `--output-dir` / `--cache-dir` / `--timeout` /
-    `--budget` invocations for `forersi`, `forersi list`, `forersi resume`, `forersi check`,
-    `forersi stop`, and `forersi delete`, returning `None` whenever unfamiliar flags, `--help`,
-    or workflow overrides require full Tyro parsing.
+    `--budget` / `--pause-after-cost` invocations for `forersi`, `forersi list`, `forersi resume`,
+    `forersi check`, `forersi stop`, and `forersi delete`, returning `None` whenever unfamiliar
+    flags, `--help`, or workflow overrides require full Tyro parsing.
     """
     config = Config()
     action_seen = False
@@ -115,6 +115,7 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             "--cache-dir",
             "--timeout",
             "--budget",
+            "--pause-after-cost",
         ):
             return None
         if has_eq:
@@ -142,9 +143,14 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
                 config.timeout = float(value)
             except ValueError:
                 return None
-        else:
+        elif normalized == "--budget":
             try:
                 config.budget = float(value)
+            except ValueError:
+                return None
+        else:
+            try:
+                config.pause_after_cost = float(value)
             except ValueError:
                 return None
     return config

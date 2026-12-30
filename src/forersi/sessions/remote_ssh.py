@@ -44,22 +44,22 @@ async def dispatch_remote_ssh_command(config: Config, arguments: Sequence[str]) 
 
     Routing flow:
         extract explicit `--output-dir` string
-            +-- action == "list"                  --> list_remote_ssh_sessions --> END
-            +-- action == "stop"                  --> control_remote_ssh_session("stop") --> END
-            +-- action == "resume" & detach       --> control_remote_ssh_session("resume") --> END
-            +-- interactive view / resume         --> TTY & nested guard --> GPU handoff --> view_remote_ssh_session
+            +-- action == "list"                  --> _list_remote_ssh_sessions --> END
+            +-- action == "stop"                  --> _control_remote_ssh_session("stop") --> END
+            +-- action == "resume" & detach       --> _control_remote_ssh_session("resume") --> END
+            +-- interactive view / resume         --> TTY & nested guard --> GPU handoff --> _view_remote_ssh_session
     """
     assert config.ssh is not None
     session_name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
-    explicit_remote_out = extract_explicit_remote_output_dir(arguments)
+    explicit_remote_out = _extract_explicit_remote_output_dir(arguments)
 
     if config.session_action == "list":
         setup_logging(config.logging)
-        await list_remote_ssh_sessions(config.ssh, explicit_output_dir=explicit_remote_out)
+        await _list_remote_ssh_sessions(config.ssh, explicit_output_dir=explicit_remote_out)
         return
     if config.session_action == "stop":
         setup_logging(config.logging)
-        await control_remote_ssh_session(
+        await _control_remote_ssh_session(
             config.ssh,
             session_name,
             action="stop",
@@ -68,7 +68,7 @@ async def dispatch_remote_ssh_command(config: Config, arguments: Sequence[str]) 
         return
     if config.session_action == "resume" and config.detach:
         setup_logging(config.logging)
-        await control_remote_ssh_session(
+        await _control_remote_ssh_session(
             config.ssh,
             session_name,
             action="resume",
@@ -89,14 +89,14 @@ async def dispatch_remote_ssh_command(config: Config, arguments: Sequence[str]) 
         return
 
     setup_logging(config.logging)
-    await view_remote_ssh_session(
+    await _view_remote_ssh_session(
         config,
         explicit_output_dir=explicit_remote_out,
         resume_remote=(config.session_action == "resume"),
     )
 
 
-async def view_remote_ssh_session(
+async def _view_remote_ssh_session(
     config: Config,
     *,
     explicit_output_dir: str | None,
@@ -161,7 +161,7 @@ async def view_remote_ssh_session(
                 )
 
 
-async def list_remote_ssh_sessions(
+async def _list_remote_ssh_sessions(
     ssh_target: str,
     *,
     explicit_output_dir: str | None,
@@ -170,6 +170,8 @@ async def list_remote_ssh_sessions(
     frame = await run_oneshot_remote_query(
         ssh_target, {"mode": "list", "output_dir": explicit_output_dir}
     )
+    if frame.get("type") != "list":
+        raise RuntimeError(f"Unexpected remote list response from {ssh_target}.")
     raw_rows = frame.get("rows")
     table: list[tuple[str, str, str, str]] = [
         ("SESSION", "WORKFLOW", "WORKFLOW_STATE", "REMOTE_STATUS")
@@ -185,7 +187,7 @@ async def list_remote_ssh_sessions(
         )
 
 
-async def control_remote_ssh_session(
+async def _control_remote_ssh_session(
     ssh_target: str,
     session_name: str,
     *,
@@ -198,6 +200,8 @@ async def control_remote_ssh_session(
         ssh_target,
         {"mode": mode, "session": session_name, "output_dir": explicit_output_dir},
     )
+    if frame.get("type") != "control_result":
+        raise RuntimeError(f"Unexpected remote {action} response from {ssh_target}.")
     raw_returncode = frame.get("returncode")
     returncode = (
         raw_returncode
@@ -217,7 +221,7 @@ async def control_remote_ssh_session(
         print(f"Resumed detached session {session_name!r} on {ssh_target}.")
 
 
-def extract_explicit_remote_output_dir(arguments: Sequence[str]) -> str | None:
+def _extract_explicit_remote_output_dir(arguments: Sequence[str]) -> str | None:
     """Return the raw `--output-dir` string passed on the CLI before local `Path` resolution, if any."""
     index = 0
     limit = len(arguments)

@@ -232,6 +232,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             and (
                 settled_kind == "paused"
                 or is_recoverable_fault
+                or self._silent_operator_pause
                 or self.operator_pause_reason is not None
                 or (recorded_stop is not None and recorded_stop.is_budget_limit)
             )
@@ -1485,13 +1486,19 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         merged_by_harness = normalize_harness_usage_map(summary.by_harness)
         for hk, hu in inner_by_harness.items():
             merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
+        combined_cost = summary.total.cost_usd + inner_total.cost_usd
         self.task.record_usage(
             total_tokens=summary.total.total_tokens + inner_total.total_tokens,
-            cost_usd=summary.total.cost_usd + inner_total.cost_usd,
+            cost_usd=combined_cost,
             by_harness=merged_by_harness,
             priced_tokens=summary.total.priced_tokens + inner_total.priced_tokens,
             unpriced_tokens=summary.total.unpriced_tokens + inner_total.unpriced_tokens,
         )
+        if self._check_operator_pause_after_cost(
+            own_usage=summary,
+            combined_cost_usd=combined_cost,
+        ):
+            return
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
                 self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
@@ -1510,7 +1517,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         inner_total, inner_by_harness, _ = self.collect_managed_inner_usages()
         summary = self.cached_usage_summary or self.collect_usage()
         self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
-        if self.task.should_stop:
+        if self.task.should_stop or self._silent_operator_pause:
             self.operator_interrupt.set()
             return
 
@@ -1646,7 +1653,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 if pause_only:
                     if snap.state != WorkflowState.RUNNING.value:
                         continue
-                    write_private_text(WorkflowRunner.stop_request_path(inner_dir), "pause\n")
+                    stop_token = "silent_pause\n" if self._silent_operator_pause else "pause\n"
+                    write_private_text(WorkflowRunner.stop_request_path(inner_dir), stop_token)
                     deadline = monotonic() + 15.0
                     while monotonic() < deadline:
                         current = WorkflowRunner.read_workflow_session(inner_dir)

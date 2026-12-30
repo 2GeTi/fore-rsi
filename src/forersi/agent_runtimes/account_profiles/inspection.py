@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -20,6 +21,10 @@ from pathlib import Path
 from typing import Any
 
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
+from forersi.agent_runtimes.isolation import (
+    CLAUDE_SECRET_ENV_KEYS,
+    PI_AMBIENT_KEY_ENV_VARS,
+)
 from forersi.config import user_state_dir
 from forersi.utils.paths import read_json_object
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -79,19 +84,6 @@ HARNESS_SUBPATHS: dict[str, tuple[str, ...]] = {
     "claude": (".claude",),
     "pi": (".pi", "agent"),
 }
-PI_PROVIDER_PREFIXES = (
-    "OPENAI",
-    "ANTHROPIC",
-    "GEMINI",
-    "GOOGLE",
-    "OPENROUTER",
-    "XAI",
-    "MISTRAL",
-    "GROQ",
-    "DEEPSEEK",
-    "MOONSHOT",
-)
-PI_AMBIENT_KEY_ENV_VARS: tuple[str, ...] = tuple(f"{name}_API_KEY" for name in PI_PROVIDER_PREFIXES)
 PI_ENV_KEY_TO_PROVIDER: dict[str, str] = {
     "OPENAI_API_KEY": "openai",
     "ANTHROPIC_API_KEY": "anthropic",
@@ -111,14 +103,6 @@ VOLATILE_PI_OAUTH_KEYS: frozenset[str] = frozenset(
         "dpopNonce",
         "availableModelIds",
         "availableClassifierModelIds",
-    }
-)
-CLAUDE_SECRET_ENV_KEYS: frozenset[str] = frozenset(
-    {
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
     }
 )
 CLAUDE_GATEWAY_VARS = ("FORERSI_CLAUDE_EXECUTABLE", "ANTHROPIC_BASE_URL", *CLAUDE_SECRET_ENV_KEYS)
@@ -198,12 +182,18 @@ def state_root_for_home(home: Path | None = None) -> Path:
     return resolved_home / ".local" / "state" / "forersi"
 
 
-def default_harness_config_dir(harness_key: str, *, home: Path | None = None) -> Path:
+def default_harness_config_dir(
+    harness_key: str,
+    *,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
     """Return the baseline host configuration directory for `harness_key` without profile overrides."""
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
+    environ = os.environ if env is None else env
     if (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is not None and (
-        env_value := os.environ.get(env_var, "").strip()
+        env_value := environ.get(env_var, "").strip()
     ):
         env_path = Path(env_value).expanduser()
         with suppress(OSError):
@@ -220,27 +210,62 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
     return resolved_home.joinpath(*HARNESS_SUBPATHS[normalized])
 
 
-def find_claude_cli(home: Path | None = None) -> Path | None:
+def _find_cli_in_env(
+    binary_name: str,
+    fallback: Path,
+    *,
+    env: Mapping[str, str] | None,
+) -> Path | None:
+    """Locate `binary_name` honoring explicit `env['PATH']` when provided, else `find_installed_cli`."""
+    if env is None:
+        return find_installed_cli(binary_name, fallback)
+    if (
+        (path_value := env.get("PATH")) is not None
+        and (located := shutil.which(binary_name, path=path_value))
+        and (resolved := resolve_cli_executable(located)) is not None
+    ):
+        return resolved
+    return resolve_cli_executable(str(fallback))
+
+
+def find_claude_cli(
+    home: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
     """Locate the `claude` executable, honoring `$FORERSI_CLAUDE_EXECUTABLE` when configured."""
-    if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE", "").strip():
+    environ = os.environ if env is None else env
+    if launcher := environ.get("FORERSI_CLAUDE_EXECUTABLE", "").strip():
         return resolve_cli_executable(os.path.expanduser(launcher))
     resolved_home = resolve_host_home(home)
-    return find_installed_cli(
-        "claude", resolved_home / ".local/bin" / ("claude.exe" if os.name == "nt" else "claude")
+    return _find_cli_in_env(
+        "claude",
+        resolved_home / ".local/bin" / ("claude.exe" if os.name == "nt" else "claude"),
+        env=env,
     )
 
 
-def find_pi_cli(home: Path | None = None) -> Path | None:
+def find_pi_cli(
+    home: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
     """Locate the `pi` executable without reading credential files."""
-    return find_installed_cli(
+    return _find_cli_in_env(
         "pi",
-        default_harness_config_dir("pi", home=home)
+        default_harness_config_dir("pi", home=home, env=env)
         / "bin"
         / ("pi.cmd" if os.name == "nt" else "pi"),
+        env=env,
     )
 
 
-def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None) -> bool:
+def resolve_harness_cli_installed(
+    harness_key: str,
+    *,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
     """Return whether the native CLI executable for `harness_key` is installed locally."""
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
@@ -248,21 +273,26 @@ def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None)
         from forersi.agent_runtimes.antigravity.auth_gate import default_agy_installed_path
 
         fallback = resolved_home / ".local/bin" / ("agy.cmd" if os.name == "nt" else "agy")
-        target = default_agy_installed_path() if home is None else fallback
-        return find_installed_cli("agy", target) is not None
+        target = default_agy_installed_path() if home is None and env is None else fallback
+        return _find_cli_in_env("agy", target, env=env) is not None
     if normalized == "codex":
-        from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
-
-        if home is None or os.environ.get("CODEX_INSTALL_DIR"):
-            return CodexAgentRuntime.find_executable() is not None
-        return (
-            find_installed_cli(
-                "codex",
-                resolved_home / ".local/bin" / ("codex.exe" if os.name == "nt" else "codex"),
+        fallback = resolved_home / ".local/bin" / ("codex.exe" if os.name == "nt" else "codex")
+        if env is not None:
+            install_dir = env.get("CODEX_INSTALL_DIR", "").strip()
+            codex_fallback = (
+                Path(install_dir).expanduser() / ("codex.exe" if os.name == "nt" else "codex")
+                if install_dir
+                else fallback
             )
-            is not None
-        )
-    return (find_claude_cli(home) if normalized == "claude" else find_pi_cli(home)) is not None
+            return _find_cli_in_env("codex", codex_fallback, env=env) is not None
+        if home is None or os.environ.get("CODEX_INSTALL_DIR"):
+            from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+
+            return CodexAgentRuntime.find_executable() is not None
+        return find_installed_cli("codex", fallback) is not None
+    if normalized == "claude":
+        return find_claude_cli(home, env=env) is not None
+    return find_pi_cli(home, env=env) is not None
 
 
 def agy_profile_credential_paths(config_dir: Path, *, is_default: bool) -> tuple[Path, ...]:
@@ -475,13 +505,13 @@ def inspect_profile_directory(
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
     ambient = os.environ if ambient_env is None else ambient_env
-
+    explicit_home = home is not None
     if normalized == "antigravity":
         return _inspect_agy_profile_directory(
             config_dir,
             is_default=is_default,
             resolved_home=resolved_home,
-            explicit_home=(home is not None),
+            explicit_home=explicit_home,
             ambient=ambient,
         )
 
@@ -494,7 +524,16 @@ def inspect_profile_directory(
             for key in ("access_token", "refresh_token", "id_token")
         )
         file_key = str(auth_data.get("OPENAI_API_KEY") or "").strip()
-        has_api_key = bool(file_key or (is_default and ambient.get("OPENAI_API_KEY", "").strip()))
+        has_api_key = bool(
+            file_key
+            or (
+                is_default
+                and (
+                    ambient.get("OPENAI_API_KEY", "").strip()
+                    or ambient.get("OPENAI_API_KEYS", "").strip()
+                )
+            )
+        )
         email = read_jwt_email_claim(token_map.get("id_token")) if has_oauth else ""
         account_id = str(token_map.get("account_id") or "").strip()
         access_token = str(token_map.get("access_token") or "").strip()
@@ -520,14 +559,40 @@ def inspect_profile_directory(
         account_uuid = str(oauth.get("accountUuid") or "").strip()
         email = str(oauth.get("emailAddress") or "").strip()
         organization_uuid = oauth.get("organizationUuid")
-        has_oauth = bool(account_uuid or email)
-        has_api_key = bool(is_default and ambient.get("ANTHROPIC_API_KEY"))
+        has_oauth = bool(
+            account_uuid
+            or email
+            or (
+                is_default
+                and (
+                    ambient.get("ANTHROPIC_OAUTH_TOKEN", "").strip()
+                    or ambient.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+                )
+            )
+        )
+        has_api_key = bool(
+            is_default
+            and (
+                ambient.get("ANTHROPIC_API_KEY", "").strip()
+                or ambient.get("ANTHROPIC_API_KEYS", "").strip()
+                or ambient.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+                or any(
+                    str(ambient.get(flag) or "").strip().lower()
+                    not in ("", "0", "false", "no", "off")
+                    for flag in CLAUDE_CLOUD_FLAGS
+                )
+            )
+        )
         seed = (
             f"claude-oauth:{organization_uuid or ''}:{account_uuid or email.lower()}"
             if has_oauth
             else ""
         )
-        uses_gateway = claude_dir_uses_gateway(config_dir, include_ambient=is_default)
+        uses_gateway = claude_dir_uses_gateway(
+            config_dir,
+            include_ambient=is_default,
+            ambient_env=ambient,
+        )
         quota_seed = (
             ""
             if not has_oauth or uses_gateway
@@ -540,7 +605,11 @@ def inspect_profile_directory(
 
     parsed = read_json_object(config_dir / "auth.json") or {}
     has_ambient_key = bool(
-        is_default and any(ambient.get(key, "").strip() for key in PI_AMBIENT_KEY_ENV_VARS)
+        is_default
+        and (
+            any(ambient.get(key, "").strip() for key in PI_AMBIENT_KEY_ENV_VARS)
+            or ambient.get("PI_API_KEYS", "").strip()
+        )
     )
     return inspect_pi_auth_credentials(parsed, has_ambient_api_key=has_ambient_key)
 
@@ -705,8 +774,6 @@ def infer_harnesses_from_quota_text(
         ("antigravity", "antigravity"),
         ("agy/", "antigravity"),
         (" agy ", "antigravity"),
-        ("google-ai-ultra", "pi"),
-        ("google ai ultra", "pi"),
         ("openai-codex", "pi"),
         ("openrouter/", "pi"),
         ("kimi-coding/", "pi"),
@@ -727,9 +794,7 @@ def infer_harnesses_from_quota_text(
         if harness_name not in ordered:
             ordered.append(harness_name)
     if not ordered:
-        if any(prefix in lowered for prefix in ("claude-sonnet-5", "claude-opus-5")):
-            ordered.append("antigravity")
-        elif any(prefix in lowered for prefix in ("gemini", "gemma")):
+        if any(prefix in lowered for prefix in ("gemini", "gemma")):
             ordered.append(
                 fallback_harness if fallback_harness in ("antigravity", "pi") else "antigravity"
             )
@@ -772,7 +837,12 @@ def claude_account_file_for_dir(home: Path, *, profile_dir: Path, is_default: bo
     return home / ".claude.json"
 
 
-def claude_dir_uses_gateway(profile_dir: Path, *, include_ambient: bool = True) -> bool:
+def claude_dir_uses_gateway(
+    profile_dir: Path,
+    *,
+    include_ambient: bool = True,
+    ambient_env: Mapping[str, str] | None = None,
+) -> bool:
     """Return whether `profile_dir` routes Claude Code through an API helper or cloud gateway."""
     settings = profile_config(profile_dir / "settings.json")
     if settings is None or any(
@@ -781,7 +851,8 @@ def claude_dir_uses_gateway(profile_dir: Path, *, include_ambient: bool = True) 
         return True
     if not isinstance(configured := settings.get("env", {}), dict):
         return True
-    environments = (os.environ, configured) if include_ambient else (configured,)
+    ambient = os.environ if ambient_env is None else ambient_env
+    environments = (ambient, configured) if include_ambient else (configured,)
     return any(
         any(str(env.get(key) or "").strip() for key in CLAUDE_GATEWAY_VARS)
         or any(
@@ -799,7 +870,7 @@ def inspect_pi_auth_credentials(
 ) -> ProfileDirectoryInspection:
     """Summarize Pi `auth.json` providers and compute an OAuth-refresh-invariant account digest.
 
-    Pi OAuth providers (such as `google-ai-ultra`, `openai-codex`, and `github-copilot`) rewrite
+    Pi OAuth providers (such as `google-gemini-cli`, `openai-codex`, and `github-copilot`) rewrite
     short-lived `access`, `expires`, and `dpopNonce` fields inside `auth.json` on routine token
     refreshes. Projecting each provider entry onto its durable account identifiers (`accountId`,
     decoded JWT email, or stable `refresh`/`dpopKey`/`clientId` fields) keeps `fingerprint` stable
@@ -926,16 +997,22 @@ def adapt_pi_google_model_provider(
     environment: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> str | None:
-    """Adapt Pi Google Gemini provider prefix strictly between `google-ai-ultra/<slug>` and `google/<slug>`.
+    """Adapt explicit Pi Google provider prefixes between `google-gemini-cli/<slug>` and `google/<slug>`.
 
-    Preserves the exact same Gemini model slug (never switching model families or model tiers):
-    - When `google-ai-ultra` OAuth is configured in the effective Pi directory, `google-ai-ultra/<slug>`
-      is preserved (and `google/<slug>` adapts to `google-ai-ultra/<slug>` if `google` API key is absent).
-    - When falling back to an isolated `google` Gemini API Key profile lacking `google-ai-ultra` OAuth,
-      `google-ai-ultra/<slug>` (or `model=None` whose `settings.json` defaults to
-      `google-ai-ultra` + `<defaultModel>`) adapts to `google/<slug>` so Pi runs the exact same Gemini
-      model instead of failing `credentials_not_configured` or degrading to Pi's fallback model.
+    Returns `None` unchanged when `model` is omitted so Pi uses its own native default model.
+    When an explicit `google-gemini-cli/<slug>` or `google/<slug>` model is supplied and its
+    provider lacks credentials while the sibling Google provider is configured, rewrites the
+    provider prefix while preserving the exact model slug.
     """
+    cleaned = model.strip() if model and model.strip() else None
+    if cleaned is None or "/" not in cleaned:
+        return cleaned
+    provider_prefix, slug = cleaned.split("/", 1)
+    provider_lower = provider_prefix.strip().lower()
+    clean_slug = slug.strip()
+    if not clean_slug or provider_lower not in ("google-gemini-cli", "google"):
+        return cleaned
+
     if config_dir is not None:
         effective_dir = config_dir.expanduser()
     elif environment is not None and (
@@ -943,48 +1020,25 @@ def adapt_pi_google_model_provider(
     ):
         effective_dir = Path(raw_env_dir).expanduser()
     else:
-        effective_dir = default_harness_config_dir("pi", home=home)
+        effective_dir = default_harness_config_dir("pi", home=home, env=environment)
 
     providers = configured_pi_providers(
         effective_dir,
         environment=environment,
         include_ambient=(environment is None),
     )
-    cleaned = model.strip() if model and model.strip() else None
-    if cleaned is None:
-        settings = read_json_object(effective_dir / "settings.json") or {}
-        default_provider = str(settings.get("defaultProvider") or "").strip().lower()
-        default_model = str(settings.get("defaultModel") or "").strip()
-        if default_model:
-            if (
-                default_provider == "google-ai-ultra"
-                and "google-ai-ultra" not in providers
-                and "google" in providers
-            ):
-                return f"google/{default_model}"
-            if (
-                default_provider == "google"
-                and "google" not in providers
-                and "google-ai-ultra" in providers
-            ):
-                return f"google-ai-ultra/{default_model}"
-        return None
-
-    if "/" not in cleaned:
-        return cleaned
-    provider_prefix, slug = cleaned.split("/", 1)
-    provider_lower = provider_prefix.strip().lower()
-    clean_slug = slug.strip()
-    if not clean_slug:
-        return cleaned
     if (
-        provider_lower == "google-ai-ultra"
-        and "google-ai-ultra" not in providers
+        provider_lower == "google-gemini-cli"
+        and "google-gemini-cli" not in providers
         and "google" in providers
     ):
         return f"google/{clean_slug}"
-    if provider_lower == "google" and "google" not in providers and "google-ai-ultra" in providers:
-        return f"google-ai-ultra/{clean_slug}"
+    if (
+        provider_lower == "google"
+        and "google" not in providers
+        and "google-gemini-cli" in providers
+    ):
+        return f"google-gemini-cli/{clean_slug}"
     return cleaned
 
 

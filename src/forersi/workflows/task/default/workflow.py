@@ -526,8 +526,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         task_stop = self.task.recorded_stop
         if task_stop is None:
             outcome_text = (
-                self.operator_pause_reason
-                or "Workflow paused before completion. Run `forersi resume` to continue."
+                None
+                if self._silent_operator_pause
+                else (
+                    self.operator_pause_reason
+                    or "Workflow paused before completion. Run `forersi resume` to continue."
+                )
             )
             self._run_settlement.latch_outcome(self, completed=False, report_outcome=outcome_text)
             return
@@ -583,10 +587,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         task_stop = self.task.recorded_stop
         if task_stop is None:
             self.save_checkpoint()
-            self.report_outcome = (
-                self.operator_pause_reason
-                or "Workflow paused before completion. Run `forersi resume` to continue."
-            )
+            if not self._silent_operator_pause:
+                self.report_outcome = (
+                    self.operator_pause_reason
+                    or "Workflow paused before completion. Run `forersi resume` to continue."
+                )
             return WorkflowState.STOPPED
 
         if task_stop.is_budget_limit:

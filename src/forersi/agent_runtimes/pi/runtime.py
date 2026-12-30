@@ -53,6 +53,10 @@ from forersi.agent_runtimes.ephemeral import (
     unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
+from forersi.agent_runtimes.isolation import (
+    build_isolated_harness_env,
+    isolated_harness_cli_flags,
+)
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
 from forersi.agent_runtimes.session_profiles import ordered_session_oauth_profiles_for_auth
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
@@ -182,13 +186,23 @@ class PiAgentRuntime(AgentRuntime):
             session_dir,
             model=model,
         )
+        env_mode = "oauth" if auth_mode == "oauth" else "default"
         if ordered:
             last_provider: str | None = None
             for candidate in ordered:
-                env = apply_harness_profile_environment(
+                cand_mode = (
+                    "oauth"
+                    if (auth_mode == "oauth" or candidate.profile_id != "default")
+                    else "default"
+                )
+                env = build_isolated_harness_env(
                     "pi",
-                    extra_overrides=extra,
-                    profile_id=candidate.profile_id,
+                    mode=cand_mode,
+                    base_env=apply_harness_profile_environment(
+                        "pi",
+                        extra_overrides=extra,
+                        profile_id=candidate.profile_id,
+                    ),
                 )
                 ready, provider = await cls.check_credentials(
                     executable, model=model, environment=env
@@ -200,7 +214,11 @@ class PiAgentRuntime(AgentRuntime):
             return (False, last_provider)
         if restricted:
             return (False, None)
-        environment = apply_harness_profile_environment("pi", extra_overrides=extra)
+        environment = build_isolated_harness_env(
+            "pi",
+            mode=env_mode,
+            base_env=apply_harness_profile_environment("pi", extra_overrides=extra),
+        )
         return await cls.check_credentials(executable, model=model, environment=environment)
 
     @classmethod
@@ -286,11 +304,7 @@ class PiAgentRuntime(AgentRuntime):
                 "--no-session",
                 "--no-approve",
                 "--no-tools",
-                "--no-mcp",
-                "--no-skills",
-                "--no-prompt-templates",
-                "--no-context-files",
-                "--no-extensions",
+                *isolated_harness_cli_flags("pi"),
                 "--extension",
                 str(stage_runtime_asset(Path(__file__).resolve().with_name("login.ts"), "pi")),
                 "--forersi-login-output",
@@ -410,17 +424,16 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--extension", str(hook)])
 
         # Pi's native session picker scans `--session-dir`; isolate each member's directory
-        # and block user-global extensions, prompt templates, and skills (explicit `--extension`
-        # and `--skill` flags still load ForeRSI's IPC/MCP bridges and mounted session skills).
+        # and block host context files, MCP servers, extensions, prompt templates, and skills
+        # (explicit `--extension` and `--skill` flags still load ForeRSI's IPC/MCP bridges and
+        # mounted session skills).
         launch_arguments.extend(
             [
                 "--session-dir",
                 str(self.session_directory),
                 "--session",
                 str(self.record_file),
-                "--no-extensions",
-                "--no-prompt-templates",
-                "--no-skills",
+                *isolated_harness_cli_flags("pi"),
             ]
         )
         for skill_dir in dict.fromkeys(self.skill_directories):
@@ -458,10 +471,14 @@ class PiAgentRuntime(AgentRuntime):
             system_prompt=self.effective_system_prompt(),
             headless=True,
         )
-        environment = apply_harness_profile_environment(
+        environment = build_isolated_harness_env(
             "pi",
-            profile_id=self.resolve_member_oauth_profile_id(),
-            extra_overrides=self.launch_environment(),
+            mode="default",
+            base_env=apply_harness_profile_environment(
+                "pi",
+                profile_id=self.resolve_member_oauth_profile_id(),
+                extra_overrides=self.launch_environment(),
+            ),
         )
         self.headless_process, self.headless_job = await spawn_headless_tree(
             command,
@@ -1287,10 +1304,14 @@ class PiAgentRuntime(AgentRuntime):
             model=model,
             profile_id=None,
         )
-        environment = apply_harness_profile_environment(
+        environment = build_isolated_harness_env(
             "pi",
-            profile_id=effective_profile,
-            extra_overrides=key_overrides,
+            mode="default",
+            base_env=apply_harness_profile_environment(
+                "pi",
+                profile_id=effective_profile,
+                extra_overrides=key_overrides,
+            ),
         )
         clean_model = adapt_pi_google_model_provider(model, environment=environment)
         probe_timeout = (
@@ -1303,11 +1324,7 @@ class PiAgentRuntime(AgentRuntime):
             "rpc",
             "--no-session",
             "--no-tools",
-            "--no-mcp",
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-context-files",
-            "--no-extensions",
+            *isolated_harness_cli_flags("pi"),
         ]
         if clean_model is not None:
             command.extend(["--model", clean_model])
@@ -1407,11 +1424,10 @@ class PiAgentRuntime(AgentRuntime):
                 if Path(item).expanduser().is_dir()
             )
         )
-        isolation_flags: list[str] = ["--no-skills", "--no-prompt-templates"]
+        skill_flags: list[str] = []
         for skill_dir in resolved_skill_dirs:
-            isolation_flags.extend(["--skill", str(skill_dir)])
+            skill_flags.extend(["--skill", str(skill_dir)])
         if read_only:
-            isolation_flags.append("--no-context-files")
             tool_flags = (
                 ["--tools", "read,grep,find,ls"]
                 if (has_extra_dirs or resolved_skill_dirs)
@@ -1429,13 +1445,12 @@ class PiAgentRuntime(AgentRuntime):
             "json",
             "--no-session",
             "--no-approve",
-            "--no-mcp",
-            "--no-extensions",
+            *isolated_harness_cli_flags("pi"),
             "--extension",
             str(context_extension),
             "--forersi-auto-compact-tokens",
             str(auto_compact_tokens),
-            *isolation_flags,
+            *skill_flags,
             *tool_flags,
         ]
         scope_root = (context_scope_root or cwd).expanduser().resolve()
@@ -1448,10 +1463,14 @@ class PiAgentRuntime(AgentRuntime):
             model=model,
             profile_id=profile_id,
         )
-        environment = apply_harness_profile_environment(
+        environment = build_isolated_harness_env(
             "pi",
-            profile_id=effective_profile,
-            extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root), **key_overrides},
+            mode="default",
+            base_env=apply_harness_profile_environment(
+                "pi",
+                profile_id=effective_profile,
+                extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root), **key_overrides},
+            ),
         )
         effective_model = adapt_pi_google_model_provider(model, environment=environment)
         if effective_model is not None:

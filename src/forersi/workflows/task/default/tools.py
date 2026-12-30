@@ -49,6 +49,7 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
+    build_default_healthy_role_skeleton,
     commit_coordinator_task_submission,
     record_operator_intent,
     resolve_coordinator_task_submission,
@@ -127,7 +128,9 @@ class ParentExplorationNote(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     parent_id: SingleLineText = Field(description="Parent exploration ID (e.g. `'0'` or `'#2'`).")
-    note: RequiredText = Field(description="Concrete contribution or delta relative to `parent_id`.")
+    note: RequiredText = Field(
+        description="Concrete contribution or delta relative to `parent_id`."
+    )
 
 
 class ResourceUnitSpec(BaseModel):
@@ -135,10 +138,13 @@ class ResourceUnitSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    unit_id: RequiredText = Field(description="Resource unit identifier (e.g. `'gpu0'`, `'cpu_slot_0'`).")
+    unit_id: RequiredText = Field(
+        description="Resource unit identifier (e.g. `'gpu0'`, `'cpu_slot_0'`)."
+    )
     description: RequiredText = Field(
         description="Objective hardware or concurrency topology description (never transient node IDs or scores)."
     )
+
 
 DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
 _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
@@ -223,6 +229,7 @@ def _clean_supersede_ids(
         )
     )
 
+
 type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
     "oss_floor",
@@ -280,10 +287,25 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             submission_file,
             session_directory=workflow.session_directory,
         )
-        roles = resolved_submission.agent_team.roles
+        roles = dict(resolved_submission.agent_team.roles)
         if CoordinatorAgent.role_name in roles:
             raise ToolError(
                 "Omit `Coordinator` from `agent_team.roles` (Coordinator uses the entry `--harness`/`--model`)."
+            )
+        if not roles:
+            unit_count = len(resolved_submission.constraints.resources.experiment_resources.units)
+            default_quotas: list[tuple[str, int]] = [("Explorer", max(1, unit_count))]
+            if unit_count > 0:
+                default_quotas.append(("Experimenter", unit_count))
+            default_quotas.extend((("Checker", 1), ("Watchdog", 1)))
+            roles = build_default_healthy_role_skeleton(
+                workflow,
+                role_quotas=default_quotas,
+            )
+            resolved_submission = resolved_submission.model_copy(
+                update={
+                    "agent_team": resolved_submission.agent_team.model_copy(update={"roles": roles})
+                }
             )
         allowed = {*workflow.agent_roles, *workflow.companion_role_names} - {
             CoordinatorAgent.role_name
@@ -834,9 +856,7 @@ class ExplorerAgent(BaseAgent):
                 is_baseline=is_baseline,
                 literature_dir=self.workflow.shared_cache.literature_dir,
             )
-            clean_kb_refs = [
-                " ".join(r.split()) for r in (knowledge_refs or []) if str(r).strip()
-            ]
+            clean_kb_refs = [" ".join(r.split()) for r in (knowledge_refs or []) if str(r).strip()]
             normalized_units = self._validate_requested_experiment_units(
                 required_units,
                 is_baseline=is_baseline,

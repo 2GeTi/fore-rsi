@@ -90,7 +90,13 @@ class AgentAllocation(BaseModel):
             "the session's default --harness."
         ),
     )
-    model: RequiredText
+    model: RequiredText | None = Field(
+        default=None,
+        description=(
+            "Optional model slug for this role allocation. Omit or use null to use the "
+            "backend CLI's native default model."
+        ),
+    )
     effort: ReasoningEffort | None = Field(
         default=None,
         description=(

@@ -19,6 +19,13 @@ from pathlib import Path
 
 from loguru import logger
 
+from forersi.agent_runtimes.isolation import (
+    CLAUDE_SECRET_ENV_KEYS,
+    HARNESS_AMBIENT_API_KEYS,
+    isolated_harness_env_unsets,
+    remove_isolated_agy_home,
+    stage_isolated_agy_home,
+)
 from forersi.utils.paths import (
     exclusive_file_lock,
     is_link_or_junction,
@@ -39,10 +46,8 @@ from .inspection import (
     AGY_FORCE_FILE_TOKEN_ENV,
     AGY_UNIFIED_TOKEN_FILENAME,
     AUTH_PROBE_CACHE_FILENAME,
-    CLAUDE_SECRET_ENV_KEYS,
     HARNESS_DIR_ENV_VAR,
     ISOLATED_PROFILE_HARNESSES,
-    PI_AMBIENT_KEY_ENV_VARS,
     SIGNED_OUT_PROFILE_ID,
     agy_profile_credential_paths,
     claude_account_file_for_dir,
@@ -62,7 +67,6 @@ __all__ = [
     "active_account_profile_stamp",
     "apply_harness_profile_environment",
     "ensure_agy_onboarding_complete",
-    "ensure_agy_wrapper_home",
     "harness_launch_environment_overrides",
     "harness_profiles_root",
     "is_known_local_claude_profile",
@@ -83,12 +87,6 @@ PROFILE_METADATA_FILENAME = ".forersi-profile.json"
 CLAUDE_SECRET_SETTINGS_KEYS: frozenset[str] = frozenset(
     {"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"}
 )
-HARNESS_AMBIENT_API_KEYS: dict[str, tuple[str, ...]] = {
-    "antigravity": ("GEMINI_API_KEY", "GEMINI_API_KEYS"),
-    "codex": ("OPENAI_API_KEY", "OPENAI_API_KEYS"),
-    "claude": (*CLAUDE_SECRET_ENV_KEYS, "ANTHROPIC_API_KEYS"),
-    "pi": (*PI_AMBIENT_KEY_ENV_VARS, "PI_API_KEYS"),
-}
 PROFILE_STAMP_CACHE: dict[Path, tuple[int, int, tuple[str, int, int]]] = {}
 _CREDENTIAL_DIGEST_CACHE: dict[
     tuple[str, str],
@@ -356,7 +354,9 @@ def resolve_profile_config_dir(
             try:
                 target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
             except OSError as error:
-                logger.warning("Could not create antigravity directory {}: {}", target_subdir, error)
+                logger.warning(
+                    "Could not create antigravity directory {}: {}", target_subdir, error
+                )
     elif normalized == "codex":
         for session_subdir in ("sessions", "archived_sessions"):
             target_subdir = default_dir / session_subdir
@@ -386,21 +386,26 @@ def harness_launch_environment_overrides(
     if (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is None:
         return {}
     if staging_dir is not None:
-        unsets: dict[str, str | None] = dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
+        unsets = isolated_harness_env_unsets(normalized, mode="oauth", include_oauth_tokens=True)
         return {**unsets, env_var: str(staging_dir.resolve())}
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if effective_id == "default":
+        unsets = isolated_harness_env_unsets(normalized, mode="default")
         default_dir = default_harness_config_dir(normalized, home=resolved_home)
         ambient = os.environ.get(env_var, "").strip()
         if ambient and default_dir == Path(ambient).expanduser():
-            return {env_var: ambient}
-        return {env_var: None} if normalized == "claude" else {env_var: str(default_dir)}
+            return {**unsets, env_var: ambient}
+        return (
+            {**unsets, env_var: None}
+            if normalized == "claude"
+            else {**unsets, env_var: str(default_dir)}
+        )
     target_dir = (
         _ensure_signed_out_directory(normalized, home=resolved_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
         else resolve_profile_config_dir(normalized, effective_id, home=resolved_home)
     )
-    unsets = dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
+    unsets = isolated_harness_env_unsets(normalized, mode="oauth", include_oauth_tokens=True)
     return {**unsets, env_var: str(target_dir)}
 
 
@@ -447,7 +452,7 @@ def prepare_staged_login_directory(harness_key: str, *, home: Path | None = None
         normalized, candidate, default_harness_config_dir(normalized, home=resolved_home)
     )
     if normalized == "antigravity":
-        ensure_agy_wrapper_home(candidate.name, candidate, home=resolved_home)
+        _stage_agy_profile_wrapper_home(candidate.name, candidate, home=resolved_home)
     return candidate
 
 
@@ -536,96 +541,41 @@ def ensure_agy_onboarding_complete(profile_dir: Path) -> None:
             json.dumps({"onboardingComplete": True}, indent=2) + "\n",
         )
     except OSError as error:
-        logger.warning("Could not write antigravity onboarding marker {}: {}", onboarding_path, error)
+        logger.warning(
+            "Could not write antigravity onboarding marker {}: {}", onboarding_path, error
+        )
 
 
-def ensure_agy_wrapper_home(
+def _stage_agy_profile_wrapper_home(
     profile_id: str,
     profile_dir: Path,
     *,
     home: Path | None = None,
 ) -> Path:
-    """Materialize a `0o700` wrapper `$HOME` sharing host dotfiles/SSH/config and binding `profile_dir`.
-
-    `agy` resolves `$HOME/.gemini/antigravity-cli` (`%USERPROFILE%` on Windows) without an app-dir
-    environment variable on top-level commands. Linking all host top-level entries (`~/.ssh`,
-    `~/.config`, `~/.local`, `~/.cache`, `~/.gitconfig`, `~/.zshrc`, `~/.agents`, etc.) and
-    `~/.gemini/config` while pointing `.gemini/antigravity-cli -> profile_dir` keeps SSH tunnels,
-    Git identity, global skills/rules, and shared conversations 100% intact while isolating OAuth
-    tokens and GCP project caches per profile.
-    """
+    """Delegate per-profile Antigravity wrapper `$HOME` staging to `isolation.stage_isolated_agy_home`."""
     real_home = resolve_host_home(home).resolve()
+    is_signed_out = profile_id == SIGNED_OUT_PROFILE_ID
     with exclusive_file_lock(_provisioning_lock_path("antigravity", home=real_home)):
         wrapper_home = _agy_wrapper_home_path(
             profile_id,
             real_home=real_home,
             persist_primary_home=True,
         )
-        wrapper_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        is_signed_out = profile_id == SIGNED_OUT_PROFILE_ID
-
-        if not is_signed_out and real_home.is_dir():
-            for base_dot in (".config", ".local", ".cache"):
-                try:
-                    (real_home / base_dot).mkdir(mode=0o700, parents=True, exist_ok=True)
-                except OSError as error:
-                    logger.debug("Skipped creating host dir {}: {}", real_home / base_dot, error)
-            expected_names: set[str] = {".gemini"}
-            try:
-                home_entries = list(real_home.iterdir())
-            except OSError as error:
-                logger.warning("Failed to list host home {} for agy wrapper: {}", real_home, error)
-                home_entries = []
-            for entry in home_entries:
-                if entry.name == ".gemini":
-                    continue
-                expected_names.add(entry.name)
-                target = wrapper_home / entry.name
-                try:
-                    if entry.is_dir():
-                        link_directory(target, entry, replace_stale=True)
-                    elif entry.is_file() or entry.is_symlink():
-                        link_or_copy_shared_file(target, entry)
-                except OSError as error:
-                    logger.debug("Skipped linking host home entry {} -> {}: {}", entry, target, error)
-            for existing in list(wrapper_home.iterdir()):
-                if existing.name not in expected_names and is_link_or_junction(existing):
-                    unlink_link_or_junction(existing)
-
-        gem_wrap = wrapper_home / ".gemini"
-        if is_link_or_junction(gem_wrap):
-            unlink_link_or_junction(gem_wrap)
-        gem_wrap.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-        real_gem = real_home / ".gemini"
-        if not is_signed_out and real_gem.is_dir():
-            try:
-                gem_entries = list(real_gem.iterdir())
-            except OSError as error:
-                logger.warning("Failed to list {} for agy wrapper: {}", real_gem, error)
-                gem_entries = []
-            for entry in gem_entries:
-                if (
-                    entry.name
-                    in ("antigravity-cli", "antigravity", "antigravity-unified-session")
-                    or "oauth-token" in entry.name
-                ):
-                    continue
-                target = gem_wrap / entry.name
-                try:
-                    if entry.is_dir():
-                        link_directory(target, entry, replace_stale=True)
-                    elif entry.is_file() or entry.is_symlink():
-                        link_or_copy_shared_file(target, entry)
-                except OSError as error:
-                    logger.warning("Failed to link .gemini entry {} -> {}: {}", entry, target, error)
-
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not is_signed_out:
-            default_dir = default_harness_config_dir("antigravity", home=real_home)
-            sync_isolated_profile_links("antigravity", profile_dir, default_dir)
-        link_directory(gem_wrap / "antigravity-cli", profile_dir.resolve(), replace_stale=True)
-        return wrapper_home
+            sync_isolated_profile_links(
+                "antigravity",
+                profile_dir,
+                default_harness_config_dir("antigravity", home=real_home),
+            )
+        return stage_isolated_agy_home(
+            real_home,
+            wrapper_home.parent,
+            cli_dir=profile_dir,
+            wrapper_home=wrapper_home,
+            isolate_host_config=False,
+            signed_out=is_signed_out,
+        )
 
 
 def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir: Path) -> None:
@@ -648,9 +598,7 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
     )
     lock_file = storage_owner_root / f".forersi-{normalized}-profile-links.lock"
     default_home_candidate = (
-        default_dir.parent.parent
-        if normalized in ("antigravity", "pi")
-        else default_dir.parent
+        default_dir.parent.parent if normalized in ("antigravity", "pi") else default_dir.parent
     )
     with exclusive_file_lock(lock_file):
         primary_home = (
@@ -670,7 +618,11 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
 
         def _sync_shared_session_subdir(subdir: str) -> None:
             profile_subdir = profile_dir / subdir
-            if alternate_home_caller and is_link_or_junction(profile_subdir) and profile_subdir.is_dir():
+            if (
+                alternate_home_caller
+                and is_link_or_junction(profile_subdir)
+                and profile_subdir.is_dir()
+            ):
                 return
             canonical_target = default_dir / subdir
             if alternate_home_caller:
@@ -873,12 +825,10 @@ def _agy_launch_environment_overrides(
     if staging_dir is not None:
         resolved_staging = staging_dir.resolve()
         sync_isolated_profile_links("antigravity", resolved_staging, default_dir)
-        wrapper_home = ensure_agy_wrapper_home(
+        wrapper_home = _stage_agy_profile_wrapper_home(
             resolved_staging.name, resolved_staging, home=host_home
         )
-        unsets: dict[str, str | None] = dict.fromkeys(
-            (*HARNESS_AMBIENT_API_KEYS["antigravity"], "AGY_ADC_AUTH")
-        )
+        unsets = isolated_harness_env_unsets("antigravity", mode="oauth")
         return {
             **unsets,
             AGY_FORCE_FILE_TOKEN_ENV: "true",
@@ -889,9 +839,9 @@ def _agy_launch_environment_overrides(
 
     effective_id = resolve_effective_profile_id("antigravity", profile_id, host_home)
     if effective_id == "default":
-        seed_default_agy_file_token(default_dir, home=host_home)
-        ensure_agy_onboarding_complete(default_dir)
-        overrides: dict[str, str | None] = {AGY_FORCE_FILE_TOKEN_ENV: "true"}
+        overrides = isolated_harness_env_unsets("antigravity", mode="default")
+        if (default_dir / AGY_FILE_TOKEN_FILENAME).is_file():
+            overrides[AGY_FORCE_FILE_TOKEN_ENV] = "true"
         with suppress(OSError):
             if Path.home().expanduser().resolve() != host_home:
                 overrides["HOME"] = str(host_home)
@@ -904,8 +854,8 @@ def _agy_launch_environment_overrides(
         if effective_id == SIGNED_OUT_PROFILE_ID
         else resolve_profile_config_dir("antigravity", effective_id, home=host_home)
     )
-    wrapper_home = ensure_agy_wrapper_home(effective_id, target_dir, home=host_home)
-    unsets = dict.fromkeys((*HARNESS_AMBIENT_API_KEYS["antigravity"], "AGY_ADC_AUTH"))
+    wrapper_home = _stage_agy_profile_wrapper_home(effective_id, target_dir, home=host_home)
+    unsets = isolated_harness_env_unsets("antigravity", mode="oauth")
     return {
         **unsets,
         AGY_FORCE_FILE_TOKEN_ENV: "true",
@@ -993,31 +943,15 @@ def _unlink_direct_links(directory: Path) -> None:
                 unlink_link_or_junction(child)
 
 
-def _remove_single_agy_wrapper_dir(wrapper_home: Path) -> None:
-    """Unlink host links inside `wrapper_home` and remove it without recursive link traversal."""
-    if not wrapper_home.exists() and not is_link_or_junction(wrapper_home):
-        return
-    gem_wrap = wrapper_home / ".gemini"
-    _unlink_direct_links(gem_wrap)
-    if gem_wrap.is_dir() and not is_link_or_junction(gem_wrap):
-        remove_directory_tree(gem_wrap, ignore_errors=True)
-    _unlink_direct_links(wrapper_home)
-    with suppress(OSError):
-        for leftover in list(wrapper_home.iterdir()):
-            if leftover.is_file() or leftover.is_symlink():
-                leftover.unlink(missing_ok=True)
-        wrapper_home.rmdir()
-
-
 def _remove_agy_wrapper_home(profile_id: str, *, home: Path | None = None) -> None:
     """Remove primary and any alternate-`$HOME` wrapper directories for `profile_id`."""
     homes_root = harness_profiles_root("antigravity", home=home) / "homes"
-    _remove_single_agy_wrapper_dir(homes_root / profile_id)
+    remove_isolated_agy_home(homes_root / profile_id)
     if homes_root.is_dir():
         with suppress(OSError):
             for alt_root in sorted(homes_root.glob("alt-*")):
                 if alt_root.is_dir() and not is_link_or_junction(alt_root):
-                    _remove_single_agy_wrapper_dir(alt_root / profile_id)
+                    remove_isolated_agy_home(alt_root / profile_id)
                     with suppress(OSError):
                         if not any(alt_root.iterdir()):
                             alt_root.rmdir()

@@ -279,7 +279,7 @@ forersi --session work --harness claude
 }
 ```
 
-默认配置下，`agy` 后端选用 `gemini-4-neon` 与 `high` 推理强度，`codex`、`claude` 与 `pi` 默认使用 `medium` 推理强度。四个后端的团队成员统一在上下文满 512K Token 时触发自动压缩（物理窗口不足 512K 的模型在接近自身物理上限处触发），第 1 次压缩后留在原窗口走轻量同窗重锚以继续复用热 KV 缓存，仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
+默认配置下，四个后端均沿用各自 CLI 的原生默认模型，推理强度在 `agy` 上默认 `high`，在 `codex`、`claude` 与 `pi` 上默认 `medium`。四个后端的团队成员统一在上下文满 512K Token 时触发自动压缩（物理窗口不足 512K 的模型在接近自身物理上限处触发），第 1 次压缩后留在原窗口走轻量同窗重锚以继续复用热 KV 缓存，仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中说明，或在运行中向 Coordinator 发送消息调整自动压缩的 Token 阈值。
 
 如果会话使用了自建网关模型或内置价目表未收录的模型，并启用了美元费用预算，可在 `~/.config/forersi/pricing.toml` 补充每百万 Token 的美元单价：
 
@@ -374,7 +374,7 @@ forersi --session nightly-run
 
 点击 `[|| 暂停]` 或因触达预算、API 额度上限进入暂停时，系统只停止发起新的模型回合，不会触发 `cleanup_command` 强杀正在健康运行的后台压测；恢复运行后，`Experimenter` 会直接检查原进程与已落盘的 `artifacts/` 结果，避免多卡长实验因暂停或换号作废。显式执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点击 `[■ 终止]` 时，则会立即终止本地与远端实验进程以释放加速卡。
 
-当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 后在聊天窗让 Coordinator 上调预算（命令行的 `--budget` 参数仅用于 `forersi check` 预检）。
+当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以直接在 `forersi resume --session nightly-run` 中传入 `--budget` / `--timeout`（或用 `--pause-after-cost` 设定对智能体不可见的分段暂停点），或在聊天窗让 Coordinator 上调预算。
 
 当 Antigravity、Codex、Claude Code 或 Pi 的已保存账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会仅将受影响席位平滑切换到会话并发池中下一个健康账号，全部启用账号不可用后再递补同角色的后备模型；若当前没有可用的后备账号或后备模型，整场会话会保留各成员原有的名称、对话历史与在途实验租约原地暂停，换号或额度重置后恢复运行时直接在原成员槽位上接着往下跑。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，系统会在重置时刻到达并经过一段随机抖动宽限期后自动恢复，同时在宿主进程遭遇意外强杀时从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
 

@@ -93,8 +93,9 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--detach` | `False` | 新建会话或 `resume` 已有会话时转入后台运行（`forersi check` 始终直接向标准输出打印报告，传入该参数不产生额外效果） |
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 静态检查（`StateGraph`、`.j2` 模板、FastMCP 工具结构与包目录卫生）后立即退出 |
 | `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
-| `--timeout SECONDS` | 无 | 仅在 `forersi check` 中有效：第 2 层只读源码走查的总挂钟秒数上限，省略时沿用内置超时 |
-| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（任务会话的时长、美元与 Token 预算在 `--task` 任务书或面板 `b` / `a` 账号与预算中设置） |
+| `--timeout SECONDS` | 无 | `run` / `resume` 下设置会话总活跃时长上限（秒）；`forersi check` 下设置第 2 层只读源码走查的总挂钟超时 |
+| `--budget USD` | 无 | `run` / `resume` 下设置会话累计美元预算上限（`cost_budget`）；`forersi check` 搭配 `pi` 后端时限制第 2 层预估花费 |
+| `--pause-after-cost USD` | 无 | 仅在 `run` / `resume` 中有效：操作者分段复盘暂停阈值（美元），独立存于会话目录外，对所有场内智能体完全不可见 |
 
 ## 工作流与 Agent 参数
 
@@ -108,8 +109,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
 | `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立盲审 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
-| `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
-| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（`agy` 默认 `gemini-4-neon`） |
+| `--harness {pi,codex,claude,agy}` | 自动探测 | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（兼容 `antigravity` 全称；省略时自动选择本机首个已安装且已登录的 CLI） |
+| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（省略时直接沿用所选 CLI 自身的原生默认模型） |
 | `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |

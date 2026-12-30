@@ -84,6 +84,18 @@ MAX_CACHED_REMOTE_MIRRORS = 16
 REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
 MAX_PROTOCOL_FRAME_BYTES = 134_217_728
 REMOTE_HANDSHAKE_TIMEOUT_SECONDS = 60.0
+REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS = 60.0
+REMOTE_STDIN_DRAIN_TIMEOUT_SECONDS = 15.0
+REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS = 1.0
+_REMOTE_PYTHON_TOO_OLD_EXIT_CODE = 97
+_REMOTE_PYTHON_MISSING_MARKERS: tuple[str, ...] = (
+    "command not found",
+    "is not recognized",
+    "commandnotfoundexception",
+    "python was not found",
+    ": not found",
+    "syntaxerror",
+)
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         ".account-control.jsonl",
@@ -95,6 +107,15 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
         ".host-location.json",
     }
 )
+
+
+class _RemoteStreamClosedError(RuntimeError):
+    """Raised when the remote SSH responder stream closes before emitting a complete frame."""
+
+    def __init__(self, message: str, *, returncode: int | None, stderr: str) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
 
 
 class RemoteSessionMirror:
@@ -157,7 +178,8 @@ class RemoteSessionMirror:
         }
         last_error: Exception | None = None
         first_frame: dict[str, object] | None = None
-        for python_executable in remote_python_candidates():
+        candidates = remote_python_candidates()
+        for candidate_index, python_executable in enumerate(candidates):
             command = [
                 *build_ssh_invocation(self.ssh_target),
                 remote_python_shell_command(payload, python_executable=python_executable),
@@ -170,18 +192,26 @@ class RemoteSessionMirror:
             )
             try:
                 assert self.process.stdin is not None
-                with suppress(OSError):
-                    self.process.stdin.write(encode_remote_responder_stdin_line())
-                    await self.process.stdin.drain()
+                await _write_stdin_with_timeout(
+                    self.process.stdin,
+                    encode_remote_responder_stdin_line(),
+                    timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+                    context=f"sending SSH handshake to {self.ssh_target}",
+                    ignore_broken_pipe=True,
+                )
                 first_frame = await read_next_protocol_frame(
                     self.process,
                     ssh_target=self.ssh_target,
                     timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
                 )
                 break
-            except (RuntimeError, TimeoutError, ValueError) as error:
+            except _RemoteStreamClosedError as error:
                 last_error = error
                 await self._reset_failed_handshake()
+                if candidate_index + 1 >= len(candidates) or not _should_fallback_remote_python(
+                    error
+                ):
+                    raise
             except BaseException:
                 await self._reset_failed_handshake()
                 raise
@@ -431,7 +461,7 @@ class RemoteSessionMirror:
         return changed_paths
 
     async def send_command(self, payload: Mapping[str, object]) -> None:
-        """Send one JSON control command over the active SSH stdin pipe."""
+        """Send one JSON control command over the active SSH stdin pipe with a bounded drain timeout."""
         if (
             self.process is None
             or self.process.stdin is None
@@ -439,9 +469,13 @@ class RemoteSessionMirror:
         ):
             return
         encoded = (json.dumps(dict(payload), separators=(",", ":")) + "\n").encode("utf-8")
-        with suppress(OSError):
-            self.process.stdin.write(encoded)
-            await self.process.stdin.drain()
+        await _write_stdin_with_timeout(
+            self.process.stdin,
+            encoded,
+            timeout_seconds=REMOTE_STDIN_DRAIN_TIMEOUT_SECONDS,
+            context=f"sending control command to {self.ssh_target}",
+            ignore_broken_pipe=True,
+        )
 
     async def forward_local_controls(self) -> None:
         """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume requests.
@@ -812,7 +846,11 @@ class RemoteSessionMirror:
                 while self.process is not None and self.process.returncode is None:
                     if reader_task is None:
                         reader_task = asyncio.create_task(
-                            read_next_protocol_frame(self.process, ssh_target=self.ssh_target)
+                            read_next_protocol_frame(
+                                self.process,
+                                ssh_target=self.ssh_target,
+                                timeout_seconds=REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS,
+                            )
                         )
                     done, _ = await asyncio.wait({reader_task}, timeout=0.25)
                     await self.forward_local_controls()
@@ -898,7 +936,10 @@ class RemoteSessionMirror:
             with suppress(OSError, RuntimeError):
                 if active_process.stdin is not None:
                     active_process.stdin.write(b'{"cmd":"quit"}\n')
-                    await active_process.stdin.drain()
+                    await asyncio.wait_for(
+                        active_process.stdin.drain(),
+                        timeout=REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS,
+                    )
                     active_process.stdin.close()
             try:
                 await asyncio.wait_for(active_process.wait(), timeout=1.0)
@@ -968,6 +1009,7 @@ def remote_python_shell_command(
     ).decode("ascii")
     bootstrap = (
         "import base64,sys,zlib;"
+        f"sys.version_info<(3,8) and sys.exit({_REMOTE_PYTHON_TOO_OLD_EXIT_CODE});"
         "exec(compile(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),"
         "'remote_responder.py','exec'),{'__name__':'__main__'})"
     )
@@ -994,7 +1036,8 @@ async def run_oneshot_remote_query(
     last_error: Exception | None = None
     frame: dict[str, object] | None = None
     responder_line = encode_remote_responder_stdin_line()
-    for python_executable in remote_python_candidates():
+    candidates = remote_python_candidates()
+    for candidate_index, python_executable in enumerate(candidates):
         command = [
             *build_ssh_invocation(ssh_target),
             remote_python_shell_command(payload, python_executable=python_executable),
@@ -1007,18 +1050,24 @@ async def run_oneshot_remote_query(
         )
         try:
             assert process.stdin is not None
-            with suppress(OSError):
-                process.stdin.write(responder_line)
-                await process.stdin.drain()
-                process.stdin.close()
+            await _write_stdin_with_timeout(
+                process.stdin,
+                responder_line,
+                timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+                context=f"sending remote query to {ssh_target}",
+                close_after=True,
+                ignore_broken_pipe=True,
+            )
             frame = await read_next_protocol_frame(
                 process,
                 ssh_target=ssh_target,
                 timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
             )
             break
-        except (RuntimeError, TimeoutError, ValueError) as error:
+        except _RemoteStreamClosedError as error:
             last_error = error
+            if candidate_index + 1 >= len(candidates) or not _should_fallback_remote_python(error):
+                raise
         finally:
             try:
                 await asyncio.wait_for(process.wait(), timeout=2.0)
@@ -1050,19 +1099,31 @@ async def read_next_protocol_frame(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
-                    f"SSH handshake with {ssh_target} timed out after {timeout_seconds:.0f}s."
+                    f"SSH stream with {ssh_target} timed out after {timeout_seconds:.0f}s."
                 )
-            raw_line = await asyncio.wait_for(read_coro, timeout=remaining)
+            try:
+                raw_line = await asyncio.wait_for(read_coro, timeout=remaining)
+            except TimeoutError as error:
+                raise TimeoutError(
+                    f"SSH stream with {ssh_target} timed out after {timeout_seconds:.0f}s."
+                ) from error
         else:
             raw_line = await read_coro
         if not raw_line or not raw_line.endswith(b"\n"):
             stderr_text = ""
             if process.stderr is not None:
-                with suppress(OSError, TimeoutError):
+                with suppress(OSError):
                     stderr_bytes = await asyncio.wait_for(process.stderr.read(), timeout=1.0)
                     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            if process.returncode is None:
+                with suppress(OSError):
+                    await asyncio.wait_for(process.wait(), timeout=1.0)
             detail = f": {stderr_text}" if stderr_text else ""
-            raise RuntimeError(f"SSH connection to {ssh_target} closed unexpectedly{detail}")
+            raise _RemoteStreamClosedError(
+                f"SSH connection to {ssh_target} closed unexpectedly{detail}",
+                returncode=process.returncode,
+                stderr=stderr_text,
+            )
         prefix_offset = raw_line.find(prefix_bytes)
         if prefix_offset == -1:
             continue
@@ -1072,6 +1133,44 @@ async def read_next_protocol_frame(
         parsed = json.loads(json_slice)
         if isinstance(parsed, dict):
             return parsed
+
+
+def _should_fallback_remote_python(error: _RemoteStreamClosedError) -> bool:
+    """Return `True` only when the remote Python binary is missing or older than 3.8 (never on tracebacks or SSH 255)."""
+    lower = error.stderr.lower()
+    if (
+        error.returncode == 255
+        or "traceback (most recent call last):" in lower
+        or "remote_responder.py" in lower
+    ):
+        return False
+    return error.returncode in {_REMOTE_PYTHON_TOO_OLD_EXIT_CODE, 127, 9009} or any(
+        m in lower for m in _REMOTE_PYTHON_MISSING_MARKERS
+    )
+
+
+async def _write_stdin_with_timeout(
+    stdin: asyncio.StreamWriter,
+    data: bytes,
+    *,
+    timeout_seconds: float,
+    context: str,
+    close_after: bool = False,
+    ignore_broken_pipe: bool = False,
+) -> None:
+    """Write `data` to `stdin` and await `drain()` with a strict timeout."""
+    try:
+        stdin.write(data)
+        await asyncio.wait_for(stdin.drain(), timeout=timeout_seconds)
+    except TimeoutError as error:
+        raise TimeoutError(f"Timed out {context} after {timeout_seconds:.0f}s.") from error
+    except OSError:
+        if not ignore_broken_pipe:
+            raise
+    finally:
+        if close_after:
+            with suppress(OSError, RuntimeError):
+                stdin.close()
 
 
 async def terminate_subprocess_cleanly(process: asyncio.subprocess.Process) -> None:

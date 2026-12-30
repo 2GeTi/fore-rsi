@@ -54,6 +54,7 @@ __all__ = [
     "resume_existing_workflow",
     "run_new_workflow",
     "start_interactive_host",
+    "strip_pause_after_cost_args",
 ]
 
 HOST_CONFIG_ENV_VAR = "FORERSI_HOST_CONFIG"
@@ -165,6 +166,16 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                 await start_terminal_server_shielded(terminal)
             bound = bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
+            if config.pause_after_cost is not None:
+                from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                    arm_operator_pause_after_cost,
+                )
+
+                arm_operator_pause_after_cost(
+                    session_dir,
+                    config.pause_after_cost,
+                    current_cost_usd=0.0,
+                )
             await start_interactive_host(config, record, workspace_id, arguments, mode="run")
             started = True
             startup.close()
@@ -219,7 +230,6 @@ async def resume_existing_workflow(
 
     name = cast(str, config.session)
     supplied_options = supplied_option_names(arguments)
-    has_cli_overrides = bool(supplied_options & RESUME_OVERRIDE_OPTIONS)
 
     with session_startup(name):
         config.output_dir = resolve_session_storage(name, config.output_dir)
@@ -251,6 +261,9 @@ async def resume_existing_workflow(
                 config.workflow.account_profiles,
                 default_harness=str(session.get("harness") or config.workflow.harness_or_default),
             )
+
+        if not standby:
+            _apply_saved_session_budget_and_pause_state(config, session_dir)
 
         # Already running: attach directly without restarting the host or terminal panes.
         if observed_state == WorkflowState.RUNNING:
@@ -349,11 +362,10 @@ async def resume_existing_workflow(
             targets: list[tuple[str, str | None]] = (
                 [(default_harness, first_model)] if needs_runtime else []
             )
-            if (
-                needs_runtime
-                and (saved_revision := Task(session_dir, auto_start_clock=False).current_task)
-                is not None
-            ):
+            saved_revision = (
+                Task(session_dir, auto_start_clock=False).current_task if needs_runtime else None
+            )
+            if needs_runtime and saved_revision is not None:
                 for (
                     role_name,
                     allocations,
@@ -421,9 +433,17 @@ async def resume_existing_workflow(
 
             # Wake an already-open standby host once foreground CLI/auth checks pass, or respawn
             # the workflow host in place (keeping a healthy `forersi-terminal` server live) when
-            # new credentials or CLI overrides were supplied.
+            # new credentials or non-disk-applied CLI overrides were supplied.
             if standby_live:
-                if not has_cli_overrides and not env_changed and not explicit_env_supplied:
+                disk_applied_options = (
+                    frozenset({"--pause-after-cost", "--budget", "--timeout"})
+                    if saved_revision is not None
+                    else frozenset({"--pause-after-cost"})
+                )
+                requires_host_restart = bool(
+                    supplied_options & (RESUME_OVERRIDE_OPTIONS - disk_applied_options)
+                )
+                if not requires_host_restart and not env_changed and not explicit_env_supplied:
                     setup_logging(config.logging)
                     if await request_standby_resume(session_dir):
                         await terminal.start_server()
@@ -433,7 +453,7 @@ async def resume_existing_workflow(
                 else:
                     existing_terminal = await find_terminal_session(name)
                     if (
-                        not has_cli_overrides
+                        not requires_host_restart
                         and existing_terminal is not None
                         and bool(existing_terminal.get("running"))
                         and existing_terminal.get("connection_error") is None
@@ -514,9 +534,10 @@ async def start_interactive_host(
     host_env = detached_recovery_process_env(
         extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)},
     )
+    sanitized_args = strip_pause_after_cost_args(arguments)
     with boot_log_path.open("wb") as boot_diagnostics:
         host = subprocess.Popen(
-            [sys.executable, "-P", "-m", __name__, mode, workspace_id, *arguments],
+            [sys.executable, "-P", "-m", __name__, mode, workspace_id, *sanitized_args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=boot_diagnostics,
@@ -846,9 +867,27 @@ async def start_terminal_server_shielded(terminal: TuiRunner) -> None:
         raise
 
 
+def strip_pause_after_cost_args(arguments: Sequence[str]) -> list[str]:
+    """Strip `--pause-after-cost` from argv before spawning detached or GPU-terminal child processes."""
+    stripped: list[str] = []
+    skip_next = False
+    for token in arguments:
+        if skip_next:
+            skip_next = False
+            continue
+        opt, has_eq, _ = token.partition("=")
+        if opt.replace("_", "-") == "--pause-after-cost":
+            skip_next = not has_eq
+            continue
+        stripped.append(token)
+    return stripped
+
+
 def serialize_host_config(config: Config) -> str:
     """Encode a validated `Config` into JSON for direct handoff to the detached host subprocess."""
     raw = asdict(config)
+    # Operator-only spend pause state is already persisted outside `<session>/`; never expose in env.
+    raw["pause_after_cost"] = None
     raw["output_dir"] = str(config.output_dir)
     raw["cache_dir"] = str(config.cache_dir)
     raw["workflow"]["task"] = (
@@ -874,6 +913,9 @@ def deserialize_host_config(payload: str) -> Config:
         output_dir=Path(raw["output_dir"]),
         cache_dir=Path(raw["cache_dir"]),
         detach=bool(raw.get("detach", False)),
+        timeout=raw.get("timeout"),
+        budget=raw.get("budget"),
+        pause_after_cost=raw.get("pause_after_cost"),
         workflow=WorkflowConfig(
             workflow_name=workflow_payload["workflow_name"],
             task=(
@@ -927,14 +969,60 @@ async def rollback_failed_launch(
         if current and (current["running"] or current.get("connection_error") is not None):
             await run_terminal(["session", "stop", "--", name], capture_output=True)
         if not record.exists():
-            snapshot.unlink(missing_ok=True)
-            cleanup_session_agent_working_directories(
-                WorkflowRunner.session_directory(output_dir, name)
+            from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                operator_pause_state_path,
             )
+
+            snapshot.unlink(missing_ok=True)
+            session_dir = WorkflowRunner.session_directory(output_dir, name)
+            operator_pause_state_path(session_dir).unlink(missing_ok=True)
+            cleanup_session_agent_working_directories(session_dir)
             if bound:
                 unbind_session_storage(name, output_dir)
     except (OSError, subprocess.CalledProcessError):
         logger.exception("Could not stop the terminal after startup failed for session {}", name)
+
+
+def _apply_saved_session_budget_and_pause_state(config: Config, session_dir: Path) -> None:
+    """Validate and apply `--budget`, `--timeout`, and `--pause-after-cost` under `session_startup`."""
+    from forersi.workflow_runtimes.monitoring.budget_pacing import (
+        arm_operator_pause_after_cost,
+        clear_triggered_operator_pause_state,
+        resolve_effective_session_budget_and_usage,
+    )
+
+    if config.budget is not None or config.timeout is not None:
+        from forersi.workflow_runtimes.exploration_pool.task import Task
+
+        task_store = Task(session_dir, auto_start_clock=False)
+        effective = resolve_effective_session_budget_and_usage(session_dir)
+        used_cost = max(task_store.used_cost_usd, effective.combined_usage.total.cost_usd)
+        used_elapsed = max(task_store.elapsed_seconds, effective.effective_elapsed_seconds)
+        if config.budget is not None and config.budget <= used_cost:
+            raise ValueError(
+                f"--budget (${config.budget:g}) must exceed current session spend (${used_cost:.2f})."
+            )
+        if config.timeout is not None and config.timeout <= used_elapsed:
+            raise ValueError(
+                f"--timeout ({config.timeout:g}s) must exceed active runtime ({used_elapsed:.1f}s)."
+            )
+        if (current_rev := task_store.current_task) is not None and (
+            task_store.recorded_stop is None or task_store.recorded_stop.is_budget_limit
+        ):
+            updates = {
+                **({"cost_budget": config.budget} if config.budget is not None else {}),
+                **({"time_budget": config.timeout} if config.timeout is not None else {}),
+            }
+            sub = current_rev.task_submission
+            task_store.publish_task(
+                sub.model_copy(update={"constraints": sub.constraints.model_copy(update=updates)}),
+                allow_clear_stop=True,
+            )
+
+    if config.pause_after_cost is not None:
+        arm_operator_pause_after_cost(session_dir, config.pause_after_cost)
+    elif config.session_action == "resume":
+        clear_triggered_operator_pause_state(session_dir)
 
 
 async def stop_unattached_terminal_on_host_exit(session_name: str, session_dir: Path) -> None:

@@ -2015,6 +2015,9 @@ class LeadCheckerPoolWorkflow[
         if active_exception is not None:
             self._run_settlement.latch_exception(self, active_exception)
             return
+        if self._silent_operator_pause:
+            self._run_settlement.latch_outcome(self, completed=False, report_outcome=None)
+            return
         task_stop = self.task.recorded_stop
         if (
             self.operator_pause_reason is not None
@@ -2057,6 +2060,7 @@ class LeadCheckerPoolWorkflow[
         if (
             self.pausing_on_shutdown
             or active_exception is not None
+            or self._silent_operator_pause
             or self.operator_pause_reason is not None
             or bool(self.stop_reason)
             or self.stop_requested.is_set()

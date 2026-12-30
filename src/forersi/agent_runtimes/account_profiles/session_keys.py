@@ -30,6 +30,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
+from forersi.agent_runtimes.isolation import isolated_harness_env_unsets
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
     read_json_object,
@@ -41,8 +42,6 @@ from forersi.utils.paths import (
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
-    CLAUDE_SECRET_ENV_KEYS,
-    PI_AMBIENT_KEY_ENV_VARS,
     default_harness_config_dir,
     state_root_for_home,
 )
@@ -741,42 +740,23 @@ def session_key_launch_overrides(
 ) -> dict[str, str | None]:
     """Return subprocess environment overrides (`None` to unset) enforcing `entry` or `auth_mode`."""
     normalized = normalize_budget_harness_key(harness_key)
+    effective_mode = "api_key" if entry is not None else auth_mode
+    overrides = isolated_harness_env_unsets(
+        normalized,
+        mode=effective_mode,
+        include_oauth_tokens=(entry is not None or auth_mode == "oauth"),
+    )
+    if entry is None:
+        return overrides
     if normalized == "antigravity":
-        if entry is not None:
-            return {"GEMINI_API_KEY": entry.secret, "GEMINI_API_KEYS": None}
-        if auth_mode == "oauth":
-            return {"GEMINI_API_KEY": None, "GEMINI_API_KEYS": None}
-        return {"GEMINI_API_KEYS": None}
-
+        return {**overrides, "GEMINI_API_KEY": entry.secret}
     if normalized == "claude":
-        unsets: dict[str, str | None] = dict.fromkeys(
-            (*CLAUDE_SECRET_ENV_KEYS, "ANTHROPIC_API_KEYS")
-        )
-        if entry is not None:
-            return {**unsets, "ANTHROPIC_API_KEY": entry.secret}
-        if auth_mode == "oauth":
-            return unsets
-        return {"ANTHROPIC_API_KEYS": None}
-
+        return {**overrides, "ANTHROPIC_API_KEY": entry.secret}
     if normalized == "codex":
-        if entry is not None:
-            slot_home = materialize_session_key_home("codex", session_directory, entry)
-            return {
-                "CODEX_HOME": str(slot_home),
-                "OPENAI_API_KEY": entry.secret,
-                "OPENAI_API_KEYS": None,
-            }
-        if auth_mode == "oauth":
-            return {"OPENAI_API_KEY": None, "OPENAI_API_KEYS": None}
-        return {"OPENAI_API_KEYS": None}
-
-    unsets_pi: dict[str, str | None] = dict.fromkeys((*PI_AMBIENT_KEY_ENV_VARS, "PI_API_KEYS"))
-    if entry is not None:
-        slot_home = materialize_session_key_home("pi", session_directory, entry)
-        return {**unsets_pi, "PI_CODING_AGENT_DIR": str(slot_home)}
-    if auth_mode == "oauth":
-        return unsets_pi
-    return {"PI_API_KEYS": None}
+        slot_home = materialize_session_key_home("codex", session_directory, entry)
+        return {**overrides, "CODEX_HOME": str(slot_home), "OPENAI_API_KEY": entry.secret}
+    slot_home = materialize_session_key_home("pi", session_directory, entry)
+    return {**overrides, "PI_CODING_AGENT_DIR": str(slot_home)}
 
 
 def resolve_owning_pool_session_dir(
@@ -1130,7 +1110,9 @@ def _infer_pi_default_provider(
     if session_directory is not None:
         wf_record = (
             read_json_object(
-                session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+                session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.SESSION_RECORD_NAME
             )
             or {}
         )

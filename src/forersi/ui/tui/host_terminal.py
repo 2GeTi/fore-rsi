@@ -70,6 +70,47 @@ CALLING_HOST_ENV_KEYS: frozenset[str] = frozenset(
         "WEZTERM_UNIX_SOCKET",
     }
 )
+# macOS `open -na` launches GUI bundles with launchd's minimal env; forward strictly non-secret runtime vars.
+_MACOS_PRESERVED_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+        "PYTHONPATH",
+        "SSH_AUTH_SOCK",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "TEXTUAL_THEME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "CODEX_HOME",
+        "CODEX_INSTALL_DIR",
+        "CODEX_SQLITE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "PI_CODING_AGENT_DIR",
+        "ANTIGRAVITY_APP_DATA_DIR",
+    }
+)
+_MACOS_PRESERVED_ENV_PREFIXES: tuple[str, ...] = ("FORERSI_", "FRSI_", "XDG_", "UV_")
+_MACOS_SECRET_ENV_MARKERS: tuple[str, ...] = (
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "AUTH",
+)
 
 
 def maybe_handoff_to_gpu_terminal(
@@ -290,9 +331,11 @@ def handoff_to_macos_gpu_terminal(
     unset_args = [
         arg for key in sorted(OUTER_WRAPPER_ENV_KEYS) if key in environ for arg in ("-u", key)
     ]
+    preserved_env = _macos_preserved_env_assignments(child_env)
     inner_cmd = [
         "env",
         *unset_args,
+        *preserved_env,
         "FORERSI_HOST_TERMINAL=current",
         sys.executable,
         "-m",
@@ -497,6 +540,37 @@ def handoff_to_windows_gpu_terminal(
     except (OSError, subprocess.SubprocessError):
         return None
     return format_workspace_handoff_notice(display_name, session_name)
+
+
+def _macos_preserved_env_assignments(child_env: Mapping[str, str]) -> list[str]:
+    """Select strictly non-secret `KEY=VALUE` assignments to forward across macOS `open -na` / `osascript`."""
+    assignments: list[str] = []
+    for key in sorted(child_env):
+        if (
+            not key
+            or key == "FORERSI_HOST_TERMINAL"
+            or key in CALLING_HOST_ENV_KEYS
+            or "=" in key
+            or "\x00" in key
+        ):
+            continue
+        upper_key = key.upper()
+        if (
+            key not in _MACOS_PRESERVED_ENV_KEYS
+            and upper_key not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+            and not key.startswith(_MACOS_PRESERVED_ENV_PREFIXES)
+        ):
+            continue
+        if key != "SSH_AUTH_SOCK" and any(m in upper_key for m in _MACOS_SECRET_ENV_MARKERS):
+            continue
+        value = child_env[key]
+        if "\x00" in value or "\n" in value or "\r" in value:
+            continue
+        # Block embedded credentials in proxy or `UV_*` index URLs (e.g. `https://user:pass@host`).
+        if (upper_key.endswith("_PROXY") or upper_key.startswith("UV_")) and "@" in value:
+            continue
+        assignments.append(f"{key}={value}")
+    return assignments
 
 
 def build_posix_guarded_shell_command(command: Sequence[str]) -> str:

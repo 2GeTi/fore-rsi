@@ -79,6 +79,8 @@ DYNAMIC_WORKFLOW_PACKAGE_PREFIX = "forersi_workflow_pkg_"
 MAX_RETAINED_WORKFLOW_ARCHIVES = 5
 SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
 ARCHIVE_SEQ_PREFIX_RE = re.compile(r"^(\d+)(?:-|$)")
+
+
 @dataclass(frozen=True, slots=True)
 class _DynamicWorkflowPackageRecord:
     """Weak reference and non-builtin snapshot roots tracked for one dynamically imported workflow."""
@@ -277,6 +279,8 @@ def create_workflow_runner(
         workflow_spec=canonical,
         auto_resume_configured=auto_resume_configured,
         elastic_slots_configured=elastic_slots_configured,
+        cli_cost_budget=config.budget,
+        cli_time_budget=config.timeout,
     )
 
 

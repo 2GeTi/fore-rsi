@@ -258,7 +258,6 @@ def build_agy_headless_command(
         model=runtime.agent_config.model,
         auto_compact_tokens=runtime.agent_config.auto_compact_tokens,
     )
-    env.pop("GEMINI_API_KEYS", None)
     for env_key, env_value in runtime.launch_environment().items():
         if env_value is None:
             env.pop(env_key, None)

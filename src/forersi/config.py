@@ -103,10 +103,11 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="account-profile", prefix_name=False, help_behavior_hint=""),
     ] = ()
-    # Agent CLI backend: pi, codex, claude, or agy.
-    harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = (
-        None
-    )
+    # Agent CLI backend: pi, codex, claude, or agy (auto-detected when omitted).
+    harness: Annotated[
+        str | None,
+        arg(prefix_name=False, help_behavior_hint="(auto-detected when omitted)"),
+    ] = None
     # Model name for the entry agent (such as the Coordinator).
     entry_model: Annotated[
         str | None, arg(name="model", prefix_name=False, help_behavior_hint="")
@@ -228,15 +229,20 @@ class Config:
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
     # Exit with status 0 instead of 3 when Layer-2 walkthrough reports RISK without BLOCKED (`forersi check` only).
     allow_risk: Annotated[bool, arg(name="allow-risk", prefix_name=False)] = False
-    # Wall-clock timeout in seconds for the Layer-2 cognitive walkthrough (`forersi check` only).
+    # Active runtime budget in seconds (`run` / `resume`) or Layer-2 cognitive walkthrough timeout (`forersi check`).
     timeout: Annotated[
         float | None,
         arg(name="timeout", metavar="SECONDS", prefix_name=False, help_behavior_hint=""),
     ] = None
-    # Maximum estimated model spend in USD for the Layer-2 cognitive walkthrough (`forersi check` on `pi` only).
+    # Maximum estimated model spend in USD (`run` / `resume` `cost_budget`, or Layer-2 walkthrough cap for `forersi check`).
     budget: Annotated[
         float | None,
         arg(name="budget", metavar="USD", prefix_name=False, help_behavior_hint=""),
+    ] = None
+    # Operator-only spend pause threshold in USD for segmented review (`run` / `resume` only; invisible to agents).
+    pause_after_cost: Annotated[
+        float | None,
+        arg(name="pause-after-cost", metavar="USD", prefix_name=False, help_behavior_hint=""),
     ] = None
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)

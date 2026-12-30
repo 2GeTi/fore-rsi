@@ -32,6 +32,9 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--no-elastic-slots",
         "--auto-resume-on-quota-reset",
         "--no-auto-resume-on-quota-reset",
+        "--timeout",
+        "--budget",
+        "--pause-after-cost",
     }
 )
 
@@ -45,6 +48,7 @@ CHECK_REJECTED_OPTIONS = frozenset(
         "--no-elastic-slots",
         "--auto-resume-on-quota-reset",
         "--no-auto-resume-on-quota-reset",
+        "--pause-after-cost",
     }
 )
 
@@ -77,21 +81,24 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     ) and config.session_action != "check":
         print("forersi: --allow-risk is only valid with 'forersi check'.", file=sys.stderr)
         raise SystemExit(2)
-    if (
-        "--timeout" in supplied_options or config.timeout is not None
-    ) and config.session_action != "check":
-        print("forersi: --timeout is only valid with 'forersi check'.", file=sys.stderr)
-        raise SystemExit(2)
     if config.timeout is not None and (not math.isfinite(config.timeout) or config.timeout <= 0):
         print("forersi: --timeout must be a positive number of seconds.", file=sys.stderr)
         raise SystemExit(2)
-    if (
-        "--budget" in supplied_options or config.budget is not None
-    ) and config.session_action != "check":
-        print("forersi: --budget is only valid with 'forersi check'.", file=sys.stderr)
-        raise SystemExit(2)
     if config.budget is not None and (not math.isfinite(config.budget) or config.budget <= 0):
         print("forersi: --budget must be a positive USD amount.", file=sys.stderr)
+        raise SystemExit(2)
+    if (
+        "--pause-after-cost" in supplied_options or config.pause_after_cost is not None
+    ) and config.session_action not in (None, "run", "resume"):
+        print(
+            "forersi: --pause-after-cost is only valid with 'forersi run' or 'forersi resume'.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    if config.pause_after_cost is not None and (
+        not math.isfinite(config.pause_after_cost) or config.pause_after_cost <= 0
+    ):
+        print("forersi: --pause-after-cost must be a positive USD amount.", file=sys.stderr)
         raise SystemExit(2)
     if config.session_action == "check":
         rejected_check = sorted(
@@ -367,7 +374,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 config.workflow.account_profiles,
                 default_harness=config.workflow.harness_or_default,
             )
-            if config.session_action == "run" or config.workflow.harness is not None:
+            if config.workflow.harness is not None:
                 validate_cli_account_profile_specs(
                     config.workflow.account_profiles,
                     default_harness=config.workflow.harness_or_default,

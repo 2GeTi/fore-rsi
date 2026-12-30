@@ -61,6 +61,10 @@ from forersi.agent_runtimes.account_profiles.provisioning import (
 from forersi.agent_runtimes.account_profiles.quota_state import CODEX_SPARK_TIER_TOKENS
 from forersi.agent_runtimes.ephemeral import run_headless_cli
 from forersi.agent_runtimes.installation import find_installed_cli
+from forersi.agent_runtimes.isolation import (
+    build_isolated_harness_env,
+    isolated_harness_cli_flags,
+)
 from forersi.agent_runtimes.pi.quota import pi_balance_keys, query_pi_balances
 from forersi.config import WorkflowConfig, user_state_dir
 from forersi.sessions.location import owns_native_harness_storage
@@ -1528,37 +1532,47 @@ async def query_account_windows(
         server = CodexAppServer()
         try:
             async with asyncio.timeout(QUERY_TIMEOUT):
-                await server.start(executable, [], codex_home=str(codex_home))
+                await server.start(
+                    executable,
+                    [],
+                    codex_home=str(codex_home),
+                    isolation_mode="quota_probe",
+                )
                 return parse_account_windows(
                     harness, await server.request("account/rateLimits/read", {})
                 )
         finally:
             await server.close()
     if harness == "antigravity":
-        from forersi.agent_runtimes.antigravity.auth_gate import (
-            agy_probe_environment,
-            default_agy_installed_path,
-        )
+        from forersi.agent_runtimes.antigravity.auth_gate import default_agy_installed_path
 
         executable = await asyncio.to_thread(
             find_installed_cli, "agy", default_agy_installed_path()
         )
         arguments: tuple[str, ...] = ("usage", "--json")
     elif harness == "claude":
-        agy_probe_environment = None
         if not await asyncio.to_thread(account_key, "claude", profile_id=profile_id):
             return []
         executable = await asyncio.to_thread(find_claude_cli)
-        base_flags = "-p /usage --output-format stream-json --verbose --no-session-persistence --strict-mcp-config"
-        arguments = (*base_flags.split(), "--tools", "", "--setting-sources", "")
+        arguments = (
+            "-p",
+            "/usage",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            *isolated_harness_cli_flags("claude"),
+        )
     else:
         return []
     if executable is None:
         return []
-    claude_env = (
-        apply_harness_profile_environment("claude", os.environ, profile_id=profile_id)
-        if harness == "claude"
-        else None
+    environment = build_isolated_harness_env(
+        harness,
+        mode="quota_probe",
+        base_env=apply_harness_profile_environment(harness, os.environ, profile_id=profile_id),
     )
     home = Path.home()
     if harness == "claude":
@@ -1566,25 +1580,12 @@ async def query_account_windows(
             [str(executable), "--version"],
             cwd=home,
             stdin_text=None,
-            env=claude_env,
+            env=environment,
             timeout_seconds=10,
         )
         match = re.match(r"v?(\d+)\.(\d+)\.(\d+)\b", version.strip())
         if timed_out or code or not match or tuple(map(int, match.groups())) < (2, 1, 273):
             return []
-    environment = (
-        apply_harness_profile_environment(
-            "antigravity",
-            {
-                key: val
-                for key, val in agy_probe_environment(os.environ).items()
-                if key not in ("GEMINI_API_KEY", "GEMINI_API_KEYS")
-            },
-            profile_id=profile_id,
-        )
-        if harness == "antigravity" and agy_probe_environment is not None
-        else claude_env
-    )
     stdout, _, code, timed_out = await run_headless_cli(
         [str(executable), *arguments],
         cwd=home,

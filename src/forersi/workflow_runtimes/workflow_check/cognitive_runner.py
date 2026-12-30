@@ -15,7 +15,10 @@ from pathlib import Path
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
-from forersi.agent_runtimes.authentication import default_harness_model
+from forersi.agent_runtimes.authentication import (
+    default_harness_model,
+    detect_default_harness,
+)
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost
 from forersi.config import AgentConfig, CanonicalHarness, Config
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
@@ -175,10 +178,12 @@ async def resolve_check_harness(config: Config, *, task_text: str = "") -> Canon
         "anthropic": ("claude",),
         "openai": ("pi", "codex"),
     }
+    detected = detect_default_harness()
     raw_order = (
         *(match.group(1) or match.group(2) for match in _TASK_HARNESS_RE.finditer(task_text)),
         *(("pi",) if model and "/" in model else ()),
         *(family_harnesses.get(infer_model_family("", model), ()) if model else ()),
+        *((detected,) if detected is not None else ()),
         AgentConfig.harness,
         *_HARNESS_FALLBACK_ORDER,
     )

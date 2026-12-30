@@ -90,7 +90,6 @@ from forersi.ui.tui.work_progress.budget.specs import (
     ALL_HARNESS_KEYS,
     adjust_allocations_concurrency,
     append_standby_harness_spec,
-    build_agy_hybrid_role_spec,
     build_backend_preset_role_spec,
     bump_budget_limit_value,
     count_active_role_slots,
@@ -1253,7 +1252,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                         with Horizontal(id="preset-primary-row", classes="preset-cluster"):
                             for preset_id, preset_label in (
                                 ("preset-switch-agy", "用 agy" if is_zh else "Use agy"),
-                                ("preset-agy-hybrid", "1C+Neon"),
                                 ("preset-switch-codex", "用 Codex" if is_zh else "Use Codex"),
                                 ("preset-switch-claude", "用 Claude" if is_zh else "Use Claude"),
                             ):
@@ -1675,26 +1673,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.prune_zero_quota_slots()
             return
         if button_id == "preset-switch-agy":
-            self.apply_backend_preset(
-                "antigravity",
-                lead_model="gemini-4-neon",
-                pool_model="gemini-4-neon",
-                lead_effort="high",
-                pool_effort="high",
-            )
-            return
-        if button_id == "preset-agy-hybrid":
-            self.apply_agy_hybrid_preset()
+            self.apply_backend_preset("antigravity", lead_effort="high", pool_effort="high")
             return
         if button_id == "preset-switch-codex":
-            self.apply_backend_preset("codex", lead_model="gpt-5.4", pool_model="gpt-5.4")
+            self.apply_backend_preset("codex")
             return
         if button_id == "preset-switch-claude":
-            self.apply_backend_preset(
-                "claude",
-                lead_model="claude-opus-4-6",
-                pool_model="claude-sonnet-4-6",
-            )
+            self.apply_backend_preset("claude")
             return
         if button_id in ("btn-save-only", "btn-save-live"):
             await self.commit_changes(resume_after=False)
@@ -2012,10 +1997,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             skip_invalid=True,
         )
 
-    def apply_agy_hybrid_preset(self) -> None:
-        """Configure Explorers as `1 Carbon@medium + (N-1) Neon@high` and other roles on `agy`."""
-        self.map_role_inputs(build_agy_hybrid_role_spec)
-
     def apply_limit_action(self, button_id: str) -> bool:
         """Handle quick budget bump and clear buttons, returning `True` when matched."""
         selectors = {
@@ -2053,8 +2034,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         self,
         harness_alias: str,
         *,
-        lead_model: str,
-        pool_model: str,
+        lead_model: str | None = None,
+        pool_model: str | None = None,
         lead_effort: str | None = None,
         pool_effort: str | None = None,
     ) -> None:

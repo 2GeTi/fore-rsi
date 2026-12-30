@@ -20,7 +20,10 @@ from forersi.agent_runtimes.account_profiles import (
     configured_pi_providers,
     format_compact_eta_seconds,
 )
-from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.authentication import (
+    default_harness_allocation_model,
+    default_harness_effort,
+)
 from forersi.agent_runtimes.quota_monitor import AccountQuota, QuotaReading
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.ui.tui.work_progress.i18n import (
@@ -37,11 +40,9 @@ from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budg
 
 __all__ = [
     "ALL_HARNESS_KEYS",
-    "DEFAULT_HARNESS_MODELS",
     "LEAD_REVIEW_ROLES",
     "adjust_allocations_concurrency",
     "append_standby_harness_spec",
-    "build_agy_hybrid_role_spec",
     "build_backend_preset_role_spec",
     "bump_budget_limit_value",
     "count_active_role_slots",
@@ -60,12 +61,7 @@ __all__ = [
 ]
 
 ALL_HARNESS_KEYS: tuple[str, ...] = ("antigravity", "codex", "claude", "pi")
-DEFAULT_HARNESS_MODELS: dict[str, str] = {
-    "antigravity": "gemini-4-neon",
-    "codex": "gpt-5.4",
-    "claude": "claude-sonnet-4-6",
-    "pi": "gpt-5.4",
-}
+_KNOWN_HARNESS_TOKENS: frozenset[str] = frozenset({"agy", "antigravity", "codex", "claude", "pi"})
 LEAD_REVIEW_ROLES: frozenset[str] = frozenset(
     {"coordinator", "supervisor", "maintainer", "checker", "watchdog", "auditor"}
 )
@@ -77,9 +73,9 @@ UNLIMITED_TOKENS: frozenset[str] = frozenset(
 )
 DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms]?)", flags=re.IGNORECASE)
 ALLOC_TOKEN_RE = re.compile(
-    r"^\s*(?:([a-zA-Z0-9_-]+)\s*[/:\s]\s*)?([^\s@x×*]+)"
+    r"^\s*(?:([a-zA-Z0-9_-]+)\s*[/:\s]\s*)?([^\s@]+?)"
     r"(?:\s*@\s*([a-zA-Z0-9_-]+))?"
-    r"(?:\s*(?:[x×*]\s*)?(unlimited|∞|\d+))?\s*$",
+    r"(?:\s*(?:(?:\s+[xX]|[×*])\s*|\s+)(unlimited|∞|\d+))?\s*$",
     flags=re.IGNORECASE,
 )
 
@@ -100,9 +96,17 @@ def parse_role_allocations_spec(
         match = ALLOC_TOKEN_RE.match(chunk)
         if match is None:
             raise ValueError(
-                f"Cannot parse allocation {chunk!r} (expected e.g. agy/gemini-4-neon@high x 3)"
+                f"Cannot parse allocation {chunk!r} (expected e.g. codex@medium x 3 or claude/model@medium x 2)"
             )
         raw_harness, raw_model, raw_effort, raw_quota = match.groups()
+        clean_model_token = raw_model.strip()
+        if raw_harness is None and clean_model_token.lower() in _KNOWN_HARNESS_TOKENS:
+            raw_harness = clean_model_token
+            resolved_model: str | None = None
+        else:
+            resolved_model = (
+                None if clean_model_token.lower() in ("default", "auto") else clean_model_token
+            )
         badge = display_harness_badge(raw_harness or default_harness)
         canonical_harness = canonical_harness_name("agy" if badge == "agy" else badge)
         harness_value: AgentHarness = (
@@ -117,8 +121,10 @@ def parse_role_allocations_spec(
             None,
         )
         effort_text = (
-            raw_effort or matching_prior_effort or default_harness_effort(canonical_harness)
-        ).strip().lower()
+            (raw_effort or matching_prior_effort or default_harness_effort(canonical_harness))
+            .strip()
+            .lower()
+        )
         if effort_text not in VALID_EFFORTS:
             raise ValueError(
                 f"Unknown effort {effort_text!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
@@ -129,13 +135,13 @@ def parse_role_allocations_spec(
             else ("unlimited" if raw_quota.lower() in ("unlimited", "∞") else int(raw_quota))
         )
         subagent_cap = next(
-            (prior.max_subagents for prior in prior_allocations if prior.model == raw_model),
+            (prior.max_subagents for prior in prior_allocations if prior.model == resolved_model),
             default_subagents,
         )
         parsed_allocations.append(
             AgentAllocation(
                 harness=harness_value,
-                model=raw_model.strip(),
+                model=resolved_model,
                 effort=cast("ReasoningEffort", effort_text),
                 quota=cast("Any", quota_value),
                 max_subagents=subagent_cap,
@@ -145,13 +151,15 @@ def parse_role_allocations_spec(
 
 
 def format_allocation_spec(allocations: list[AgentAllocation], *, default_harness: str) -> str:
-    """Format role `AgentAllocation` list into concise human syntax (`agy/model@high x 3`)."""
-    return ", ".join(
-        f"{display_harness_badge(a.harness or default_harness)}/{a.model}@"
-        f"{a.effort or default_harness_effort(a.harness or default_harness)} x "
-        f"{'∞' if a.quota == 'unlimited' else a.quota}"
-        for a in allocations
-    )
+    """Format role `AgentAllocation` list into concise human syntax (`codex@medium x 3` or `agy/model@high x 3`)."""
+    parts: list[str] = []
+    for a in allocations:
+        badge = display_harness_badge(a.harness or default_harness)
+        model_part = f"/{a.model}" if a.model else ""
+        effort = a.effort or default_harness_effort(a.harness or default_harness)
+        quota = "∞" if a.quota == "unlimited" else a.quota
+        parts.append(f"{badge}{model_part}@{effort} x {quota}")
+    return ", ".join(parts)
 
 
 def count_active_role_slots(allocations: Sequence[AgentAllocation]) -> str:
@@ -196,35 +204,13 @@ def prune_zero_quota_allocations(
     return kept
 
 
-def build_agy_hybrid_role_spec(
-    role_name: str,
-    current_allocations: Sequence[AgentAllocation],
-) -> tuple[str, str]:
-    """Build `(spec_text, slot_count_label)` for `1 Carbon@medium + (N-1) Neon@high` hybrid `agy`."""
-    total_slots = max(
-        1,
-        sum(
-            1 if allocation.quota == "unlimited" else max(0, int(allocation.quota))
-            for allocation in current_allocations
-        ),
-    )
-    lowered_role = role_name.strip().lower()
-    if lowered_role == "explorer" and total_slots >= 2:
-        spec = f"agy/gemini-4-carbon@medium x 1, agy/gemini-4-neon@high x {total_slots - 1}"
-    elif lowered_role in ("supervisor", "maintainer"):
-        spec = f"agy/gemini-4-carbon@medium x {total_slots}"
-    else:
-        spec = f"agy/gemini-4-neon@high x {total_slots}"
-    return spec, str(total_slots)
-
-
 def build_backend_preset_role_spec(
     role_name: str,
     current_allocations: Sequence[AgentAllocation],
     *,
     harness_alias: str,
-    lead_model: str,
-    pool_model: str,
+    lead_model: str | None = None,
+    pool_model: str | None = None,
     lead_effort: str | None = None,
     pool_effort: str | None = None,
 ) -> tuple[str, str]:
@@ -249,23 +235,27 @@ def build_backend_preset_role_spec(
         total_quota = int(total_quota) + int(allocation.quota)
     quota_label = "∞" if total_quota == "unlimited" else str(max(1, int(total_quota)))
     is_lead = role_name.strip().lower() in LEAD_REVIEW_ROLES
-    chosen_model = lead_model if is_lead else pool_model
+    chosen_model = (lead_model if is_lead else pool_model) or default_harness_allocation_model(
+        canonical_harness
+    )
     chosen_effort = (
         lead_effort
         if (is_lead and lead_effort)
         else (pool_effort if (not is_lead and pool_effort) else effort)
     )
-    return f"{badge}/{chosen_model}@{chosen_effort} x {quota_label}", quota_label
+    model_part = f"/{chosen_model}" if chosen_model else ""
+    return f"{badge}{model_part}@{chosen_effort} x {quota_label}", quota_label
 
 
 def append_standby_harness_spec(raw_spec: str, harness_alias: str) -> str:
     """Append an `x 0` standby failover slot for `harness_alias` if not already present."""
     canonical_harness = normalize_budget_harness_key(harness_alias)
-    model_name = DEFAULT_HARNESS_MODELS.get(canonical_harness, "gpt-5.4")
+    model_name = default_harness_allocation_model(canonical_harness)
     badge = display_harness_badge(canonical_harness)
-    if f"{badge}/" in raw_spec:
+    if re.search(rf"(?:^|[,;\s]){re.escape(badge)}(?:[/@]|$)", raw_spec):
         return raw_spec
-    standby_spec = f"{badge}/{model_name}@{default_harness_effort(canonical_harness)} x 0"
+    model_part = f"/{model_name}" if model_name else ""
+    standby_spec = f"{badge}{model_part}@{default_harness_effort(canonical_harness)} x 0"
     existing = raw_spec.strip()
     return f"{existing}, {standby_spec}" if existing else standby_spec
 

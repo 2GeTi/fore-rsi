@@ -2391,7 +2391,13 @@ def list_remote_sessions_table(explicit_output_dir: str | None) -> list[list[str
     for root_directory in search_roots:
         if not root_directory.is_dir():
             continue
-        for child_directory in sorted(root_directory.iterdir()):
+        try:
+            child_entries = sorted(root_directory.iterdir())
+        except OSError:
+            continue
+        for child_directory in child_entries:
+            if not child_directory.is_dir():
+                continue
             record_data = _read_json(child_directory / "runtime" / "workflow.json")
             if not record_data:
                 continue
@@ -2651,7 +2657,14 @@ def _read_json(json_path: Path) -> dict[str, object]:
     """Read `json_path` as a JSON object dictionary, returning `{}` on missing or malformed data."""
     try:
         parsed = json.loads(json_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, IsADirectoryError, UnicodeError, json.JSONDecodeError):
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        NotADirectoryError,
+        PermissionError,
+        UnicodeError,
+        json.JSONDecodeError,
+    ):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
