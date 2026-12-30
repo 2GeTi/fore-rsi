@@ -257,28 +257,10 @@ fn default_region() -> String {
 }
 
 const BUNDLED_MANIFESTS: &[(&str, &str)] = &[
-    ("amp", include_str!("manifests/amp.toml")),
     ("agy", include_str!("manifests/antigravity.toml")),
     ("claude", include_str!("manifests/claude.toml")),
-    ("cline", include_str!("manifests/cline.toml")),
     ("codex", include_str!("manifests/codex.toml")),
-    ("cursor", include_str!("manifests/cursor.toml")),
-    ("devin", include_str!("manifests/devin.toml")),
-    ("droid", include_str!("manifests/droid.toml")),
-    ("gemini", include_str!("manifests/gemini.toml")),
-    ("grok", include_str!("manifests/grok.toml")),
-    ("hermes", include_str!("manifests/hermes.toml")),
-    ("kilo", include_str!("manifests/kilo.toml")),
-    ("kimi", include_str!("manifests/kimi.toml")),
-    ("kiro", include_str!("manifests/kiro.toml")),
-    ("letta", include_str!("manifests/letta.toml")),
-    ("maki", include_str!("manifests/maki.toml")),
-    ("muse", include_str!("manifests/muse.toml")),
-    ("opencode", include_str!("manifests/opencode.toml")),
     ("pi", include_str!("manifests/pi.toml")),
-    ("qodercli", include_str!("manifests/qodercli.toml")),
-    ("qwen", include_str!("manifests/qwen.toml")),
-    ("copilot", include_str!("manifests/github-copilot.toml")),
 ];
 
 static MANIFEST_CACHE: OnceLock<RwLock<ManifestCache>> = OnceLock::new();
@@ -306,6 +288,7 @@ pub(crate) fn reload_manifests() -> Vec<AgentManifestSummary> {
     summaries
 }
 
+#[cfg(test)]
 pub(crate) fn reload_manifests_for_agents(agents: &[Agent]) {
     if agents.is_empty() {
         return;
@@ -873,9 +856,8 @@ fn read_remote_manifest(agent: Agent, bundled: &AgentManifest) -> Option<LoadedM
     }
     match std::fs::read_to_string(&path)
         .map_err(|err| err.to_string())
-        .and_then(|content| {
-            parse_remote_manifest_for_agent(agent, &content).map(|parsed| parsed.manifest)
-        }) {
+        .and_then(|content| parse_remote_manifest_for_agent(agent, &content))
+    {
         Ok(manifest) => {
             let version = manifest
                 .version
@@ -998,11 +980,6 @@ pub fn explain_to_json_value(explain: &DetectionExplain) -> serde_json::Value {
     })
 }
 
-pub(crate) struct ParsedRemoteManifest {
-    pub(crate) manifest: AgentManifest,
-    pub(crate) version: ManifestVersion,
-}
-
 pub(crate) fn parse_manifest(content: &str) -> Result<AgentManifest, String> {
     let manifest = toml::from_str::<AgentManifest>(content).map_err(|err| err.to_string())?;
     validate_manifest(&manifest)?;
@@ -1012,7 +989,7 @@ pub(crate) fn parse_manifest(content: &str) -> Result<AgentManifest, String> {
 pub(crate) fn parse_remote_manifest_for_agent(
     agent: Agent,
     content: &str,
-) -> Result<ParsedRemoteManifest, String> {
+) -> Result<AgentManifest, String> {
     let manifest = parse_manifest(content)?;
     if !manifest_matches_agent(&manifest, agent) {
         return Err(format!(
@@ -1021,10 +998,9 @@ pub(crate) fn parse_remote_manifest_for_agent(
             agent_label(agent)
         ));
     }
-    let version = manifest
-        .version
-        .clone()
-        .ok_or("remote manifest must include version")?;
+    if manifest.version.is_none() {
+        return Err("remote manifest must include version".to_string());
+    }
     let min_engine_version = manifest
         .min_engine_version
         .ok_or("remote manifest must include min_engine_version")?;
@@ -1034,7 +1010,7 @@ pub(crate) fn parse_remote_manifest_for_agent(
             super::manifest_update::MANIFEST_ENGINE_VERSION
         ));
     }
-    Ok(ParsedRemoteManifest { manifest, version })
+    Ok(manifest)
 }
 
 fn validate_manifest(manifest: &AgentManifest) -> Result<(), String> {

@@ -65,7 +65,6 @@ from forersi.agent_runtimes.usage.pricing import load_pricing_overrides
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
-from forersi.utils.terminal import terminal_executable
 
 __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",
@@ -420,7 +419,7 @@ class PiAgentRuntime(AgentRuntime):
                 / "herdr-agent-state.ts"
             )
             if not hook.is_file():
-                hook = terminal_executable().with_name(hook.name)
+                hook = stage_runtime_asset(integrations / "herdr-agent-state.ts", "pi")
             launch_arguments.extend(["--extension", str(hook)])
 
         # Pi's native session picker scans `--session-dir`; isolate each member's directory

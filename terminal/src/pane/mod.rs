@@ -14,8 +14,6 @@ use ratatui::{layout::Rect, Frame};
 #[cfg(test)]
 use tokio::sync::watch;
 use tokio::sync::{mpsc, Notify};
-#[cfg(not(windows))]
-use tracing::debug;
 use tracing::{error, info, warn};
 
 use crate::detect::{Agent, AgentState};
@@ -44,8 +42,6 @@ use self::agent_detection::{
 use self::background_agent::{AgentJobStatus, AgentJobTracker};
 #[cfg(test)]
 pub(crate) use self::terminal::test_encode_key_for_app;
-#[cfg(unix)]
-pub use self::terminal::InputState;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{
     TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot,
@@ -933,7 +929,7 @@ fn probe_foreground_process(pid: u32, foreground_pgid: Option<u32>) -> ProcessPr
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 // Handoff detection needs both the write-bracketed text revision and detection epoch.
 #[allow(clippy::too_many_arguments)]
 fn spawn_basic_detection_task(
@@ -1526,6 +1522,8 @@ pub struct PaneRuntime {
     detect_reset_notify: Arc<Notify>,
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
     preserve_processes_on_drop: bool,
+    #[cfg(windows)]
+    _job_guard: Option<crate::platform::PaneJobGuard>,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
@@ -1550,55 +1548,11 @@ impl PaneRuntimeIo {
     }
 
     #[cfg(unix)]
-    fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
-        match self {
-            PaneRuntimeIo::Actor(actor) => actor.duplicate_for_handoff(),
-            #[cfg(test)]
-            PaneRuntimeIo::TestChannel { .. } => {
-                Err(std::io::Error::other("test runtime has no PTY master fd"))
-            }
-        }
-    }
-
-    #[cfg(unix)]
     fn foreground_process_group_id(&self) -> Option<u32> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.foreground_process_group_id(),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => None,
-        }
-    }
-
-    #[cfg(unix)]
-    fn begin_handoff(&self, timeout: std::time::Duration) -> std::io::Result<()> {
-        match self {
-            PaneRuntimeIo::Actor(actor) => actor.begin_handoff(timeout),
-            #[cfg(test)]
-            PaneRuntimeIo::TestChannel { .. } => Ok(()),
-        }
-    }
-
-    #[cfg(unix)]
-    fn set_handoff_paused(&self, paused: bool) -> std::io::Result<()> {
-        match self {
-            PaneRuntimeIo::Actor(actor) => {
-                if paused {
-                    actor.begin_handoff(std::time::Duration::from_secs(1))
-                } else {
-                    actor.rollback_handoff()
-                }
-            }
-            #[cfg(test)]
-            PaneRuntimeIo::TestChannel { .. } => Ok(()),
-        }
-    }
-
-    #[cfg(unix)]
-    fn release_after_commit(&self) -> std::io::Result<()> {
-        match self {
-            PaneRuntimeIo::Actor(actor) => actor.release_after_commit(),
-            #[cfg(test)]
-            PaneRuntimeIo::TestChannel { .. } => Ok(()),
         }
     }
 
@@ -1624,23 +1578,6 @@ impl PaneRuntimeIo {
             PaneRuntimeIo::TestChannel { resize_tx, .. } => {
                 let _ = resize_tx.send((rows, cols, cell_width_px, cell_height_px));
             }
-        }
-    }
-
-    #[cfg(unix)]
-    fn nudge_child_redraw_after_handoff(
-        &self,
-        rows: u16,
-        cols: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
-    ) {
-        match self {
-            PaneRuntimeIo::Actor(actor) => {
-                actor.nudge_child_redraw_after_handoff(rows, cols, cell_width_px, cell_height_px);
-            }
-            #[cfg(test)]
-            PaneRuntimeIo::TestChannel { .. } => {}
         }
     }
 
@@ -1895,7 +1832,7 @@ fn shutdown_pane_processes(
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn truncate_handoff_history(history: String, max_bytes: usize) -> String {
     if history.len() <= max_bytes {
         return history;
@@ -2363,85 +2300,6 @@ impl PaneRuntime {
         self.preserve_processes_on_drop = true;
     }
 
-    #[cfg(unix)]
-    pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
-        self.io.duplicate_handoff_fd()
-    }
-
-    #[cfg(unix)]
-    pub fn preserve_for_handoff(mut self) {
-        if let Err(err) = self.io.release_after_commit() {
-            warn!(
-                pane = self.pane_id.raw(),
-                err = %err,
-                "failed to release PTY actor after handoff commit; dropping runtime will still close the actor handle"
-            );
-        }
-        if let Some(handle) = self.detect_handle.take() {
-            handle.abort();
-        }
-        self.compression.abort();
-        self.preserve_processes_on_drop = true;
-    }
-
-    #[cfg(unix)]
-    pub fn assume_handoff_ownership(&mut self) {
-        self.preserve_processes_on_drop = false;
-    }
-
-    #[cfg(unix)]
-    pub fn set_handoff_reader_paused(&self, paused: bool) {
-        if let Err(err) = self.io.set_handoff_paused(paused) {
-            warn!(
-                pane = self.pane_id.raw(),
-                err = %err,
-                paused,
-                "failed to update PTY actor handoff pause state"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn pause_handoff_reader(&self, timeout: std::time::Duration) -> std::io::Result<()> {
-        self.io.begin_handoff(timeout)
-    }
-
-    #[cfg(unix)]
-    pub fn handoff_runtime_state(
-        &self,
-        pane_id: u32,
-    ) -> crate::handoff_runtime::HandoffRuntimeState {
-        let child_pid = self.child_pid.load(Ordering::Acquire);
-        let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
-        crate::handoff_runtime::HandoffRuntimeState {
-            pane_id,
-            child_pid,
-            rows,
-            cols,
-            cell_width_px,
-            cell_height_px,
-            keyboard_protocol_flags: match self.keyboard_protocol() {
-                crate::input::KeyboardProtocol::Legacy => 0,
-                crate::input::KeyboardProtocol::Kitty { flags } => flags,
-            },
-            keyboard_protocol_ansi: self.terminal.kitty_keyboard_state_ansi(),
-            input_state: self.input_state(),
-            terminal_title: self.terminal_title(),
-            initial_history_ansi: None,
-            agent_state: None,
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn handoff_history_ansi(&self) -> Option<String> {
-        if self.terminal.alternate_screen_active() {
-            return None;
-        }
-        self.snapshot_history().map(|history| {
-            truncate_handoff_history(history, crate::server::handoff::MAX_REPLAY_BYTES_PER_PANE)
-        })
-    }
-
     pub fn apply_host_terminal_theme(&self, theme: crate::host_term::theme::TerminalTheme) {
         self.terminal.apply_host_terminal_theme(theme);
     }
@@ -2616,190 +2474,6 @@ impl PaneRuntime {
         )
     }
 
-    #[cfg(unix)]
-    pub fn from_handoff_fd(
-        import: crate::handoff_runtime::ImportedHandoffRuntime,
-        scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::host_term::theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
-        events: mpsc::Sender<AppEvent>,
-        render_notify: Arc<Notify>,
-        render_dirty: Arc<RenderSignal>,
-    ) -> std::io::Result<Self> {
-        let crate::handoff_runtime::ImportedHandoffRuntime { master_fd, state } = import;
-        let crate::handoff_runtime::HandoffRuntimeState {
-            pane_id,
-            child_pid,
-            rows,
-            cols,
-            cell_width_px,
-            cell_height_px,
-            keyboard_protocol_flags,
-            keyboard_protocol_ansi,
-            input_state,
-            terminal_title,
-            initial_history_ansi,
-            agent_state: _,
-        } = state;
-        let pane_id = PaneId::from_raw(pane_id);
-        use std::os::fd::FromRawFd;
-
-        let master_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(master_fd) };
-
-        let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
-        let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        terminal
-            .resize(cols, rows, cell_width_px, cell_height_px)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        if crate::kitty_graphics::is_enabled() {
-            terminal
-                .enable_kitty_graphics()
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        }
-        let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
-        pane_terminal.apply_host_terminal_theme(host_terminal_theme);
-        let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
-        pane_terminal.seed_terminal_title(terminal_title);
-        if let Some(input_state) = input_state {
-            pane_terminal.seed_handoff_input_state(input_state);
-        }
-        if let Some(ansi) = keyboard_protocol_ansi.as_deref() {
-            pane_terminal.seed_keyboard_protocol_ansi(ansi);
-        } else {
-            pane_terminal.seed_keyboard_protocol_flags(keyboard_protocol_flags);
-        }
-        if let Some(ansi) = initial_history_ansi.as_deref() {
-            pane_terminal.seed_history_ansi(ansi);
-        }
-        let terminal = Arc::new(PaneTerminal::new(pane_terminal));
-        let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
-        let child_pid = Arc::new(AtomicU32::new(child_pid));
-        let reported_cwd = Arc::new(Mutex::new(None));
-        let cwd_process_exited = Arc::new(AtomicBool::new(false));
-        let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
-        let content_seq = Arc::new(AtomicU64::new(0));
-        let content_write_lock = Arc::new(Mutex::new(()));
-        let detection_content_seq = Arc::new(AtomicU64::new(0));
-
-        let io = {
-            let terminal = terminal.clone();
-            let response_writer = response_tx.clone();
-            let render_notify = render_notify.clone();
-            let render_dirty = render_dirty.clone();
-            let content_seq = content_seq.clone();
-            let content_write_lock = content_write_lock.clone();
-            let detection_content_seq = detection_content_seq.clone();
-            let child_pid = child_pid.clone();
-            let read_events = events.clone();
-            let reported_cwd = reported_cwd.clone();
-            let compression_wake = compression.notifier();
-            let rt = tokio::runtime::Handle::current();
-            let delay_rt = rt.clone();
-            let on_read = Box::new(move |bytes: &[u8]| {
-                let _content_write_guard = match content_write_lock.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                content_seq.fetch_add(1, Ordering::AcqRel);
-                let shell_pid = child_pid.load(Ordering::Acquire);
-                let result =
-                    terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                content_seq.fetch_add(1, Ordering::Release);
-                drop(_content_write_guard);
-                compression_wake.wake();
-                publish_terminal_bells(pane_id, result.terminal_bells, &read_events);
-                observe_detection_content_change(bytes, &detection_content_seq);
-                let title_requested =
-                    result.terminal_title_changed && render_dirty.request_terminal_title(pane_id);
-                let render_requested = result.request_render && render_dirty.request_pty(pane_id);
-                if title_requested || render_requested {
-                    render_notify.notify_one();
-                }
-                if let Some(delay) = result.render_delay {
-                    let render_notify = render_notify.clone();
-                    let render_dirty = render_dirty.clone();
-                    delay_rt.spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if render_dirty.request_pty(pane_id) {
-                            render_notify.notify_one();
-                        }
-                    });
-                }
-                if let Some(cwd) = result.reported_cwd.clone() {
-                    publish_reported_cwd(pane_id, cwd, &reported_cwd, &read_events);
-                }
-                for content in result.clipboard_writes {
-                    if let Err(err) = read_events.try_send(AppEvent::ClipboardWrite { content }) {
-                        warn!(
-                            pane = pane_id.raw(),
-                            err = %err,
-                            "failed to queue OSC 52 clipboard write"
-                        );
-                    }
-                }
-                PtyReadResult {
-                    terminal_responses: result.terminal_responses,
-                }
-            });
-            let exit_events = events.clone();
-            let cwd_process_exited = cwd_process_exited.clone();
-            let on_reader_exit = Box::new(move || {
-                cwd_process_exited.store(true, Ordering::Release);
-                // Imported handoff panes have no child wait handle, so their exit cause is
-                // unknowable. Checkpoint conservatively; normal autosave settles clean exits.
-                let _ = rt.block_on(exit_events.send(AppEvent::PaneDied {
-                    pane_id,
-                    exit_reason: crate::platform::ChildExitReason::Handoff,
-                }));
-                debug!(pane = pane_id.raw(), "handoff PTY actor exiting");
-            });
-            PaneRuntimeIo::Actor(PtyIoActor::spawn(PtyIoActorConfig {
-                pane_id: pane_id.raw(),
-                master_fd,
-                initially_quiesced: true,
-                on_read,
-                on_reader_exit: Some(on_reader_exit),
-            })?)
-        };
-
-        let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
-        let self_reported_agent_active = Arc::new(AtomicBool::new(false));
-        let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
-            pane_id,
-            child_pid.clone(),
-            terminal.clone(),
-            content_seq.clone(),
-            detection_content_seq.clone(),
-            full_lifecycle_authority_active.clone(),
-            self_reported_agent_active.clone(),
-            events,
-        );
-
-        Ok(Self {
-            pane_id,
-            terminal,
-            io,
-            current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
-            child_pid,
-            reported_cwd,
-            persistence_cwd: Mutex::new(None),
-            cwd_process_exited,
-            child_wait_completed: None,
-            kitty_keyboard_flags,
-            content_seq,
-            content_write_lock,
-            detection_content_seq,
-            full_lifecycle_authority_active,
-            self_reported_agent_active,
-            detect_reset_notify,
-            pending_release,
-            preserve_processes_on_drop: true,
-            compression,
-            detect_handle: Some(detect_handle),
-        })
-    }
-
     // Runtime construction needs to thread PTY size, environment, theme, render hooks, and detection policy together.
     #[allow(clippy::too_many_arguments)]
     fn spawn_command_builder(
@@ -2843,6 +2517,8 @@ impl PaneRuntime {
 
         let spawned = crate::pty::backend::spawn_with_portable_pty(rows, cols, cmd)
             .inspect_err(|err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"))?;
+        #[cfg(windows)]
+        let job_guard = spawned.job_guard;
 
         // --- Child watcher task ---
         let child_pid = Arc::new(AtomicU32::new(0));
@@ -3408,6 +3084,8 @@ impl PaneRuntime {
             detect_reset_notify,
             pending_release,
             preserve_processes_on_drop: false,
+            #[cfg(windows)]
+            _job_guard: job_guard,
             compression,
             detect_handle,
         })
@@ -3483,13 +3161,6 @@ impl PaneRuntime {
             cell_height_px,
             terminal_responses,
         );
-    }
-
-    #[cfg(unix)]
-    pub fn nudge_child_redraw_after_handoff(&self) {
-        let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
-        self.io
-            .nudge_child_redraw_after_handoff(rows, cols, cell_width_px, cell_height_px);
     }
 
     /// Scroll up by N lines (into scrollback history).
@@ -3581,11 +3252,6 @@ impl PaneRuntime {
         let result = self.terminal.paragraph_motion_target(row, direction);
         self.compression.wake();
         result
-    }
-
-    #[cfg(unix)]
-    pub fn input_state(&self) -> Option<InputState> {
-        self.terminal.input_state()
     }
 
     pub fn bracketed_paste_enabled(&self) -> bool {
@@ -4021,7 +3687,7 @@ impl PaneRuntime {
         Self::test_with_channel_and_scrollback_bytes(cols, rows, 0, &[], 4)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     pub(crate) fn test_with_actor(actor: PtyIoActorHandle) -> Self {
         let (mut runtime, _) = Self::test_with_channel(80, 24);
         runtime.io = PaneRuntimeIo::Actor(actor);
@@ -4205,6 +3871,8 @@ impl PaneRuntime {
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
                 preserve_processes_on_drop: true,
+                #[cfg(windows)]
+                _job_guard: None,
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
@@ -5352,79 +5020,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn handoff_history_ansi_captures_primary_screen() {
-        let runtime =
-            PaneRuntime::test_with_scrollback_bytes(40, 5, 4096, b"handoff-primary-history\r\n");
-
-        let history = runtime.handoff_history_ansi().unwrap();
-
-        assert!(history.contains("handoff-primary-history"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn handoff_history_ansi_skips_alternate_screen() {
-        let runtime = PaneRuntime::test_with_scrollback_bytes(
-            40,
-            5,
-            4096,
-            b"primary\r\n\x1b[?1049halt-screen",
-        );
-
-        assert!(runtime.handoff_history_ansi().is_none());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn ended_handoff_keeps_persistence_cwd_when_pid_is_reused() {
-        let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
-        assert!(runtime.child_wait_completed.is_none());
-        let saved = std::env::temp_dir().join("saved-handoff-cwd");
-        *runtime.persistence_cwd.lock().unwrap() = Some(saved.clone());
-        // A different live process now owns the imported shell's numeric PID.
-        runtime
-            .child_pid
-            .store(std::process::id(), Ordering::Release);
-        runtime.cwd_process_exited.store(true, Ordering::Release);
-        assert_eq!(runtime.cwd_for_persistence(), Some(saved));
-        *runtime.persistence_cwd.lock().unwrap() = None;
-        assert_eq!(runtime.cwd_for_persistence(), None);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn handoff_runtime_state_captures_terminal_input_and_title_state() {
-        let runtime = PaneRuntime::test_with_screen_bytes(
-            80,
-            24,
-            b"\x1b[>5u\x1b[>4;2m\x1b[?1h\x1b[?2004h\x1b[?1004h\x1b[?1002h\x1b[?1006h\x1b[?2031h",
-        );
-
-        runtime.test_process_pty_bytes("\x1b]2;✳ 修复🙂标题\x1b\\".as_bytes());
-        runtime.terminal.clear_agent_osc_state();
-        assert_eq!(runtime.agent_osc_title(), "");
-        let pane = runtime.handoff_runtime_state(12);
-
-        assert_eq!(pane.keyboard_protocol_flags, 5);
-        assert_eq!(pane.terminal_title.as_deref(), Some("✳ 修复🙂标题"));
-        assert_eq!(
-            pane.input_state,
-            Some(InputState {
-                alternate_screen: false,
-                application_cursor: true,
-                bracketed_paste: true,
-                focus_reporting: true,
-                mouse_protocol_mode: crate::input::MouseProtocolMode::ButtonMotion,
-                mouse_protocol_encoding: crate::input::MouseProtocolEncoding::Sgr,
-                mouse_alternate_scroll: true,
-                modify_other_keys: true,
-                color_scheme_reporting: true,
-            })
-        );
-    }
-
-    #[cfg(unix)]
     #[test]
     fn truncate_handoff_history_keeps_recent_utf8_boundary() {
         let history = format!("old\n{}\nrecent\n", "é".repeat(8));
@@ -5570,6 +5165,8 @@ mod tests {
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
             preserve_processes_on_drop: true,
+            #[cfg(windows)]
+            _job_guard: None,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
@@ -5610,6 +5207,8 @@ mod tests {
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
             preserve_processes_on_drop: true,
+            #[cfg(windows)]
+            _job_guard: None,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
@@ -6018,7 +5617,7 @@ mod tests {
         assert_eq!(
             foreground_shell_agent_action(
                 Some(Agent::Claude),
-                Some(Agent::OpenCode),
+                Some(Agent::Codex),
                 true,
                 false,
                 AgentJobStatus::Unknown

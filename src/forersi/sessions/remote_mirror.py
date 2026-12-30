@@ -648,8 +648,11 @@ class RemoteSessionMirror:
         for wg, ag, mstate, badge, _tpath, tool_calls in roster:
             pane_key = member_pane_key(wg, ag)
             existing = panes_by_key.get(pane_key)
-            existing_pid = existing[0] if existing else ""
-            existing_dormant = existing[2] if existing else True
+            existing_pid = existing.pane_id if existing else ""
+            existing_dormant = existing.dormant if existing else True
+            existing_text_loaded = existing.dormant_text_loaded if existing else False
+            if existing is not None and not existing_text_loaded:
+                self._hydrated_pane_lru.pop((wg, ag), None)
             is_live_coord = session_live and wg == "global" and ag == "coordinator"
             if (
                 (wg, ag) not in saved_pairs
@@ -703,7 +706,12 @@ class RemoteSessionMirror:
                 AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(max(0, int(s_steps))),
             }
             roster_by_pair[wg, ag] = (pane_key, badge, mstate, tokens, is_live_coord)
-            server_matches = existing is not None and (existing_dormant == (not attach_live))
+            dormant_text_ready = (not hydrate_full) or existing_text_loaded
+            server_matches = (
+                existing is not None
+                and existing_dormant == (not attach_live)
+                and dormant_text_ready
+            )
             if server_matches and self.member_pane_signatures.get((wg, ag)) == m_sig:
                 if hydrate_full:
                     self._hydrated_pane_lru[wg, ag] = None
@@ -740,9 +748,9 @@ class RemoteSessionMirror:
                     live_headless=session_live and (mstate == "running" or is_live_coord),
                     hydrate_full=hydrate_full,
                     existing_pane_id=existing_pid,
-                    existing_terminal_id=existing[1] if existing else None,
+                    existing_terminal_id=existing.terminal_id if existing else None,
                     existing_dormant_ready=server_matches and existing is not None,
-                    keep_existing_text=(wg, ag) in self._hydrated_pane_lru,
+                    keep_existing_text=(wg, ag) in self._hydrated_pane_lru and existing_text_loaded,
                 )
                 self.member_pane_signatures[wg, ag] = m_sig
                 if hydrate_full:
@@ -776,8 +784,8 @@ class RemoteSessionMirror:
                     )
                     self.member_pane_signatures.pop(evict_pair, None)
 
-        for managed_key, (_, tid, is_dormant) in panes_by_key.items():
-            if not is_dormant or managed_key in active_keys:
+        for managed_key, pane_view in panes_by_key.items():
+            if not pane_view.dormant or managed_key in active_keys:
                 continue
             parsed_pair = parse_member_pane_key(managed_key)
             if parsed_pair is None or parsed_pair in saved_pairs:
@@ -786,7 +794,7 @@ class RemoteSessionMirror:
             self._hydrated_pane_lru.pop(parsed_pair, None)
             with suppress(OSError, subprocess.CalledProcessError):
                 await remove_terminal_pane(
-                    self.local_session_name, key=managed_key, terminal_id=tid
+                    self.local_session_name, key=managed_key, terminal_id=pane_view.terminal_id
                 )
 
     async def run_sync_loop(self) -> None:

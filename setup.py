@@ -117,14 +117,10 @@ def compute_terminal_build_fingerprint(
         if not tree_root.is_dir():
             continue
         for dirpath, dirnames, filenames in os.walk(tree_root):
-            dirnames[:] = sorted(
-                d for d in dirnames if d not in _TERMINAL_FINGERPRINT_SKIPPED_DIRS
-            )
+            dirnames[:] = sorted(d for d in dirnames if d not in _TERMINAL_FINGERPRINT_SKIPPED_DIRS)
             base = Path(dirpath)
             for fname in sorted(filenames):
-                if fname in _TERMINAL_FINGERPRINT_SKIPPED_FILES or fname.endswith(
-                    (".pyc", ".pyo")
-                ):
+                if fname in _TERMINAL_FINGERPRINT_SKIPPED_FILES or fname.endswith((".pyc", ".pyo")):
                     continue
                 fpath = base / fname
                 if fpath.is_symlink() or not fpath.is_file():
@@ -142,7 +138,9 @@ def _prune_terminal_binary_cache(cache_root: Path, *, keep_dir: Path) -> None:
             if entry.is_dir() and not entry.is_symlink() and entry.resolve() != keep_dir.resolve()
         ]
     except OSError as error:
-        print(f"[terminal-cache] Could not inspect cache dir {cache_root}: {error}", file=sys.stderr)
+        print(
+            f"[terminal-cache] Could not inspect cache dir {cache_root}: {error}", file=sys.stderr
+        )
         return
     entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     for stale in entries[max(0, MAX_CACHED_TERMINAL_FINGERPRINTS - 1) :]:
@@ -211,7 +209,9 @@ class BuildTerminalData(build_rust):
                     if os.name != "nt":
                         tmp_path.chmod(0o755)
                     tmp_path.replace(cache_target)
-                    _prune_terminal_binary_cache(cache_target.parent.parent, keep_dir=cache_target.parent)
+                    _prune_terminal_binary_cache(
+                        cache_target.parent.parent, keep_dir=cache_target.parent
+                    )
                     print(
                         f"[terminal-cache] Cached fingerprinted {cache_target.name} ({cache_target.parent.name[:12]})",
                         file=sys.stderr,
@@ -294,8 +294,30 @@ def local_shared_build_env(project_root: Path) -> dict[str, str]:
     overrides: dict[str, str] = {}
     if not os.environ.get("CARGO_TARGET_DIR"):
         overrides["CARGO_TARGET_DIR"] = str(cache_root / "cargo-target")
+    linux_shm_writable = (
+        sys.platform.startswith("linux")
+        and os.path.isdir("/dev/shm")
+        and os.access("/dev/shm", os.W_OK | os.X_OK)
+    )
     if not os.environ.get("ZIG_LOCAL_CACHE_DIR"):
-        overrides["ZIG_LOCAL_CACHE_DIR"] = str(cache_root / "zig-cache")
+        local_zig_cache = (
+            Path(f"/dev/shm/forersi-zig-local-cache-{os.getuid()}")
+            if linux_shm_writable
+            else cache_root / "zig-cache"
+        )
+        try:
+            local_zig_cache.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            local_zig_cache = cache_root / "zig-cache"
+        overrides["ZIG_LOCAL_CACHE_DIR"] = str(local_zig_cache)
+    if linux_shm_writable and not os.environ.get("ZIG_GLOBAL_CACHE_DIR"):
+        shm_zig_global = Path(f"/dev/shm/forersi-zig-global-cache-{os.getuid()}")
+        try:
+            shm_zig_global.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        else:
+            overrides["ZIG_GLOBAL_CACHE_DIR"] = str(shm_zig_global)
     if not os.environ.get("CARGO_BUILD_JOBS"):
         overrides["CARGO_BUILD_JOBS"] = "2"
     return overrides
@@ -357,8 +379,8 @@ setup(
         (
             "libexec/forersi",
             [
-                "terminal/src/integration/assets/pi/herdr-agent-state.ts",
                 # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
+                "src/forersi/agent_runtimes/pi/herdr-agent-state.ts",
                 "src/forersi/agent_runtimes/pi/tool_mcp.ts",
                 "src/forersi/agent_runtimes/pi/ipc.ts",
                 "src/forersi/agent_runtimes/pi/context_window.ts",

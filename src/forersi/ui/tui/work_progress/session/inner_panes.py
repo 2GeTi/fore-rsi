@@ -150,10 +150,10 @@ class InnerSessionPaneRegistry:
                     continue
                 pfx = f"forersi.inner.{inner.name}."
                 v_keys = tuple(
-                    sorted(k for k, p in panes.items() if k.startswith(pfx) and p[0] in viewed_ids)
+                    sorted(k for k, p in panes.items() if k.startswith(pfx) and p.pane_id in viewed_ids)
                 )
                 c_pane = panes.get(f"{pfx}{_br.member_pane_key('global', 'coordinator')}")
-                c_live = bool(inner.live and c_pane and c_pane[0] in viewed_ids)
+                c_live = bool(inner.live and c_pane and c_pane.pane_id in viewed_ids)
                 v_mems = [
                     pair
                     for vk in v_keys
@@ -167,7 +167,8 @@ class InnerSessionPaneRegistry:
                     continue
                 mounted = self.sessions.setdefault(inner.name, MountedInnerSessionPanes())
                 if inner.live and not probe.is_ssh and root_pid > 0 and probe.host_pid == root_pid:
-                    for k, (_, tid, _) in panes.items():
+                    for k, pv in panes.items():
+                        tid = pv.terminal_id
                         if k.startswith(pfx):
                             mounted.pane_terminals[k] = tid
                     mounted.member_signatures.clear()
@@ -189,12 +190,22 @@ class InnerSessionPaneRegistry:
                     language,
                     tx_p,
                 )
-                intact = all(
-                    panes.get(k, ("", "", True))[1] == t for k, t in mounted.pane_terminals.items()
+                c_key = f"{pfx}{_br.member_pane_key('global', 'coordinator')}"
+                viewed_dormant_loaded = all(
+                    panes[k].dormant_text_loaded
+                    for k in v_keys
+                    if not (c_live and k == c_key) and panes[k].dormant
+                )
+                intact = (
+                    all(
+                        (pv := panes.get(k)) is not None and pv.terminal_id == t
+                        for k, t in mounted.pane_terminals.items()
+                    )
+                    and viewed_dormant_loaded
                 )
                 if (
                     intact
-                    and (c_pane is None or c_pane[2] == (not c_live))
+                    and (c_pane is None or c_pane.dormant == (not c_live))
                     and mounted.session_signature == sig
                 ):
                     continue
@@ -213,7 +224,7 @@ class InnerSessionPaneRegistry:
                     pkey = f"{pfx}{_br.member_pane_key(wg, ag)}"
                     active_keys.add(pkey)
                     pane = panes.get(pkey)
-                    pid = pane[0] if pane else ""
+                    pid = pane.pane_id if pane else ""
                     viewed = bool(pid and pid in viewed_ids)
                     attach, hydrate = bool(is_c and viewed), (not inner.live) or viewed
                     tx_sig: object = None
@@ -232,7 +243,8 @@ class InnerSessionPaneRegistry:
                                 is_zh=is_zh,
                             )
                     m_sig = (inner.live, is_c, attach, hydrate, state, badge, language, tx_sig)
-                    mode_ok = pane is not None and pane[2] == (not attach)
+                    dormant_ready = (not viewed) or (pane.dormant_text_loaded if pane else False)
+                    mode_ok = pane is not None and pane.dormant == (not attach) and (attach or dormant_ready)
                     if mode_ok and mounted.member_signatures.get((wg, ag)) == m_sig:
                         continue
                     toks = {
@@ -274,7 +286,7 @@ class InnerSessionPaneRegistry:
                                 live_headless=inner.live and (state == "running" or is_c),
                                 hydrate_full=hydrate,
                                 existing_pane_id=pid,
-                                existing_terminal_id=pane[1] if pane else None,
+                                existing_terminal_id=pane.terminal_id if pane else None,
                                 existing_dormant_ready=mode_ok,
                             )
                         mounted.pane_terminals[pkey] = str(loc["terminal_id"])

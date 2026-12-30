@@ -111,7 +111,12 @@ def main() -> None:
     if not executable.is_file():
         raise SystemExit(f"Zig executable does not exist: {executable}")
 
-    global_cache = destination.parent / f"{directory}-global-cache"
+    env_global_cache = os.environ.get("ZIG_GLOBAL_CACHE_DIR", "").strip()
+    global_cache = (
+        Path(env_global_cache).expanduser().resolve()
+        if env_global_cache
+        else destination.parent / f"{directory}-global-cache"
+    )
     prepare_dependencies(executable, args.vendor_dir, global_cache)
     print(executable)
     print(global_cache)

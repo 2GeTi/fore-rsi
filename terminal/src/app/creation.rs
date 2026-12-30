@@ -348,7 +348,7 @@ impl App {
         pane_id: crate::layout::PaneId,
     ) -> Option<(
         &crate::terminal::TerminalState,
-        &str,
+        std::sync::Arc<str>,
         ratatui::layout::Rect,
         crate::pane::ScrollMetrics,
     )> {
@@ -363,7 +363,9 @@ impl App {
             .terminals
             .get(terminal_id)
             .filter(|t| t.dormant && t.restore_error.is_none())?;
-        let raw = terminal.effective_dormant_text().unwrap_or("");
+        let raw: std::sync::Arc<str> = terminal
+            .effective_dormant_text()
+            .unwrap_or_else(|| std::sync::Arc::from(""));
         let pane_area = terminal
             .dormant_inner_rect()
             .or_else(|| {
@@ -393,7 +395,7 @@ impl App {
                 }
             });
         let (inner_rect, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
-            raw,
+            &raw,
             pane_area,
             self.state.pane_scrollbars,
             terminal.dormant_scroll_offset,
@@ -450,6 +452,7 @@ impl App {
             managed_key: terminal.managed_key.clone(),
             created: false,
             dormant: terminal.dormant,
+            dormant_text_loaded: terminal.dormant && terminal.has_dormant_text(),
             workspace_id: self.public_workspace_id(ws_idx),
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             focused,

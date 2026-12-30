@@ -13,6 +13,7 @@ use crate::detect::{Agent, AgentState};
 use crate::events::AppEvent;
 use crate::layout::PaneId;
 use crate::terminal::{EffectiveStateChange, TerminalStateMutation};
+#[cfg(test)]
 use crate::workspace::WorkspaceGitStatus;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +169,7 @@ impl AppState {
                 self.handle_pane_died(pane_id);
                 Vec::new()
             }
+            #[cfg(test)]
             AppEvent::AgentDetectionManifestsUpdated {
                 updated, status, ..
             } => {
@@ -393,6 +395,7 @@ impl AppState {
                 }
                 Vec::new()
             }
+            #[cfg(test)]
             AppEvent::GitStatusRefreshed {
                 results,
                 cache_updates,
@@ -421,6 +424,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn apply_workspace_git_statuses(
         &mut self,
         terminal_runtimes: &crate::terminal::TerminalRuntimeRegistry,

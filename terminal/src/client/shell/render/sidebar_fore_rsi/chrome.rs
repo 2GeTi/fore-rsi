@@ -20,10 +20,10 @@ const RESUME_LABEL_ZH: &str = "▶ 恢复运行";
 const RESUME_COMPACT_LABEL_ZH: &str = "▶ 恢复";
 const RESUMING_LABEL: &str = "↻ Resuming…";
 const RESUMING_LABEL_ZH: &str = "↻ 恢复中…";
-const PAUSE_LABEL: &str = "|| Pause";
-const PAUSE_COMPACT_LABEL: &str = "Pause";
-const PAUSE_LABEL_ZH: &str = "|| 暂停";
-const PAUSE_COMPACT_LABEL_ZH: &str = "||暂停";
+const PAUSE_LABEL: &str = "‖ Pause";
+const PAUSE_COMPACT_LABEL: &str = "‖Pause";
+const PAUSE_LABEL_ZH: &str = "‖ 暂停";
+const PAUSE_COMPACT_LABEL_ZH: &str = "‖暂停";
 const PAUSING_LABEL: &str = "↻ Pausing…";
 const PAUSING_LABEL_ZH: &str = "↻ 暂停中…";
 const FINISH_LABEL: &str = "■ Terminate";
@@ -63,6 +63,7 @@ pub(super) struct SidebarBottomChrome<'a> {
     pub(super) controls: Option<ForeRsiControlBar<'a>>,
     pub(super) has_budget_target: bool,
     pub(super) workflow_status: Option<&'a str>,
+    pub(super) has_divider: bool,
     pub(super) rows: u16,
 }
 
@@ -86,14 +87,20 @@ pub(super) fn prepare_sidebar_bottom_chrome<'a>(
     } else {
         None
     };
-    let rows = 1
+    let content_rows = 1
         + u16::from(controls.is_some())
         + u16::from(has_budget_target)
         + u16::from(workflow_status.is_some());
+    // Reserve a subtle 1-row hairline separator above the pinned dock whenever control/status
+    // rows are present and enough vertical room remains for the scrollable member list.
+    let has_divider =
+        config.fore_rsi && content_rows > 1 && area.height >= content_rows.saturating_add(4);
+    let rows = content_rows.saturating_add(u16::from(has_divider));
     SidebarBottomChrome {
         controls,
         has_budget_target,
         workflow_status,
+        has_divider,
         rows,
     }
 }
@@ -151,6 +158,15 @@ pub(super) fn render_sidebar_bottom_chrome(
             buffer,
             Rect::new(area.x, next_chrome_y, body_width, 1),
             status,
+            sidebar_is_light,
+            config,
+        );
+    }
+    if chrome.has_divider && next_chrome_y > area.y {
+        next_chrome_y = next_chrome_y.saturating_sub(1);
+        render_sidebar_dock_divider(
+            buffer,
+            Rect::new(area.x, next_chrome_y, body_width, 1),
             sidebar_is_light,
             config,
         );
@@ -591,45 +607,139 @@ fn render_footer(
     }
 }
 
-/// Wrap `raw` in `[...]` when `max_width` fits the bracketed button label.
-fn bracket_button_if_fits(raw: &str, max_width: u16) -> Cow<'_, str> {
-    if display_width(raw).saturating_add(2) <= max_width {
-        Cow::Owned(format!("[{raw}]"))
-    } else {
-        Cow::Borrowed(raw)
+/// Semantic colors for the ForeRSI bottom sidebar dock pills and hairline divider.
+struct SidebarDockPalette {
+    divider_fg: ratatui::style::Color,
+    neutral_bg: ratatui::style::Color,
+    neutral_fg: ratatui::style::Color,
+    muted_fg: ratatui::style::Color,
+    resume_bg: ratatui::style::Color,
+    resume_fg: ratatui::style::Color,
+    pause_bg: ratatui::style::Color,
+    pause_fg: ratatui::style::Color,
+    finish_bg: ratatui::style::Color,
+    finish_fg: ratatui::style::Color,
+    confirm_bg: ratatui::style::Color,
+    confirm_fg: ratatui::style::Color,
+    alert_bg: ratatui::style::Color,
+    alert_fg: ratatui::style::Color,
+    ready_bg: ratatui::style::Color,
+    ready_fg: ratatui::style::Color,
+}
+
+impl SidebarDockPalette {
+    fn for_theme(light_theme: bool, config: &ClientShellConfig) -> Self {
+        use ratatui::style::Color;
+
+        if light_theme {
+            Self {
+                divider_fg: match config.palette.surface0 {
+                    Color::Rgb(..) => config.palette.surface0,
+                    _ => Color::Rgb(203, 210, 222),
+                },
+                neutral_bg: Color::Rgb(226, 231, 240),
+                neutral_fg: Color::Rgb(51, 65, 85),
+                muted_fg: Color::Rgb(100, 116, 139),
+                resume_bg: Color::Rgb(218, 246, 231),
+                resume_fg: Color::Rgb(6, 95, 70),
+                pause_bg: Color::Rgb(254, 243, 214),
+                pause_fg: Color::Rgb(146, 64, 14),
+                finish_bg: Color::Rgb(253, 230, 234),
+                finish_fg: Color::Rgb(159, 18, 57),
+                confirm_bg: Color::Rgb(185, 28, 62),
+                confirm_fg: Color::Rgb(255, 255, 255),
+                alert_bg: Color::Rgb(254, 243, 214),
+                alert_fg: Color::Rgb(146, 64, 14),
+                ready_bg: Color::Rgb(218, 246, 231),
+                ready_fg: Color::Rgb(6, 95, 70),
+            }
+        } else {
+            Self {
+                divider_fg: match config.palette.surface1 {
+                    Color::Rgb(..) => config.palette.surface1,
+                    _ => config.palette.overlay0,
+                },
+                neutral_bg: Color::Rgb(41, 44, 60),
+                neutral_fg: Color::Rgb(196, 206, 235),
+                muted_fg: Color::Rgb(148, 163, 184),
+                resume_bg: Color::Rgb(24, 54, 42),
+                resume_fg: Color::Rgb(148, 232, 180),
+                pause_bg: Color::Rgb(56, 44, 24),
+                pause_fg: Color::Rgb(249, 226, 175),
+                finish_bg: Color::Rgb(62, 28, 38),
+                finish_fg: Color::Rgb(247, 154, 176),
+                confirm_bg: Color::Rgb(190, 38, 72),
+                confirm_fg: Color::Rgb(255, 255, 255),
+                alert_bg: Color::Rgb(58, 42, 18),
+                alert_fg: Color::Rgb(252, 211, 77),
+                ready_bg: Color::Rgb(20, 52, 40),
+                ready_fg: Color::Rgb(110, 231, 183),
+            }
+        }
     }
 }
 
-/// Inherit `config.palette.sidebar_bg` so bracketed sidebar buttons blend seamlessly into the sidebar surface without gray boxes.
-fn sidebar_pill_bg(_light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
-    config.palette.sidebar_bg
+/// Compute the 1-cell horizontally inset dock inner span `(inner_x, inner_w)`.
+fn dock_inner_span(area: Rect) -> (u16, u16) {
+    let inset = u16::from(area.width >= 18);
+    (
+        area.x.saturating_add(inset),
+        area.width.saturating_sub(inset.saturating_mul(2)),
+    )
 }
 
-fn sidebar_pill_text_fg(light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
-    use crate::host_term::theme::{HostAppearance, RgbColor};
-    use ratatui::style::Color;
-
-    if light_theme {
-        if let Color::Rgb(r, g, b) = config.palette.text {
-            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Dark {
-                return Color::Rgb(r, g, b);
-            }
-        }
-        Color::Rgb(30, 41, 59)
-    } else {
-        if let Color::Rgb(r, g, b) = config.palette.subtext0 {
-            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Light {
-                return Color::Rgb(r, g, b);
-            }
-        }
-        Color::Rgb(203, 213, 225)
+/// Paint a clean, bracket-free color-block capsule with balanced inner breathing room.
+fn render_dock_pill(buffer: &mut Buffer, rect: Rect, label: &str, style: Style, centered: bool) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
     }
+    buffer.set_style(rect, style);
+    let label_w = display_width(label);
+    let inner_pad = if centered {
+        rect.width.saturating_sub(label_w) / 2
+    } else {
+        u16::from(rect.width > label_w)
+    };
+    let text_x = rect.x.saturating_add(inner_pad);
+    put_text(
+        buffer,
+        text_x,
+        rect.y,
+        rect.right().saturating_sub(text_x),
+        label,
+        style,
+    );
 }
 
-fn sidebar_pill_separator_fg(
+/// Render a quiet hairline rule separating the scrollable member list from the pinned dock.
+fn render_sidebar_dock_divider(
+    buffer: &mut Buffer,
+    area: Rect,
     light_theme: bool,
     config: &ClientShellConfig,
-) -> ratatui::style::Color {
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let dock = SidebarDockPalette::for_theme(light_theme, config);
+    let (line_x, line_w) = dock_inner_span(area);
+    if line_w == 0 {
+        return;
+    }
+    let rule = "─".repeat(usize::from(line_w));
+    put_text(
+        buffer,
+        line_x,
+        area.y,
+        line_w,
+        &rule,
+        Style::default()
+            .fg(dock.divider_fg)
+            .bg(config.palette.sidebar_bg),
+    );
+}
+
+fn sidebar_footer_text_fg(light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
     use crate::host_term::theme::{HostAppearance, RgbColor};
     use ratatui::style::Color;
 
@@ -640,14 +750,32 @@ fn sidebar_pill_separator_fg(
             }
         }
         Color::Rgb(100, 116, 139)
-    } else if let Color::Rgb(r, g, b) = config.palette.overlay0 {
-        Color::Rgb(r, g, b)
     } else {
+        if let Color::Rgb(r, g, b) = config.palette.overlay1 {
+            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Light {
+                return Color::Rgb(r, g, b);
+            }
+        }
         Color::Rgb(148, 163, 184)
     }
 }
 
-/// Lay out `EN/中文`, `detach` (`后台运行`), and `menu` (`菜单`) on the bottom sidebar row.
+fn sidebar_footer_separator_fg(
+    light_theme: bool,
+    config: &ClientShellConfig,
+) -> ratatui::style::Color {
+    use ratatui::style::Color;
+
+    if light_theme {
+        Color::Rgb(168, 178, 194)
+    } else if let Color::Rgb(r, g, b) = config.palette.overlay0 {
+        Color::Rgb(r, g, b)
+    } else {
+        Color::Rgb(108, 112, 134)
+    }
+}
+
+/// Lay out `EN/中 · 后台运行 · 菜单` (`EN/中文 · detach · menu`) as an understated secondary row.
 fn render_fore_rsi_footer(
     buffer: &mut Buffer,
     area: Rect,
@@ -660,39 +788,43 @@ fn render_fore_rsi_footer(
 
     let is_zh = ui_language_is_chinese();
     let raw_menu = if is_zh { MENU_LABEL_ZH } else { MENU_LABEL };
-    let raw_menu_w = display_width(raw_menu).saturating_add(if attention { 2 } else { 0 });
+    let menu_w = display_width(raw_menu).saturating_add(if attention { 2 } else { 0 });
+    // Prefer full readable labels with subtle ` · ` separators; degrade cleanly on narrow sidebars.
     let candidates: &[(Option<&str>, &str, bool)] = if is_zh {
         &[
             (Some("中文"), DETACH_LABEL_ZH, true),
+            (Some("中"), DETACH_LABEL_ZH, true),
+            (Some("中"), DETACH_LABEL_ZH, false),
             (Some("中文"), DETACH_COMPACT_LABEL_ZH, true),
             (Some("中"), DETACH_COMPACT_LABEL_ZH, true),
-            (None, DETACH_COMPACT_LABEL_ZH, true),
-            (Some("中文"), DETACH_COMPACT_LABEL_ZH, false),
             (Some("中"), DETACH_COMPACT_LABEL_ZH, false),
+            (None, DETACH_COMPACT_LABEL_ZH, false),
         ]
     } else {
         &[
             (Some("中文"), DETACH_LABEL, true),
             (Some("中"), DETACH_LABEL, true),
-            (None, DETACH_LABEL, true),
-            (Some("中文"), DETACH_LABEL, false),
             (Some("中"), DETACH_LABEL, false),
+            (None, DETACH_LABEL, false),
         ]
     };
-    let (zh_part, raw_detach, bracket_footer) = candidates
+    let (zh_part, raw_detach, use_dot_sep) = candidates
         .iter()
         .copied()
-        .find(|&(cand_zh, cand_detach, cand_bracket)| {
+        .find(|&(cand_zh, cand_detach, cand_dot)| {
             let cand_lang_w = match cand_zh {
                 Some(zh) => 3_u16.saturating_add(display_width(zh)),
                 None => 2,
             };
-            let extra = if cand_bracket { 8 } else { 2 };
+            let sep_w: u16 = if cand_dot { 6 } else { 2 };
+            // Reserve 1-cell breathing room on both outer edges (including before `«`) when using dots.
+            let outer_pad: u16 = if cand_dot { 2 } else { 1 };
             area.width
                 >= cand_lang_w
                     .saturating_add(display_width(cand_detach))
-                    .saturating_add(raw_menu_w)
-                    .saturating_add(extra)
+                    .saturating_add(menu_w)
+                    .saturating_add(sep_w)
+                    .saturating_add(outer_pad)
         })
         .unwrap_or((
             None,
@@ -703,82 +835,61 @@ fn render_fore_rsi_footer(
             },
             false,
         ));
-    let raw_lang_w = match zh_part {
+    let lang_w = match zh_part {
         Some(zh) => 3_u16.saturating_add(display_width(zh)),
         None => 2,
     };
-    let detach_text: Cow<'_, str> = if bracket_footer {
-        Cow::Owned(format!("[{raw_detach}]"))
-    } else {
-        Cow::Borrowed(raw_detach)
-    };
-    let menu_text: Cow<'_, str> = if bracket_footer {
-        Cow::Owned(format!("[{raw_menu}]"))
-    } else {
-        Cow::Borrowed(raw_menu)
-    };
-    let detach_w = display_width(&detach_text);
-    let menu_w = raw_menu_w.saturating_add(if bracket_footer { 2 } else { 0 });
-    let lang_w = raw_lang_w.saturating_add(if bracket_footer { 2 } else { 0 });
-    let total_text = lang_w.saturating_add(detach_w).saturating_add(menu_w);
-    let left_pad = u16::from(area.width >= total_text.saturating_add(3));
-    let right_pad = u16::from(area.width >= total_text.saturating_add(4));
-    let pill_bg = sidebar_pill_bg(light_theme, config);
-    let button_fg = sidebar_pill_text_fg(light_theme, config);
+    let detach_w = display_width(raw_detach);
+    let sep_min: u16 = if use_dot_sep { 6 } else { 2 };
+    let total_min = lang_w
+        .saturating_add(detach_w)
+        .saturating_add(menu_w)
+        .saturating_add(sep_min);
+    let right_pad = u16::from(area.width >= total_min.saturating_add(1));
+    let left_pad = u16::from(area.width >= total_min.saturating_add(2));
+
+    let footer_bg = config.palette.sidebar_bg;
+    let link_fg = sidebar_footer_text_fg(light_theme, config);
     let active_lang_fg = if light_theme {
-        Color::Rgb(29, 78, 216)
+        Color::Rgb(30, 41, 59)
     } else if let Color::Rgb(r, g, b) = config.palette.text {
         Color::Rgb(r, g, b)
     } else {
         Color::Rgb(241, 245, 249)
     };
-    let separator_fg = sidebar_pill_separator_fg(light_theme, config);
-    let button_style = Style::default().fg(button_fg).bg(pill_bg);
+    let separator_fg = sidebar_footer_separator_fg(light_theme, config);
+    let link_style = Style::default().fg(link_fg).bg(footer_bg);
     let active_lang_style = Style::default()
         .fg(active_lang_fg)
-        .bg(pill_bg)
+        .bg(footer_bg)
         .add_modifier(Modifier::BOLD);
-    let separator_style = Style::default().fg(separator_fg).bg(pill_bg);
+    let separator_style = Style::default().fg(separator_fg).bg(footer_bg);
 
     let menu_slot_w = menu_w.saturating_add(right_pad).min(area.width);
     let menu_x = area.right().saturating_sub(menu_slot_w);
     hits.global_launcher = Rect::new(menu_x, area.y, menu_slot_w, 1);
-    let menu_pill_w = menu_w.min(hits.global_launcher.width);
-    if menu_pill_w > 0 {
-        buffer.set_style(
-            Rect::new(menu_x, area.y, menu_pill_w, 1),
-            Style::default().bg(pill_bg),
-        );
-    }
     if attention {
         let menu_right = hits.global_launcher.right();
-        let mut cur_x = menu_x;
-        if bracket_footer {
-            cur_x = put_segment(buffer, cur_x, area.y, menu_right, "[", separator_style);
-        }
-        cur_x = put_segment(
+        let cur_x = put_segment(
             buffer,
-            cur_x,
+            menu_x,
             area.y,
             menu_right,
             "● ",
             Style::default()
                 .fg(config.palette.accent)
-                .bg(pill_bg)
+                .bg(footer_bg)
                 .add_modifier(Modifier::BOLD),
         );
-        cur_x = put_segment(buffer, cur_x, area.y, menu_right, raw_menu, button_style);
-        if bracket_footer {
-            let _ = put_segment(buffer, cur_x, area.y, menu_right, "]", separator_style);
-        }
+        let _ = put_segment(buffer, cur_x, area.y, menu_right, raw_menu, link_style);
     } else {
         put_text(
             buffer,
             menu_x,
             area.y,
             hits.global_launcher.width,
-            &menu_text,
-            button_style,
+            raw_menu,
+            link_style,
         );
     }
 
@@ -795,51 +906,34 @@ fn render_fore_rsi_footer(
             1,
         );
         let lang_right = lang_x.saturating_add(lang_w);
-        buffer.set_style(
-            Rect::new(lang_x, area.y, lang_w, 1),
-            Style::default().bg(pill_bg),
-        );
         if let Some(zh) = zh_part {
-            let mut cur_x = lang_x;
-            if bracket_footer {
-                cur_x = put_segment(buffer, cur_x, area.y, lang_right, "[", separator_style);
-            }
             let en_end = put_segment(
                 buffer,
-                cur_x,
+                lang_x,
                 area.y,
                 lang_right,
                 "EN",
-                if is_zh {
-                    button_style
-                } else {
-                    active_lang_style
-                },
+                if is_zh { link_style } else { active_lang_style },
             );
             let slash_end = put_segment(buffer, en_end, area.y, lang_right, "/", separator_style);
-            let zh_end = put_segment(
+            let _ = put_segment(
                 buffer,
                 slash_end,
                 area.y,
                 lang_right,
                 zh,
-                if is_zh {
-                    active_lang_style
-                } else {
-                    button_style
-                },
+                if is_zh { active_lang_style } else { link_style },
             );
-            if bracket_footer {
-                let _ = put_segment(buffer, zh_end, area.y, lang_right, "]", separator_style);
-            }
         } else {
             let compact_lang = if is_zh { "EN" } else { "中" };
-            let compact_btn = if bracket_footer {
-                Cow::Owned(format!("[{compact_lang}]"))
-            } else {
-                Cow::Borrowed(compact_lang)
-            };
-            put_text(buffer, lang_x, area.y, lang_w, &compact_btn, button_style);
+            put_text(
+                buffer,
+                lang_x,
+                area.y,
+                lang_w,
+                compact_lang,
+                active_lang_style,
+            );
         }
 
         let lang_end = hits.language_toggle.right();
@@ -847,15 +941,18 @@ fn render_fore_rsi_footer(
         if mid_span >= detach_w.saturating_add(2) {
             let detach_x = lang_end.saturating_add((mid_span - detach_w) / 2);
             hits.sidebar_detach = Rect::new(detach_x, area.y, detach_w, 1);
-            buffer.set_style(hits.sidebar_detach, Style::default().bg(pill_bg));
-            put_text(
-                buffer,
-                detach_x,
-                area.y,
-                detach_w,
-                &detach_text,
-                button_style,
-            );
+            put_text(buffer, detach_x, area.y, detach_w, raw_detach, link_style);
+            if use_dot_sep {
+                let left_gap = detach_x.saturating_sub(lang_end);
+                let detach_end = detach_x.saturating_add(detach_w);
+                let right_gap = menu_x.saturating_sub(detach_end);
+                if left_gap >= 3 && right_gap >= 3 {
+                    let left_dot_x = lang_end.saturating_add(left_gap / 2);
+                    let right_dot_x = detach_end.saturating_add(right_gap / 2);
+                    put_text(buffer, left_dot_x, area.y, 1, "·", separator_style);
+                    put_text(buffer, right_dot_x, area.y, 1, "·", separator_style);
+                }
+            }
         }
     }
 }
@@ -883,7 +980,7 @@ fn render_fore_rsi_workflow_status(
             None,
         ),
         "pausing" => (
-            "||",
+            "‖",
             if is_zh { "暂停中…" } else { "Pausing…" },
             config.palette.yellow,
             None,
@@ -895,7 +992,7 @@ fn render_fore_rsi_workflow_status(
             None,
         ),
         "paused" => (
-            "||",
+            "‖",
             if is_zh { "已暂停" } else { "Paused" },
             config.palette.yellow,
             None,
@@ -1085,8 +1182,6 @@ fn render_fore_rsi_budget_bar(
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
-    use ratatui::style::Color;
-
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -1100,11 +1195,12 @@ fn render_fore_rsi_budget_bar(
                 workflow_status,
                 Some("paused_quota" | "stopped_budget" | "stopped_deadline")
             ));
+    let (pill_x, pill_w) = dock_inner_span(area);
     let pick_budget_label =
         |full: &'static str, compact: &'static str, mini: &'static str| -> &'static str {
-            if area.width >= display_width(full).saturating_add(3) {
+            if pill_w >= display_width(full).saturating_add(2) {
                 full
-            } else if area.width >= display_width(compact).saturating_add(2) {
+            } else if pill_w >= display_width(compact).saturating_add(2) {
                 compact
             } else {
                 mini
@@ -1161,57 +1257,26 @@ fn render_fore_rsi_budget_bar(
     } else {
         pick_budget_label(BUDGET_LABEL, BUDGET_COMPACT_LABEL, BUDGET_COMPACT_LABEL)
     };
-    let label = bracket_button_if_fits(raw_label, area.width);
-    let label_w = display_width(&label);
-    let pad = u16::from(area.width > label_w.saturating_add(1));
-    let btn_x = area.x.saturating_add(pad);
-    let btn_w = label_w.min(area.width.saturating_sub(pad));
+    let dock = SidebarDockPalette::for_theme(light_theme, config);
     let style = if auth_needed || action_needed {
-        let (fg, bg) = if light_theme {
-            (Color::Rgb(146, 64, 14), Color::Rgb(255, 251, 235))
-        } else {
-            (Color::Rgb(252, 211, 77), Color::Rgb(56, 38, 14))
-        };
-        buffer.set_style(area, Style::default().bg(bg));
-        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
-    } else if quota_ready {
-        let (fg, bg) = if light_theme {
-            (Color::Rgb(6, 95, 70), Color::Rgb(236, 253, 245))
-        } else {
-            (Color::Rgb(110, 231, 183), Color::Rgb(16, 48, 38))
-        };
-        buffer.set_style(area, Style::default().bg(bg));
-        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
-    } else {
-        let pill_bg = sidebar_pill_bg(light_theme, config);
-        let accent_fg = if light_theme {
-            Color::Rgb(29, 78, 216)
-        } else {
-            config.palette.accent
-        };
-        if btn_w > 0 {
-            buffer.set_style(
-                Rect::new(btn_x, area.y, btn_w, 1),
-                Style::default().bg(pill_bg),
-            );
-        }
         Style::default()
-            .fg(accent_fg)
-            .bg(pill_bg)
+            .fg(dock.alert_fg)
+            .bg(dock.alert_bg)
             .add_modifier(Modifier::BOLD)
+    } else if quota_ready {
+        Style::default()
+            .fg(dock.ready_fg)
+            .bg(dock.ready_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(dock.neutral_fg).bg(dock.neutral_bg)
     };
+    let pill_rect = Rect::new(pill_x, area.y, pill_w, 1);
     hits.sidebar_budget = area;
-    put_text(
-        buffer,
-        btn_x,
-        area.y,
-        area.width.saturating_sub(pad),
-        &label,
-        style,
-    );
+    render_dock_pill(buffer, pill_rect, raw_label, style, false);
 }
 
-/// Render the pinned `▶ Resume` / `|| Pause` / `■ Terminate` row above the left-sidebar footer.
+/// Render the pinned `▶ Resume` / `‖ Pause` / `■ Terminate` soft pill row above the sidebar footer.
 fn render_fore_rsi_control_bar(
     buffer: &mut Buffer,
     area: Rect,
@@ -1220,54 +1285,27 @@ fn render_fore_rsi_control_bar(
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
-    use ratatui::style::Color;
-
     if area.width == 0 || area.height == 0 {
         return;
     }
     let is_zh = ui_language_is_chinese();
-    let pill_bg = sidebar_pill_bg(light_theme, config);
-    let muted_fg = sidebar_pill_text_fg(light_theme, config);
-    let resume_fg = if light_theme {
-        Color::Rgb(6, 95, 70)
-    } else {
-        config.palette.green
-    };
-    let pause_fg = if light_theme {
-        Color::Rgb(146, 64, 14)
-    } else {
-        config.palette.yellow
-    };
-    let finish_fg = if light_theme {
-        Color::Rgb(159, 18, 57)
-    } else {
-        config.palette.red
-    };
+    let dock = SidebarDockPalette::for_theme(light_theme, config);
+    let (inner_x, inner_w) = dock_inner_span(area);
+    let full_pill = Rect::new(inner_x, area.y, inner_w, 1);
+
     if is_session_resuming(ctrl.session_dir.as_ref()) {
         let raw_label = if is_zh {
             RESUMING_LABEL_ZH
         } else {
             RESUMING_LABEL
         };
-        let label = bracket_button_if_fits(raw_label, area.width);
-        let label_w = display_width(&label);
-        let pad = u16::from(area.width > label_w.saturating_add(1));
-        let btn_x = area.x.saturating_add(pad);
-        let btn_w = label_w.min(area.width.saturating_sub(pad));
-        if btn_w > 0 {
-            buffer.set_style(
-                Rect::new(btn_x, area.y, btn_w, 1),
-                Style::default().bg(pill_bg),
-            );
-        }
         hits.sidebar_resume = area;
-        put_text(
+        render_dock_pill(
             buffer,
-            btn_x,
-            area.y,
-            area.width.saturating_sub(pad),
-            &label,
-            Style::default().fg(muted_fg).bg(pill_bg),
+            full_pill,
+            raw_label,
+            Style::default().fg(dock.muted_fg).bg(dock.neutral_bg),
+            true,
         );
         return;
     }
@@ -1281,24 +1319,12 @@ fn render_fore_rsi_control_bar(
             (false, true) => PAUSING_LABEL_ZH,
             (false, false) => PAUSING_LABEL,
         };
-        let label = bracket_button_if_fits(raw_label, area.width);
-        let label_w = display_width(&label);
-        let pad = u16::from(area.width > label_w.saturating_add(1));
-        let btn_x = area.x.saturating_add(pad);
-        let btn_w = label_w.min(area.width.saturating_sub(pad));
-        if btn_w > 0 {
-            buffer.set_style(
-                Rect::new(btn_x, area.y, btn_w, 1),
-                Style::default().bg(pill_bg),
-            );
-        }
-        put_text(
+        render_dock_pill(
             buffer,
-            btn_x,
-            area.y,
-            area.width.saturating_sub(pad),
-            &label,
-            Style::default().fg(muted_fg).bg(pill_bg),
+            full_pill,
+            raw_label,
+            Style::default().fg(dock.muted_fg).bg(dock.neutral_bg),
+            true,
         );
         return;
     }
@@ -1307,8 +1333,8 @@ fn render_fore_rsi_control_bar(
         Some((
             if is_zh { RESUME_LABEL_ZH } else { RESUME_LABEL },
             Style::default()
-                .fg(resume_fg)
-                .bg(pill_bg)
+                .fg(dock.resume_fg)
+                .bg(dock.resume_bg)
                 .add_modifier(Modifier::BOLD),
             true,
         ))
@@ -1316,8 +1342,8 @@ fn render_fore_rsi_control_bar(
         Some((
             if is_zh { PAUSE_LABEL_ZH } else { PAUSE_LABEL },
             Style::default()
-                .fg(pause_fg)
-                .bg(pill_bg)
+                .fg(dock.pause_fg)
+                .bg(dock.pause_bg)
                 .add_modifier(Modifier::BOLD),
             false,
         ))
@@ -1333,12 +1359,14 @@ fn render_fore_rsi_control_bar(
             (false, true) => FINISH_LABEL_ZH,
             (false, false) => FINISH_LABEL,
         };
-        let mut style = Style::default().fg(finish_fg).bg(pill_bg);
-        if confirming {
-            style = style
+        let style = if confirming {
+            Style::default()
+                .fg(dock.confirm_fg)
+                .bg(dock.confirm_bg)
                 .add_modifier(Modifier::BOLD)
-                .add_modifier(Modifier::UNDERLINED);
-        }
+        } else {
+            Style::default().fg(dock.finish_fg).bg(dock.finish_bg)
+        };
         Some((label, style))
     } else {
         None
@@ -1346,52 +1374,16 @@ fn render_fore_rsi_control_bar(
 
     match (left_btn, right_btn) {
         (Some((raw_label, style, is_resume)), None) => {
-            let label = bracket_button_if_fits(raw_label, area.width);
-            let label_w = display_width(&label);
-            let pad = u16::from(area.width > label_w.saturating_add(1));
-            let btn_x = area.x.saturating_add(pad);
-            let btn_w = label_w.min(area.width.saturating_sub(pad));
-            if btn_w > 0 {
-                buffer.set_style(
-                    Rect::new(btn_x, area.y, btn_w, 1),
-                    Style::default().bg(pill_bg),
-                );
-            }
             if is_resume {
                 hits.sidebar_resume = area;
             } else {
                 hits.sidebar_pause = area;
             }
-            put_text(
-                buffer,
-                btn_x,
-                area.y,
-                area.width.saturating_sub(pad),
-                &label,
-                style,
-            );
+            render_dock_pill(buffer, full_pill, raw_label, style, true);
         }
         (None, Some((raw_label, style))) => {
-            let label = bracket_button_if_fits(raw_label, area.width);
-            let label_w = display_width(&label);
-            let pad = u16::from(area.width > label_w.saturating_add(1));
-            let btn_x = area.x.saturating_add(pad);
-            let btn_w = label_w.min(area.width.saturating_sub(pad));
-            if btn_w > 0 {
-                buffer.set_style(
-                    Rect::new(btn_x, area.y, btn_w, 1),
-                    Style::default().bg(pill_bg),
-                );
-            }
             hits.sidebar_finish = area;
-            put_text(
-                buffer,
-                btn_x,
-                area.y,
-                area.width.saturating_sub(pad),
-                &label,
-                style,
-            );
+            render_dock_pill(buffer, full_pill, raw_label, style, true);
         }
         (Some((_l_default, l_style, is_resume)), Some((_r_default, r_style))) => {
             let pair_candidates: &[(&str, &str, &str)] = match (is_zh, is_resume) {
@@ -1455,66 +1447,55 @@ fn render_fore_rsi_control_bar(
                 .copied()
                 .find(|&(cand_l, cand_rn, cand_rc)| {
                     let max_r = display_width(cand_rn).max(display_width(cand_rc));
-                    area.width
+                    inner_w
                         >= display_width(cand_l)
                             .saturating_add(max_r)
                             .saturating_add(5)
                 })
                 .unwrap_or_else(|| pair_candidates[pair_candidates.len() - 1]);
             let r_raw = if confirming { r_confirm } else { r_normal };
-            let raw_pair_w = display_width(l_raw).saturating_add(display_width(r_raw));
-            let both_bracketed = area.width >= raw_pair_w.saturating_add(5);
-            let min_gap: u16 = if both_bracketed && area.width < raw_pair_w.saturating_add(6) {
-                1
-            } else {
-                2
-            };
-            let (l_label, r_label): (Cow<'_, str>, Cow<'_, str>) = if both_bracketed {
+            let l_text_w = display_width(l_raw);
+            let r_text_w = display_width(r_raw);
+            let gap: u16 = 1;
+            let avail = inner_w.saturating_sub(gap);
+            let l_min = l_text_w.saturating_add(2);
+            let r_min = r_text_w.saturating_add(2);
+            let (l_pill_w, r_pill_w) = if l_min.saturating_add(r_min) <= avail {
+                let half_l = avail / 2;
+                let half_r = avail.saturating_sub(half_l);
+                if l_min <= half_l && r_min <= half_r {
+                    (half_l, half_r)
+                } else if r_min > half_r {
+                    (avail.saturating_sub(r_min), r_min)
+                } else {
+                    (l_min, avail.saturating_sub(l_min))
+                }
+            } else if l_text_w.saturating_add(r_text_w) <= avail {
+                let extra = avail.saturating_sub(l_text_w.saturating_add(r_text_w));
+                let l_extra = extra / 2;
                 (
-                    Cow::Owned(format!("[{l_raw}]")),
-                    Cow::Owned(format!("[{r_raw}]")),
+                    l_text_w.saturating_add(l_extra),
+                    r_text_w.saturating_add(extra.saturating_sub(l_extra)),
                 )
             } else {
-                (Cow::Borrowed(l_raw), Cow::Borrowed(r_raw))
+                let half_l = avail / 2;
+                (half_l, avail.saturating_sub(half_l))
             };
-            let pair_w = display_width(&l_label)
-                .saturating_add(display_width(&r_label))
-                .saturating_add(min_gap);
-            let pad = u16::from(area.width > 16 && area.width >= pair_w.saturating_add(2));
-            let l_w = display_width(&l_label).min(area.width.saturating_sub(pad));
-            let l_x = area.x.saturating_add(pad);
-            if l_w > 0 {
-                buffer.set_style(Rect::new(l_x, area.y, l_w, 1), Style::default().bg(pill_bg));
-            }
-            put_text(buffer, l_x, area.y, l_w, &l_label, l_style);
 
-            let r_w = display_width(&r_label);
-            let avail_after_left = area
-                .right()
-                .saturating_sub(l_x.saturating_add(l_w).saturating_add(min_gap));
-            let mut l_hit_right = l_x
-                .saturating_add(l_w)
-                .saturating_add(u16::from(min_gap >= 2))
-                .min(area.right());
-            if avail_after_left >= r_w && r_w > 0 {
-                let r_x = area
-                    .right()
-                    .saturating_sub(r_w.saturating_add(pad))
-                    .max(l_x + l_w + min_gap);
-                let r_hit_x = r_x
-                    .saturating_sub(u16::from(min_gap >= 2))
-                    .max(l_x.saturating_add(l_w));
-                l_hit_right = l_hit_right.min(r_hit_x);
-                hits.sidebar_finish =
-                    Rect::new(r_hit_x, area.y, area.right().saturating_sub(r_hit_x), 1);
-                buffer.set_style(Rect::new(r_x, area.y, r_w, 1), Style::default().bg(pill_bg));
-                put_text(buffer, r_x, area.y, r_w, &r_label, r_style);
+            let l_rect = Rect::new(inner_x, area.y, l_pill_w, 1);
+            render_dock_pill(buffer, l_rect, l_raw, l_style, true);
+
+            let r_x = l_rect.right().saturating_add(gap);
+            if r_pill_w > 0 && r_x < area.right() {
+                let r_rect = Rect::new(r_x, area.y, r_pill_w.min(area.right() - r_x), 1);
+                render_dock_pill(buffer, r_rect, r_raw, r_style, true);
+                hits.sidebar_finish = Rect::new(r_x, area.y, area.right().saturating_sub(r_x), 1);
             }
-            let l_rect = Rect::new(area.x, area.y, l_hit_right.saturating_sub(area.x), 1);
+            let l_hit = Rect::new(area.x, area.y, l_rect.right().saturating_sub(area.x), 1);
             if is_resume {
-                hits.sidebar_resume = l_rect;
+                hits.sidebar_resume = l_hit;
             } else {
-                hits.sidebar_pause = l_rect;
+                hits.sidebar_pause = l_hit;
             }
         }
         (None, None) => {}

@@ -127,27 +127,7 @@ impl AgentSoundOverrides {
             Some(Agent::Pi) => self.pi,
             Some(Agent::Claude) => self.claude,
             Some(Agent::Codex) => self.codex,
-            Some(Agent::Gemini) => self.gemini,
-            Some(Agent::Cursor) => self.cursor,
-            Some(Agent::Devin) => self.devin,
             Some(Agent::Antigravity) => self.agy,
-            Some(Agent::Cline) => self.cline,
-            Some(Agent::Omp) => AgentSoundSetting::Default,
-            Some(Agent::Mastracode) => AgentSoundSetting::Default,
-            Some(Agent::OpenCode) => self.open_code,
-            Some(Agent::GithubCopilot) => self.github_copilot,
-            Some(Agent::Kimi) => self.kimi,
-            Some(Agent::Kiro) => self.kiro,
-            Some(Agent::Droid) => self.droid,
-            Some(Agent::Amp) => self.amp,
-            Some(Agent::Grok) => self.grok,
-            Some(Agent::Hermes) => self.hermes,
-            Some(Agent::Kilo) => self.kilo,
-            Some(Agent::Qodercli) => self.qodercli,
-            Some(Agent::Qwen) => self.qwen,
-            Some(Agent::Letta) => self.letta,
-            Some(Agent::Maki) => self.maki,
-            Some(Agent::Muse) => self.muse,
             None => AgentSoundSetting::Default,
         }
     }
@@ -232,11 +212,11 @@ claude = "on"
     }
 
     #[test]
-    fn letta_sound_override_is_used() {
-        let overrides: AgentSoundOverrides = toml::from_str("letta = \"on\"").unwrap();
-        assert_eq!(overrides.letta, AgentSoundSetting::On);
+    fn agy_sound_override_is_used() {
+        let overrides: AgentSoundOverrides = toml::from_str("agy = \"on\"").unwrap();
+        assert_eq!(overrides.agy, AgentSoundSetting::On);
         assert_eq!(
-            overrides.for_agent(Some(Agent::Letta)),
+            overrides.for_agent(Some(Agent::Antigravity)),
             AgentSoundSetting::On
         );
     }

@@ -39,11 +39,12 @@ impl App {
         };
         let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
             if let Some(terminal) = self.pane_terminal(ws_idx, pane_id).filter(|t| t.dormant) {
-                let raw = terminal.effective_dormant_text().unwrap_or("");
+                let raw = terminal.effective_dormant_text();
+                let raw_str = raw.as_deref().unwrap_or("");
                 let text = if params.strip_ansi {
-                    strip_ansi_codes(raw)
+                    strip_ansi_codes(raw_str)
                 } else {
-                    raw.to_string()
+                    raw_str.to_string()
                 };
                 return encode_success(
                     id,
@@ -112,7 +113,7 @@ impl App {
                     return Err(("stale_content", "pane content changed".to_owned()));
                 }
                 return crate::ui::extract_dormant_selection_text(
-                    raw,
+                    &raw,
                     inner_rect,
                     terminal.dormant_scroll_offset,
                     (params.anchor.row, params.anchor.col),
@@ -203,7 +204,7 @@ impl App {
                     return encode_error(id, "stale_content", "pane content changed");
                 }
                 let target = crate::ui::dormant_copy_motion_target(
-                    raw,
+                    &raw,
                     inner_rect,
                     terminal.dormant_scroll_offset,
                     (params.cursor.row, params.cursor.col),
@@ -355,7 +356,7 @@ impl App {
                     )
                 });
                 let (matches, total, current, current_global) = crate::ui::search_dormant_text(
-                    raw,
+                    &raw,
                     inner_rect,
                     terminal.dormant_scroll_offset,
                     &params.query,
@@ -502,7 +503,7 @@ impl App {
                 .or(view_pane_area)
                 .unwrap_or_else(|| ratatui::layout::Rect::new(0, 0, 80, 24));
             let mut mutated = false;
-            if let Some(raw) = terminal.effective_dormant_text().map(str::to_owned) {
+            if let Some(raw) = terminal.effective_dormant_text() {
                 let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
                     &raw,
                     rect,
@@ -524,7 +525,7 @@ impl App {
                         if let Some(expanded_raw) = terminal.effective_dormant_text() {
                             let (_, _, expanded_metrics) =
                                 crate::ui::dormant_pane_layout_and_metrics(
-                                    expanded_raw,
+                                    &expanded_raw,
                                     rect,
                                     pane_scrollbars,
                                     requested_offset,
@@ -773,7 +774,7 @@ impl App {
                     ));
                 }
                 let value = read_dormant(
-                    raw,
+                    &raw,
                     inner_rect,
                     terminal.dormant_scroll_offset,
                     params.col,

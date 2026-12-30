@@ -1534,9 +1534,12 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             let en_buf = en_frame.to_ratatui_buffer().expect("english buffer");
             let designer_row = designer_row as u16;
             assert_eq!(en_buf[(2, designer_row)].fg, state.config.palette.teal);
-            assert!(en_text.contains("[EN/中]"), "{en_text}");
-            assert!(en_text.contains("[detach]"), "{en_text}");
-            assert!(en_text.contains("[menu]"), "{en_text}");
+            assert!(en_text.contains("EN/中"), "{en_text}");
+            assert!(en_text.contains("detach"), "{en_text}");
+            assert!(en_text.contains("menu"), "{en_text}");
+            assert!(!en_text.contains("[EN/"), "{en_text}");
+            assert!(!en_text.contains("[detach]"), "{en_text}");
+            assert!(!en_text.contains("[menu]"), "{en_text}");
 
             // Open global menu: ForeRSI omits duplicate "detach" from popup menu.
             let launcher = state.hits.global_launcher;
@@ -1616,9 +1619,11 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 zh_rows[zh_member_rows[2]].contains("○ designer-1"),
                 "{zh_text}"
             );
-            assert!(zh_text.contains("[EN/中文]"), "{zh_text}");
-            assert!(zh_text.contains("[后台]"), "{zh_text}");
-            assert!(zh_text.contains("[菜单]"), "{zh_text}");
+            assert!(zh_text.contains("EN/中"), "{zh_text}");
+            assert!(zh_text.contains("后台运行"), "{zh_text}");
+            assert!(zh_text.contains("菜单"), "{zh_text}");
+            assert!(!zh_text.contains("[EN/"), "{zh_text}");
+            assert!(!zh_text.contains("[菜单]"), "{zh_text}");
             assert!(zh_text.contains("设置"), "{zh_text}");
             assert!(zh_text.contains("快捷键"), "{zh_text}");
             assert!(zh_text.contains("重载配置"), "{zh_text}");
@@ -1632,9 +1637,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 .frame;
             let zh_wide_rows = rendered_lines(&zh_wide_frame);
             let zh_wide_text = zh_wide_rows.join("\n");
-            assert!(zh_wide_text.contains("[EN/中文]"), "{zh_wide_text}");
-            assert!(zh_wide_text.contains("[后台运行]"), "{zh_wide_text}");
-            assert!(zh_wide_text.contains("[菜单]"), "{zh_wide_text}");
+            assert!(zh_wide_text.contains("EN/中文"), "{zh_wide_text}");
+            assert!(zh_wide_text.contains("后台运行"), "{zh_wide_text}");
+            assert!(zh_wide_text.contains("菜单"), "{zh_wide_text}");
             // Once every name fits beside them, the full words return in the same aligned column.
             let (_, wide_experimenter_x) = member_row(&zh_wide_rows, "experimenter-2", "等待中")
                 .expect("wide experimenter-2 row");
@@ -1731,7 +1736,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             let focused_zh_text = focused_zh_rows.join("\n");
             assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
             assert!(
-                focused_zh_text.contains("|| 当前状态：已暂停"),
+                focused_zh_text.contains("‖ 当前状态：已暂停"),
                 "{focused_zh_text}"
             );
             assert!(
@@ -1741,11 +1746,19 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 "{focused_zh_text}"
             );
             assert!(
-                focused_zh_text.contains("[▶ 恢复运行]"),
+                focused_zh_text.contains("▶ 恢复运行") && !focused_zh_text.contains("[▶ 恢复运行]"),
                 "{focused_zh_text}"
             );
             assert!(
-                focused_zh_text.contains("[⚙ 账号与预算]"),
+                focused_zh_text.contains("⚙ 账号与预算")
+                    && !focused_zh_text.contains("[⚙ 账号与预算]"),
+                "{focused_zh_text}"
+            );
+            // Subtle hairline divider separates the scrollable member list from the bottom dock.
+            assert!(
+                focused_zh_rows
+                    .get(usize::from(state.hits.sidebar_budget.y.saturating_sub(2)))
+                    .is_some_and(|row| row.contains("───────")),
                 "{focused_zh_text}"
             );
             assert!(!state.hits.sidebar_budget.is_empty());
@@ -1812,8 +1825,14 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 running_text.contains("● 当前状态：运行中"),
                 "{running_text}"
             );
-            assert!(running_text.contains("[|| 暂停]"), "{running_text}");
-            assert!(running_text.contains("[■ 终止]"), "{running_text}");
+            assert!(
+                running_text.contains("‖ 暂停") && !running_text.contains("[|| 暂停]"),
+                "{running_text}"
+            );
+            assert!(
+                running_text.contains("■ 终止") && !running_text.contains("[■ 终止]"),
+                "{running_text}"
+            );
             let prev_palette = state.config.palette.clone();
             state.config.palette = Palette::catppuccin_latte();
             state.host_appearance = Some(crate::host_term::theme::HostAppearance::Light);
@@ -1832,10 +1851,10 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             let pause_cell =
                 &light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
             assert_eq!(pause_cell.fg, ratatui::style::Color::Rgb(146, 64, 14));
-            assert_eq!(pause_cell.bg, state.config.palette.sidebar_bg);
+            assert_eq!(pause_cell.bg, ratatui::style::Color::Rgb(254, 243, 214));
 
-            // Under `Palette::terminal()` + `HostAppearance::Light`, bracketed sidebar buttons inherit
-            // `Color::Reset` from the clean sidebar background rather than painting muddy gray boxes.
+            // Under `Palette::terminal()` + `HostAppearance::Light`, soft tinted pills still render
+            // cleanly with light-theme pastel tints while the footer keeps `Color::Reset`.
             state.config.palette = Palette::terminal();
             let ansi_light_frame = state
                 .compose(106, 24)
@@ -1847,7 +1866,13 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             let ansi_pause_cell =
                 &ansi_light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
             assert_eq!(ansi_pause_cell.fg, ratatui::style::Color::Rgb(146, 64, 14));
-            assert_eq!(ansi_pause_cell.bg, ratatui::style::Color::Reset);
+            assert_eq!(
+                ansi_pause_cell.bg,
+                ratatui::style::Color::Rgb(254, 243, 214)
+            );
+            let ansi_footer_cell =
+                &ansi_light_buf[(state.hits.global_launcher.x, state.hits.global_launcher.y)];
+            assert_eq!(ansi_footer_cell.bg, ratatui::style::Color::Reset);
 
             state.config.palette = prev_palette;
             state.host_appearance = None;
@@ -1859,8 +1884,8 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                     .expect("written dark .client-light signal"),
                 "0\n"
             );
-            // Across narrow sidebar widths (`18..=25`), both left and right control buttons remain
-            // bracketed and `sidebar_finish` stays reachable before and after confirmation click.
+            // Across narrow sidebar widths (`18..=25`), both left and right control pills remain
+            // crisp without ASCII brackets and `sidebar_finish` stays reachable before and after confirmation click.
             let prev_sidebar_w = state.config.sidebar_width;
             for narrow_w in [18_u16, 20, 22, 25] {
                 state.config.sidebar_width = narrow_w;
@@ -1874,8 +1899,8 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 );
                 let narrow_text = rendered_lines(&narrow_frame).join("\n");
                 assert!(
-                    narrow_text.contains("[■ 终止]"),
-                    "expected bracketed terminate at width={narrow_w}:\n{narrow_text}"
+                    narrow_text.contains("■ 终止") && !narrow_text.contains("[■ 终止]"),
+                    "expected soft-pill terminate without brackets at width={narrow_w}:\n{narrow_text}"
                 );
             }
             state.config.sidebar_width = prev_sidebar_w;
@@ -1894,8 +1919,16 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 .expect("compose confirm finish")
                 .frame;
             let confirm_text = rendered_lines(&confirm_frame).join("\n");
-            assert!(confirm_text.contains("[|| 暂停]"), "{confirm_text}");
-            assert!(confirm_text.contains("[■ 确认终止]"), "{confirm_text}");
+            assert!(confirm_text.contains("‖ 暂停"), "{confirm_text}");
+            assert!(
+                confirm_text.contains("■ 确认终止") && !confirm_text.contains("[■ 确认终止]"),
+                "{confirm_text}"
+            );
+            let confirm_buf = confirm_frame.to_ratatui_buffer().expect("confirm buffer");
+            let confirm_cell =
+                &confirm_buf[(state.hits.sidebar_finish.x + 1, state.hits.sidebar_finish.y)];
+            assert_eq!(confirm_cell.bg, ratatui::style::Color::Rgb(190, 38, 72));
+            assert_eq!(confirm_cell.fg, ratatui::style::Color::Rgb(255, 255, 255));
             let confirm_hit = state.hits.sidebar_finish;
             let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),

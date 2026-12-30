@@ -1,16 +1,6 @@
 use std::path::Path;
 
 #[cfg(not(windows))]
-pub(crate) fn create_private_state_file(path: &Path) -> std::io::Result<std::fs::File> {
-    super::create_private_file(path)
-}
-
-#[cfg(windows)]
-pub(crate) fn create_private_state_file(path: &Path) -> std::io::Result<std::fs::File> {
-    super::windows::create_private_file(path)
-}
-
-#[cfg(not(windows))]
 pub(crate) fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::fs::rename(source, destination)
 }

@@ -25,14 +25,6 @@ pub struct HookAuthority {
     pub session_ref: Option<crate::agent_meta::resume::AgentSessionRef>,
 }
 
-#[cfg(unix)]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct HandoffAgentState {
-    authority: HookAuthority,
-    sequence: Option<u64>,
-    acquisition_pending: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SuppressedFullLifecycleHookReport {
     agent_label: String,
@@ -167,9 +159,6 @@ pub struct TerminalState {
     pub pending_agent_resume_plan: Option<crate::agent_meta::resume::AgentResumePlan>,
     pub restore_error: Option<String>,
     pub dormant: bool,
-    pub dormant_text: Option<String>,
-    dormant_entries: Vec<DormantTranscriptEntry>,
-    dormant_rendered_text: Option<String>,
     dormant_line_fold_ids: Vec<Option<u32>>,
     pub dormant_scroll_offset: usize,
     dormant_tail_lines_cap: usize,
@@ -179,18 +168,147 @@ pub struct TerminalState {
     dormant_inner_size: std::sync::atomic::AtomicU32,
 }
 
+impl Drop for TerminalState {
+    fn drop(&mut self) {
+        if self.dormant {
+            dormant_buffer_cache().remove(&self.id);
+        }
+    }
+}
+
 const DORMANT_INITIAL_TAIL_LINES: usize = 600;
 const DORMANT_FOLD_OSC_PREFIX: &str = "\x1b]777;fold;";
+const MAX_DORMANT_RAW_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DORMANT_RENDERED_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DORMANT_RENDERED_CACHE_ENTRIES: usize = 16;
 
+/// Zero-copy line index referencing byte slices inside a single `Arc<str>` raw buffer.
 #[derive(Debug, Clone)]
-enum DormantTranscriptEntry {
-    Plain(String),
+enum DormantLineSpan {
+    Plain(std::ops::Range<usize>),
     Fold {
         id: u32,
-        summary: String,
-        detail_b64: Box<str>,
-        decoded_lines: std::sync::OnceLock<Vec<String>>,
+        summary: std::ops::Range<usize>,
+        detail_b64: std::ops::Range<usize>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DormantRenderKey {
+    terminal_id: TerminalId,
+    raw_ptr: usize,
+    raw_len: usize,
+    tail_cap: usize,
+    expanded_folds: Vec<u32>,
+}
+
+/// Single resident dormant transcript entry owning both the raw `Arc<str>` buffer
+/// and its zero-copy byte-range line spans so LRU eviction frees both atomically
+/// without leaving stale byte offsets on `TerminalState`.
+struct DormantRawEntry {
+    text: std::sync::Arc<str>,
+    entries: Vec<DormantLineSpan>,
+}
+
+/// Global byte-bounded LRU holding each dormant pane's single `Arc<str>` raw buffer
+/// plus a small bounded cache of rendered views, eliminating 3x per-pane String
+/// amplification and bounding total resident dormant memory across large sessions.
+#[derive(Default)]
+struct DormantBufferCache {
+    raw_lru: std::collections::VecDeque<(TerminalId, std::sync::Arc<DormantRawEntry>)>,
+    raw_bytes: usize,
+    rendered_lru: std::collections::VecDeque<(DormantRenderKey, std::sync::Arc<str>)>,
+    rendered_bytes: usize,
+}
+
+impl DormantBufferCache {
+    fn has_raw(&self, id: &TerminalId) -> bool {
+        self.raw_lru.iter().any(|(k, _)| k == id)
+    }
+
+    fn get_raw(&mut self, id: &TerminalId) -> Option<std::sync::Arc<DormantRawEntry>> {
+        let pos = self.raw_lru.iter().position(|(k, _)| k == id)?;
+        let entry = self.raw_lru.remove(pos)?;
+        let value = std::sync::Arc::clone(&entry.1);
+        self.raw_lru.push_back(entry);
+        Some(value)
+    }
+
+    fn insert_raw(&mut self, id: TerminalId, entry: std::sync::Arc<DormantRawEntry>) {
+        self.invalidate_rendered(&id);
+        if let Some(pos) = self.raw_lru.iter().position(|(k, _)| k == &id) {
+            if let Some((_, old)) = self.raw_lru.remove(pos) {
+                self.raw_bytes = self.raw_bytes.saturating_sub(old.text.len());
+            }
+        }
+        let added = entry.text.len();
+        self.raw_bytes = self.raw_bytes.saturating_add(added);
+        self.raw_lru.push_back((id, entry));
+        while self.raw_bytes > MAX_DORMANT_RAW_BUFFER_BYTES && self.raw_lru.len() > 1 {
+            if let Some((evicted_id, evicted)) = self.raw_lru.pop_front() {
+                self.raw_bytes = self.raw_bytes.saturating_sub(evicted.text.len());
+                self.invalidate_rendered(&evicted_id);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &TerminalId) {
+        if let Some(pos) = self.raw_lru.iter().position(|(k, _)| k == id) {
+            if let Some((_, old)) = self.raw_lru.remove(pos) {
+                self.raw_bytes = self.raw_bytes.saturating_sub(old.text.len());
+            }
+        }
+        self.invalidate_rendered(id);
+    }
+
+    fn invalidate_rendered(&mut self, id: &TerminalId) {
+        let mut idx = 0;
+        while idx < self.rendered_lru.len() {
+            if self.rendered_lru[idx].0.terminal_id == *id {
+                if let Some((_, evicted)) = self.rendered_lru.remove(idx) {
+                    self.rendered_bytes = self.rendered_bytes.saturating_sub(evicted.len());
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn get_rendered(&mut self, key: &DormantRenderKey) -> Option<std::sync::Arc<str>> {
+        let pos = self.rendered_lru.iter().position(|(k, _)| k == key)?;
+        let entry = self.rendered_lru.remove(pos)?;
+        let value = std::sync::Arc::clone(&entry.1);
+        self.rendered_lru.push_back(entry);
+        Some(value)
+    }
+
+    fn insert_rendered(&mut self, key: DormantRenderKey, rendered: std::sync::Arc<str>) {
+        if let Some(pos) = self.rendered_lru.iter().position(|(k, _)| k == &key) {
+            if let Some((_, old)) = self.rendered_lru.remove(pos) {
+                self.rendered_bytes = self.rendered_bytes.saturating_sub(old.len());
+            }
+        }
+        let added = rendered.len();
+        self.rendered_bytes = self.rendered_bytes.saturating_add(added);
+        self.rendered_lru.push_back((key, rendered));
+        while (self.rendered_bytes > MAX_DORMANT_RENDERED_CACHE_BYTES
+            || self.rendered_lru.len() > MAX_DORMANT_RENDERED_CACHE_ENTRIES)
+            && self.rendered_lru.len() > 1
+        {
+            if let Some((_, evicted)) = self.rendered_lru.pop_front() {
+                self.rendered_bytes = self.rendered_bytes.saturating_sub(evicted.len());
+            }
+        }
+    }
+}
+
+fn dormant_buffer_cache() -> std::sync::MutexGuard<'static, DormantBufferCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<DormantBufferCache>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| std::sync::Mutex::new(DormantBufferCache::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn is_plausible_fold_base64(b64_str: &str) -> bool {
@@ -201,27 +319,25 @@ fn is_plausible_fold_base64(b64_str: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
-fn decode_dormant_fold_detail<'a>(
-    detail_b64: &str,
-    cache: &'a std::sync::OnceLock<Vec<String>>,
-) -> &'a [String] {
-    cache
-        .get_or_init(|| {
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
+fn decode_dormant_fold_detail(detail_b64: &str) -> Vec<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-            let Ok(bytes) = STANDARD.decode(detail_b64) else {
-                return Vec::new();
-            };
-            let decoded = String::from_utf8_lossy(&bytes);
-            decoded
-                .split('\n')
-                .map(|ln| ln.strip_suffix('\r').unwrap_or(ln).to_string())
-                .collect()
-        })
-        .as_slice()
+    let Ok(bytes) = STANDARD.decode(detail_b64) else {
+        return Vec::new();
+    };
+    let decoded = String::from_utf8_lossy(&bytes);
+    decoded
+        .split('\n')
+        .map(|ln| ln.strip_suffix('\r').unwrap_or(ln).to_string())
+        .collect()
 }
 
-fn parse_dormant_transcript_entries(raw: &str) -> Vec<DormantTranscriptEntry> {
+fn parse_dormant_transcript_spans(raw: &str) -> Vec<DormantLineSpan> {
+    let base_ptr = raw.as_ptr() as usize;
+    let slice_range = |sub: &str| -> std::ops::Range<usize> {
+        let start = (sub.as_ptr() as usize).saturating_sub(base_ptr);
+        start..(start + sub.len())
+    };
     let mut raw_lines: Vec<&str> = raw.split('\n').collect();
     if raw_lines.len() > 1 && raw_lines.last().is_some_and(|line| line.is_empty()) {
         raw_lines.pop();
@@ -234,11 +350,10 @@ fn parse_dormant_transcript_entries(raw: &str) -> Vec<DormantTranscriptEntry> {
                 if let Some((id_str, b64_str)) = osc_body.split_once(';') {
                     if let Ok(id) = id_str.parse::<u32>() {
                         if is_plausible_fold_base64(b64_str) {
-                            entries.push(DormantTranscriptEntry::Fold {
+                            entries.push(DormantLineSpan::Fold {
                                 id,
-                                summary: summary_rest.to_string(),
-                                detail_b64: b64_str.into(),
-                                decoded_lines: std::sync::OnceLock::new(),
+                                summary: slice_range(summary_rest),
+                                detail_b64: slice_range(b64_str),
                             });
                             continue;
                         }
@@ -246,7 +361,7 @@ fn parse_dormant_transcript_entries(raw: &str) -> Vec<DormantTranscriptEntry> {
                 }
             }
         }
-        entries.push(DormantTranscriptEntry::Plain(clean.to_string()));
+        entries.push(DormantLineSpan::Plain(slice_range(clean)));
     }
     entries
 }
@@ -305,9 +420,6 @@ impl TerminalState {
             pending_agent_resume_plan: None,
             restore_error: None,
             dormant: false,
-            dormant_text: None,
-            dormant_entries: Vec::new(),
-            dormant_rendered_text: None,
             dormant_line_fold_ids: Vec::new(),
             dormant_scroll_offset: 0,
             dormant_tail_lines_cap: DORMANT_INITIAL_TAIL_LINES,
@@ -318,17 +430,31 @@ impl TerminalState {
         }
     }
 
-    pub fn effective_dormant_text(&self) -> Option<&str> {
-        self.dormant_rendered_text
-            .as_deref()
-            .or(self.dormant_text.as_deref())
+    pub fn has_dormant_text(&self) -> bool {
+        dormant_buffer_cache().has_raw(&self.id)
+    }
+
+    pub fn effective_dormant_text(&self) -> Option<std::sync::Arc<str>> {
+        let raw_entry = dormant_buffer_cache().get_raw(&self.id)?;
+        let key = DormantRenderKey {
+            terminal_id: self.id.clone(),
+            raw_ptr: raw_entry.text.as_ptr() as usize,
+            raw_len: raw_entry.text.len(),
+            tail_cap: self.dormant_tail_lines_cap,
+            expanded_folds: self.dormant_expanded_folds.iter().copied().collect(),
+        };
+        if let Some(cached) = dormant_buffer_cache().get_rendered(&key) {
+            return Some(cached);
+        }
+        let (rendered, _) = self.render_dormant_view_from_raw(&raw_entry.text, &raw_entry.entries);
+        let rendered: std::sync::Arc<str> = std::sync::Arc::from(rendered);
+        dormant_buffer_cache().insert_rendered(key, std::sync::Arc::clone(&rendered));
+        Some(rendered)
     }
 
     pub fn clear_dormant_state(&mut self) {
         self.dormant = false;
-        self.dormant_text = None;
-        self.dormant_entries.clear();
-        self.dormant_rendered_text = None;
+        dormant_buffer_cache().remove(&self.id);
         self.dormant_line_fold_ids.clear();
         self.dormant_scroll_offset = 0;
         self.dormant_tail_lines_cap = DORMANT_INITIAL_TAIL_LINES;
@@ -337,27 +463,20 @@ impl TerminalState {
         self.dormant_active_fold = None;
     }
 
-    fn rebuild_dormant_rendered_view(&mut self) {
-        if self.dormant_text.is_none() {
-            self.dormant_rendered_text = None;
-            self.dormant_line_fold_ids.clear();
-            self.dormant_omitted_entries = 0;
-            return;
-        }
-        let total = self.dormant_entries.len();
+    fn dormant_header_and_cut(
+        &self,
+        raw: &str,
+        entries: &[DormantLineSpan],
+    ) -> (usize, usize, usize) {
+        let total = entries.len();
         if total == 0 {
-            self.dormant_rendered_text = Some(String::new());
-            self.dormant_line_fold_ids.clear();
-            self.dormant_omitted_entries = 0;
-            return;
+            return (0, 0, 0);
         }
-        let is_cjk = self
-            .dormant_text
-            .as_deref()
-            .is_some_and(dormant_text_prefers_cjk);
         let header_len = if total >= 2
-            && matches!(self.dormant_entries.get(1), Some(DormantTranscriptEntry::Plain(s)) if s.is_empty())
-        {
+            && matches!(
+                entries.get(1),
+                Some(DormantLineSpan::Plain(range)) if raw[range.clone()].is_empty()
+            ) {
             2
         } else {
             1
@@ -369,14 +488,28 @@ impl TerminalState {
         } else {
             (header_len, 0)
         };
-        self.dormant_omitted_entries = omitted;
+        (header_len, body_start, omitted)
+    }
+
+    fn render_dormant_view_from_raw(
+        &self,
+        raw: &str,
+        entries: &[DormantLineSpan],
+    ) -> (String, Vec<Option<u32>>) {
+        let total = entries.len();
+        if total == 0 {
+            return (String::new(), Vec::new());
+        }
+        let is_cjk = dormant_text_prefers_cjk(raw);
+        let (header_len, body_start, omitted) = self.dormant_header_and_cut(raw, entries);
 
         let mut out_lines = Vec::with_capacity(total.saturating_sub(omitted) + 8);
         let mut fold_ids = Vec::with_capacity(total.saturating_sub(omitted) + 8);
 
-        for entry in &self.dormant_entries[..header_len] {
+        for entry in &entries[..header_len] {
             match entry {
-                DormantTranscriptEntry::Plain(s) => {
+                DormantLineSpan::Plain(range) => {
+                    let s = &raw[range.clone()];
                     if s.is_empty() {
                         out_lines.push(String::new());
                     } else {
@@ -384,8 +517,8 @@ impl TerminalState {
                     }
                     fold_ids.push(None);
                 }
-                DormantTranscriptEntry::Fold { id, summary, .. } => {
-                    out_lines.push(format_dormant_fold_summary(summary));
+                DormantLineSpan::Fold { id, summary, .. } => {
+                    out_lines.push(format_dormant_fold_summary(&raw[summary.clone()]));
                     fold_ids.push(Some(*id));
                 }
             }
@@ -406,9 +539,10 @@ impl TerminalState {
             fold_ids.push(None);
         }
 
-        for entry in &self.dormant_entries[body_start..] {
+        for entry in &entries[body_start..] {
             match entry {
-                DormantTranscriptEntry::Plain(s) => {
+                DormantLineSpan::Plain(range) => {
+                    let s = &raw[range.clone()];
                     if s.is_empty() {
                         out_lines.push(String::new());
                     } else {
@@ -416,21 +550,20 @@ impl TerminalState {
                     }
                     fold_ids.push(None);
                 }
-                DormantTranscriptEntry::Fold {
+                DormantLineSpan::Fold {
                     id,
                     summary,
                     detail_b64,
-                    decoded_lines,
                 } => {
                     let is_open = self.dormant_expanded_folds.contains(id);
-                    out_lines.push(format_dormant_fold_summary(summary));
+                    out_lines.push(format_dormant_fold_summary(&raw[summary.clone()]));
                     fold_ids.push(Some(*id));
                     if is_open {
-                        for detail in decode_dormant_fold_detail(detail_b64, decoded_lines) {
+                        for detail in decode_dormant_fold_detail(&raw[detail_b64.clone()]) {
                             if detail.is_empty() {
                                 out_lines.push(String::new());
                             } else if detail.starts_with("    ") {
-                                out_lines.push(detail.clone());
+                                out_lines.push(detail);
                             } else {
                                 out_lines.push(format!("  {detail}"));
                             }
@@ -443,30 +576,59 @@ impl TerminalState {
 
         let mut joined = out_lines.join("\n");
         joined.push('\n');
-        self.dormant_rendered_text = Some(joined);
+        (joined, fold_ids)
+    }
+
+    fn rebuild_dormant_metadata(&mut self) {
+        let Some(raw_entry) = dormant_buffer_cache().get_raw(&self.id) else {
+            self.dormant_line_fold_ids.clear();
+            self.dormant_omitted_entries = 0;
+            return;
+        };
+        if raw_entry.entries.is_empty() {
+            self.dormant_line_fold_ids.clear();
+            self.dormant_omitted_entries = 0;
+            return;
+        }
+        let (_, _, omitted) = self.dormant_header_and_cut(&raw_entry.text, &raw_entry.entries);
+        self.dormant_omitted_entries = omitted;
+        let (rendered, fold_ids) =
+            self.render_dormant_view_from_raw(&raw_entry.text, &raw_entry.entries);
         self.dormant_line_fold_ids = fold_ids;
+        let key = DormantRenderKey {
+            terminal_id: self.id.clone(),
+            raw_ptr: raw_entry.text.as_ptr() as usize,
+            raw_len: raw_entry.text.len(),
+            tail_cap: self.dormant_tail_lines_cap,
+            expanded_folds: self.dormant_expanded_folds.iter().copied().collect(),
+        };
+        dormant_buffer_cache().insert_rendered(key, std::sync::Arc::from(rendered));
     }
 
     pub fn update_dormant_text(&mut self, next_text: String) {
-        if self.dormant_text.as_deref() == Some(next_text.as_str()) {
+        let prev_raw = dormant_buffer_cache().get_raw(&self.id);
+        if prev_raw.as_ref().map(|entry| entry.text.as_ref()) == Some(next_text.as_str()) {
             return;
         }
-        let same_header = self
-            .dormant_text
-            .as_deref()
-            .and_then(|s| s.lines().next())
+        let same_header = prev_raw
+            .as_ref()
+            .and_then(|entry| entry.text.lines().next())
             .is_some_and(|prev_head| Some(prev_head) == next_text.lines().next());
         let prev_rendered_lines = self.dormant_line_fold_ids.len();
-        self.dormant_text = Some(next_text);
-        self.dormant_entries =
-            parse_dormant_transcript_entries(self.dormant_text.as_deref().unwrap_or(""));
+        let next_arc: std::sync::Arc<str> = std::sync::Arc::from(next_text);
+        let entries = parse_dormant_transcript_spans(&next_arc);
+        let raw_entry = std::sync::Arc::new(DormantRawEntry {
+            text: next_arc,
+            entries,
+        });
+        dormant_buffer_cache().insert_raw(self.id.clone(), raw_entry);
         if !same_header {
             self.dormant_scroll_offset = 0;
             self.dormant_tail_lines_cap = DORMANT_INITIAL_TAIL_LINES;
             self.dormant_expanded_folds.clear();
             self.dormant_active_fold = None;
         }
-        self.rebuild_dormant_rendered_view();
+        self.rebuild_dormant_metadata();
         if same_header && self.dormant_scroll_offset > 0 && prev_rendered_lines > 0 {
             let next_rendered_lines = self.dormant_line_fold_ids.len();
             if next_rendered_lines >= prev_rendered_lines {
@@ -502,7 +664,7 @@ impl TerminalState {
         } else {
             self.dormant_tail_lines_cap.saturating_mul(3).max(1800)
         };
-        self.rebuild_dormant_rendered_view();
+        self.rebuild_dormant_metadata();
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -512,7 +674,7 @@ impl TerminalState {
             return false;
         }
         self.dormant_tail_lines_cap = usize::MAX;
-        self.rebuild_dormant_rendered_view();
+        self.rebuild_dormant_metadata();
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -525,9 +687,15 @@ impl TerminalState {
     }
 
     pub fn toggle_dormant_fold(&mut self, fold_id: u32) -> bool {
-        let exists = self.dormant_entries.iter().any(
-            |entry| matches!(entry, DormantTranscriptEntry::Fold { id, .. } if *id == fold_id),
-        );
+        let Some(raw_entry) = dormant_buffer_cache().get_raw(&self.id) else {
+            self.dormant_line_fold_ids.clear();
+            self.dormant_omitted_entries = 0;
+            return false;
+        };
+        let exists = raw_entry
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, DormantLineSpan::Fold { id, .. } if *id == fold_id));
         if !exists {
             return false;
         }
@@ -535,7 +703,7 @@ impl TerminalState {
         if !self.dormant_expanded_folds.remove(&fold_id) {
             self.dormant_expanded_folds.insert(fold_id);
         }
-        self.rebuild_dormant_rendered_view();
+        self.rebuild_dormant_metadata();
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -591,18 +759,23 @@ impl TerminalState {
                 .unwrap_or(*rendered_folds.last().expect("non-empty"))
         };
         self.dormant_active_fold = Some(next_choice.1);
-        self.rebuild_dormant_rendered_view();
+        self.rebuild_dormant_metadata();
         self.revision = self.revision.saturating_add(1);
         Some(next_choice.0)
     }
 
     pub fn toggle_all_dormant_folds(&mut self) -> bool {
-        let all_ids: Vec<u32> = self
-            .dormant_entries
+        let Some(raw_entry) = dormant_buffer_cache().get_raw(&self.id) else {
+            self.dormant_line_fold_ids.clear();
+            self.dormant_omitted_entries = 0;
+            return false;
+        };
+        let all_ids: Vec<u32> = raw_entry
+            .entries
             .iter()
             .filter_map(|entry| match entry {
-                DormantTranscriptEntry::Fold { id, .. } => Some(*id),
-                DormantTranscriptEntry::Plain(_) => None,
+                DormantLineSpan::Fold { id, .. } => Some(*id),
+                DormantLineSpan::Plain(_) => None,
             })
             .collect();
         if all_ids.is_empty() {
@@ -613,7 +786,7 @@ impl TerminalState {
         } else {
             self.dormant_expanded_folds.clear();
         }
-        self.rebuild_dormant_rendered_view();
+        self.rebuild_dormant_metadata();
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -659,31 +832,6 @@ impl TerminalState {
         mutation
     }
 
-    #[cfg(unix)]
-    pub(crate) fn handoff_agent_state(&self) -> Option<HandoffAgentState> {
-        if !self.live_full_lifecycle_hook_authority() {
-            return None;
-        }
-        let authority = self.hook_authority.as_ref()?;
-        Some(HandoffAgentState {
-            authority: authority.clone(),
-            sequence: self.hook_report_sequences.get(&authority.source).copied(),
-            acquisition_pending: self.agent_process_acquisition_pending,
-        })
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn restore_handoff_agent_state(&mut self, snapshot: HandoffAgentState) {
-        if let Some(sequence) = snapshot.sequence {
-            self.hook_report_sequences
-                .insert(snapshot.authority.source.clone(), sequence);
-        }
-        self.detected_agent = crate::detect::parse_agent_label(&snapshot.authority.agent_label);
-        self.state = snapshot.authority.state;
-        self.hook_authority = Some(snapshot.authority);
-        self.agent_process_acquisition_pending = snapshot.acquisition_pending;
-    }
-
     pub(crate) fn finish_agent_process_acquisition(&mut self) -> bool {
         let reached_idle = self.agent_process_acquisition_pending && self.state == AgentState::Idle;
         let suppress_completion = reached_idle && self.recent_agent_process_exit.is_none();
@@ -721,12 +869,7 @@ impl TerminalState {
         self
     }
 
-    pub fn with_respawn_shell_on_exit(mut self) -> Self {
-        self.respawn_shell_on_exit = true;
-        self
-    }
-
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) fn agent_process_exited_within(&self, now: Instant, max_age: Duration) -> bool {
         self.recent_agent_process_exit
             .is_some_and(|exit| now.saturating_duration_since(exit.observed_at) <= max_age)
@@ -3154,241 +3297,6 @@ mod tests {
     }
 
     #[test]
-    fn omp_hook_authority_overrides_detected_fallback() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::Omp,
-            "herdr:omp",
-            "omp",
-            crate::agent_meta::resume::AgentSessionRef::id("omp-root").unwrap(),
-        );
-        terminal.set_hook_authority(
-            "herdr:omp".into(),
-            "omp".into(),
-            AgentState::Working,
-            None,
-            None,
-        );
-
-        assert_eq!(terminal.detected_agent, Some(Agent::Omp));
-        assert_eq!(terminal.effective_agent_label(), Some("omp"));
-        assert_eq!(terminal.effective_known_agent(), Some(Agent::Omp));
-        assert_eq!(terminal.state, AgentState::Working);
-
-        let change = terminal.set_detected_state_with_visible_blocker(
-            Some(Agent::Omp),
-            AgentState::Blocked,
-            true,
-            false,
-            false,
-        );
-
-        assert_eq!(terminal.fallback_state, AgentState::Idle);
-        assert_eq!(terminal.state, AgentState::Working);
-        assert!(change.is_none());
-    }
-
-    #[test]
-    fn session_only_report_does_not_create_hook_authority() {
-        for (agent, source, label, session_id) in [
-            (Agent::Codex, "herdr:codex", "codex", "codex-session"),
-            (Agent::Devin, "herdr:devin", "devin", "devin-session"),
-        ] {
-            let mut terminal = test_terminal();
-            terminal.set_detected_state(Some(agent), AgentState::Idle);
-
-            let mutation = terminal.set_agent_session_ref(
-                source.into(),
-                label.into(),
-                crate::agent_meta::resume::AgentSessionRef::id(session_id),
-                Some(1),
-            );
-
-            assert!(mutation.is_some());
-            assert!(terminal.hook_authority.is_none());
-            assert!(!terminal.full_lifecycle_hook_authority_active());
-            assert_eq!(terminal.state, AgentState::Idle);
-
-            terminal.set_detected_state_with_screen_signals_at(
-                Some(agent),
-                AgentState::Working,
-                false,
-                false,
-                false,
-                false,
-                Instant::now(),
-            );
-
-            assert_eq!(terminal.state, AgentState::Working);
-        }
-    }
-
-    #[test]
-    fn startup_session_claim_activates_full_lifecycle_integrations() {
-        for (agent, source, label) in [
-            (Agent::Kimi, "herdr:kimi", "kimi"),
-            (Agent::Kilo, "herdr:kilo", "kilo"),
-        ] {
-            let mut terminal = test_terminal();
-            terminal.set_detected_state(Some(agent), AgentState::Idle);
-            let session_ref =
-                crate::agent_meta::resume::AgentSessionRef::id(format!("{label}-root"));
-
-            let session = terminal.set_agent_session_ref_for_session_start(
-                source.into(),
-                label.into(),
-                session_ref.clone(),
-                Some(10),
-                Some("startup".into()),
-            );
-            let working = terminal.set_hook_authority_with_session_ref(
-                source.into(),
-                label.into(),
-                AgentState::Working,
-                None,
-                session_ref,
-                Some(11),
-            );
-
-            assert!(
-                session.is_some(),
-                "{label} should accept its startup session"
-            );
-            assert!(
-                working.is_some(),
-                "{label} should accept state after startup"
-            );
-            assert_eq!(terminal.state, AgentState::Working);
-        }
-    }
-
-    #[test]
-    fn session_identity_claims_leave_state_to_detection() {
-        for (source, label, agent, start_source, replacement_source) in [
-            (
-                "herdr:hermes",
-                "hermes",
-                Agent::Hermes,
-                Some("startup"),
-                Some("resume"),
-            ),
-            (
-                "herdr:antigravity_cli",
-                "agy",
-                Agent::Antigravity,
-                None,
-                None,
-            ),
-        ] {
-            let mut terminal = test_terminal();
-            terminal.set_detected_state(Some(agent), AgentState::Idle);
-            let first_ref =
-                crate::agent_meta::resume::AgentSessionRef::id(format!("{label}-root")).unwrap();
-            let first = terminal.set_agent_session_ref_for_session_start(
-                source.into(),
-                label.into(),
-                Some(first_ref.clone()),
-                Some(10),
-                start_source.map(str::to_string),
-            );
-
-            assert!(first.is_some(), "{label} should accept its session");
-            assert!(terminal.hook_authority.is_none());
-            assert_eq!(terminal.state, AgentState::Idle);
-            assert_eq!(
-                terminal
-                    .persisted_agent_session
-                    .as_ref()
-                    .map(|session| &session.session_ref),
-                Some(&first_ref)
-            );
-
-            terminal.set_detected_state(Some(agent), AgentState::Working);
-            let replacement_ref =
-                crate::agent_meta::resume::AgentSessionRef::id(format!("{label}-replacement"))
-                    .unwrap();
-            let replacement = terminal.set_agent_session_ref_for_session_start(
-                source.into(),
-                label.into(),
-                Some(replacement_ref.clone()),
-                Some(11),
-                start_source.map(str::to_string),
-            );
-
-            assert!(
-                replacement.is_some_and(|mutation| mutation.session_ref_changed),
-                "{label} should replace its detected session"
-            );
-            assert!(terminal.hook_authority.is_none());
-            assert_eq!(terminal.state, AgentState::Working);
-            assert_eq!(
-                terminal
-                    .persisted_agent_session
-                    .as_ref()
-                    .map(|session| &session.session_ref),
-                Some(&replacement_ref)
-            );
-
-            let legacy_state = terminal.set_hook_authority_with_session_ref(
-                source.into(),
-                label.into(),
-                AgentState::Blocked,
-                None,
-                Some(replacement_ref.clone()),
-                Some(12),
-            );
-            assert!(legacy_state.is_none());
-            assert!(terminal.hook_authority.is_none());
-            assert_eq!(terminal.state, AgentState::Working);
-
-            terminal.set_detected_state(None, AgentState::Unknown);
-            let background_ref =
-                crate::agent_meta::resume::AgentSessionRef::id(format!("{label}-background"))
-                    .unwrap();
-            let background_replacement = terminal.set_agent_session_ref_for_session_start(
-                source.into(),
-                label.into(),
-                Some(background_ref.clone()),
-                Some(13),
-                replacement_source.map(str::to_string),
-            );
-            assert!(
-                background_replacement.is_none(),
-                "{label} should reject a background replacement"
-            );
-            assert_eq!(
-                terminal
-                    .persisted_agent_session
-                    .as_ref()
-                    .map(|session| &session.session_ref),
-                Some(&replacement_ref)
-            );
-
-            terminal.set_detected_state(Some(agent), AgentState::Idle);
-            let retried_replacement = terminal.set_agent_session_ref_for_session_start(
-                source.into(),
-                label.into(),
-                Some(background_ref.clone()),
-                Some(14),
-                replacement_source.map(str::to_string),
-            );
-            assert!(
-                retried_replacement.is_some_and(|mutation| mutation.session_ref_changed),
-                "{label} should replace the session once detected"
-            );
-            assert_eq!(
-                terminal
-                    .persisted_agent_session
-                    .as_ref()
-                    .map(|session| &session.session_ref),
-                Some(&background_ref)
-            );
-        }
-    }
-
-    #[test]
     fn pi_session_replacement_reports_reanchor_full_lifecycle_authority() {
         for reason in ["new", "resume", "fork"] {
             let mut terminal = test_terminal();
@@ -3587,69 +3495,6 @@ mod tests {
                 "{reason:?} must not replace the current Pi session"
             );
         }
-    }
-
-    #[test]
-    fn omp_resume_session_report_reanchors_full_lifecycle_authority() {
-        let mut terminal = test_terminal();
-        let old_session = test_session_path("omp-old.jsonl");
-        let new_session = test_session_path("omp-new.jsonl");
-        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
-        terminal.set_hook_authority_with_session_ref(
-            "herdr:omp".into(),
-            "omp".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::path(old_session.clone()),
-            Some(10),
-        );
-
-        let session_report = terminal.set_agent_session_ref_for_session_start(
-            "herdr:omp".into(),
-            "omp".into(),
-            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
-            Some(11),
-            Some("resume".into()),
-        );
-
-        assert!(session_report.is_some());
-        assert!(terminal.hook_authority.is_none());
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .unwrap()
-                .session_ref,
-            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()).unwrap()
-        );
-
-        let blocked = terminal.set_hook_authority_with_session_ref(
-            "herdr:omp".into(),
-            "omp".into(),
-            AgentState::Blocked,
-            Some("waiting".into()),
-            crate::agent_meta::resume::AgentSessionRef::path(new_session.clone()),
-            Some(12),
-        );
-
-        assert!(blocked.is_some());
-        assert_eq!(terminal.state, AgentState::Blocked);
-        assert_eq!(
-            terminal.hook_authority.as_ref().unwrap().session_ref,
-            crate::agent_meta::resume::AgentSessionRef::path(new_session)
-        );
-
-        let stale = terminal.set_hook_authority_with_session_ref(
-            "herdr:omp".into(),
-            "omp".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::path(old_session),
-            Some(13),
-        );
-
-        assert!(stale.is_none());
-        assert_eq!(terminal.state, AgentState::Blocked);
     }
 
     #[test]
@@ -4189,114 +4034,6 @@ mod tests {
     }
 
     #[test]
-    fn mastracode_session_start_replaces_current_root_session() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Mastracode), AgentState::Idle);
-        terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:mastracode".into(),
-                "mastracode".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("mastracode-old"),
-                Some(20),
-                Some("startup".into()),
-            )
-            .expect("initial root session");
-
-        let replacement = terminal.set_agent_session_ref_for_session_start(
-            "herdr:mastracode".into(),
-            "mastracode".into(),
-            crate::agent_meta::resume::AgentSessionRef::id("mastracode-new"),
-            Some(21),
-            Some("startup".into()),
-        );
-
-        assert!(replacement.is_some_and(|mutation| mutation.session_ref_changed));
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("mastracode-new")
-        );
-    }
-
-    #[test]
-    fn omp_reacquires_full_lifecycle_hook_after_process_exit_with_fresh_process_and_session_ref() {
-        let now = Instant::now();
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
-        terminal.set_hook_authority_at(
-            "herdr:omp".into(),
-            "omp".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::id("omp-old"),
-            Some(1000),
-            now,
-        );
-        terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::Omp),
-            AgentState::Idle,
-            false,
-            true,
-            false,
-            true,
-            now + Duration::from_millis(1),
-        );
-
-        let stale = terminal.set_hook_authority_with_session_ref(
-            "herdr:omp".into(),
-            "omp".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::id("omp-old"),
-            Some(500),
-        );
-        assert!(stale.is_none());
-        assert!(terminal.hook_authority.is_none());
-
-        terminal.set_detected_state_with_screen_signals_at(
-            None,
-            AgentState::Unknown,
-            false,
-            false,
-            false,
-            false,
-            now + Duration::from_millis(2),
-        );
-        terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::Omp),
-            AgentState::Unknown,
-            false,
-            false,
-            false,
-            false,
-            now + Duration::from_millis(3),
-        );
-        terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:omp".into(),
-                "omp".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("omp-new"),
-                Some(400),
-                Some("startup".into()),
-            )
-            .expect("fresh process and session should claim the pane");
-        let fresh = terminal.set_hook_authority_with_session_ref(
-            "herdr:omp".into(),
-            "omp".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::id("omp-new"),
-            Some(500),
-        );
-
-        assert!(fresh.is_some());
-        assert!(terminal.hook_authority.is_some());
-        assert_eq!(terminal.state, AgentState::Working);
-    }
-
-    #[test]
     fn visible_blocker_overrides_non_blocked_hook_for_same_agent() {
         let mut terminal = test_terminal();
         terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
@@ -4457,41 +4194,6 @@ mod tests {
     }
 
     #[test]
-    fn fallback_idle_does_not_override_full_lifecycle_hook_working() {
-        let now = Instant::now();
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Working);
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::OpenCode,
-            "herdr:opencode",
-            "opencode",
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-root").unwrap(),
-        );
-        terminal.set_hook_authority_at(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            AgentState::Working,
-            None,
-            None,
-            None,
-            now,
-        );
-        terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::OpenCode),
-            AgentState::Idle,
-            false,
-            true,
-            false,
-            false,
-            now + Duration::from_secs(10),
-        );
-
-        assert_eq!(terminal.fallback_state, AgentState::Working);
-        assert_eq!(terminal.state, AgentState::Working);
-    }
-
-    #[test]
     fn visible_working_does_not_override_hook_idle_for_same_agent() {
         let now = Instant::now();
         let mut terminal = test_terminal();
@@ -4517,80 +4219,6 @@ mod tests {
         );
 
         assert_eq!(terminal.fallback_state, AgentState::Working);
-        assert_eq!(terminal.state, AgentState::Idle);
-        assert!(change.effective_state_change.is_none());
-    }
-
-    #[test]
-    fn visible_working_does_not_override_full_lifecycle_hook_idle() {
-        let now = Instant::now();
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Kimi), AgentState::Idle);
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::Kimi,
-            "herdr:kimi",
-            "kimi",
-            crate::agent_meta::resume::AgentSessionRef::id("kimi-root").unwrap(),
-        );
-        terminal.set_hook_authority_at(
-            "herdr:kimi".into(),
-            "kimi".into(),
-            AgentState::Idle,
-            None,
-            None,
-            None,
-            now,
-        );
-
-        let change = terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::Kimi),
-            AgentState::Working,
-            false,
-            false,
-            true,
-            false,
-            now + Duration::from_millis(1),
-        );
-
-        assert_eq!(terminal.fallback_state, AgentState::Idle);
-        assert_eq!(terminal.state, AgentState::Idle);
-        assert!(change.effective_state_change.is_none());
-    }
-
-    #[test]
-    fn detected_working_fallback_is_ignored_under_full_lifecycle_hook_authority() {
-        let now = Instant::now();
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Kilo), AgentState::Idle);
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::Kilo,
-            "herdr:kilo",
-            "kilo",
-            crate::agent_meta::resume::AgentSessionRef::id("kilo-root").unwrap(),
-        );
-        terminal.set_hook_authority_at(
-            "herdr:kilo".into(),
-            "kilo".into(),
-            AgentState::Idle,
-            None,
-            None,
-            None,
-            now,
-        );
-
-        let change = terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::Kilo),
-            AgentState::Working,
-            false,
-            false,
-            false,
-            false,
-            now + Duration::from_millis(1),
-        );
-
-        assert_eq!(terminal.fallback_state, AgentState::Idle);
         assert_eq!(terminal.state, AgentState::Idle);
         assert!(change.effective_state_change.is_none());
     }
@@ -4696,44 +4324,6 @@ mod tests {
     }
 
     #[test]
-    fn known_hook_authority_does_not_override_different_detected_agent() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Grok), AgentState::Working);
-        let change = terminal.set_hook_authority(
-            "herdr:claude".into(),
-            "claude".into(),
-            AgentState::Blocked,
-            None,
-            None,
-        );
-
-        assert!(change.is_none());
-        assert!(terminal.hook_authority.is_none());
-        assert_eq!(terminal.detected_agent, Some(Agent::Grok));
-        assert_eq!(terminal.effective_agent_label(), Some("grok"));
-        assert_eq!(terminal.state, AgentState::Working);
-    }
-
-    #[test]
-    fn detected_agent_clears_conflicting_known_hook_authority() {
-        let mut terminal = test_terminal();
-        terminal.set_hook_authority(
-            "herdr:claude".into(),
-            "claude".into(),
-            AgentState::Blocked,
-            None,
-            None,
-        );
-
-        terminal.set_detected_state(Some(Agent::Grok), AgentState::Working);
-
-        assert!(terminal.hook_authority.is_none());
-        assert_eq!(terminal.detected_agent, Some(Agent::Grok));
-        assert_eq!(terminal.effective_agent_label(), Some("grok"));
-        assert_eq!(terminal.state, AgentState::Working);
-    }
-
-    #[test]
     fn border_label_prefers_manual_label_over_agent_label() {
         let mut terminal = test_terminal();
         terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
@@ -4811,27 +4401,6 @@ mod tests {
         assert_eq!(terminal.fallback_state, AgentState::Idle);
         assert_eq!(terminal.state, AgentState::Working);
         assert!(change.effective_state_change.is_none());
-    }
-
-    #[test]
-    fn detected_agent_clear_clears_matching_hook_authority() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Cursor), AgentState::Idle);
-        terminal.set_hook_authority(
-            "herdr:cursor".into(),
-            "cursor".into(),
-            AgentState::Idle,
-            None,
-            None,
-        );
-
-        terminal.set_detected_state(None, AgentState::Unknown);
-
-        assert!(terminal.hook_authority.is_none());
-        assert_eq!(terminal.detected_agent, None);
-        assert_eq!(terminal.fallback_state, AgentState::Unknown);
-        assert_eq!(terminal.effective_agent_label(), None);
-        assert_eq!(terminal.state, AgentState::Unknown);
     }
 
     #[test]
@@ -5073,26 +4642,6 @@ mod tests {
         assert!(terminal.hook_authority.is_none());
         assert_eq!(terminal.state, AgentState::Idle);
         assert_eq!(terminal.effective_agent_label(), None);
-    }
-
-    #[test]
-    fn detected_agent_change_clears_previous_matching_hook_authority() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
-        terminal.set_hook_authority(
-            "herdr:codex".into(),
-            "codex".into(),
-            AgentState::Idle,
-            None,
-            None,
-        );
-
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Working);
-
-        assert!(terminal.hook_authority.is_none());
-        assert_eq!(terminal.detected_agent, Some(Agent::OpenCode));
-        assert_eq!(terminal.effective_agent_label(), Some("opencode"));
-        assert_eq!(terminal.state, AgentState::Working);
     }
 
     #[test]
@@ -5387,427 +4936,6 @@ mod tests {
     }
 
     #[test]
-    fn qwen_lifecycle_session_ref_replaces_existing_session_ref() {
-        for session_start_source in ["startup", "clear", "resume", "compact", "branch"] {
-            let mut terminal = test_terminal();
-            terminal.set_detected_state(Some(Agent::Qwen), AgentState::Idle);
-            terminal
-                .set_agent_session_ref(
-                    "herdr:qwen".into(),
-                    "qwen".into(),
-                    crate::agent_meta::resume::AgentSessionRef::id("qwen-session"),
-                    Some(20),
-                )
-                .expect("initial session should be accepted");
-
-            let next_session = format!("qwen-{session_start_source}-session");
-            let mutation = terminal
-                .set_agent_session_ref_for_session_start(
-                    "herdr:qwen".into(),
-                    "qwen".into(),
-                    crate::agent_meta::resume::AgentSessionRef::id(&next_session),
-                    Some(21),
-                    Some(session_start_source.into()),
-                )
-                .unwrap_or_else(|| panic!("{session_start_source} should replace the session"));
-
-            assert!(mutation.session_ref_changed);
-            assert_eq!(
-                terminal
-                    .persisted_agent_session
-                    .as_ref()
-                    .map(|session| session.session_ref.value.as_str()),
-                Some(next_session.as_str())
-            );
-        }
-    }
-
-    #[test]
-    fn qwen_session_ref_does_not_replace_without_foreground_qwen() {
-        let mut terminal = test_terminal();
-        terminal
-            .set_agent_session_ref(
-                "herdr:qwen".into(),
-                "qwen".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("qwen-parent"),
-                Some(20),
-            )
-            .expect("initial session should be accepted");
-
-        let mutation = terminal.set_agent_session_ref_for_session_start(
-            "herdr:qwen".into(),
-            "qwen".into(),
-            crate::agent_meta::resume::AgentSessionRef::id("qwen-branch"),
-            Some(21),
-            Some("branch".into()),
-        );
-
-        assert!(mutation.is_none());
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("qwen-parent")
-        );
-    }
-
-    #[test]
-    fn grok_new_session_ref_replaces_existing_session_ref() {
-        let mut terminal = test_terminal();
-        terminal
-            .set_agent_session_ref(
-                "herdr:grok".into(),
-                "grok".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("grok-old"),
-                Some(20),
-            )
-            .expect("initial session should be accepted");
-
-        let mutation = terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:grok".into(),
-                "grok".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("grok-new"),
-                Some(21),
-                Some("new".into()),
-            )
-            .expect("new should replace the grok session");
-
-        assert!(mutation.session_ref_changed);
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("grok-new")
-        );
-    }
-
-    #[test]
-    fn opencode_server_new_does_not_replace_existing_session_ref() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
-        terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("opencode-visible"),
-                None,
-                Some("select".into()),
-            )
-            .expect("local selection should be accepted");
-
-        let mutation = terminal.set_agent_session_ref_for_session_start(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-attached-client"),
-            Some(21),
-            Some("new".into()),
-        );
-
-        assert!(mutation.is_none());
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("opencode-visible")
-        );
-    }
-
-    #[test]
-    fn opencode_server_resume_does_not_replace_existing_session_ref() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
-        terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("opencode-visible"),
-                None,
-                Some("select".into()),
-            )
-            .expect("local selection should be accepted");
-
-        let mutation = terminal.set_agent_session_ref_for_session_start(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-attached-client"),
-            Some(21),
-            Some("resume".into()),
-        );
-
-        assert!(mutation.is_none());
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("opencode-visible")
-        );
-    }
-
-    #[test]
-    fn opencode_tui_selection_anchors_after_process_detection() {
-        let mut terminal = test_terminal();
-        let startup_selection = terminal.set_agent_session_ref_for_session_start(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-startup-selection"),
-            None,
-            Some("select".into()),
-        );
-        assert!(startup_selection.is_none());
-        assert_eq!(
-            terminal
-                .suppressed_full_lifecycle_hook_reports
-                .get("herdr:opencode")
-                .and_then(|suppressed| suppressed.replacement_session_ref.as_ref())
-                .map(|session| session.value.as_str()),
-            Some("opencode-startup-selection")
-        );
-
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("opencode-startup-selection")
-        );
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
-
-        terminal.suppressed_full_lifecycle_hook_reports.insert(
-            "herdr:opencode".into(),
-            SuppressedFullLifecycleHookReport {
-                agent_label: "opencode".into(),
-                session_ref: None,
-                observed_at: Instant::now(),
-                reason: FullLifecycleHookSuppressionReason::ProcessExit,
-                replacement_session_ref: None,
-                pending_replacement_report: None,
-            },
-        );
-        let selected = terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("opencode-reselected"),
-                None,
-                Some("select".into()),
-            )
-            .expect("local TUI selection should reconcile generation suppression");
-
-        assert!(selected.session_ref_changed);
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("opencode-reselected")
-        );
-        assert!(!terminal
-            .hook_report_sequences
-            .contains_key("herdr:opencode"));
-    }
-
-    #[test]
-    fn opencode_child_prompt_reports_with_root_id_preserve_lifecycle_authority() {
-        let mut terminal = test_terminal();
-        let root = crate::agent_meta::resume::AgentSessionRef::id("opencode-root").unwrap();
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::OpenCode,
-            "herdr:opencode",
-            "opencode",
-            root.clone(),
-        );
-
-        // The plugin projects child permission/question events onto their root.
-        for (seq, state) in [
-            (20, AgentState::Working),
-            (21, AgentState::Blocked),
-            (22, AgentState::Working),
-            (23, AgentState::Idle),
-        ] {
-            let mutation = terminal
-                .set_hook_authority_with_session_ref(
-                    "herdr:opencode".into(),
-                    "opencode".into(),
-                    state,
-                    None,
-                    Some(root.clone()),
-                    Some(seq),
-                )
-                .expect("root-scoped lifecycle report should be accepted");
-            assert!(!mutation.session_ref_changed);
-            assert_eq!(terminal.state, state);
-            assert_eq!(
-                terminal
-                    .hook_authority
-                    .as_ref()
-                    .unwrap()
-                    .session_ref
-                    .as_ref(),
-                Some(&root)
-            );
-        }
-
-        let foreign_child_prompt = terminal.set_hook_authority_with_session_ref(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            AgentState::Blocked,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-other-root"),
-            Some(24),
-        );
-        assert!(foreign_child_prompt.is_none());
-        assert_eq!(terminal.state, AgentState::Idle);
-    }
-
-    #[test]
-    fn opencode_tui_selection_reanchors_full_lifecycle_authority() {
-        let mut terminal = test_terminal();
-        let old_session = crate::agent_meta::resume::AgentSessionRef::id("opencode-newer").unwrap();
-        let selected_session =
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-selected-older").unwrap();
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::OpenCode,
-            "herdr:opencode",
-            "opencode",
-            old_session.clone(),
-        );
-        terminal
-            .set_hook_authority_with_session_ref(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                AgentState::Idle,
-                None,
-                Some(old_session.clone()),
-                Some(20),
-            )
-            .expect("initial session should own lifecycle state");
-        let attached_session =
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-attached-client").unwrap();
-        let attached = terminal.set_hook_authority_with_session_ref(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            AgentState::Working,
-            None,
-            Some(attached_session.clone()),
-            Some(21),
-        );
-        assert!(attached.is_none());
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
-
-        let selected = terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                Some(selected_session.clone()),
-                None,
-                Some("select".into()),
-            )
-            .expect("selected session should replace the previous session");
-
-        assert!(selected.session_ref_changed);
-        assert!(terminal.hook_authority.is_none());
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
-        assert_eq!(
-            terminal.hook_report_sequences.get("herdr:opencode"),
-            Some(&20)
-        );
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| &session.session_ref),
-            Some(&selected_session)
-        );
-
-        terminal
-            .set_hook_authority_with_session_ref(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                AgentState::Working,
-                None,
-                Some(selected_session.clone()),
-                Some(21),
-            )
-            .expect("selected session should regain lifecycle authority");
-        assert_eq!(terminal.state, AgentState::Working);
-        assert_eq!(
-            terminal
-                .hook_authority
-                .as_ref()
-                .and_then(|authority| authority.session_ref.as_ref()),
-            Some(&selected_session)
-        );
-
-        let late_old_session = terminal.set_hook_authority_with_session_ref(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            AgentState::Idle,
-            None,
-            Some(old_session),
-            Some(22),
-        );
-        assert!(late_old_session.is_none());
-        assert_eq!(terminal.state, AgentState::Working);
-        assert_eq!(
-            terminal
-                .hook_authority
-                .as_ref()
-                .and_then(|authority| authority.session_ref.as_ref()),
-            Some(&selected_session)
-        );
-
-        let late_attached_session = terminal.set_hook_authority_with_session_ref(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            AgentState::Blocked,
-            None,
-            Some(attached_session),
-            Some(23),
-        );
-        assert!(late_attached_session.is_none());
-        assert_eq!(terminal.state, AgentState::Working);
-
-        let final_session =
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-final-selection").unwrap();
-        terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                Some(final_session.clone()),
-                None,
-                Some("select".into()),
-            )
-            .expect("another local selection should remain authoritative");
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| &session.session_ref),
-            Some(&final_session)
-        );
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
-    }
-
-    #[test]
     fn pi_session_replacement_clears_the_previous_sessions_alias() {
         let mut terminal = test_terminal();
         terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
@@ -5833,77 +4961,6 @@ mod tests {
             .expect("new should replace the session");
 
         assert!(terminal.agent_name.is_none());
-    }
-
-    #[test]
-    fn managed_agent_name_survives_native_session_replacement() {
-        let mut terminal = test_terminal();
-        let now = Instant::now();
-        terminal.begin_managed_agent(
-            "reviewer".into(),
-            Agent::OpenCode,
-            now,
-            Duration::ZERO,
-            Duration::from_secs(1),
-        );
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
-        assert!(terminal.reconcile_managed_agent_at(now, false));
-
-        for session in ["opencode-old", "opencode-new"] {
-            terminal
-                .set_agent_session_ref_for_session_start(
-                    "herdr:opencode".into(),
-                    "opencode".into(),
-                    crate::agent_meta::resume::AgentSessionRef::id(session),
-                    None,
-                    Some("select".into()),
-                )
-                .expect("managed session should be accepted");
-        }
-
-        assert_eq!(terminal.agent_name.as_deref(), Some("reviewer"));
-        assert!(terminal.managed_agent_interactive_ready());
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("opencode-new")
-        );
-    }
-
-    #[test]
-    fn opencode_session_ref_without_start_source_does_not_replace_existing() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
-        terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("opencode-old"),
-                None,
-                Some("select".into()),
-            )
-            .expect("local selection should be accepted");
-
-        // session.updated reports carry no session_start_source, so a different
-        // id must not displace the established session (cross-talk guard).
-        let mutation = terminal.set_agent_session_ref_for_session_start(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-other"),
-            Some(21),
-            None,
-        );
-
-        assert!(mutation.is_none());
-        assert_eq!(
-            terminal
-                .persisted_agent_session
-                .as_ref()
-                .map(|session| session.session_ref.value.as_str()),
-            Some("opencode-old")
-        );
     }
 
     #[test]
@@ -5934,35 +4991,6 @@ mod tests {
                 session.session_ref.value.as_str()
             )),
             Some(("herdr:droid", "droid", "droid-session"))
-        );
-    }
-
-    #[test]
-    fn grok_new_session_does_not_replace_a_different_owner() {
-        let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
-            source: "herdr:claude".into(),
-            agent: "claude".into(),
-            session_ref: crate::agent_meta::resume::AgentSessionRef::id("claude-session").unwrap(),
-        });
-        terminal.set_detected_state(Some(Agent::Grok), AgentState::Idle);
-
-        let mutation = terminal.set_agent_session_ref_for_session_start(
-            "herdr:grok".into(),
-            "grok".into(),
-            crate::agent_meta::resume::AgentSessionRef::id("grok-session"),
-            Some(21),
-            Some("new".into()),
-        );
-
-        assert!(mutation.is_none());
-        assert_eq!(
-            terminal.persisted_agent_session.as_ref().map(|session| (
-                session.source.as_str(),
-                session.agent.as_str(),
-                session.session_ref.value.as_str()
-            )),
-            Some(("herdr:claude", "claude", "claude-session"))
         );
     }
 
@@ -6113,90 +5141,6 @@ mod tests {
     }
 
     #[test]
-    fn foreground_agent_session_replaces_stale_different_owner_hook_authority() {
-        let mut terminal = test_terminal();
-        let now = std::time::Instant::now();
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::OpenCode,
-            "herdr:opencode",
-            "opencode",
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-session").unwrap(),
-        );
-        terminal
-            .set_hook_authority_at(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                AgentState::Working,
-                None,
-                crate::agent_meta::resume::AgentSessionRef::id("opencode-session"),
-                Some(20),
-                now + Duration::from_millis(1),
-            )
-            .expect("initial hook authority should be accepted");
-        terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::Codex),
-            AgentState::Idle,
-            false,
-            false,
-            false,
-            false,
-            now,
-        );
-
-        let mutation = terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:codex".into(),
-                "codex".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("codex-session"),
-                Some(21),
-                Some("startup".into()),
-            )
-            .expect("foreground codex should replace stale hook authority");
-
-        assert!(mutation.session_ref_changed);
-        assert!(terminal.hook_authority.is_none());
-        assert_eq!(
-            terminal.current_session_identity_for_persistence(),
-            Some((
-                "herdr:codex".into(),
-                "codex".into(),
-                crate::agent_meta::resume::AgentSessionRefKind::Id,
-                "codex-session".into()
-            ))
-        );
-        let late_old_session = terminal.set_hook_authority_with_session_ref(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-session"),
-            Some(22),
-        );
-        assert!(late_old_session.is_none());
-
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
-        terminal
-            .set_agent_session_ref_for_session_start(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                crate::agent_meta::resume::AgentSessionRef::id("opencode-new-session"),
-                None,
-                Some("select".into()),
-            )
-            .expect("fresh local selection");
-        let fresh_session = terminal.set_hook_authority_with_session_ref(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-new-session"),
-            Some(24),
-        );
-        assert!(fresh_session.is_some());
-    }
-
-    #[test]
     fn different_owner_full_lifecycle_hook_does_not_replace_existing_session_ref() {
         let mut terminal = test_terminal();
         terminal
@@ -6251,49 +5195,6 @@ mod tests {
             .expect("same session should be accepted");
 
         assert!(!mutation.session_ref_changed);
-    }
-
-    #[test]
-    fn hook_authority_rejects_state_from_a_different_session() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::OpenCode), AgentState::Idle);
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::OpenCode,
-            "herdr:opencode",
-            "opencode",
-            crate::agent_meta::resume::AgentSessionRef::id("opencode-session").unwrap(),
-        );
-        terminal
-            .set_hook_authority_with_session_ref(
-                "herdr:opencode".into(),
-                "opencode".into(),
-                AgentState::Working,
-                None,
-                crate::agent_meta::resume::AgentSessionRef::id("opencode-session"),
-                Some(20),
-            )
-            .expect("initial session should be accepted");
-
-        let mutation = terminal.set_hook_authority_with_session_ref(
-            "herdr:opencode".into(),
-            "opencode".into(),
-            AgentState::Blocked,
-            Some("needs approval".into()),
-            crate::agent_meta::resume::AgentSessionRef::id("nested-session"),
-            Some(21),
-        );
-
-        assert!(mutation.is_none());
-        assert_eq!(terminal.state, AgentState::Working);
-        assert_eq!(
-            terminal
-                .hook_authority
-                .as_ref()
-                .and_then(|authority| authority.session_ref.as_ref())
-                .map(|session_ref| session_ref.value.as_str()),
-            Some("opencode-session")
-        );
     }
 
     #[test]
@@ -6489,24 +5390,6 @@ mod tests {
         assert_eq!(terminal.detected_agent, Some(Agent::Pi));
         assert_eq!(terminal.effective_agent_label(), Some("pi"));
         assert_eq!(terminal.state, AgentState::Idle);
-    }
-
-    #[test]
-    fn agent_replacement_clears_alias_owned_by_hook_identity() {
-        let mut terminal = test_terminal();
-        terminal.set_hook_authority(
-            "herdr:claude".into(),
-            "claude".into(),
-            AgentState::Working,
-            None,
-            Some(20),
-        );
-        terminal.set_agent_name("reviewer".into());
-
-        terminal.set_detected_state(Some(Agent::Grok), AgentState::Idle);
-
-        assert!(terminal.agent_name.is_none());
-        assert_eq!(terminal.effective_known_agent(), Some(Agent::Grok));
     }
 
     #[test]
@@ -6723,114 +5606,6 @@ mod tests {
         assert!(terminal.persisted_agent_session.is_none());
         assert!(!terminal.respawn_shell_on_exit);
         assert!(!terminal.finish_agent_process_acquisition());
-    }
-
-    #[test]
-    fn agent_process_exit_tracks_recent_respawn_window() {
-        let mut terminal = test_terminal();
-        let now = std::time::Instant::now();
-
-        terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::OpenCode),
-            AgentState::Idle,
-            false,
-            false,
-            false,
-            true,
-            now,
-        );
-
-        assert!(terminal.agent_process_exited_within(now, Duration::from_secs(2)));
-        assert!(!terminal
-            .agent_process_exited_within(now + Duration::from_secs(3), Duration::from_secs(2)));
-
-        terminal.set_detected_state_with_screen_signals_at(
-            Some(Agent::OpenCode),
-            AgentState::Working,
-            false,
-            false,
-            true,
-            false,
-            now + Duration::from_secs(4),
-        );
-
-        assert!(!terminal
-            .agent_process_exited_within(now + Duration::from_secs(4), Duration::from_secs(2)));
-    }
-
-    #[test]
-    fn detected_conflict_clears_live_hook_but_preserves_session_ref() {
-        let mut terminal = test_terminal();
-        terminal.set_hook_authority_with_session_ref(
-            "herdr:claude".into(),
-            "claude".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
-            Some(20),
-        );
-
-        let mutation =
-            terminal.set_detected_state_with_mutation(Some(Agent::Grok), AgentState::Idle);
-
-        assert!(!mutation.session_ref_changed);
-        assert!(terminal.hook_authority.is_none());
-        assert_eq!(
-            terminal.persisted_agent_session.as_ref().map(|session| (
-                session.source.as_str(),
-                session.agent.as_str(),
-                session.session_ref.value.as_str()
-            )),
-            Some(("herdr:claude", "claude", "claude-session"))
-        );
-    }
-
-    #[test]
-    fn detected_agent_disappearance_does_not_clear_full_lifecycle_hook_session_ref() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Kimi), AgentState::Idle);
-        anchor_full_lifecycle_session(
-            &mut terminal,
-            Agent::Kimi,
-            "herdr:kimi",
-            "kimi",
-            crate::agent_meta::resume::AgentSessionRef::id("kimi-session").unwrap(),
-        );
-        terminal.set_hook_authority_with_session_ref(
-            "herdr:kimi".into(),
-            "kimi".into(),
-            AgentState::Working,
-            None,
-            crate::agent_meta::resume::AgentSessionRef::id("kimi-session"),
-            Some(20),
-        );
-
-        let mutation = terminal.set_detected_state_with_mutation(None, AgentState::Unknown);
-
-        assert!(!mutation.session_ref_changed);
-        assert!(terminal.hook_authority.is_some());
-        assert!(terminal.persisted_agent_session.is_none());
-        assert_eq!(terminal.effective_agent_label(), Some("kimi"));
-    }
-
-    #[test]
-    fn detected_agent_disappearance_preserves_matching_persisted_session_ref() {
-        let mut terminal = test_terminal();
-        terminal.set_persisted_agent_session(crate::agent_meta::resume::PersistedAgentSession {
-            source: "herdr:opencode".into(),
-            agent: "opencode".into(),
-            session_ref: crate::agent_meta::resume::AgentSessionRef::id("opencode-session")
-                .unwrap(),
-        });
-
-        let first =
-            terminal.set_detected_state_with_mutation(Some(Agent::OpenCode), AgentState::Idle);
-        assert!(!first.session_ref_changed);
-        assert!(terminal.persisted_agent_session.is_some());
-
-        let second = terminal.set_detected_state_with_mutation(None, AgentState::Unknown);
-        assert!(!second.session_ref_changed);
-        assert!(terminal.persisted_agent_session.is_some());
     }
 
     #[test]

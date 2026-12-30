@@ -52,7 +52,7 @@ impl Drop for HostPowerMonitor {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn monitor_host_power(
     _sender: tokio::sync::mpsc::UnboundedSender<HostPowerEvent>,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -97,15 +97,13 @@ pub(crate) struct HostShutdownIntent {
 }
 
 /// The pending host shutdown intent shared by the server and its monitor.
-// Windows has no live handoff and no announcement to record, so nothing reads it there.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HostShutdownIntentCell(
     std::sync::Arc<std::sync::Mutex<Option<HostShutdownIntent>>>,
 );
 
-// Windows has no live handoff and no announcement to record, so nothing reads it there.
-#[cfg_attr(windows, allow(dead_code))]
+#[allow(dead_code)]
 impl HostShutdownIntentCell {
     pub(crate) fn get(&self) -> Option<HostShutdownIntent> {
         *self.lock()
@@ -122,7 +120,7 @@ impl HostShutdownIntentCell {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn monitor_host_shutdown(
     _requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _intent: HostShutdownIntentCell,
@@ -204,20 +202,12 @@ pub enum Signal {
 pub enum ChildExitReason {
     Exited,
     Interrupted,
-    /// Imported runtimes have no child wait handle in the replacement server.
-    #[cfg(unix)]
-    Handoff,
     WaitFailed,
 }
 
 impl ChildExitReason {
     pub(crate) fn requires_session_checkpoint(self) -> bool {
-        match self {
-            Self::Interrupted => true,
-            #[cfg(unix)]
-            Self::Handoff => true,
-            _ => false,
-        }
+        matches!(self, Self::Interrupted)
     }
 }
 
@@ -302,7 +292,7 @@ pub(crate) struct PlatformCapabilities {
 
 pub(crate) const fn capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
-        live_handoff: cfg!(unix),
+        live_handoff: false,
         preserve_legacy_doubled_escape_input: cfg!(target_os = "macos"),
     }
 }
@@ -545,7 +535,8 @@ pub(crate) use unix_common::{
 };
 
 mod client_state;
-pub(crate) use client_state::{create_private_state_file, replace_file, sync_parent_directory};
+#[allow(unused_imports)]
+pub(crate) use client_state::{replace_file, sync_parent_directory};
 
 #[cfg(not(unix))]
 pub(crate) fn begin_cli_output() {}
@@ -811,8 +802,6 @@ fn child_exit_classification_only_checkpoints_interruptions() {
     let status = portable_pty::ExitStatus::with_signal("Terminated: 15");
     assert_eq!(classify_child_exit(&status), ChildExitReason::Interrupted);
     assert!(classify_child_exit(&status).requires_session_checkpoint());
-    #[cfg(unix)]
-    assert!(ChildExitReason::Handoff.requires_session_checkpoint());
     assert!(!ChildExitReason::WaitFailed.requires_session_checkpoint());
 }
 

@@ -29,6 +29,7 @@ enum RuntimeExitAction {
 impl App {
     pub(crate) fn handle_internal_event_with_render_impact(&mut self, ev: AppEvent) -> bool {
         match ev {
+            #[cfg(test)]
             AppEvent::GitStatusRefreshed {
                 results,
                 cache_updates,
@@ -49,6 +50,7 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn handle_git_status_refreshed(
         &mut self,
         results: Vec<crate::workspace::WorkspaceGitStatus>,
@@ -89,6 +91,7 @@ impl App {
             return Vec::new();
         }
 
+        #[cfg(test)]
         if let AppEvent::GitStatusRefreshed {
             results,
             cache_updates,
@@ -261,6 +264,7 @@ impl App {
         } else {
             None
         };
+        #[cfg(test)]
         let manifest_update_agents =
             if let AppEvent::AgentDetectionManifestsUpdated { activated, .. } = &ev {
                 Some(activated.clone())
@@ -273,6 +277,7 @@ impl App {
         if checkpointed_pane_exit {
             self.finish_checkpointed_pane_exit();
         }
+        #[cfg(test)]
         if let Some(agents) = manifest_update_agents {
             self.reset_agent_detection_for_agents(&agents);
         }
@@ -323,6 +328,7 @@ impl App {
         pane_updates
     }
 
+    #[cfg(test)]
     fn reset_agent_detection_for_agents(&self, agents: &[crate::detect::Agent]) {
         if agents.is_empty() {
             return;
@@ -1458,48 +1464,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_explain_rejects_hook_only_full_lifecycle_authority() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-        app.state.workspaces = vec![crate::workspace::Workspace::test_new("agent-explain-omp")];
-        app.state.ensure_test_terminals();
-        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
-        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
-            .attached_terminal_id
-            .clone();
-        app.state
-            .terminals
-            .get_mut(&terminal_id)
-            .unwrap()
-            .set_hook_authority(
-                "herdr:omp".to_string(),
-                "omp".to_string(),
-                AgentState::Working,
-                None,
-                Some(1),
-            );
-        let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
-        app.terminal_runtimes.insert(terminal_id, runtime);
-        let target = app.public_pane_id(0, pane_id).unwrap();
-
-        let response = app.handle_api_request(crate::api::types::Request {
-            id: "agent_explain_omp".into(),
-            method: crate::api::types::Method::AgentExplain(crate::api::types::AgentTarget {
-                target,
-            }),
-        });
-        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
-
-        assert_eq!(response["error"]["code"], "agent_not_found");
-    }
-
-    #[tokio::test]
     async fn pane_process_info_returns_response_for_existing_pane() {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
@@ -2093,7 +2057,7 @@ mod tests {
 
         app.handle_internal_event(AppEvent::StateChanged {
             pane_id,
-            agent: Some(crate::detect::Agent::OpenCode),
+            agent: Some(crate::detect::Agent::Claude),
             state: AgentState::Idle,
             visible_blocker: false,
             visible_working: false,

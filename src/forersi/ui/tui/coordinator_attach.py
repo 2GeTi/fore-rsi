@@ -16,6 +16,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
+from typing import NamedTuple
 
 from forersi.agent_runtimes.base_runtime import member_pane_key
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path
@@ -33,6 +34,7 @@ from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "OuterPaneView",
     "build_coordinator_attach_command",
     "build_interactive_ssh_invocation",
     "query_outer_pane_views",
@@ -46,9 +48,18 @@ TRANSIENT_STOP_GRACE_SECONDS = 1.5
 STARTUP_DORMANT_GRACE_SECONDS = 15.0
 
 
+class OuterPaneView(NamedTuple):
+    """Authoritative outer terminal pane state returned by `query_outer_pane_views`."""
+
+    pane_id: str
+    terminal_id: str
+    dormant: bool
+    dormant_text_loaded: bool
+
+
 async def query_outer_pane_views(
     terminal_session: str,
-) -> tuple[frozenset[str], dict[str, tuple[str, str, bool]]]:
+) -> tuple[frozenset[str], dict[str, OuterPaneView]]:
     """Return `(active_viewed_pane_ids, panes_by_key)` for `terminal_session`."""
     snapshot = await terminal_session_snapshot(terminal_session)
     viewed_ids: set[str] = set()
@@ -67,17 +78,18 @@ async def query_outer_pane_views(
             raw_panes = cp
     if raw_panes is None:
         raw_panes = list(await list_terminal_panes(terminal_session) or ())
-    panes_by_key: dict[str, tuple[str, str, bool]] = {}
+    panes_by_key: dict[str, OuterPaneView] = {}
     for entry in raw_panes:
         if not isinstance(entry, Mapping):
             continue
         mk = str(entry.get("managed_key") or entry.get("key") or "").strip()
         tid = str(entry.get("terminal_id") or "").strip()
         if mk and tid:
-            panes_by_key[mk] = (
-                str(entry.get("pane_id") or "").strip(),
-                tid,
-                bool(entry.get("dormant")),
+            panes_by_key[mk] = OuterPaneView(
+                pane_id=str(entry.get("pane_id") or "").strip(),
+                terminal_id=tid,
+                dormant=bool(entry.get("dormant")),
+                dormant_text_loaded=bool(entry.get("dormant_text_loaded")),
             )
     return frozenset(viewed_ids), panes_by_key
 

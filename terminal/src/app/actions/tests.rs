@@ -554,6 +554,7 @@ fn apply_workspace_git_statuses_ignores_unrequested_branch_changes() {
             demand: crate::workspace::GitStatusRefreshDemand {
                 branch: false,
                 ahead_behind: true,
+                repo_discovery: false,
             },
             auto_label: "one".into(),
             branch: Some("new".into()),
@@ -1905,7 +1906,7 @@ fn devin_state_report_refreshes_session_without_overriding_screen_state() {
 
     state.handle_app_event(AppEvent::StateChanged {
         pane_id,
-        agent: Some(Agent::Devin),
+        agent: Some(Agent::Claude),
         state: AgentState::Idle,
         visible_blocker: false,
         visible_working: false,
@@ -1914,12 +1915,12 @@ fn devin_state_report_refreshes_session_without_overriding_screen_state() {
     });
     state.handle_app_event(AppEvent::HookStateReported {
         pane_id,
-        source: "herdr:devin".into(),
-        agent_label: "devin".into(),
+        source: "herdr:claude".into(),
+        agent_label: "claude".into(),
         state: AgentState::Working,
         message: None,
         seq: Some(1),
-        session_ref: crate::agent_meta::resume::AgentSessionRef::id("devin-session"),
+        session_ref: crate::agent_meta::resume::AgentSessionRef::id("claude-session"),
     });
 
     let terminal = state.terminals.get(&terminal_id).unwrap();
@@ -2036,7 +2037,7 @@ fn background_idle_sets_finished_toast() {
 
     state.handle_app_event(AppEvent::StateChanged {
         pane_id: bg_pane_id,
-        agent: Some(Agent::Droid),
+        agent: Some(Agent::Codex),
         state: AgentState::Idle,
         visible_blocker: false,
         visible_working: false,
@@ -2046,7 +2047,7 @@ fn background_idle_sets_finished_toast() {
 
     let toast = state.toast.as_ref().unwrap();
     assert_eq!(toast.kind, ToastKind::Finished);
-    assert_eq!(toast.title, "droid finished");
+    assert_eq!(toast.title, "codex finished");
     assert_eq!(toast.context, "background · 2");
     let target = toast.target.as_ref().expect("toast target");
     assert_eq!(&target.workspace_id, &state.workspaces[1].id);

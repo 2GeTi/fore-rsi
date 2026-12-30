@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::detect::{Agent, AgentState};
 use crate::layout::PaneId;
+#[cfg(test)]
 use crate::workspace::{GitStatusCacheEntry, WorkspaceGitStatus};
 
 /// An event from a background task to the main loop.
@@ -97,6 +98,7 @@ pub enum AppEvent {
         seq: Option<u64>,
     },
     /// Remote agent detection manifest update check finished.
+    #[cfg(test)]
     AgentDetectionManifestsUpdated {
         updated: Vec<crate::detect::manifest_update::ManifestUpdateCommit>,
         activated: Vec<crate::detect::Agent>,
@@ -115,6 +117,7 @@ pub enum AppEvent {
         cwd: std::path::PathBuf,
     },
     /// Background git status refresh completed for workspaces.
+    #[cfg(test)]
     GitStatusRefreshed {
         results: Vec<WorkspaceGitStatus>,
         cache_updates: Vec<(std::path::PathBuf, GitStatusCacheEntry)>,

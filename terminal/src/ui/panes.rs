@@ -421,7 +421,7 @@ pub(super) fn compute_pane_infos_for_tab(
             if let Some(raw) = terminal.effective_dormant_text() {
                 terminal.record_dormant_inner_size(pane_inner.width, pane_inner.height);
                 let (dormant_inner, dormant_bar, _) = dormant_pane_layout_and_metrics(
-                    raw,
+                    &raw,
                     pane_inner,
                     app.pane_scrollbars,
                     terminal.dormant_scroll_offset,
@@ -475,7 +475,7 @@ pub(super) fn compute_pane_infos_for_tab(
             if let Some(raw) = terminal.effective_dormant_text() {
                 terminal.record_dormant_inner_size(pane_inner.width, pane_inner.height);
                 let (dormant_inner, dormant_bar, _) = dormant_pane_layout_and_metrics(
-                    raw,
+                    &raw,
                     pane_inner,
                     app.pane_scrollbars,
                     terminal.dormant_scroll_offset,
@@ -559,7 +559,7 @@ pub(super) fn render_panes(
                 let metrics = render_dormant_ansi_text(
                     frame,
                     info.inner_rect,
-                    dormant_text,
+                    &dormant_text,
                     terminal.dormant_scroll_offset,
                 );
                 if let (Some(track), Some(metrics)) = (info.scrollbar_rect, metrics) {
@@ -571,6 +571,13 @@ pub(super) fn render_panes(
                         info.is_focused,
                     );
                 }
+            } else if terminal.dormant {
+                frame.render_widget(
+                    Paragraph::new("  Reloading transcript...")
+                        .style(Style::default().add_modifier(Modifier::DIM))
+                        .wrap(Wrap { trim: false }),
+                    info.inner_rect,
+                );
             }
         }
     }
@@ -641,15 +648,19 @@ fn parse_dormant_ansi_lines(raw: &str) -> Vec<Line<'static>> {
 struct DormantParsedDoc {
     lines: Vec<Line<'static>>,
     span_widths: Vec<usize>,
+    approx_bytes: usize,
 }
 
 struct DormantWrappedDoc {
     parsed: Arc<DormantParsedDoc>,
     prefix_rows: Vec<usize>,
+    approx_bytes: usize,
 }
 
-const MAX_DORMANT_PARSED_CACHE: usize = 256;
-const MAX_DORMANT_WRAPPED_CACHE: usize = 512;
+const MAX_DORMANT_PARSED_CACHE: usize = 32;
+const MAX_DORMANT_PARSED_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DORMANT_WRAPPED_CACHE: usize = 64;
+const MAX_DORMANT_WRAPPED_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 type DormantParsedCacheEntry = ((u64, usize), Arc<DormantParsedDoc>);
 type DormantWrappedCacheEntry = ((u64, usize, u16), Arc<DormantWrappedDoc>);
@@ -681,7 +692,7 @@ fn cached_dormant_parsed(raw: &str, key: (u64, usize)) -> Arc<DormantParsedDoc> 
         return hit;
     }
     let lines = parse_dormant_ansi_lines(raw);
-    let span_widths = lines
+    let span_widths: Vec<usize> = lines
         .iter()
         .map(|line| {
             line.spans
@@ -690,13 +701,28 @@ fn cached_dormant_parsed(raw: &str, key: (u64, usize)) -> Arc<DormantParsedDoc> 
                 .sum()
         })
         .collect();
-    let built = Arc::new(DormantParsedDoc { lines, span_widths });
+    let approx_bytes = raw.len().saturating_add(
+        span_widths
+            .len()
+            .saturating_mul(std::mem::size_of::<usize>()),
+    );
+    let built = Arc::new(DormantParsedDoc {
+        lines,
+        span_widths,
+        approx_bytes,
+    });
     DORMANT_PARSED_CACHE.with(|cache| {
         let mut guard = cache.borrow_mut();
-        if guard.len() >= MAX_DORMANT_PARSED_CACHE {
-            guard.pop_front();
-        }
         guard.push_back((key, Arc::clone(&built)));
+        let mut total_bytes: usize = guard.iter().map(|(_, doc)| doc.approx_bytes).sum();
+        while (guard.len() > MAX_DORMANT_PARSED_CACHE
+            || total_bytes > MAX_DORMANT_PARSED_CACHE_BYTES)
+            && guard.len() > 1
+        {
+            if let Some((_, evicted)) = guard.pop_front() {
+                total_bytes = total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
     });
     built
 }
@@ -741,16 +767,28 @@ fn cached_dormant_wrapped_with_key(
         acc = acc.saturating_add(rows);
         prefix_rows.push(acc);
     }
+    let approx_bytes = parsed.approx_bytes.saturating_add(
+        prefix_rows
+            .len()
+            .saturating_mul(std::mem::size_of::<usize>()),
+    );
     let built = Arc::new(DormantWrappedDoc {
         parsed,
         prefix_rows,
+        approx_bytes,
     });
     DORMANT_WRAPPED_CACHE.with(|cache| {
         let mut guard = cache.borrow_mut();
-        if guard.len() >= MAX_DORMANT_WRAPPED_CACHE {
-            guard.pop_front();
-        }
         guard.push_back((wrap_key, Arc::clone(&built)));
+        let mut total_bytes: usize = guard.iter().map(|(_, doc)| doc.approx_bytes).sum();
+        while (guard.len() > MAX_DORMANT_WRAPPED_CACHE
+            || total_bytes > MAX_DORMANT_WRAPPED_CACHE_BYTES)
+            && guard.len() > 1
+        {
+            if let Some((_, evicted)) = guard.pop_front() {
+                total_bytes = total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
     });
     built
 }

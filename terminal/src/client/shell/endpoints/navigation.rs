@@ -300,9 +300,6 @@ impl ClientShellState {
                         workspace_id,
                     })
                 }
-                ClientEndpointFocusTarget::Tab(tab_id) => {
-                    crate::api::types::Method::TabFocus(crate::api::types::TabTarget { tab_id })
-                }
                 ClientEndpointFocusTarget::Pane(pane_id) => {
                     crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget { pane_id })
                 }

@@ -349,13 +349,18 @@ async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
         viewed_ids, panes_by_key = await query_outer_pane_views(terminal_session_name)
         viewed_keys = {
             pane_key
-            for pane_key, (pane_id, _tid, dormant) in panes_by_key.items()
-            if pane_id in viewed_ids and dormant and pane_key in registry
+            for pane_key, view in panes_by_key.items()
+            if view.pane_id in viewed_ids and view.dormant and pane_key in registry
         }
-        # Drop any pane from LRU that was promoted into a live PTY or removed.
+        # Drop any pane from LRU that was promoted into a live PTY, removed, or evicted by the server LRU.
         for tracked_key in list(hydrated_lru):
             pane_info = panes_by_key.get(tracked_key)
-            if pane_info is None or not pane_info[2] or tracked_key not in registry:
+            if (
+                pane_info is None
+                or not pane_info.dormant
+                or not pane_info.dormant_text_loaded
+                or tracked_key not in registry
+            ):
                 hydrated_lru.pop(tracked_key, None)
 
         for pane_key in viewed_keys:
@@ -386,7 +391,7 @@ async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
             # Re-verify pane is still dormant before updating so a concurrently resumed PTY wins.
             _, fresh_panes = await query_outer_pane_views(terminal_session_name)
             fresh_info = fresh_panes.get(pane_key)
-            if fresh_info is not None and not fresh_info[2]:
+            if fresh_info is not None and not fresh_info.dormant:
                 continue
             await ensure_terminal_pane(
                 terminal_session_name,
@@ -410,7 +415,7 @@ async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
             if spec is None:
                 continue
             pane_info = panes_by_key.get(evict_key)
-            if pane_info is not None and not pane_info[2]:
+            if pane_info is not None and not pane_info.dormant:
                 continue
             stub = format_dormant_member_header(
                 spec.workgroup_name,

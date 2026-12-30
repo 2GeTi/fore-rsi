@@ -297,17 +297,6 @@ pub fn client_socket_path_for(name: Option<&str>) -> PathBuf {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn handoff_socket_path_for_current_session() -> PathBuf {
-    let dir = data_dir();
-    let pid = std::process::id();
-    resolve_unix_socket_path(
-        &dir,
-        &format!("herdr-handoff-{pid}.sock"),
-        &format!("-h-{pid}.sock"),
-    )
-}
-
 pub fn list_sessions() -> std::io::Result<Vec<SessionInfo>> {
     let fore_rsi = crate::build_info::FORERSI_VERSION.is_some();
     let mut sessions = if fore_rsi {
@@ -1355,16 +1344,6 @@ mod tests {
         let _stream = crate::ipc::connect_local_stream(&api_path).unwrap();
         drop(listener);
         let _ = std::fs::remove_file(&api_path);
-
-        let handoff_path = handoff_socket_path_for_current_session();
-        assert!(
-            handoff_path.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
-            "handoff socket too long: {}",
-            handoff_path.display()
-        );
-        let handoff_listener = crate::server::handoff::bind_listener(&handoff_path).unwrap();
-        drop(handoff_listener);
-        let _ = std::fs::remove_file(&handoff_path);
 
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var("XDG_STATE_HOME");

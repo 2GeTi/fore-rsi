@@ -385,7 +385,7 @@ pub(in crate::server) fn render_pane_surface(
                                     let raw = terminal.effective_dormant_text()?;
                                     let (_, _, metrics) =
                                         crate::ui::dormant_pane_layout_and_metrics(
-                                            raw,
+                                            &raw,
                                             pane.inner_rect,
                                             false,
                                             terminal.dormant_scroll_offset,

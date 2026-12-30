@@ -20,13 +20,11 @@ mod git;
 mod tab;
 
 #[cfg(test)]
-use self::git::git_branch;
-pub(crate) use self::{git::git_status_snapshot_for_cwd_with_demand, tab::MovedPane};
+pub use self::git::{GitSpaceMetadata, GitStatusCacheEntry, GitStatusRefreshDemand};
+pub(crate) use self::tab::MovedPane;
+#[allow(unused_imports)]
 pub use self::{
-    git::{
-        derive_label_from_cwd, fallback_label_from_cwd, git_space_metadata, git_status_cache_key,
-        GitSpaceMetadata, GitStatusCacheEntry, GitStatusRefreshDemand,
-    },
+    git::{derive_label_from_cwd, fallback_label_from_cwd},
     tab::{NewPane, Tab},
 };
 
@@ -39,6 +37,7 @@ pub struct WorktreeSpaceMembership {
     pub is_linked_worktree: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceGitStatus {
     pub workspace_id: String,
@@ -51,40 +50,13 @@ pub struct WorkspaceGitStatus {
     pub space: Option<GitSpaceMetadata>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceGitStatusSnapshot {
     pub auto_label: String,
     pub branch: Option<String>,
     pub ahead_behind: Option<(usize, usize)>,
     pub space: Option<GitSpaceMetadata>,
-}
-
-impl WorkspaceGitStatusSnapshot {
-    pub fn into_workspace_status(
-        self,
-        workspace_id: String,
-        resolved_identity_cwd: PathBuf,
-        status_cache_key: PathBuf,
-        demand: GitStatusRefreshDemand,
-    ) -> WorkspaceGitStatus {
-        let auto_label = self
-            .space
-            .as_ref()
-            .map(|space| {
-                self::git::automatic_workspace_label(&resolved_identity_cwd, &space.repo_root)
-            })
-            .unwrap_or_else(|| fallback_label_from_cwd(&resolved_identity_cwd));
-        WorkspaceGitStatus {
-            workspace_id,
-            resolved_identity_cwd,
-            status_cache_key,
-            demand,
-            auto_label,
-            branch: self.branch,
-            ahead_behind: self.ahead_behind,
-            space: self.space,
-        }
-    }
 }
 
 static NEXT_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -171,12 +143,14 @@ pub struct Workspace {
     /// Automatic workspace label cached outside the render path.
     pub(crate) cached_auto_label: String,
     /// Cache key for periodic Git status associated with `cached_identity_cwd`.
+    #[cfg(test)]
     pub(crate) cached_git_status_key: PathBuf,
     /// Cached current git branch for the workspace repo.
     pub(crate) cached_git_branch: Option<String>,
     /// Cached ahead/behind counts for the workspace repo's current branch upstream.
     pub(crate) cached_git_ahead_behind: Option<(usize, usize)>,
     /// Cached derived Git repo metadata for worktree actions and status display.
+    #[cfg(test)]
     pub(crate) cached_git_space: Option<GitSpaceMetadata>,
     /// Explicit Herdr-managed worktree grouping provenance.
     pub worktree_space: Option<WorktreeSpaceMembership>,
@@ -239,9 +213,11 @@ impl Workspace {
             identity_cwd: identity_cwd.clone(),
             cached_identity_cwd: identity_cwd.clone(),
             cached_auto_label: fallback_label_from_cwd(&identity_cwd),
+            #[cfg(test)]
             cached_git_status_key: identity_cwd,
             cached_git_branch: None,
             cached_git_ahead_behind: None,
+            #[cfg(test)]
             cached_git_space: None,
             worktree_space: None,
             metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
@@ -321,9 +297,11 @@ impl Workspace {
                 identity_cwd: initial_cwd.clone(),
                 cached_identity_cwd: initial_cwd.clone(),
                 cached_auto_label: fallback_label_from_cwd(&initial_cwd),
+                #[cfg(test)]
                 cached_git_status_key: initial_cwd,
                 cached_git_branch: None,
                 cached_git_ahead_behind: None,
+                #[cfg(test)]
                 cached_git_space: None,
                 worktree_space: None,
                 metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
@@ -367,9 +345,11 @@ impl Workspace {
                 identity_cwd: initial_cwd.clone(),
                 cached_identity_cwd: initial_cwd.clone(),
                 cached_auto_label: fallback_label_from_cwd(&initial_cwd),
+                #[cfg(test)]
                 cached_git_status_key: initial_cwd,
                 cached_git_branch: None,
                 cached_git_ahead_behind: None,
+                #[cfg(test)]
                 cached_git_space: None,
                 worktree_space: None,
                 metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
@@ -1185,9 +1165,11 @@ impl Workspace {
             identity_cwd: identity_cwd.clone(),
             cached_identity_cwd: identity_cwd.clone(),
             cached_auto_label: fallback_label_from_cwd(&identity_cwd),
+            #[cfg(test)]
             cached_git_status_key: identity_cwd.clone(),
-            cached_git_branch: git_branch(&identity_cwd),
+            cached_git_branch: None,
             cached_git_ahead_behind: None,
+            #[cfg(test)]
             cached_git_space: None,
             worktree_space: None,
             metadata_tokens: crate::agent_meta::metadata_tokens::MetadataTokens::default(),
@@ -1552,25 +1534,6 @@ mod tests {
 
         assert_eq!(recovered.pane_id, source_pane);
         assert!(!target.tabs[0].panes.contains_key(&source_pane));
-    }
-
-    #[test]
-    fn linked_worktree_auto_label_uses_checkout_name_not_repo_name() {
-        let (base, repo, checkout) =
-            self::git::test_support::create_repo_with_linked_worktree("linked-auto-label");
-
-        let (status, _) =
-            git_status_snapshot_for_cwd_with_demand(&checkout, None, GitStatusRefreshDemand::ALL);
-        assert_eq!(
-            status.space.unwrap().repo_name,
-            repo.file_name().unwrap().to_str().unwrap()
-        );
-        assert_eq!(
-            status.auto_label,
-            checkout.file_name().unwrap().to_str().unwrap()
-        );
-
-        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

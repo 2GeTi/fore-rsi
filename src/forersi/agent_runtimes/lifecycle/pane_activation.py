@@ -62,6 +62,7 @@ class PaneActivationManager:
         self.terminal_session_name = terminal_session_name
         self.runtimes_by_pane: dict[str, AgentRuntime] = {}
         self.viewed_pane_ids: set[str] = set()
+        self.dormant_text_loaded_by_pane: dict[str, bool] = {}
         self.attached_clients: int = 0
         self.turn_process_semaphore = asyncio.Semaphore(
             self.resolve_concurrency_limit(
@@ -100,6 +101,7 @@ class PaneActivationManager:
             if owner is runtime and stale_pane_id != runtime.pane_id:
                 self.runtimes_by_pane.pop(stale_pane_id, None)
                 self.viewed_pane_ids.discard(stale_pane_id)
+                self.dormant_text_loaded_by_pane.pop(stale_pane_id, None)
         self.runtimes_by_pane[runtime.pane_id] = runtime
         if self.listener_task is None or self.listener_task.done():
             self.listener_task = asyncio.create_task(self.watch_focus_events())
@@ -111,8 +113,10 @@ class PaneActivationManager:
             if owner is runtime:
                 self.runtimes_by_pane.pop(pane_id, None)
                 self.viewed_pane_ids.discard(pane_id)
+                self.dormant_text_loaded_by_pane.pop(pane_id, None)
         if runtime.pane_id is not None:
             self.viewed_pane_ids.discard(runtime.pane_id)
+            self.dormant_text_loaded_by_pane.pop(runtime.pane_id, None)
         if not self.runtimes_by_pane and self.listener_task is not None:
             self.listener_task.cancel()
             self.listener_task = None
@@ -149,6 +153,17 @@ class PaneActivationManager:
             return False
         return pane_id in self.viewed_pane_ids
 
+    def is_dormant_text_loaded(self, pane_id: str | None) -> bool:
+        """Return whether the terminal server still holds this dormant pane's text in its LRU cache."""
+        if pane_id is None:
+            return False
+        return self.dormant_text_loaded_by_pane.get(pane_id, True)
+
+    def mark_dormant_text_loaded(self, pane_id: str | None) -> None:
+        """Record that a dormant pane's text was just pushed into the terminal server's LRU cache."""
+        if pane_id is not None:
+            self.dormant_text_loaded_by_pane[pane_id] = True
+
     def notify_member_idle(self, runtime: AgentRuntime) -> None:
         """Schedule post-turn hibernation or LRU eviction once `runtime` enters an idle state."""
         if self.closed or runtime.is_entry_pane or runtime.closed:
@@ -168,6 +183,9 @@ class PaneActivationManager:
         if self.attached_clients <= 0:
             return
         targets = set(self.viewed_pane_ids - prior_viewed)
+        for pane_id in self.viewed_pane_ids:
+            if not self.is_dormant_text_loaded(pane_id):
+                targets.add(pane_id)
         if focused_pane_id and focused_pane_id in self.viewed_pane_ids:
             targets.add(focused_pane_id)
         for target_id in targets:
@@ -203,6 +221,16 @@ class PaneActivationManager:
                     self.viewed_pane_ids = {str(item) for item in raw_viewed if item}
                 else:
                     self.viewed_pane_ids = set()
+                raw_panes = snapshot.get("panes")
+                if isinstance(raw_panes, list):
+                    next_loaded: dict[str, bool] = {}
+                    for entry in raw_panes:
+                        if not isinstance(entry, dict):
+                            continue
+                        pane_id = str(entry.get("pane_id") or "")
+                        if pane_id and entry.get("dormant"):
+                            next_loaded[pane_id] = bool(entry.get("dormant_text_loaded", False))
+                    self.dormant_text_loaded_by_pane = next_loaded
                 self._last_snapshot_refresh_at = time.monotonic()
 
     async def watch_focus_events(self) -> None:

@@ -113,6 +113,12 @@ pub struct PaneSnapshot {
     pub launch_argv: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_key: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dormant: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +363,7 @@ fn capture_tab(
             .unwrap_or_default();
         let launch_argv = terminal.and_then(|terminal| terminal.launch_argv.clone());
         let managed_key = terminal.and_then(|terminal| terminal.managed_key.clone());
+        let dormant = terminal.is_some_and(|terminal| terminal.dormant);
         let agent_session = terminal.and_then(|terminal| {
             if let Some(authority) = terminal.hook_authority.as_ref() {
                 if let Some(session_ref) = authority.session_ref.as_ref() {
@@ -396,6 +403,7 @@ fn capture_tab(
                 agent_resume,
                 launch_argv,
                 managed_key,
+                dormant,
             },
         );
     }
@@ -716,6 +724,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 managed_key: None,
+                dormant: false,
             },
         );
         panes.insert(
@@ -729,6 +738,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 managed_key: None,
+                dormant: false,
             },
         );
 
@@ -1418,6 +1428,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 managed_key: None,
+                dormant: false,
             },
         );
         panes.insert(
@@ -1433,6 +1444,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 managed_key: None,
+                dormant: false,
             },
         );
 

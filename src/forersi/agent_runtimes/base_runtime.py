@@ -2192,13 +2192,16 @@ class AgentRuntime(ABC):
         live_headless = (
             self.headless_active and self.turn_in_progress and initial_state == "running"
         )
-        is_viewed = force_full_text or get_pane_activation_manager(
-            self.terminal_session_name
-        ).is_pane_viewed(self.pane_id)
+        manager = get_pane_activation_manager(self.terminal_session_name)
+        dormant_text_loaded = manager.is_dormant_text_loaded(self.pane_id)
+        if not dormant_text_loaded:
+            self._pushed_dormant_signature = None
+        is_viewed = force_full_text or manager.is_pane_viewed(self.pane_id)
         existing_ready = bool(
             self.pane_id is not None
             and self.terminal_id is not None
             and (self.dormant or self.headless_active)
+            and dormant_text_loaded
         )
         desired_sig: tuple[object, ...] | None = None
         if is_viewed:
@@ -2239,9 +2242,11 @@ class AgentRuntime(ABC):
         if desired_sig is not None:
             self._pushed_dormant_signature = desired_sig
             self._pushed_placeholder_live = False
+            manager.mark_dormant_text_loaded(pane["pane_id"])
         elif not keep_existing:
             self._pushed_dormant_signature = None
             self._pushed_placeholder_live = live_headless
+            manager.mark_dormant_text_loaded(pane["pane_id"])
         if pane.get("created"):
             self.failed_pane_id = pane["terminal_id"]
             if desired_sig is None:
