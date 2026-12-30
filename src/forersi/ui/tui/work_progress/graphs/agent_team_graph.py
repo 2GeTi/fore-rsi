@@ -1,21 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-agnostic Agent Team topology canvas and Coordinator refresh confirmation modal.
-
-`AgentTeamGraph` renders pre-computed `AgentTeamSnapshot` domain snapshots (from `team_snapshot.py`
-and `sidecar_graphs.py`) onto `VirtualizedCardCanvas` with O(1) pre-baked comet animations:
-- Consolidates rotated shift lineages (`explorer-1..explorer-1-7`) into one incumbent logical seat
-  card with a restrained shift badge (`第7棒` / `G7`) and accumulated delivery/review counts.
-- Orders stage pools vertically by cross-pool `#ID` collaboration affinity and routes labeled `#ID`
-  orthogonal bus wires across adjacent and pass-through stage columns without card collisions.
-- Renders upstream/downstream `TeamContextCard` columns for `sidecar-{knowledge,checker,watchdog}`
-  and stacks pools into a clean single-column layout on narrow (`< 86`-column / `375px`) viewports.
-"""
+"""Workflow-agnostic Agent Team topology canvas on `WireGrid` and Coordinator refresh modal."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar
 
@@ -29,29 +19,20 @@ from textual.geometry import Offset, Region
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
-from forersi.agent_runtimes.base_runtime import (
-    PAUSED_PANE_STATES,
-    TERMINAL_PANE_STATES,
-)
-from forersi.agent_runtimes.usage.store import (
-    infer_role_name,
-    parse_member_seat_and_generation,
-)
+from forersi.agent_runtimes.base_runtime import PAUSED_PANE_STATES, TERMINAL_PANE_STATES
+from forersi.agent_runtimes.usage.store import infer_role_name, parse_member_seat_and_generation
 from forersi.ui.tui.work_progress.graphs.canvas_view import (
-    ARROWHEAD,
-    BOX_LINE_GLYPHS,
-    BRIDGE_CROSS_GLYPH,
-    LINE_DOWN,
     LINE_LEFT,
     LINE_RIGHT,
-    LINE_UP,
     BakedCometBox,
     VirtualizedCardCanvas,
+    WireGrid,
     bake_comet_box,
     compose_box_and_wire_row,
     format_left_right_card_line,
     node_midpoint,
     padded_card_line,
+    wrap_framed_box,
 )
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
@@ -74,30 +55,55 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
     layout_pool_columns,
     order_stage_columns_by_affinity,
     partition_team_workgroups,
-    route_bus_wire,
 )
 
 if TYPE_CHECKING:
     from forersi.ui.tui.work_progress.graphs.sidecar_graphs import TeamContextCard
 
-__all__ = [
-    "AgentTeamGraph",
-    "CoordinatorRefreshModal",
-]
+__all__ = ["AgentTeamGraph", "CoordinatorRefreshModal"]
 
-_TEAM_PAD_X = 2
-_TEAM_PAD_Y = 0
-_HEADER_ROWS = 1
-_TEAM_CARD_HEIGHT = 4
-_PENDING_BOX_HEIGHT = 3
-_TEAM_ROW_GAP = 1
-_NARROW_STACK_THRESHOLD = 86
+_PAD_X, _PAD_Y, _CARD_H, _PENDING_H, _ROW_GAP, _NARROW_W = 2, 0, 4, 3, 1, 86
+_POOL_TITLES = {
+    "explorers": "Exploration pool",
+    "experimenters": "Experiment pool",
+    "checkers": "Review pool",
+    "watchdogs": "Oversight pool",
+    "knowledge": "Knowledge pool",
+}
+_RUNNING_STEPS = {
+    "parse_task": "Parsing task…",
+    "handle_team_inbox": "Handling escalation…",
+    "resume_guidance": "Confirming resume plan…",
+    "prepare_baseline": "Preparing #0 baseline…",
+    "bootstrap_baseline": "Preparing #0 baseline…",
+    "check_reference_adoption": "Reviewing reference adoption…",
+    "adopt_reference": "Reviewing reference adoption…",
+    "select_direction": "Selecting direction…",
+    "scope_and_design": "Scoping design…",
+    "check_knowledge": "Verifying knowledge cards…",
+    "curate_batch": "Curating knowledge…",
+    "curate_knowledge": "Curating knowledge…",
+    "distill_reference": "Distilling reference knowledge…",
+    "survey_and_screen": "Surveying primary sources…",
+    "author_knowledge": "Authoring knowledge cards…",
+    "review_workflow": "Cross-branch review…",
+    "diagnose_inner": "Diagnosing inner run…",
+}
+_STATIC_STATES = {
+    "ready": "Ready",
+    "queued": "Awaiting slot",
+    "auth_required": "Sign in required",
+    "quota_exhausted": "Awaiting quota",
+    "waiting": "Awaiting slot",
+    "sleeping": "Idle",
+    "paused": "Paused",
+    "retired": "Retired",
+    "failed": "Failed",
+}
 
 
 @dataclass(frozen=True, slots=True)
 class _TeamColumnSpec:
-    """Geometry and content specification for one horizontal `AgentTeamGraph` column."""
-
     kind: str  # "control" | "stage" | "context"
     key: str
     width: int
@@ -108,8 +114,6 @@ class _TeamColumnSpec:
 
 @dataclass(slots=True)
 class TeamPlacedCard:
-    """Positioned team or context card holding its pre-baked `BakedCometBox`."""
-
     x: int
     y: int
     width: int
@@ -124,51 +128,27 @@ class TeamPlacedCard:
 class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
     """Virtualized multi-pool canvas rendering any workflow, meta-workflow, or sidecar team."""
 
-    DEFAULT_CSS = """
-    AgentTeamGraph { height: 1fr; }
-    """
+    DEFAULT_CSS = "AgentTeamGraph { height: 1fr; }"
 
     def __init__(self) -> None:
-        """Initialize team wire buffers, wire labels, and snapshot state."""
         super().__init__()
         self.header_row: Text | None = None
         self.box_lines: dict[tuple[int, int], tuple[int, Text]] = {}
-        self.edge_h_cells: dict[tuple[int, int], int] = {}
-        self.edge_v_cells: dict[tuple[int, int], int] = {}
-        self.arrows_right: set[tuple[int, int]] = set()
-        self.wire_label_cells: dict[tuple[int, int], tuple[str, str]] = {}
-        self.oversight_tick_cells: dict[tuple[int, int], tuple[str, str]] = {}
+        self.wires = WireGrid()
         self.member_regions: dict[Region, AgentMemberSnapshot] = {}
         self.context_regions: dict[Region, TeamContextCard] = {}
-        self.snapshot: AgentTeamSnapshot = AgentTeamSnapshot()
-        self._multi_account_active: bool = False
-        self._account_peer_labels: tuple[str, ...] = ()
-        self._last_live = False
-        self._last_completed = False
-        self._last_standby_live = False
-        self._last_width_bucket = -1
-
-    def _viewport_width(self) -> int:
-        """Return current usable horizontal terminal cells (`0` before layout settles)."""
-        return (
-            self.scrollable_content_region.width
-            or self.size.width
-            or getattr(self.app.size, "width", 0)
-        )
+        self.snapshot = AgentTeamSnapshot()
+        self._multi_acct = False
+        self._acct_peers: tuple[str, ...] = ()
+        self._last_live = self._last_done = self._last_standby = False
+        self._last_bucket = -1
 
     @staticmethod
-    def _width_bucket(view_w: int) -> int:
-        """Classify `view_w` into responsive layout tiers (`0`: narrow, `1`: compact, `2`: wide)."""
-        if 0 < view_w < _NARROW_STACK_THRESHOLD:
-            return 0
-        if 0 < view_w < 148:
-            return 1
-        return 2
+    def _bucket(w: int) -> int:
+        return 0 if 0 < w < _NARROW_W else (1 if 0 < w < 148 else 2)
 
     def on_resize(self, event: events.Resize) -> None:
-        """Reflow columns when crossing responsive width breakpoints (`375px` vs `1440px`)."""
-        bucket = self._width_bucket(event.size.width)
-        if bucket != self._last_width_bucket and (
+        if self._bucket(event.size.width) != self._last_bucket and (
             self.snapshot.members
             or self.snapshot.context_cards
             or self.snapshot.pending_explorer_slots > 0
@@ -176,8 +156,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             self.show_team(
                 self.snapshot,
                 live=self._last_live,
-                completed=self._last_completed,
-                standby_live=self._last_standby_live,
+                completed=self._last_done,
+                standby_live=self._last_standby,
             )
 
     def show_team(
@@ -188,731 +168,485 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         completed: bool = False,
         standby_live: bool = False,
     ) -> None:
-        """Partition pools into responsive columns, bake consolidated seat cards, and route `#ID` wires."""
-        old_size = (self.canvas_width, self.canvas_height)
+        """Partition pools into responsive columns, bake seat cards, and route `#ID` wires."""
+        old_sz = (self.canvas_width, self.canvas_height)
         self.snapshot = snapshot
-        non_terminal_members = [m for m in snapshot.members if m.state not in TERMINAL_PANE_STATES]
-        profile_source = non_terminal_members if non_terminal_members else snapshot.members
-        distinct_profiles = {m.account_profile for m in profile_source if m.account_profile}
-        self._multi_account_active = len(distinct_profiles) >= 2 or any(
-            pool.enabled_count >= 2 or len({pid for _, pid in pool.seat_bindings if pid}) >= 2
-            for pool in snapshot.oauth_pools
+        src = [
+            m for m in snapshot.members if m.state not in TERMINAL_PANE_STATES
+        ] or snapshot.members
+        self._multi_acct = len({m.account_profile for m in src if m.account_profile}) >= 2 or any(
+            p.enabled_count >= 2
+            or len({pid for _, pid in p.seat_bindings if pid is not None and str(pid)}) >= 2
+            for p in snapshot.oauth_pools
         )
-        self._account_peer_labels = (
-            _collect_snapshot_account_peer_labels(snapshot) if self._multi_account_active else ()
-        )
-        self._last_live = live
-        self._last_completed = completed
-        self._last_standby_live = standby_live
-        view_w = self._viewport_width()
-        self._last_width_bucket = self._width_bucket(view_w)
-        self.box_lines = {}
-        self.edge_h_cells = {}
-        self.edge_v_cells = {}
-        self.arrows_right = set()
-        self.wire_label_cells = {}
-        self.oversight_tick_cells = {}
-        self.cards = []
-        self.active_nodes = []
-        self.member_regions = {}
-        self.context_regions = {}
-        self.header_row = None
+        self._acct_peers = _collect_account_peers(snapshot) if self._multi_acct else ()
+        self._last_live, self._last_done, self._last_standby = live, completed, standby_live
+        vw = self.viewport_width(0)
+        self._last_bucket = self._bucket(vw)
+        self.box_lines, self.cards, self.active_nodes = {}, [], []
+        self.member_regions, self.context_regions, self.header_row = {}, {}, None
+        self.wires.clear()
 
         if (
             not snapshot.members
             and not snapshot.context_cards
             and snapshot.pending_explorer_slots <= 0
         ):
-            self.canvas_width = 0
-            self.canvas_height = 0
+            self.canvas_width = self.canvas_height = 0
             self.canvas_rows = []
             self.sync_animation_timer()
-            self.flush_canvas(layout_changed=old_size != (0, 0))
+            self.flush_canvas(layout_changed=old_sz != (0, 0))
             return
 
-        global_members, non_global_groups = partition_team_workgroups(
-            snapshot.members,
-            include_pending_explorers=(live and snapshot.pending_explorer_slots > 0),
+        globals_m, non_g = partition_team_workgroups(
+            snapshot.members, include_pending_explorers=live and snapshot.pending_explorer_slots > 0
         )
-        col0_aux_groups, raw_stage_columns = layout_pool_columns(
-            non_global_groups,
+        aux_g, raw_st = layout_pool_columns(
+            non_g,
             control_pools=frozenset(snapshot.control_pools),
             active_links=snapshot.active_links,
         )
-        stage_columns = order_stage_columns_by_affinity(
-            raw_stage_columns,
-            snapshot=snapshot,
-            live=live,
+        stages = order_stage_columns_by_affinity(raw_st, snapshot=snapshot, live=live)
+        up_ctx = tuple(c for c in snapshot.context_cards if c.column == "upstream")
+        down_ctx = tuple(c for c in snapshot.context_cards if c.column == "downstream")
+        queues = dict(snapshot.pool_queues)
+        if snapshot.queued_experiment_ids:
+            queues["experimenters"] = tuple(
+                dict.fromkeys(
+                    (
+                        *queues.get("experimenters", ()),
+                        *(f"#{q}" for q in snapshot.queued_experiment_ids),
+                    )
+                )
+            )
+        reports = dict(snapshot.reports_by_agent)
+
+        narrow, compact = self._last_bucket == 0, self._last_bucket == 1
+        n_cols = (
+            int(bool(up_ctx)) + int(bool(globals_m or aux_g)) + len(stages) + int(bool(down_ctx))
         )
-        upstream_ctx = tuple(c for c in snapshot.context_cards if c.column == "upstream")
-        downstream_ctx = tuple(c for c in snapshot.context_cards if c.column == "downstream")
+        four_med = not narrow and not compact and n_cols >= 4 and 0 < vw < 168
+        card_w = min(42, max(24, max(24, (vw or 42) - 5) - 2)) if narrow else 0
+        ctrl_w = card_w or (27 if compact else 32)
+        auth_w = card_w or (34 if compact else (39 if four_med else 41))
+        exp_w = card_w or (31 if compact else (41 if four_med else 47))
+        stg_w = card_w or (29 if compact else 31)
+        ctx_w = card_w or (32 if compact else (42 if n_cols <= 2 else 39))
+        bus_w = 6 if (compact or four_med) else (7 if n_cols >= 4 else 8)
+        ctrl_gap = 3 if (compact or n_cols >= 4) else 4
 
-        if self._last_width_bucket == 0:
-            self._render_narrow_stacked_team(
-                snapshot,
-                global_members=global_members,
-                col0_aux_groups=col0_aux_groups,
-                stage_columns=stage_columns,
-                upstream_ctx=upstream_ctx,
-                downstream_ctx=downstream_ctx,
-                view_w=view_w,
-                live=live,
-                completed=completed,
-                standby_live=standby_live,
-                old_size=old_size,
+        cols: list[_TeamColumnSpec] = []
+        if up_ctx:
+            cols.append(
+                _TeamColumnSpec("context", up_ctx[0].group_title, ctx_w, context_cards=up_ctx)
             )
-            return
-
-        is_compact = self._last_width_bucket == 1
-        total_col_count = (
-            (1 if upstream_ctx else 0)
-            + (1 if (global_members or col0_aux_groups) else 0)
-            + len(stage_columns)
-            + (1 if downstream_ctx else 0)
-        )
-        is_four_col_medium = not is_compact and total_col_count >= 4 and 0 < view_w < 168
-        ctrl_w = 27 if is_compact else 32
-        author_w = 34 if is_compact else (39 if is_four_col_medium else 41)
-        exp_stage_w = 31 if is_compact else (41 if is_four_col_medium else 47)
-        stage_w = 29 if is_compact else 31
-        ctx_w = 32 if is_compact else (42 if total_col_count <= 2 else 39)
-        bus_w = 6 if (is_compact or is_four_col_medium) else (7 if total_col_count >= 4 else 8)
-        ctrl_gap = 3 if (is_compact or total_col_count >= 4) else 4
-
-        columns: list[_TeamColumnSpec] = []
-        if upstream_ctx:
-            columns.append(
+        if globals_m or aux_g:
+            cols.append(
                 _TeamColumnSpec(
-                    kind="context",
-                    key=upstream_ctx[0].group_title,
-                    width=ctx_w,
-                    context_cards=upstream_ctx,
+                    "control",
+                    "Control & oversight" if aux_g else "Control",
+                    ctrl_w,
+                    tuple(globals_m),
+                    tuple(aux_g),
                 )
             )
-        if global_members or col0_aux_groups:
-            ctrl_title = "Control & oversight" if col0_aux_groups else "Control"
-            columns.append(
-                _TeamColumnSpec(
-                    kind="control",
-                    key=ctrl_title,
-                    width=ctrl_w,
-                    members=tuple(global_members),
-                    aux_groups=tuple(col0_aux_groups),
-                )
+        for idx, (wg, ms) in enumerate(stages):
+            is_res = wg == "experimenters" or any(m.leased_units or m.monitoring_gpu for m in ms)
+            w = (
+                auth_w
+                if (idx == 0 and wg not in ("experimenters", "checkers"))
+                else (exp_w if is_res else stg_w)
             )
-        for s_idx, (col_wg, col_members) in enumerate(stage_columns):
-            is_resource_col = col_wg == "experimenters" or any(
-                bool(m.leased_units or m.monitoring_gpu) for m in col_members
-            )
-            if s_idx == 0 and col_wg not in ("experimenters", "checkers"):
-                w = author_w
-            elif is_resource_col:
-                w = exp_stage_w
-            else:
-                w = stage_w
-            columns.append(
-                _TeamColumnSpec(
-                    kind="stage",
-                    key=col_wg,
-                    width=w,
-                    members=tuple(col_members),
-                )
-            )
-        if downstream_ctx:
-            columns.append(
-                _TeamColumnSpec(
-                    kind="context",
-                    key=downstream_ctx[0].group_title,
-                    width=ctx_w,
-                    context_cards=downstream_ctx,
-                )
+            cols.append(_TeamColumnSpec("stage", wg, w, tuple(ms)))
+        if down_ctx:
+            cols.append(
+                _TeamColumnSpec("context", down_ctx[0].group_title, ctx_w, context_cards=down_ctx)
             )
 
-        if is_four_col_medium and view_w > 0 and len(columns) >= 4:
-            gaps_total = 2 * _TEAM_PAD_X + sum(
-                (ctrl_gap if columns[i - 1].kind == "control" else bus_w)
-                for i in range(1, len(columns))
+        if four_med and len(cols) >= 4:
+            gaps = 2 * _PAD_X + sum(
+                ctrl_gap if cols[i - 1].kind == "control" else bus_w for i in range(1, len(cols))
             )
-            excess = (sum(c.width for c in columns) + gaps_total) - view_w
-            if excess > 0:
-                widths = [c.width for c in columns]
+            ex = sum(c.width for c in cols) + gaps - vw
+            if ex > 0:
+                ws = [c.width for c in cols]
                 mins = [
                     29
                     if c.kind == "control"
-                    else (36 if idx == 1 else (34 if c.key == "experimenters" else 29))
-                    for idx, c in enumerate(columns)
+                    else (36 if i == 1 else (34 if c.key == "experimenters" else 29))
+                    for i, c in enumerate(cols)
                 ]
-                while excess > 0:
+                while ex > 0:
                     shrunk = False
-                    for idx in (1, 0, len(columns) - 1, 2):
-                        if idx < len(widths) and widths[idx] > mins[idx] and excess > 0:
-                            widths[idx] -= 1
-                            excess -= 1
-                            shrunk = True
+                    for i in (1, 0, len(cols) - 1, 2):
+                        if i < len(ws) and ws[i] > mins[i] and ex > 0:
+                            ws[i], ex, shrunk = ws[i] - 1, ex - 1, True
                     if not shrunk:
                         break
-                columns = [
-                    _TeamColumnSpec(
-                        kind=c.kind,
-                        key=c.key,
-                        width=w_adj,
-                        members=c.members,
-                        aux_groups=c.aux_groups,
-                        context_cards=c.context_cards,
-                    )
-                    for c, w_adj in zip(columns, widths, strict=True)
+                cols = [
+                    _TeamColumnSpec(c.kind, c.key, w, c.members, c.aux_groups, c.context_cards)
+                    for c, w in zip(cols, ws, strict=True)
                 ]
 
-        author_by_item = dict(snapshot.experiment_authors)
-        reports_by_agent = dict(snapshot.reports_by_agent)
-        pool_queues_map: dict[str, tuple[str, ...]] = dict(snapshot.pool_queues)
-        if snapshot.queued_experiment_ids:
-            prefixed_exp = tuple(f"#{qid}" for qid in snapshot.queued_experiment_ids)
-            existing_q = pool_queues_map.get("experimenters", ())
-            pool_queues_map["experimenters"] = tuple(dict.fromkeys((*existing_q, *prefixed_exp)))
-
-        cards_top_y = _TEAM_PAD_Y + _HEADER_ROWS
-        header_row = Text(" " * _TEAM_PAD_X, no_wrap=True)
-        cur_x = _TEAM_PAD_X
-
-        col_x_by_idx: list[int] = []
-        col_bottom_by_idx: list[int] = []
-        col_mids_by_idx: list[list[int]] = []
-        col_active_mids_by_idx: list[list[int]] = []
-        col_mid_by_agent: list[dict[str, int]] = []
-        col_mid_by_item: list[dict[str, list[int]]] = []
-        aux_oversight_mids: list[int] = []
-
-        for col_idx, spec in enumerate(columns):
-            if col_idx > 0:
-                prev_spec = columns[col_idx - 1]
-                gap_w = ctrl_gap if prev_spec.kind == "control" else bus_w
-                cur_x += prev_spec.width + gap_w
-                header_row.append(" " * gap_w)
-
-            col_x_by_idx.append(cur_x)
-            col_y = cards_top_y
-            mids: list[int] = []
-            active_mids: list[int] = []
-            mid_by_ag: dict[str, int] = {}
-            mid_by_it: dict[str, list[int]] = {}
-
-            if spec.kind == "control":
-                hdr_cell = Text(self.app.tr(spec.key), style="bold dim", no_wrap=True)
-                hdr_cell.truncate(spec.width, overflow="ellipsis", pad=True)
-                header_row.append_text(hdr_cell)
-
-                for entry_member in spec.members:
-                    card = self.build_control_column_card(
-                        entry_member,
-                        x=cur_x,
-                        y=col_y,
-                        width=spec.width,
-                        live=live,
-                        completed=completed,
-                        standby_live=standby_live,
-                        review_count=reports_by_agent.get(entry_member.agent, 0),
-                        in_aux_pool=False,
-                    )
-                    self.place_card(card)
-                    mids.append(node_midpoint(col_y, card.height))
-                    col_y += card.height + _TEAM_ROW_GAP
-
-                for aux_wg, aux_members in spec.aux_groups:
-                    busy_aux = count_working_members(aux_members, live=live, completed=completed)
-                    aux_hdr = self.format_pool_column_header(
-                        aux_wg,
-                        aux_members,
-                        busy_count=busy_aux,
-                        width=spec.width,
-                        live=live,
-                        explorer_slots=None,
-                        ready_conclusion_ids=(),
-                        queued_tokens=pool_queues_map.get(aux_wg, ()) if live else (),
-                    )
-                    self.box_lines[cur_x, col_y] = (spec.width, aux_hdr)
-                    col_y += 1
-                    for aux_member in aux_members:
-                        fallback_reviews = (
-                            snapshot.watchdog_review_count
-                            if (aux_wg == "watchdogs" and len(aux_members) == 1)
-                            else 0
-                        )
-                        aux_card = self.build_control_column_card(
-                            aux_member,
-                            x=cur_x,
-                            y=col_y,
-                            width=spec.width,
-                            live=live,
-                            completed=completed,
-                            review_count=reports_by_agent.get(aux_member.agent, fallback_reviews),
-                            in_aux_pool=True,
-                        )
-                        self.place_card(aux_card)
-                        aux_mid = node_midpoint(col_y, aux_card.height)
-                        mids.append(aux_mid)
-                        aux_oversight_mids.append(aux_mid)
-                        col_y += aux_card.height + _TEAM_ROW_GAP
-
-            elif spec.kind == "context":
-                hdr_cell = Text(self.app.tr(spec.key), style="bold dim", no_wrap=True)
-                hdr_cell.truncate(spec.width, overflow="ellipsis", pad=True)
-                header_row.append_text(hdr_cell)
-                for ctx_card in spec.context_cards:
-                    placed_ctx = self.build_context_card(
-                        ctx_card, x=cur_x, y=col_y, width=spec.width
-                    )
-                    self.place_card(placed_ctx)
-                    mid_y = node_midpoint(col_y, placed_ctx.height)
-                    mids.append(mid_y)
-                    if ctx_card.working or ctx_card.item_ids:
-                        active_mids.append(mid_y)
-                    for cid in ctx_card.item_ids:
-                        mid_by_it.setdefault(cid, []).append(mid_y)
-                    col_y += placed_ctx.height + _TEAM_ROW_GAP
-
-            else:
-                col_busy = 0
-                for member in spec.members:
-                    card, tracked_ids = self.build_column_member_card(
-                        member,
-                        x=cur_x,
-                        y=col_y,
-                        width=spec.width,
-                        live=live,
-                        completed=completed,
-                        queued_experiment_ids=snapshot.queued_experiment_ids,
-                        review_count=reports_by_agent.get(member.agent, 0),
-                    )
-                    if card.working or (
-                        live
-                        and (
-                            effective_member_state(member.state, live=live, completed=completed)
-                            == "waiting"
-                            or (member.monitoring_gpu and bool(member.item_ids))
-                        )
-                    ):
-                        col_busy += 1
-                    self.place_card(card)
-                    mid_y = node_midpoint(col_y, card.height)
-                    mids.append(mid_y)
-                    if card.working or tracked_ids:
-                        active_mids.append(mid_y)
-                    if not tracked_ids:
-                        mid_by_ag[member.agent] = mid_y
-                        for prior_ag in member.prior_agents:
-                            mid_by_ag.setdefault(prior_ag, mid_y)
-                    for tid in tracked_ids:
-                        mid_by_it.setdefault(tid, []).append(mid_y)
-                    col_y += card.height + _TEAM_ROW_GAP
-
-                if live and mids:
-                    for q_tok in pool_queues_map.get(spec.key, ()):
-                        bare_qid = str(q_tok).lstrip("#").strip()
-                        if bare_qid and bare_qid.isdecimal() and bare_qid not in mid_by_it:
-                            mid_by_it[bare_qid] = [mids[0]]
-
-                if spec.key == "explorers" and live and snapshot.pending_explorer_slots > 0:
-                    self.paint_pending_slots_box(
-                        cur_x, col_y, spec.width, snapshot.pending_explorer_slots
-                    )
-                    col_y += _PENDING_BOX_HEIGHT + _TEAM_ROW_GAP
-
-                hdr_cell = self.format_pool_column_header(
-                    spec.key,
-                    spec.members,
-                    busy_count=col_busy,
-                    width=spec.width,
-                    live=live,
-                    explorer_slots=snapshot.explorer_slots if spec.key == "explorers" else None,
-                    ready_conclusion_ids=(
-                        snapshot.pending_conclusion_ids
-                        if (live and spec.key == "explorers")
-                        else ()
-                    ),
-                    queued_tokens=pool_queues_map.get(spec.key, ()) if live else (),
-                )
-                header_row.append_text(hdr_cell)
-
-            col_bottom_by_idx.append(max(cards_top_y, col_y - _TEAM_ROW_GAP))
-            col_mids_by_idx.append(mids)
-            col_active_mids_by_idx.append(active_mids)
-            col_mid_by_agent.append(mid_by_ag)
-            col_mid_by_item.append(mid_by_it)
-
-        # Subtle oversight ticks coupling Column 0 (`watchdog-*`, `knowledge-*`) to Column 1.
-        if (
-            len(columns) >= 2
-            and columns[0].kind == "control"
-            and aux_oversight_mids
-            and col_bottom_by_idx[1] > cards_top_y
-        ):
-            tick_x0 = col_x_by_idx[0] + columns[0].width
-            tick_x1 = col_x_by_idx[1] - 1
-            max_target_y = col_bottom_by_idx[1] - 1
-            for o_mid in aux_oversight_mids:
-                if o_mid <= max_target_y and tick_x1 > tick_x0:
-                    for tx in range(tick_x0, tick_x1):
-                        self.oversight_tick_cells[tx, o_mid] = ("┄", "dim")
-                    self.oversight_tick_cells[tick_x1, o_mid] = ("▹", "dim")
-
-        # Route stage & sidecar collaboration wires (adjacent buses + non-colliding pass-throughs).
-        for dst_idx in range(1, len(columns)):
-            dst_spec = columns[dst_idx]
-            prev_spec = columns[dst_idx - 1]
-            if prev_spec.kind == "control":
-                continue
-
-            bus_x0 = col_x_by_idx[dst_idx - 1] + prev_spec.width
-            arrow_x = col_x_by_idx[dst_idx] - 2
-            usable_tracks = max(1, bus_w - 3)
-            adjacent_links: list[tuple[int, int, str]] = []
-            seen_adj: set[tuple[int, int]] = set()
-
-            if prev_spec.kind == "context" or dst_spec.kind == "context":
-                src_mids = col_active_mids_by_idx[dst_idx - 1] or col_mids_by_idx[dst_idx - 1]
-                dst_mids = col_active_mids_by_idx[dst_idx] or col_mids_by_idx[dst_idx]
-                shared_label = ""
-                for eid, s_ys in col_mid_by_item[dst_idx - 1].items():
-                    if eid in col_mid_by_item[dst_idx]:
-                        shared_label = f"#{eid}"
-                        for sy in s_ys:
-                            for dy in col_mid_by_item[dst_idx][eid]:
-                                if (sy, dy) not in seen_adj:
-                                    seen_adj.add((sy, dy))
-                                    adjacent_links.append((sy, dy, shared_label))
-                if not adjacent_links and src_mids and dst_mids:
-                    if len(src_mids) == 1:
-                        for dy in dst_mids:
-                            adjacent_links.append((src_mids[0], dy, ""))
-                    elif len(dst_mids) == 1:
-                        for sy in src_mids:
-                            adjacent_links.append((sy, dst_mids[0], ""))
-                    else:
-                        for sy, dy in zip(src_mids, dst_mids, strict=False):
-                            adjacent_links.append((sy, dy, ""))
-
-            elif live:
-                for eid, dst_ys in col_mid_by_item[dst_idx].items():
-                    src_ys = list(col_mid_by_item[dst_idx - 1].get(eid, ()))
-                    if (
-                        not src_ys
-                        and (author := author_by_item.get(eid))
-                        and (a_mid := col_mid_by_agent[dst_idx - 1].get(author)) is not None
-                    ):
-                        src_ys = [a_mid]
-                    for sy in src_ys:
-                        for dy in dst_ys:
-                            if (sy, dy) not in seen_adj:
-                                seen_adj.add((sy, dy))
-                                adjacent_links.append((sy, dy, f"#{eid}"))
-
-                # Pass-through wires for 2-hop handoffs (e.g. `explorers -> checkers` skipping `experimenters`).
-                if dst_idx >= 2 and columns[dst_idx - 2].kind == "stage":
-                    origin_idx = dst_idx - 2
-                    mid_idx = dst_idx - 1
-                    mid_col_x = col_x_by_idx[mid_idx]
-                    mid_col_w = columns[mid_idx].width
-                    mid_bottom = col_bottom_by_idx[mid_idx]
-                    bus0_x0 = col_x_by_idx[origin_idx] + columns[origin_idx].width
-                    usable_tracks_0 = max(1, (mid_col_x - bus0_x0) - 3)
-                    used_pass_ys: set[int] = set()
-                    pass_idx = 0
-                    for eid, dst_ys in col_mid_by_item[dst_idx].items():
-                        if eid in col_mid_by_item[mid_idx]:
-                            continue
-                        origin_ys = list(col_mid_by_item[origin_idx].get(eid, ()))
-                        if (
-                            not origin_ys
-                            and (author := author_by_item.get(eid))
-                            and (a_mid := col_mid_by_agent[origin_idx].get(author)) is not None
-                        ):
-                            origin_ys = [a_mid]
-                        for sy in origin_ys:
-                            for dy in dst_ys:
-                                if sy > mid_bottom and sy not in used_pass_ys:
-                                    pass_y = sy
-                                else:
-                                    pass_y = mid_bottom + 1
-                                    while pass_y in used_pass_ys:
-                                        pass_y += 1
-                                used_pass_ys.add(pass_y)
-                                pivot_0 = bus0_x0 + 1 + (pass_idx % usable_tracks_0)
-                                pivot_1 = bus_x0 + 1 + (pass_idx % usable_tracks)
-                                pass_idx += 1
-                                route_bus_wire(
-                                    self.edge_h_cells,
-                                    self.edge_v_cells,
-                                    (bus0_x0, sy),
-                                    (mid_col_x - 1, pass_y),
-                                    pivot_0,
-                                )
-                                for px in range(mid_col_x, mid_col_x + mid_col_w):
-                                    self.edge_h_cells[px, pass_y] = (
-                                        self.edge_h_cells.get((px, pass_y), 0)
-                                        | LINE_LEFT
-                                        | LINE_RIGHT
-                                    )
-                                self._stamp_wire_label(
-                                    mid_col_x + (mid_col_w // 2),
-                                    pass_y,
-                                    f"#{eid}",
-                                    min_x=mid_col_x + 1,
-                                    max_x=mid_col_x + mid_col_w - 2,
-                                )
-                                self.arrows_right.add((arrow_x, dy))
-                                route_bus_wire(
-                                    self.edge_h_cells,
-                                    self.edge_v_cells,
-                                    (bus_x0, pass_y),
-                                    (arrow_x - 1, dy),
-                                    pivot_1,
-                                )
-
-                if (
-                    not adjacent_links
-                    and col_mids_by_idx[dst_idx - 1]
-                    and col_mids_by_idx[dst_idx]
-                    and (col_active_mids_by_idx[dst_idx] or col_active_mids_by_idx[dst_idx - 1])
-                    and (
-                        (prev_spec.key, dst_spec.key) in snapshot.active_links
-                        or (dst_spec.key, prev_spec.key) in snapshot.active_links
-                    )
-                ):
-                    for dy in col_active_mids_by_idx[dst_idx] or col_mids_by_idx[dst_idx][:1]:
-                        pair = (col_mids_by_idx[dst_idx - 1][0], dy)
-                        if pair not in seen_adj:
-                            seen_adj.add(pair)
-                            adjacent_links.append((pair[0], pair[1], ""))
-
-            for link_idx, (src_y, dst_y, wire_tag) in enumerate(adjacent_links):
-                pivot_x = bus_x0 + 1 + (link_idx % usable_tracks)
-                self.arrows_right.add((arrow_x, dst_y))
-                route_bus_wire(
-                    self.edge_h_cells,
-                    self.edge_v_cells,
-                    (bus_x0, src_y),
-                    (arrow_x - 1, dst_y),
-                    pivot_x,
-                )
-                if wire_tag and src_y == dst_y and bus_w >= len(wire_tag) + 3:
-                    self._stamp_wire_label(
-                        bus_x0 + (bus_w - 1) // 2,
-                        dst_y,
-                        wire_tag,
-                        min_x=bus_x0 + 1,
-                        max_x=arrow_x - 1,
-                    )
-
-        self.header_row = header_row
-        self._finalize_team_canvas(old_size=old_size)
-
-    def _render_narrow_stacked_team(
-        self,
-        snapshot: AgentTeamSnapshot,
-        *,
-        global_members: Sequence[AgentMemberSnapshot],
-        col0_aux_groups: Sequence[tuple[str, list[AgentMemberSnapshot]]],
-        stage_columns: Sequence[tuple[str, list[AgentMemberSnapshot]]],
-        upstream_ctx: Sequence[TeamContextCard],
-        downstream_ctx: Sequence[TeamContextCard],
-        view_w: int,
-        live: bool,
-        completed: bool,
-        standby_live: bool,
-        old_size: tuple[int, int],
-    ) -> None:
-        """Stack pools cleanly into one unclipped responsive column on narrow (`375px`) viewports."""
-        pad_x = 1
-        usable_w = max(24, (view_w or 42) - 5)
-        card_w = min(42, max(24, usable_w - 2 * pad_x))
-        reports_by_agent = dict(snapshot.reports_by_agent)
-        pool_queues_map: dict[str, tuple[str, ...]] = dict(snapshot.pool_queues)
-        if snapshot.queued_experiment_ids:
-            prefixed_exp = tuple(f"#{qid}" for qid in snapshot.queued_experiment_ids)
-            existing_q = pool_queues_map.get("experimenters", ())
-            pool_queues_map["experimenters"] = tuple(dict.fromkeys((*existing_q, *prefixed_exp)))
-
-        cur_y = _TEAM_PAD_Y
-
-        def _put_section_header(label_text: Text) -> None:
-            nonlocal cur_y
-            hdr = label_text.copy()
-            hdr.truncate(card_w, overflow="ellipsis", pad=True)
-            self.box_lines[pad_x, cur_y] = (card_w, hdr)
-            cur_y += 1
-
-        if upstream_ctx:
-            _put_section_header(Text(self.app.tr(upstream_ctx[0].group_title), style="bold dim"))
-            for ctx_c in upstream_ctx:
-                placed = self.build_context_card(ctx_c, x=pad_x, y=cur_y, width=card_w)
-                self.place_card(placed)
-                cur_y += placed.height + _TEAM_ROW_GAP
-
-        if global_members or col0_aux_groups:
-            ctrl_key = "Control & oversight" if col0_aux_groups else "Control"
-            _put_section_header(Text(self.app.tr(ctrl_key), style="bold dim"))
-            for entry_m in global_members:
-                card = self.build_control_column_card(
-                    entry_m,
-                    x=pad_x,
-                    y=cur_y,
-                    width=card_w,
+        if narrow:
+            cy = _PAD_Y
+            for sp in cols:
+                hdr = self._spec_header(sp, queues, live=live, completed=completed)
+                hdr.truncate(sp.width, overflow="ellipsis", pad=True)
+                self.box_lines[1, cy] = (sp.width, hdr)
+                cy, _, _, _, _, _ = self._place_spec(
+                    sp,
+                    1,
+                    cy + 1,
+                    queues,
+                    reports,
                     live=live,
                     completed=completed,
-                    standby_live=standby_live,
-                    review_count=reports_by_agent.get(entry_m.agent, 0),
-                    in_aux_pool=False,
+                    standby=standby_live,
                 )
-                self.place_card(card)
-                cur_y += card.height + _TEAM_ROW_GAP
-            for aux_wg, aux_ms in col0_aux_groups:
-                busy_aux = count_working_members(aux_ms, live=live, completed=completed)
-                aux_hdr = self.format_pool_column_header(
-                    aux_wg,
-                    aux_ms,
-                    busy_count=busy_aux,
-                    width=card_w,
+            self._finalize(old_sz, pad_x=1)
+            return
+
+        top_y = _PAD_Y + 1
+        hdr_row = Text(" " * _PAD_X, no_wrap=True)
+        cx = _PAD_X
+        col_x, col_bot, col_mids, col_act, col_ag, col_it, aux_mids = [], [], [], [], [], [], []
+        for idx, sp in enumerate(cols):
+            if idx:
+                gw = ctrl_gap if cols[idx - 1].kind == "control" else bus_w
+                cx += cols[idx - 1].width + gw
+                hdr_row.append(" " * gw)
+            col_x.append(cx)
+            cy, mids, acts, amids, mag, mit = self._place_spec(
+                sp, cx, top_y, queues, reports, live=live, completed=completed, standby=standby_live
+            )
+            hdr = self._spec_header(sp, queues, live=live, completed=completed)
+            hdr.truncate(sp.width, overflow="ellipsis", pad=True)
+            hdr_row.append_text(hdr)
+            col_bot.append(max(top_y, cy - _ROW_GAP))
+            col_mids.append(mids)
+            col_act.append(acts)
+            col_ag.append(mag)
+            col_it.append(mit)
+            aux_mids.extend(amids)
+
+        if len(cols) >= 2 and cols[0].kind == "control" and aux_mids and col_bot[1] > top_y:
+            tx0, tx1 = col_x[0] + cols[0].width, col_x[1] - 1
+            for om in aux_mids:
+                if om <= col_bot[1] - 1 and tx1 > tx0:
+                    for tx in range(tx0, tx1):
+                        self.wires.labels[tx, om] = ("┄", "dim")
+                    self.wires.labels[tx1, om] = ("▹", "dim")
+
+        self._route_buses(
+            cols, col_x, col_bot, col_mids, col_act, col_ag, col_it, bus_w=bus_w, live=live
+        )
+        self.header_row = hdr_row
+        self._finalize(old_sz)
+
+    def _spec_header(
+        self,
+        sp: _TeamColumnSpec,
+        queues: Mapping[str, tuple[str, ...]],
+        *,
+        live: bool,
+        completed: bool,
+    ) -> Text:
+        if sp.kind != "stage":
+            return Text(self.app.tr(sp.key), style="bold dim", no_wrap=True)
+        busy = sum(
+            1
+            for m in sp.members
+            if live
+            and (
+                effective_member_state(m.state, live=live, completed=completed)
+                in ("running", "queued", "waiting")
+                or (m.monitoring_gpu and bool(m.item_ids))
+            )
+        )
+        return self.format_pool_column_header(
+            sp.key,
+            sp.members,
+            busy_count=busy,
+            width=sp.width,
+            live=live,
+            explorer_slots=self.snapshot.explorer_slots if sp.key == "explorers" else None,
+            ready_conclusion_ids=self.snapshot.pending_conclusion_ids
+            if (live and sp.key == "explorers")
+            else (),
+            queued_tokens=queues.get(sp.key, ()) if live else (),
+        )
+
+    def _place_spec(
+        self,
+        sp: _TeamColumnSpec,
+        x: int,
+        y: int,
+        queues: Mapping[str, tuple[str, ...]],
+        reports: Mapping[str, int],
+        *,
+        live: bool,
+        completed: bool,
+        standby: bool,
+    ) -> tuple[int, list[int], list[int], list[int], dict[str, int], dict[str, list[int]]]:
+        mids, acts, aux_mids = [], [], []
+        mag: dict[str, int] = {}
+        mit: dict[str, list[int]] = {}
+        if sp.kind == "context":
+            for c in sp.context_cards:
+                card = self._build_context_card(c, x, y, sp.width)
+                self._place_card(card)
+                my = node_midpoint(y, card.height)
+                mids.append(my)
+                if c.working or c.item_ids:
+                    acts.append(my)
+                for cid in c.item_ids:
+                    mit.setdefault(cid, []).append(my)
+                y += card.height + _ROW_GAP
+            return y, mids, acts, aux_mids, mag, mit
+
+        if sp.kind == "control":
+            for m in sp.members:
+                card = self._build_member_card(
+                    m,
+                    x,
+                    y,
+                    sp.width,
+                    live=live,
+                    completed=completed,
+                    standby=standby,
+                    reviews=reports.get(m.agent, 0),
+                    mode="control",
+                )
+                self._place_card(card)
+                mids.append(node_midpoint(y, card.height))
+                y += card.height + _ROW_GAP
+            for awg, ams in sp.aux_groups:
+                hdr = self.format_pool_column_header(
+                    awg,
+                    ams,
+                    busy_count=count_working_members(ams, live=live, completed=completed),
+                    width=sp.width,
                     live=live,
                     explorer_slots=None,
                     ready_conclusion_ids=(),
-                    queued_tokens=pool_queues_map.get(aux_wg, ()) if live else (),
+                    queued_tokens=queues.get(awg, ()) if live else (),
                 )
-                self.box_lines[pad_x, cur_y] = (card_w, aux_hdr)
-                cur_y += 1
-                for aux_m in aux_ms:
-                    fb_rev = (
-                        snapshot.watchdog_review_count
-                        if (aux_wg == "watchdogs" and len(aux_ms) == 1)
+                self.box_lines[x, y] = (sp.width, hdr)
+                y += 1
+                for am in ams:
+                    fb = (
+                        self.snapshot.watchdog_review_count
+                        if (awg == "watchdogs" and len(ams) == 1)
                         else 0
                     )
-                    aux_card = self.build_control_column_card(
-                        aux_m,
-                        x=pad_x,
-                        y=cur_y,
-                        width=card_w,
+                    card = self._build_member_card(
+                        am,
+                        x,
+                        y,
+                        sp.width,
                         live=live,
                         completed=completed,
-                        review_count=reports_by_agent.get(aux_m.agent, fb_rev),
-                        in_aux_pool=True,
+                        reviews=reports.get(am.agent, fb),
+                        mode="aux",
                     )
-                    self.place_card(aux_card)
-                    cur_y += aux_card.height + _TEAM_ROW_GAP
+                    self._place_card(card)
+                    my = node_midpoint(y, card.height)
+                    mids.append(my)
+                    aux_mids.append(my)
+                    y += card.height + _ROW_GAP
+            return y, mids, acts, aux_mids, mag, mit
 
-        for col_wg, col_ms in stage_columns:
-            col_busy = count_working_members(col_ms, live=live, completed=completed)
-            _put_section_header(
-                self.format_pool_column_header(
-                    col_wg,
-                    col_ms,
-                    busy_count=col_busy,
-                    width=card_w,
-                    live=live,
-                    explorer_slots=snapshot.explorer_slots if col_wg == "explorers" else None,
-                    ready_conclusion_ids=(
-                        snapshot.pending_conclusion_ids if (live and col_wg == "explorers") else ()
-                    ),
-                    queued_tokens=pool_queues_map.get(col_wg, ()) if live else (),
-                )
+        for m in sp.members:
+            is_exp = bool(m.leased_units or m.monitoring_gpu or m.workgroup == "experimenters")
+            card, tracked = self._build_stage_member(
+                m,
+                x,
+                y,
+                sp.width,
+                live=live,
+                completed=completed,
+                is_exp=is_exp,
+                reviews=reports.get(m.agent, 0),
             )
-            for member in col_ms:
-                card, _ = self.build_column_member_card(
-                    member,
-                    x=pad_x,
-                    y=cur_y,
-                    width=card_w,
-                    live=live,
-                    completed=completed,
-                    queued_experiment_ids=snapshot.queued_experiment_ids,
-                    review_count=reports_by_agent.get(member.agent, 0),
+            self._place_card(card)
+            my = node_midpoint(y, card.height)
+            mids.append(my)
+            if card.working or tracked:
+                acts.append(my)
+            if not tracked:
+                mag[m.agent] = my
+                for pr in m.prior_agents:
+                    mag.setdefault(pr, my)
+            for tid in tracked:
+                mit.setdefault(tid, []).append(my)
+            y += card.height + _ROW_GAP
+
+        if live and mids:
+            for q in queues.get(sp.key, ()):
+                if (bare := str(q).lstrip("#").strip()) and bare.isdecimal() and bare not in mit:
+                    mit[bare] = [mids[0]]
+        if sp.key == "explorers" and live and self.snapshot.pending_explorer_slots > 0:
+            title = self.app.tr("Pending explorers (×{count})").format(
+                count=self.snapshot.pending_explorer_slots
+            )
+            sub = padded_card_line(
+                Text(
+                    f"◌ {self.app.tr('Starts once baseline #0 is registered')}",
+                    style="dim",
+                    no_wrap=True,
+                ),
+                sp.width,
+            )
+            for i, ln in enumerate(
+                wrap_framed_box(
+                    [sub],
+                    width=sp.width,
+                    title=Text(title, style="dim", no_wrap=True),
+                    border_style="dim",
+                    glyphs="╭╮╰╯┄┆",
+                    pad_body=False,
                 )
-                self.place_card(card)
-                cur_y += card.height + _TEAM_ROW_GAP
-            if col_wg == "explorers" and live and snapshot.pending_explorer_slots > 0:
-                self.paint_pending_slots_box(pad_x, cur_y, card_w, snapshot.pending_explorer_slots)
-                cur_y += _PENDING_BOX_HEIGHT + _TEAM_ROW_GAP
+            ):
+                self.box_lines[x, y + i] = (sp.width, ln)
+            y += _PENDING_H + _ROW_GAP
+        return y, mids, acts, aux_mids, mag, mit
 
-        if downstream_ctx:
-            _put_section_header(Text(self.app.tr(downstream_ctx[0].group_title), style="bold dim"))
-            for ctx_c in downstream_ctx:
-                placed = self.build_context_card(ctx_c, x=pad_x, y=cur_y, width=card_w)
-                self.place_card(placed)
-                cur_y += placed.height + _TEAM_ROW_GAP
-
-        self._finalize_team_canvas(old_size=old_size, pad_x=pad_x)
-
-    def _finalize_team_canvas(
+    def _route_buses(
         self,
+        cols: Sequence[_TeamColumnSpec],
+        col_x: Sequence[int],
+        col_bot: Sequence[int],
+        col_mids: Sequence[list[int]],
+        col_act: Sequence[list[int]],
+        col_ag: Sequence[dict[str, int]],
+        col_it: Sequence[dict[str, list[int]]],
         *,
-        old_size: tuple[int, int],
-        pad_x: int = _TEAM_PAD_X,
+        bus_w: int,
+        live: bool,
     ) -> None:
-        """Compute final canvas bounds, compose `canvas_rows`, and flush `VirtualizedCardCanvas`."""
-        max_right = max(
-            (x + w for (x, _), (w, _) in self.box_lines.items()),
-            default=0,
-        )
+        authors = dict(self.snapshot.experiment_authors)
+        for di in range(1, len(cols)):
+            dst, prev = cols[di], cols[di - 1]
+            if prev.kind == "control":
+                continue
+            bx0, ax, usable = col_x[di - 1] + prev.width, col_x[di] - 2, max(1, bus_w - 3)
+            links: list[tuple[int, int, str]] = []
+            seen: set[tuple[int, int]] = set()
+
+            def _src_ys(ci: int, eid: str) -> list[int]:
+                ys = list(col_it[ci].get(eid, ()))
+                if not ys and (a := authors.get(eid)) and (am := col_ag[ci].get(a)) is not None:
+                    return [am]
+                return ys
+
+            if prev.kind == "context" or dst.kind == "context":
+                for eid, sys_ in col_it[di - 1].items():
+                    for dy in col_it[di].get(eid, ()):
+                        for sy in sys_:
+                            if (sy, dy) not in seen:
+                                seen.add((sy, dy))
+                                links.append((sy, dy, f"#{eid}"))
+                if not links:
+                    sm, dm = col_act[di - 1] or col_mids[di - 1], col_act[di] or col_mids[di]
+                    if sm and dm:
+                        fb = (
+                            [(sm[0], d) for d in dm]
+                            if len(sm) == 1
+                            else (
+                                [(s, dm[0]) for s in sm]
+                                if len(dm) == 1
+                                else list(zip(sm, dm, strict=False))
+                            )
+                        )
+                        links.extend((s, d, "") for s, d in fb)
+            elif live:
+                for eid, dys in col_it[di].items():
+                    for sy in _src_ys(di - 1, eid):
+                        for dy in dys:
+                            if (sy, dy) not in seen:
+                                seen.add((sy, dy))
+                                links.append((sy, dy, f"#{eid}"))
+                if di >= 2 and cols[di - 2].kind == "stage":
+                    oi, mi = di - 2, di - 1
+                    mx, mw, mb, b0 = (
+                        col_x[mi],
+                        cols[mi].width,
+                        col_bot[mi],
+                        col_x[oi] + cols[oi].width,
+                    )
+                    u0, used_py, pi = max(1, (mx - b0) - 3), set(), 0
+                    for eid, dys in col_it[di].items():
+                        if eid in col_it[mi]:
+                            continue
+                        for sy in _src_ys(oi, eid):
+                            for dy in dys:
+                                py = (
+                                    sy
+                                    if (sy > mb and sy not in used_py)
+                                    else next(
+                                        y for y in range(mb + 1, mb + 200) if y not in used_py
+                                    )
+                                )
+                                used_py.add(py)
+                                self.wires.route_edge((b0, sy), (mx - 1, py), b0 + 1 + (pi % u0))
+                                for px in range(mx, mx + mw):
+                                    self.wires.add_bits((px, py), LINE_LEFT | LINE_RIGHT)
+                                self.wires.stamp_label(
+                                    mx + mw // 2, py, f"#{eid}", min_x=mx + 1, max_x=mx + mw - 2
+                                )
+                                self.wires.stamp_arrow((ax, dy))
+                                self.wires.route_edge(
+                                    (bx0, py), (ax - 1, dy), bx0 + 1 + (pi % usable)
+                                )
+                                pi += 1
+                if (
+                    not links
+                    and col_mids[di - 1]
+                    and col_mids[di]
+                    and (col_act[di] or col_act[di - 1])
+                    and (
+                        (prev.key, dst.key) in self.snapshot.active_links
+                        or (dst.key, prev.key) in self.snapshot.active_links
+                    )
+                ):
+                    links.extend(
+                        (col_mids[di - 1][0], dy, "") for dy in (col_act[di] or col_mids[di][:1])
+                    )
+
+            for li, (sy, dy, tag) in enumerate(links):
+                self.wires.stamp_arrow((ax, dy))
+                self.wires.route_edge((bx0, sy), (ax - 1, dy), bx0 + 1 + (li % usable))
+                if tag and sy == dy and bus_w >= len(tag) + 3:
+                    self.wires.stamp_label(
+                        bx0 + (bus_w - 1) // 2, dy, tag, min_x=bx0 + 1, max_x=ax - 1
+                    )
+
+    def _finalize(self, old_sz: tuple[int, int], *, pad_x: int = _PAD_X) -> None:
+        mr = max((x + w for (x, _), (w, _) in self.box_lines.items()), default=0)
         if self.header_row is not None:
-            max_right = max(max_right, self.header_row.cell_len)
-        max_wire_y = max(
-            (
-                *(y + 1 for _, y in self.edge_h_cells),
-                *(y + 1 for _, y in self.edge_v_cells),
-            ),
-            default=0,
-        )
-        max_bottom = max(
+            mr = max(mr, self.header_row.cell_len)
+        mb = max(
             max((y + 1 for _, y in self.box_lines), default=0),
-            max_wire_y,
+            max((y + 1 for _, y in self.wires.bits), default=0),
         )
-        self.canvas_width = (max_right + pad_x) if max_right else 0
-        self.canvas_height = max_bottom
+        self.canvas_width, self.canvas_height = (mr + pad_x) if mr else 0, mb
         self.canvas_rows = [self.build_canvas_row(y) for y in range(self.canvas_height)]
         self.sync_animation_timer()
-        self.flush_canvas(layout_changed=(self.canvas_width, self.canvas_height) != old_size)
+        self.flush_canvas(layout_changed=(self.canvas_width, self.canvas_height) != old_sz)
 
-    def _stamp_wire_label(
-        self,
-        center_x: int,
-        y: int,
-        label: str,
-        *,
-        min_x: int,
-        max_x: int,
-    ) -> None:
-        """Overlay a compact `#ID` token onto a straight horizontal bus wire segment."""
-        clean = label.strip()
-        if not clean or len(clean) > (max_x - min_x + 1):
-            return
-        start_x = max(min_x, min(max_x - len(clean) + 1, center_x - len(clean) // 2))
-        for offset, ch in enumerate(clean):
-            self.wire_label_cells[start_x + offset, y] = (ch, f"bold {COLOR_SKY}")
-
-    def format_pool_name(
-        self,
-        workgroup: str,
-        members: Sequence[AgentMemberSnapshot],
-    ) -> str:
-        """Derive a clean localized pool title for any built-in or custom workgroup/role."""
-        builtin_titles = {
-            "explorers": "Exploration pool",
-            "experimenters": "Experiment pool",
-            "checkers": "Review pool",
-            "watchdogs": "Oversight pool",
-            "knowledge": "Knowledge pool",
-        }
-        if key := builtin_titles.get(workgroup):
+    def format_pool_name(self, workgroup: str, members: Sequence[AgentMemberSnapshot]) -> str:
+        if key := _POOL_TITLES.get(workgroup):
             return self.app.tr(key)
-        role_raw = (
+        raw = (
             members[0].role
-            if members and members[0].role
+            if (members and members[0].role)
             else infer_role_name(workgroup.rstrip("s"), {})
         )
-        role_label = self.app.tr(role_raw)
-        if self.app.language == "zh":
-            sep = " " if role_label.isascii() else ""
-            return f"{role_label}{sep}池"
-        return f"{role_label} pool"
+        lbl = self.app.tr(raw)
+        return (
+            f"{lbl}{' ' if lbl.isascii() else ''}池" if self.app.language == "zh" else f"{lbl} pool"
+        )
 
     def format_pool_column_header(
         self,
@@ -926,886 +660,636 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         ready_conclusion_ids: tuple[str, ...],
         queued_tokens: tuple[str, ...],
     ) -> Text:
-        """Build a column header cell showing true logical seat load, slots, and queued items."""
-        pool_name = self.format_pool_name(workgroup, members)
+        pname = self.format_pool_name(workgroup, members)
         if explorer_slots is not None:
-            active_s, quota_s = explorer_slots
-            quota_txt = "∞" if quota_s == "unlimited" else str(quota_s)
-            if not live:
-                shown_active = 0
-            elif isinstance(quota_s, int):
-                shown_active = min(quota_s, max(busy_count, active_s))
-            else:
-                shown_active = max(busy_count, active_s)
-            base_title = f"{pool_name} {shown_active}/{quota_txt}"
-        elif members:
-            base_title = f"{pool_name} {busy_count}/{len(members)}"
-        else:
-            base_title = pool_name
-
-        slot_txt = ""
-        slot_style = "dim"
-        if workgroup == "experimenters":
-            res_snap = getattr(self.app, "resource_telemetry", None)
-            if res_snap is not None and res_snap.configured_count > 0:
-                busy_slots = res_snap.in_use_count if live else 0
-                slot_txt = (
-                    self.app.tr("Slots {busy}/{online} ({total})").format(
-                        busy=busy_slots,
-                        online=res_snap.online_count,
-                        total=res_snap.configured_count,
-                    )
-                    if res_snap.configured_count != res_snap.online_count
-                    else self.app.tr("Slots {busy}/{online}").format(
-                        busy=busy_slots,
-                        online=res_snap.online_count,
-                    )
+            act_s, q_s = explorer_slots
+            shown = (
+                0
+                if not live
+                else (
+                    min(q_s, max(busy_count, act_s))
+                    if isinstance(q_s, int)
+                    else max(busy_count, act_s)
                 )
-                slot_style = COLOR_GREEN if busy_slots > 0 else "dim"
+            )
+            base = f"{pname} {shown}/{'∞' if q_s == 'unlimited' else q_s}"
+        else:
+            base = f"{pname} {busy_count}/{len(members)}" if members else pname
 
-        cell = Text(base_title, style="bold dim", no_wrap=True)
-        reserved_slot_w = (2 + cell_len(slot_txt)) if slot_txt else 0
+        slot_txt, slot_st = "", "dim"
+        if (
+            workgroup == "experimenters"
+            and (res := getattr(self.app, "resource_telemetry", None))
+            and res.configured_count > 0
+        ):
+            bs = res.in_use_count if live else 0
+            tpl = (
+                "Slots {busy}/{online} ({total})"
+                if res.configured_count != res.online_count
+                else "Slots {busy}/{online}"
+            )
+            slot_txt, slot_st = (
+                self.app.tr(tpl).format(
+                    busy=bs, online=res.online_count, total=res.configured_count
+                ),
+                (COLOR_GREEN if bs else "dim"),
+            )
+
+        cell = Text(base, style="bold dim", no_wrap=True)
         if ready_conclusion_ids:
-            r_str = ", ".join(f"#{rid}" for rid in ready_conclusion_ids[:2])
-            if len(ready_conclusion_ids) > 2:
-                r_str += f" +{len(ready_conclusion_ids) - 2}"
-            cell.append(f"  {self.app.tr('To conclude')} {r_str}", style=COLOR_SKY)
+            rs = ", ".join(f"#{r}" for r in ready_conclusion_ids[:2]) + (
+                f" +{len(ready_conclusion_ids) - 2}" if len(ready_conclusion_ids) > 2 else ""
+            )
+            cell.append(f"  {self.app.tr('To conclude')} {rs}", style=COLOR_SKY)
         if queued_tokens:
-            q_full_lbl = self.app.tr(
+            qf = self.app.tr(
                 "Queued for review"
                 if workgroup == "checkers"
                 else ("Queued for experiment" if workgroup == "experimenters" else "Queued")
             )
-            q_lbl = self.app.tr("Queued")
-            q_two = ", ".join(str(tok) for tok in queued_tokens[:2]) + (
+            ql = self.app.tr("Queued")
+            q2 = ", ".join(str(t) for t in queued_tokens[:2]) + (
                 f" +{len(queued_tokens) - 2}" if len(queued_tokens) > 2 else ""
             )
-            q_one = str(queued_tokens[0]) + (
+            q1 = str(queued_tokens[0]) + (
                 f" +{len(queued_tokens) - 1}" if len(queued_tokens) > 1 else ""
             )
-            q_candidates = list(
-                dict.fromkeys(
-                    (
-                        f"  {q_full_lbl} {q_two}",
-                        f"  {q_lbl} {q_two}",
-                        f"  {q_full_lbl} {q_one}",
-                        f"  {q_lbl} {q_one}",
-                        f"  {q_lbl} {len(queued_tokens)}",
-                        f" {q_lbl} {q_one}",
+            av = max(0, width - cell.cell_len - ((2 + cell_len(slot_txt)) if slot_txt else 0))
+            if pick := next(
+                (
+                    c
+                    for c in (
+                        f"  {qf} {q2}",
+                        f"  {ql} {q2}",
+                        f"  {qf} {q1}",
+                        f"  {ql} {q1}",
+                        f"  {ql} {len(queued_tokens)}",
                     )
-                )
-            )
-            avail_q_w = max(0, width - cell.cell_len - reserved_slot_w)
-            chosen_q = next(
-                (cand for cand in q_candidates if cell_len(cand) <= avail_q_w),
+                    if cell_len(c) <= av
+                ),
                 "",
-            )
-            if chosen_q:
-                cell.append(chosen_q, style=COLOR_AMBER)
+            ):
+                cell.append(pick, style=COLOR_AMBER)
         if slot_txt:
-            sep = "  " if cell.cell_len + 2 + cell_len(slot_txt) <= width else " "
-            cell.append(f"{sep}{slot_txt}", style=slot_style)
+            cell.append(
+                f"{'  ' if cell.cell_len + 2 + cell_len(slot_txt) <= width else ' '}{slot_txt}",
+                style=slot_st,
+            )
         cell.truncate(width, overflow="ellipsis", pad=True)
         return cell
 
-    def _resolve_logical_seat_parts(self, member: AgentMemberSnapshot) -> tuple[str, str]:
-        """Return `(base_seat_name, shift_tag)` for consolidated multi-generation seats."""
-        if member.generation <= 1:
-            return (member.agent, "")
-        prefix, seat, _ = parse_member_seat_and_generation(member.agent)
-        if member.agent == f"{prefix}-{member.generation}" and not member.prior_agents:
-            base_name = member.agent
-        elif seat == 0 or member.agent == f"{prefix}-{member.generation}":
-            base_name = prefix
-        else:
-            base_name = f"{prefix}-{seat}"
-        shift_tag = (
-            self.app.tr("Shift {gen}").format(gen=member.generation)
-            if self.app.language == "zh"
-            else f"G{member.generation}"
-        )
-        return (base_name, shift_tag)
-
-    def build_context_card(
-        self,
-        ctx_card: TeamContextCard,
-        *,
-        x: int,
-        y: int,
-        width: int,
+    def _build_context_card(
+        self, ctx: TeamContextCard, x: int, y: int, width: int
     ) -> TeamPlacedCard:
-        """Bake a 4-row clickable upstream/downstream `TeamContextCard` for sidecar team topologies."""
-        title_style = "dim" if ctx_card.muted else "bold"
-        status_style = (
+        st = (
             "dim"
-            if ctx_card.muted
+            if ctx.muted
             else (
-                f"bold {ctx_card.color}"
-                if (ctx_card.working and ctx_card.color != "default")
-                else (ctx_card.color if ctx_card.color != "default" else "")
+                f"bold {ctx.color}"
+                if (ctx.working and ctx.color != "default")
+                else (ctx.color if ctx.color != "default" else "")
             )
         )
-        top_line = padded_card_line(Text(ctx_card.title, style=title_style, no_wrap=True), width)
-        header_r = (
-            f"{ctx_card.header_right} ↗".strip() if ctx_card.click_action else ctx_card.header_right
+        top = padded_card_line(
+            Text(ctx.title, style="dim" if ctx.muted else "bold", no_wrap=True), width
         )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and ctx_card.working) else ctx_card.status_glyph
-            status_row = padded_card_line(
-                Text(f"{glyph} {ctx_card.status_text}", style=status_style, no_wrap=True),
-                width,
-            )
-            return [top_line, status_row]
-
+        hr = f"{ctx.header_right} ↗".strip() if ctx.click_action else ctx.header_right
         baked = bake_comet_box(
             width=width,
-            height=_TEAM_CARD_HEIGHT,
-            color=ctx_card.color,
+            height=_CARD_H,
+            color=ctx.color,
             selected=False,
-            muted=ctx_card.muted,
-            working=ctx_card.working,
-            interior_builder=build_interior,
-            header_left=ctx_card.header_left,
-            header_right=header_r,
+            muted=ctx.muted,
+            working=ctx.working,
+            interior_builder=lambda sp: [
+                top,
+                padded_card_line(
+                    Text(
+                        f"{sp if (sp and ctx.working) else ctx.status_glyph} {ctx.status_text}",
+                        style=st,
+                        no_wrap=True,
+                    ),
+                    width,
+                ),
+            ],
+            header_left=ctx.header_left,
+            header_right=hr,
             header_right_style="dim",
         )
-        return TeamPlacedCard(
-            x=x,
-            y=y,
-            width=width,
-            height=_TEAM_CARD_HEIGHT,
-            working=ctx_card.working,
-            baked=baked,
-            context_card=ctx_card,
-        )
+        return TeamPlacedCard(x, y, width, _CARD_H, ctx.working, baked, context_card=ctx)
 
-    def build_column_member_card(
+    def _bake_member(
         self,
-        member: AgentMemberSnapshot,
-        *,
+        m: AgentMemberSnapshot,
         x: int,
         y: int,
         width: int,
-        live: bool,
-        completed: bool,
-        queued_experiment_ids: tuple[str, ...],
-        review_count: int = 0,
-    ) -> tuple[TeamPlacedCard, tuple[str, ...]]:
-        """Build a stage-pool member card driven by member capabilities rather than hardcoded roles."""
-        if member.leased_units or member.monitoring_gpu or member.workgroup == "experimenters":
-            card = self.build_experimenter_card(
-                member,
-                x=x,
-                y=y,
-                width=width,
-                live=live,
-                completed=completed,
-            )
-            return card, member.item_ids
-
-        return self.build_pool_worker_card(
-            member,
-            x=x,
-            y=y,
-            width=width,
-            live=live,
-            completed=completed,
-            queued_ids=queued_experiment_ids,
-            review_count=review_count,
-        )
-
-    def bake_team_member_card(
-        self,
-        member: AgentMemberSnapshot,
         *,
-        x: int,
-        y: int,
-        width: int,
         color: str,
         muted: bool,
         working: bool,
-        eff_state: str,
+        eff: str,
         top_line: Text,
-        status_text: str,
-        status_style: str,
+        status_txt: str,
+        status_st: str,
         status_right: str = "",
     ) -> TeamPlacedCard:
-        """Bake a 4-row team member card with `model ↗` rail badge and live spinner/comet state."""
-        model_tag = format_model_effort_badge(
-            member.model,
-            member.effort,
-            max_cells=max(8, width - 5),
-        )
-        base_glyph = {
+        mtag = format_model_effort_badge(m.model, m.effort, max_cells=max(6, width - 7))
+        bg = {
             "failed": "✕",
             "auth_required": "!",
             "quota_exhausted": "!",
             "paused": "‖",
             "retired": "○",
             "completed": "✓",
-        }.get(eff_state, "○")
+        }.get(eff, "○")
+        hr = f"{mtag} ↗" if mtag else "↗"
 
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_glyph
-            left_status = Text(f"{glyph} {status_text}", style=status_style, no_wrap=True)
-            if status_right and left_status.cell_len + cell_len(status_right) + 3 <= max(
-                8, width - 4
-            ):
-                status_row = format_left_right_card_line(
-                    left=left_status,
-                    right=Text(status_right, style="dim", no_wrap=True),
-                    width=width,
+        def _inner(sp: str | None) -> list[Text]:
+            ls = Text(
+                f"{sp if (sp and working) else bg} {status_txt}", style=status_st, no_wrap=True
+            )
+            r2 = (
+                format_left_right_card_line(
+                    left=ls, right=Text(status_right, style="dim", no_wrap=True), width=width
                 )
-            else:
-                status_row = padded_card_line(left_status, width)
-            return [top_line, status_row]
+                if (status_right and ls.cell_len + cell_len(status_right) + 3 <= max(8, width - 4))
+                else padded_card_line(ls, width)
+            )
+            return [top_line, r2]
 
         baked = bake_comet_box(
             width=width,
-            height=_TEAM_CARD_HEIGHT,
+            height=_CARD_H,
             color=color,
             selected=False,
             muted=muted,
             working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{model_tag} ↗" if model_tag else "↗",
+            interior_builder=_inner,
+            header_right=hr,
             header_right_style="dim",
         )
-        return TeamPlacedCard(
-            x=x,
-            y=y,
-            width=width,
-            height=_TEAM_CARD_HEIGHT,
-            working=working,
-            baked=baked,
-            member=member,
-        )
+        return TeamPlacedCard(x, y, width, _CARD_H, working, baked, member=m)
 
     @staticmethod
-    def _resolve_member_card_visual(
-        eff_state: str,
+    def _visual(
+        eff: str,
         *,
         live: bool,
         working: bool,
-        active_color: str | None,
-        is_sleeping: bool,
-        ready_color: str = "default",
-        bold_idle_name: bool = True,
-        alert_override: bool = False,
-        color_status_when_idle: bool = True,
+        act_col: str | None,
+        sleep: bool,
+        ready_col: str = "default",
+        bold_idle: bool = True,
+        alert: bool = False,
+        col_idle: bool = True,
     ) -> tuple[str, bool, str, str]:
-        """Resolve `(border_color, muted, name_style, status_style)` uniformly across all member cards."""
-        is_alert = eff_state in ("auth_required", "quota_exhausted") or alert_override
-        if eff_state == "failed":
-            color, muted = COLOR_ROSE, False
-        elif is_alert:
-            color, muted = COLOR_AMBER, False
-        elif active_color is not None:
-            color, muted = active_color, False
-        elif is_sleeping:
-            color, muted = COLOR_LAVENDER, False
-        elif eff_state == "paused":
-            color, muted = COLOR_SLATE, False
-        elif eff_state == "ready" and live:
-            color, muted = ready_color, False
+        is_al = eff in ("auth_required", "quota_exhausted") or alert
+        if eff == "failed":
+            col, mut = COLOR_ROSE, False
+        elif is_al:
+            col, mut = COLOR_AMBER, False
+        elif act_col is not None:
+            col, mut = act_col, False
+        elif sleep:
+            col, mut = COLOR_LAVENDER, False
+        elif eff == "paused":
+            col, mut = COLOR_SLATE, False
+        elif eff == "ready" and live:
+            col, mut = ready_col, False
         else:
-            color, muted = "default", True
-
-        name_style = (
+            col, mut = "default", True
+        nst = "dim" if mut else ("bold" if (working or (bold_idle and eff != "paused")) else "")
+        sst = (
             "dim"
-            if muted
-            else ("bold" if (working or (bold_idle_name and eff_state != "paused")) else "")
+            if mut
+            else (
+                COLOR_SLATE
+                if eff == "paused"
+                else (
+                    f"bold {col}"
+                    if ((working or is_al) and col != "default")
+                    else (col if (col_idle and col != "default") else "")
+                )
+            )
         )
-        if muted:
-            status_style = "dim"
-        elif eff_state == "paused":
-            status_style = COLOR_SLATE
-        elif (working or is_alert) and color != "default":
-            status_style = f"bold {color}"
-        elif color_status_when_idle and color != "default":
-            status_style = color
-        else:
-            status_style = ""
-        return (color, muted, name_style, status_style)
+        return col, mut, nst, sst
 
-    def build_control_column_card(
+    def _build_member_card(
         self,
-        member: AgentMemberSnapshot,
-        *,
+        m: AgentMemberSnapshot,
         x: int,
         y: int,
         width: int,
+        *,
         live: bool,
         completed: bool,
-        standby_live: bool = False,
-        review_count: int = 0,
-        in_aux_pool: bool = False,
+        standby: bool = False,
+        reviews: int = 0,
+        mode: str = "control",
     ) -> TeamPlacedCard:
-        """Build a 4-row Column 0 entry or auxiliary oversight/knowledge card."""
-        is_entry = not in_aux_pool and member.workgroup == "global"
-        entry_live = live or (
-            standby_live and is_entry and member.state in ("ready", "running", "queued")
+        is_entry = mode == "control" and m.workgroup == "global"
+        e_live = live or (standby and is_entry and m.state in ("ready", "running", "queued"))
+        eff = effective_member_state(m.state, live=e_live, completed=completed)
+        working, wait, sleep = (
+            e_live and eff in ("running", "queued"),
+            e_live and eff == "waiting",
+            e_live and eff == "sleeping",
         )
-        eff_state = effective_member_state(member.state, live=entry_live, completed=completed)
-        working = entry_live and eff_state in ("running", "queued")
-        is_waiting = entry_live and eff_state == "waiting"
-        is_sleeping = entry_live and eff_state == "sleeping"
-        refresh_due = (
-            entry_live
+        ref_due = (
+            e_live
             and is_entry
-            and member.rotation_recommended
+            and m.rotation_recommended
             and not working
-            and eff_state not in ({"auth_required"} | PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
+            and eff not in ({"auth_required"} | PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
         )
-        role_color = (
+        rcol = (
             COLOR_LAVENDER
             if is_entry
             else (
                 COLOR_SKY
-                if (not in_aux_pool or member.workgroup == "watchdogs")
-                else (COLOR_BLUE if member.workgroup == "knowledge" else COLOR_AMBER)
+                if (mode == "control" or m.workgroup == "watchdogs")
+                else (COLOR_BLUE if m.workgroup == "knowledge" else COLOR_AMBER)
             )
         )
-        color, muted, name_style, status_style = self._resolve_member_card_visual(
-            eff_state,
-            live=entry_live,
+        col, mut, nst, sst = self._visual(
+            eff,
+            live=e_live,
             working=working,
-            active_color=(
-                role_color if (entry_live and (is_entry or working or is_waiting)) else None
-            ),
-            is_sleeping=is_sleeping,
-            alert_override=refresh_due,
-            color_status_when_idle=(not in_aux_pool or is_waiting or is_sleeping),
+            act_col=rcol if (e_live and (is_entry or working or wait)) else None,
+            sleep=sleep,
+            alert=ref_due,
+            col_idle=(mode == "control" or wait or sleep),
         )
-        probe_left = self._format_member_name_cell(
-            member,
-            name_style=name_style,
-            width=width,
-            right_width=0,
-            muted=muted,
-        )
-        inner_budget = max(8, width - 4)
-        right_top = Text(no_wrap=True)
-        if in_aux_pool and (working or is_waiting) and member.item_ids:
-            right_top.append(
-                " ".join(f"#{eid}" for eid in member.item_ids[:2]),
-                style=f"bold {role_color}",
-            )
+        probe = self._name_cell(m, nst, width, muted=mut)
+        ib, rt = max(8, width - 4), Text(no_wrap=True)
+        if mode == "aux" and (working or wait) and m.item_ids:
+            rt.append(" ".join(f"#{e}" for e in m.item_ids[:2]), style=f"bold {rcol}")
         elif (
-            in_aux_pool
-            and member.workgroup == "watchdogs"
-            and (review_count or member.delivered_count)
+            mode == "aux"
+            and m.workgroup == "watchdogs"
+            and (cnt := max(reviews, m.delivered_count))
         ):
-            cnt = max(review_count, member.delivered_count)
-            full_rep = self.app.tr("{count} reports").format(count=cnt)
-            short_rep = self.app.tr("{count} checks").format(count=cnt)
-            chosen_rep = (
-                full_rep
-                if probe_left.cell_len + cell_len(full_rep) + 2 <= inner_budget
-                else short_rep
+            fr, sr = (
+                self.app.tr("{count} reports").format(count=cnt),
+                self.app.tr("{count} checks").format(count=cnt),
             )
-            right_top.append(chosen_rep, style="dim")
-        elif in_aux_pool and member.workgroup == "knowledge" and member.delivered_count > 0:
-            right_top.append(
-                self.app.tr("{count} cards").format(count=member.delivered_count),
-                style="dim",
-            )
-
-        deferred_top_stat = ""
+            rt.append(fr if probe.cell_len + cell_len(fr) + 2 <= ib else sr, style="dim")
+        elif mode == "aux" and m.workgroup == "knowledge" and m.delivered_count > 0:
+            rt.append(self.app.tr("{count} cards").format(count=m.delivered_count), style="dim")
+        deferred = ""
         if (
-            not (in_aux_pool and (working or is_waiting) and member.item_ids)
-            and right_top.plain
-            and probe_left.cell_len + right_top.cell_len + 2 > inner_budget
+            not (mode == "aux" and (working or wait) and m.item_ids)
+            and rt.plain
+            and probe.cell_len + rt.cell_len + 2 > ib
         ):
-            deferred_top_stat = right_top.plain
-            right_top = Text(no_wrap=True)
-
-        left_name = self._format_member_name_cell(
-            member,
-            name_style=name_style,
-            width=width,
-            right_width=right_top.cell_len,
-            muted=muted,
+            deferred, rt = rt.plain, Text(no_wrap=True)
+        top = (
+            format_left_right_card_line(
+                left=self._name_cell(m, nst, width, rt.cell_len, mut), right=rt, width=width
+            )
+            if rt.plain
+            else padded_card_line(self._name_cell(m, nst, width, muted=mut), width)
         )
-        top_line = (
-            format_left_right_card_line(left=left_name, right=right_top, width=width)
-            if right_top.plain
-            else padded_card_line(left_name, width)
-        )
-        status_right = ""
-        if refresh_due:
-            if member.compaction_events >= 1:
-                status_text = self.app.tr("Compacted {count}x (press R to refresh)").format(
-                    count=member.compaction_events
+        sr = ""
+        if ref_due:
+            st = (
+                self.app.tr("Compacted {count}x (press R to refresh)").format(
+                    count=m.compaction_events
                 )
-            else:
-                status_text = self.app.tr("Context ceiling reached (press R to refresh)")
+                if m.compaction_events >= 1
+                else self.app.tr("Context ceiling reached (press R to refresh)")
+            )
         else:
-            status_text = self.describe_member_activity(member, eff_state, completed=completed)
-            if member.oversight_note and eff_state not in ("auth_required", "quota_exhausted"):
-                if not working:
-                    status_text = f"{status_text}  {member.oversight_note}"
-                else:
-                    status_right = member.oversight_note
-            elif deferred_top_stat and eff_state not in ("auth_required", "quota_exhausted"):
-                status_right = deferred_top_stat
-            elif (
-                review_count > 0
-                and not working
-                and not right_top.plain
-                and eff_state not in ("auth_required", "quota_exhausted")
-            ):
-                status_right = self.app.tr("{count} reviews").format(count=review_count)
-        return self.bake_team_member_card(
-            member,
-            x=x,
-            y=y,
-            width=width,
-            color=color,
-            muted=muted,
+            st = self.describe_member_activity(m, eff, completed=completed)
+            if eff not in ("auth_required", "quota_exhausted"):
+                if m.oversight_note:
+                    st, sr = (
+                        (f"{st}  {m.oversight_note}", "") if not working else (st, m.oversight_note)
+                    )
+                elif deferred:
+                    sr = deferred
+                elif reviews > 0 and not working and not rt.plain:
+                    sr = self.app.tr("{count} reviews").format(count=reviews)
+        return self._bake_member(
+            m,
+            x,
+            y,
+            width,
+            color=col,
+            muted=mut,
             working=working,
-            eff_state=eff_state,
-            top_line=top_line,
-            status_text=status_text,
-            status_style=status_style,
-            status_right=status_right,
+            eff=eff,
+            top_line=top,
+            status_txt=st,
+            status_st=sst,
+            status_right=sr,
         )
 
-    def build_pool_worker_card(
+    def _build_stage_member(
         self,
-        member: AgentMemberSnapshot,
-        *,
+        m: AgentMemberSnapshot,
         x: int,
         y: int,
         width: int,
+        *,
         live: bool,
         completed: bool,
-        queued_ids: tuple[str, ...],
-        review_count: int = 0,
+        is_exp: bool,
+        reviews: int = 0,
     ) -> tuple[TeamPlacedCard, tuple[str, ...]]:
-        """Build a stage worker card showing logical seat/shift, `#ID` + parent lineage, and deliveries."""
-        ex_state = effective_member_state(member.state, live=live, completed=completed)
-        working = live and ex_state in ("running", "queued")
-        item_id = member.item_id
-        awaiting_exp = live and member.slot_stage == "await_experiment" and item_id is not None
-        awaiting_review = live and member.slot_stage == "blind_check" and item_id is not None
-        awaiting_closeout = live and member.slot_stage == "await_closeout"
-        monitoring_inner = (
-            live
-            and (
-                member.workgroup == "supervisors"
-                or member.role == "Supervisor"
-                or member.slot_stage == "sleep_monitor_inner"
+        eff = effective_member_state(m.state, live=live, completed=completed)
+        working, qids, ib = (
+            live and eff in ("running", "queued"),
+            self.snapshot.queued_experiment_ids,
+            max(12, width - 4),
+        )
+        if is_exp:
+            wait = (
+                live
+                and not working
+                and (eff == "waiting" or (m.monitoring_gpu and bool(m.item_ids)))
             )
-            and ex_state in ("waiting", "sleeping")
-            and item_id is not None
+            col, mut, nst, sst = self._visual(
+                eff,
+                live=live,
+                working=working,
+                act_col=COLOR_SKY if (live and (working or m.leased_units or wait)) else None,
+                sleep=live and not working and not wait and eff == "sleeping",
+                ready_col=COLOR_GREEN,
+            )
+            probe = self._name_cell(m, nst, width, muted=mut)
+            item_b, u_str = " ".join(f"#{e}" for e in m.item_ids), ", ".join(m.leased_units)
+            u_str = u_str[:11].rstrip("_-") + "…" if cell_len(u_str) > 12 else u_str
+            is_paused = eff == "paused"
+            cc, bc = (
+                ("dim" if mut else (COLOR_SLATE if is_paused else COLOR_SKY)),
+                ("dim" if mut else (COLOR_SLATE if is_paused else f"bold {COLOR_SKY}")),
+            )
+            rc, u_top = (
+                Text(no_wrap=True),
+                bool(
+                    u_str
+                    and probe.cell_len + cell_len(u_str) + cell_len(item_b) + (4 if item_b else 2)
+                    <= ib
+                ),
+            )
+            if u_top:
+                rc.append(u_str, style=cc)
+            if rc.plain and item_b:
+                rc.append("  ", style="dim")
+            if item_b:
+                rc.append(item_b, style=bc)
+            top = format_left_right_card_line(
+                left=self._name_cell(m, nst, width, rc.cell_len, mut), right=rc, width=width
+            )
+            st = self.describe_member_activity(m, eff, completed=completed)
+            sr = (
+                (
+                    self.app.tr("1 eval")
+                    if m.delivered_count == 1
+                    else self.app.tr("{count} evals").format(count=m.delivered_count)
+                )
+                if m.delivered_count > 0
+                else ""
+            )
+            if (
+                u_str
+                and not u_top
+                and 2 + cell_len(cnd := f"{st} ({u_str})") + (cell_len(sr) + 3 if sr else 0) <= ib
+            ):
+                st = cnd
+            return self._bake_member(
+                m,
+                x,
+                y,
+                width,
+                color=col,
+                muted=mut,
+                working=working,
+                eff=eff,
+                top_line=top,
+                status_txt=st,
+                status_st=sst,
+                status_right=sr,
+            ), m.item_ids
+
+        iid = m.item_id
+        aw_exp = live and m.slot_stage == "await_experiment" and iid is not None
+        wait = live and (
+            eff == "waiting"
+            or aw_exp
+            or (m.slot_stage == "blind_check" and iid is not None)
+            or m.slot_stage == "await_closeout"
+            or (
+                (
+                    m.workgroup == "supervisors"
+                    or m.role == "Supervisor"
+                    or m.slot_stage == "sleep_monitor_inner"
+                )
+                and eff in ("waiting", "sleeping")
+                and iid is not None
+            )
+            or (not working and iid is not None and self._awaiting_conclusion(iid))
         )
-        awaiting_conclusion = (
-            live and not working and item_id is not None and self._item_awaiting_conclusion(item_id)
-        )
-        is_waiting = live and (
-            ex_state == "waiting"
-            or awaiting_exp
-            or awaiting_review
-            or awaiting_closeout
-            or monitoring_inner
-            or awaiting_conclusion
-        )
-        is_sleeping = live and ex_state == "sleeping" and not is_waiting
-        is_queued = awaiting_exp and item_id in queued_ids
-        active_color = (
-            COLOR_BLUE
-            if working
-            else (COLOR_AMBER if is_queued else (COLOR_SKY if is_waiting else None))
-        )
-        color, muted, name_style, status_style = self._resolve_member_card_visual(
-            ex_state,
+        is_q = aw_exp and iid in qids
+        act = COLOR_BLUE if working else (COLOR_AMBER if is_q else (COLOR_SKY if wait else None))
+        col, mut, nst, sst = self._visual(
+            eff,
             live=live,
             working=working,
-            active_color=active_color,
-            is_sleeping=is_sleeping,
-            bold_idle_name=False,
+            act_col=act,
+            sleep=live and eff == "sleeping" and not wait,
+            bold_idle=False,
         )
-        probe_left = self._format_member_name_cell(
-            member,
-            name_style=name_style,
-            width=width,
-            right_width=0,
-            muted=muted,
-        )
-        badge_style = (
+        probe = self._name_cell(m, nst, width, muted=mut)
+        bst = (
             COLOR_AMBER
-            if is_queued
+            if is_q
             else (
                 COLOR_SKY
-                if is_waiting
-                else (
-                    COLOR_SLATE
-                    if ex_state == "paused"
-                    else ("dim" if muted else f"bold {COLOR_BLUE}")
+                if wait
+                else (COLOR_SLATE if eff == "paused" else ("dim" if mut else f"bold {COLOR_BLUE}"))
+            )
+        )
+        rc = Text(no_wrap=True)
+        if m.item_ids:
+            rc.append(" ".join(f"#{e}" for e in m.item_ids[:2]), style=bst)
+            if m.parent_anchor_ids and m.workgroup == "explorers":
+                pl = ",".join(f"#{p}" for p in m.parent_anchor_ids[:2]) + (
+                    "…" if len(m.parent_anchor_ids) > 2 else ""
                 )
+                pt = f" 源自 {pl}" if self.app.language == "zh" else f" from {pl}"
+                if probe.cell_len + rc.cell_len + cell_len(pt) + 2 <= ib:
+                    rc.append(pt, style="dim")
+        elif m.workgroup == "watchdogs" and (cnt := max(reviews, m.delivered_count)):
+            fr, sr_t = (
+                self.app.tr("{count} reports").format(count=cnt),
+                self.app.tr("{count} checks").format(count=cnt),
             )
-        )
+            rc.append(fr if probe.cell_len + cell_len(fr) + 2 <= ib else sr_t, style="dim")
+        elif m.delivered_count > 0:
+            tpl = (
+                "{count} cards"
+                if m.workgroup == "knowledge"
+                else ("{count} reviewed" if m.workgroup == "checkers" else "{count} delivered")
+            )
+            rc.append(self.app.tr(tpl).format(count=m.delivered_count), style="dim")
 
-        inner_budget = max(12, width - 4)
-        right_chip = Text(no_wrap=True)
-        if member.item_ids:
-            right_chip.append(" ".join(f"#{eid}" for eid in member.item_ids[:2]), style=badge_style)
-            if member.parent_anchor_ids and member.workgroup == "explorers":
-                p_list = ",".join(f"#{pid}" for pid in member.parent_anchor_ids[:2])
-                if len(member.parent_anchor_ids) > 2:
-                    p_list += "…"
-                p_tag = f" 源自 {p_list}" if self.app.language == "zh" else f" from {p_list}"
-                if probe_left.cell_len + right_chip.cell_len + cell_len(p_tag) + 2 <= inner_budget:
-                    right_chip.append(p_tag, style="dim")
-        elif member.workgroup == "watchdogs" and (review_count > 0 or member.delivered_count > 0):
-            cnt = max(review_count, member.delivered_count)
-            full_rep = self.app.tr("{count} reports").format(count=cnt)
-            short_rep = self.app.tr("{count} checks").format(count=cnt)
-            chosen_rep = (
-                full_rep
-                if probe_left.cell_len + cell_len(full_rep) + 2 <= inner_budget
-                else short_rep
+        sr = ""
+        if m.oversight_note and not working and not wait:
+            sr = m.oversight_note
+        elif reviews > 0 and not working and not wait and not rc.plain:
+            sr = self.app.tr("{count} reviews").format(count=reviews)
+        elif m.item_ids and m.delivered_count > 0:
+            tpl = (
+                "{count} reviewed"
+                if m.workgroup == "checkers"
+                else ("{count} cards" if m.workgroup == "knowledge" else "{count} done")
             )
-            right_chip.append(chosen_rep, style="dim")
-        elif member.workgroup == "knowledge" and member.delivered_count > 0:
-            right_chip.append(
-                self.app.tr("{count} cards").format(count=member.delivered_count),
-                style="dim",
-            )
-        elif member.workgroup == "checkers" and member.delivered_count > 0:
-            right_chip.append(
-                self.app.tr("{count} reviewed").format(count=member.delivered_count),
-                style="dim",
-            )
-        elif member.delivered_count > 0:
-            right_chip.append(
-                self.app.tr("{count} delivered").format(count=member.delivered_count),
-                style="dim",
-            )
+            sr = self.app.tr(tpl).format(count=m.delivered_count)
+        if not m.item_ids and rc.plain and not sr and probe.cell_len + rc.cell_len + 2 > ib:
+            sr, rc = rc.plain, Text(no_wrap=True)
 
-        ex_label = self.describe_member_activity(
-            member,
-            ex_state,
-            queued_ids=queued_ids,
-            completed=completed,
+        top = format_left_right_card_line(
+            left=self._name_cell(m, nst, width, rc.cell_len, mut), right=rc, width=width
         )
-        status_right = ""
-        if member.oversight_note and not working and not is_waiting:
-            status_right = member.oversight_note
-        elif review_count > 0 and not working and not is_waiting and not right_chip.plain:
-            status_right = self.app.tr("{count} reviews").format(count=review_count)
-        elif member.item_ids and member.delivered_count > 0:
-            status_right = (
-                self.app.tr("{count} reviewed").format(count=member.delivered_count)
-                if member.workgroup == "checkers"
-                else (
-                    self.app.tr("{count} cards").format(count=member.delivered_count)
-                    if member.workgroup == "knowledge"
-                    else self.app.tr("{count} done").format(count=member.delivered_count)
-                )
-            )
-
-        if (
-            not member.item_ids
-            and right_chip.plain
-            and not status_right
-            and probe_left.cell_len + right_chip.cell_len + 2 > inner_budget
-        ):
-            status_right = right_chip.plain
-            right_chip = Text(no_wrap=True)
-
-        top_line = format_left_right_card_line(
-            left=self._format_member_name_cell(
-                member,
-                name_style=name_style,
-                width=width,
-                right_width=right_chip.cell_len,
-                muted=muted,
-            ),
-            right=right_chip,
-            width=width,
+        wids = (
+            m.item_ids if (working or wait or (m.workgroup != "explorers" and m.item_ids)) else ()
         )
-        wire_ids = (
-            member.item_ids
-            if (working or is_waiting or (member.workgroup != "explorers" and member.item_ids))
-            else ()
-        )
-        return (
-            self.bake_team_member_card(
-                member,
-                x=x,
-                y=y,
-                width=width,
-                color=color,
-                muted=muted,
-                working=working,
-                eff_state=ex_state,
-                top_line=top_line,
-                status_text=ex_label,
-                status_style=status_style,
-                status_right=status_right,
-            ),
-            wire_ids,
-        )
-
-    def build_experimenter_card(
-        self,
-        member: AgentMemberSnapshot,
-        *,
-        x: int,
-        y: int,
-        width: int,
-        live: bool,
-        completed: bool,
-    ) -> TeamPlacedCard:
-        """Build a resource-leasing worker card showing logical shift, compute lease, and `#ID` runs."""
-        eff_state = effective_member_state(member.state, live=live, completed=completed)
-        active_ids = member.item_ids
-        working = live and eff_state in ("running", "queued")
-        is_waiting = (
-            live
-            and not working
-            and (eff_state == "waiting" or (member.monitoring_gpu and bool(active_ids)))
-        )
-        is_sleeping = live and not working and not is_waiting and eff_state == "sleeping"
-        color, muted, name_style, status_style = self._resolve_member_card_visual(
-            eff_state,
-            live=live,
+        return self._bake_member(
+            m,
+            x,
+            y,
+            width,
+            color=col,
+            muted=mut,
             working=working,
-            active_color=COLOR_SKY
-            if (live and (working or member.leased_units or is_waiting))
-            else None,
-            is_sleeping=is_sleeping,
-            ready_color=COLOR_GREEN,
-        )
-        is_paused = eff_state == "paused"
-        probe_left = self._format_member_name_cell(
-            member,
-            name_style=name_style,
-            width=width,
-            right_width=0,
-            muted=muted,
-        )
-        item_badge = " ".join(f"#{eid}" for eid in active_ids)
-        units_str = ", ".join(member.leased_units)
-        if units_str and cell_len(units_str) > 12:
-            units_str = units_str[:11].rstrip("_-") + "…"
-        chip_color = "dim" if muted else (COLOR_SLATE if is_paused else COLOR_SKY)
-        badge_color = "dim" if muted else (COLOR_SLATE if is_paused else f"bold {COLOR_SKY}")
-        inner_budget = max(12, width - 4)
-        right_chip = Text(no_wrap=True)
-        units_on_top = bool(
-            units_str
-            and probe_left.cell_len
-            + cell_len(units_str)
-            + cell_len(item_badge)
-            + (4 if item_badge else 2)
-            <= inner_budget
-        )
-        if units_on_top:
-            right_chip.append(units_str, style=chip_color)
-        if right_chip.plain and item_badge:
-            right_chip.append("  ", style="dim")
-        if item_badge:
-            right_chip.append(item_badge, style=badge_color)
+            eff=eff,
+            top_line=top,
+            status_txt=self.describe_member_activity(m, eff, queued_ids=qids, completed=completed),
+            status_st=sst,
+            status_right=sr,
+        ), wids
 
-        top_line = format_left_right_card_line(
-            left=self._format_member_name_cell(
-                member,
-                name_style=name_style,
-                width=width,
-                right_width=right_chip.cell_len,
-                muted=muted,
-            ),
-            right=right_chip,
-            width=width,
-        )
-        exp_status = self.describe_member_activity(member, eff_state, completed=completed)
-        status_right = (
-            (
-                self.app.tr("1 eval")
-                if member.delivered_count == 1
-                else self.app.tr("{count} evals").format(count=member.delivered_count)
-            )
-            if member.delivered_count > 0
-            else ""
-        )
-        if units_str and not units_on_top:
-            cand_status = f"{exp_status} ({units_str})"
-            if (
-                2 + cell_len(cand_status) + (cell_len(status_right) + 3 if status_right else 0)
-                <= inner_budget
-            ):
-                exp_status = cand_status
-        return self.bake_team_member_card(
-            member,
-            x=x,
-            y=y,
-            width=width,
-            color=color,
-            muted=muted,
-            working=working,
-            eff_state=eff_state,
-            top_line=top_line,
-            status_text=exp_status,
-            status_style=status_style,
-            status_right=status_right,
-        )
-
-    def _format_member_name_cell(
+    def _name_cell(
         self,
-        member: AgentMemberSnapshot,
-        *,
+        m: AgentMemberSnapshot,
         name_style: str,
         width: int,
-        right_width: int = 0,
+        right_w: int = 0,
         muted: bool = False,
     ) -> Text:
-        """Render base seat name, shift badge (`第N棒`/`GN`), live `tool_calls`, and `@account` chip."""
-        inner_w = max(8, width - 4)
-        eff_right_w = (
-            min(right_width, max(4, inner_w - max(8, inner_w // 2) - 2)) if right_width > 0 else 0
-        )
-        avail = inner_w if eff_right_w <= 0 else max(6, inner_w - eff_right_w - 2)
-        base_name, shift_tag = self._resolve_logical_seat_parts(member)
-        min_name_w = _min_member_name_budget(base_name)
-        shift_w = (1 + cell_len(shift_tag)) if shift_tag else 0
-        show_shift = bool(shift_tag) and (avail - shift_w >= min_name_w)
-        rem_after_shift = avail - (shift_w if show_shift else 0)
-
-        steps_str = str(member.tool_calls) if member.tool_calls > 0 else ""
-        show_steps = bool(steps_str) and (rem_after_shift - 1 - len(steps_str) >= min_name_w)
-        rem_w = rem_after_shift - (1 + len(steps_str) if show_steps else 0)
-
-        raw_acct = (
-            member.account_label.strip()
-            if (self._multi_account_active and member.account_label)
-            else ""
-        )
-        shown_chip = ""
-        if raw_acct:
-            full_name_w = Text(base_name, no_wrap=True).cell_len
-            full_handle = format_compact_account_handle(
-                raw_acct,
-                max_cells=max(24, rem_w),
-                peer_labels=self._account_peer_labels,
+        iw = max(8, width - 4)
+        er = min(right_w, max(4, iw - max(8, iw // 2) - 2)) if right_w > 0 else 0
+        av = iw if er <= 0 else max(6, iw - er - 2)
+        if m.generation <= 1:
+            base, shift = m.agent, ""
+        else:
+            pre, seat, _ = parse_member_seat_and_generation(m.agent)
+            base = (
+                m.agent
+                if (m.agent == f"{pre}-{m.generation}" and not m.prior_agents)
+                else (pre if (seat == 0 or m.agent == f"{pre}-{m.generation}") else f"{pre}-{seat}")
             )
-            min_chip_budget = 6
-            if full_handle and full_name_w + 1 + cell_len(full_handle) <= rem_w:
-                shown_name = base_name
-                shown_chip = full_handle
-            elif full_name_w + 1 + min_chip_budget <= rem_w:
-                shown_name = base_name
-                shown_chip = format_compact_account_handle(
-                    raw_acct,
-                    max_cells=rem_w - full_name_w - 1,
-                    peer_labels=self._account_peer_labels,
+            shift = (
+                self.app.tr("Shift {gen}").format(gen=m.generation)
+                if self.app.language == "zh"
+                else f"G{m.generation}"
+            )
+
+        mw = _min_name_budget(base)
+        show_sh = bool(shift) and (av - 1 - cell_len(shift) >= mw)
+        rem_s = av - (1 + cell_len(shift) if show_sh else 0)
+        steps = str(m.tool_calls) if m.tool_calls > 0 else ""
+        show_st = bool(steps) and (rem_s - 1 - len(steps) >= mw)
+        rem = rem_s - (1 + len(steps) if show_st else 0)
+
+        acct = m.account_label.strip() if (self._multi_acct and m.account_label) else ""
+        chip = ""
+        if acct:
+            fw, fh = (
+                cell_len(base),
+                format_compact_account_handle(
+                    acct, max_cells=max(24, rem), peer_labels=self._acct_peers
+                ),
+            )
+            if fh and fw + 1 + cell_len(fh) <= rem:
+                shown, chip = base, fh
+            elif fw + 7 <= rem:
+                shown, chip = (
+                    base,
+                    format_compact_account_handle(
+                        acct, max_cells=rem - fw - 1, peer_labels=self._acct_peers
+                    ),
                 )
-            elif min_name_w + 1 + min_chip_budget <= rem_w:
-                preferred_chip_w = min(
-                    cell_len(full_handle) if full_handle else 10,
-                    max(min_chip_budget, 9),
-                )
-                name_budget = max(min_name_w, rem_w - 1 - preferred_chip_w)
-                shown_name = _truncate_member_name_preserving_seat(base_name, name_budget)
-                shown_name_w = Text(shown_name, no_wrap=True).cell_len
-                shown_chip = format_compact_account_handle(
-                    raw_acct,
-                    max_cells=rem_w - shown_name_w - 1,
-                    peer_labels=self._account_peer_labels,
+            elif mw + 7 <= rem:
+                shown = _trunc_name(base, max(mw, rem - 1 - min(cell_len(fh) if fh else 10, 9)))
+                chip = format_compact_account_handle(
+                    acct, max_cells=rem - cell_len(shown) - 1, peer_labels=self._acct_peers
                 )
             else:
-                shown_name = _truncate_member_name_preserving_seat(base_name, rem_w)
+                shown = _trunc_name(base, rem)
         else:
-            shown_name = _truncate_member_name_preserving_seat(base_name, rem_w)
+            shown = _trunc_name(base, rem)
 
-        name_cell = Text(shown_name, style=name_style, no_wrap=True)
-        if show_shift:
-            extra_pad = (
+        cell = Text(shown, style=name_style, no_wrap=True)
+        if show_sh:
+            pad = (
                 "  "
                 if (
-                    name_cell.cell_len
+                    cell.cell_len
                     + 2
-                    + cell_len(shift_tag)
-                    + (1 + len(steps_str) if show_steps else 0)
-                    + (1 + cell_len(shown_chip) if shown_chip else 0)
-                    <= avail
+                    + cell_len(shift)
+                    + (1 + len(steps) if show_st else 0)
+                    + (1 + cell_len(chip) if chip else 0)
+                    <= av
                 )
                 else " "
             )
-            name_cell.append(f"{extra_pad}{shift_tag}", style="dim")
-        if show_steps:
-            name_cell.append(f" {steps_str}", style="dim")
-        if shown_chip:
-            acct_style = "dim" if muted else COLOR_SKY
-            name_cell.append(f" {shown_chip}", style=acct_style)
-        return name_cell
+            cell.append(f"{pad}{shift}", style="dim")
+        if show_st:
+            cell.append(f" {steps}", style="dim")
+        if chip:
+            cell.append(f" {chip}", style="dim" if muted else COLOR_SKY)
+        return cell
 
-    def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
-        """Render a compact 3-row dashed card for pending explorer pool slots."""
-        title = self.app.tr("Pending explorers (×{count})").format(count=count)
-        sub = self.app.tr("Starts once baseline #0 is registered")
-        lbl_t = Text(f"┄ {title} ", no_wrap=True)
-        inner_top_w = max(0, width - 2)
-        if lbl_t.cell_len > inner_top_w:
-            lbl_t.truncate(inner_top_w, overflow="ellipsis")
-        fill = max(0, inner_top_w - lbl_t.cell_len)
-        top = Text("╭" + lbl_t.plain + ("┄" * fill) + "╮", style="dim", no_wrap=True)
-        mid = Text.assemble(
-            ("┆", "dim"),
-            padded_card_line(Text(f"◌ {sub}", style="dim", no_wrap=True), width),
-            ("┆", "dim"),
-        )
-        bot = Text("╰" + "┄" * (width - 2) + "╯", style="dim", no_wrap=True)
-        for idx, line in enumerate((top, mid, bot)):
-            self.box_lines[x, y + idx] = (width, line)
-
-    def place_card(self, card: TeamPlacedCard) -> None:
-        """Register `card` and rasterize its pre-baked lines into `self.box_lines`."""
+    def _place_card(self, card: TeamPlacedCard) -> None:
         self.cards.append(card)
         if card.working:
             self.active_nodes.append(card)
-        region = Region(card.x, card.y, card.width, card.height)
+        reg = Region(card.x, card.y, card.width, card.height)
         if card.member is not None:
-            self.member_regions[region] = card.member
+            self.member_regions[reg] = card.member
         elif card.context_card is not None:
-            self.context_regions[region] = card.context_card
+            self.context_regions[reg] = card.context_card
         self.paint_card(card)
 
     async def on_click(self, event: events.Click) -> None:
-        """Focus the clicked member's terminal pane or dispatch a clicked `TeamContextCard`."""
         if self.pan_suppress_click:
             self.pan_suppress_click = False
             return
-        point = Offset(
-            event.x + int(self.scroll_offset.x),
-            event.y + int(self.scroll_offset.y) - self.vertical_pad_offset(),
-        )
-        for region, member in self.member_regions.items():
-            if region.contains_point(point):
-                fallback_item = member.item_ids[0] if member.item_ids else ""
+        pt = Offset(*self.click_doc_point(event))
+        for reg, m in self.member_regions.items():
+            if reg.contains_point(pt):
                 await self.app.action_activate_team_member(
-                    member.workgroup,
-                    member.agent,
-                    fallback_item,
-                    member.subworkflow_name,
-                    member.prior_agents,
+                    m.workgroup,
+                    m.agent,
+                    m.item_ids[0] if m.item_ids else "",
+                    m.subworkflow_name,
+                    m.prior_agents,
                 )
                 return
-        for region, ctx_card in self.context_regions.items():
-            if region.contains_point(point) and ctx_card.click_action:
-                await self.app.activate_team_context_action(ctx_card.click_action)
+        for reg, ctx in self.context_regions.items():
+            if reg.contains_point(pt) and ctx.click_action:
+                await self.app.activate_team_context_action(ctx.click_action)
                 return
 
     def paint_card(self, card: TeamPlacedCard) -> None:
-        """Write `card`'s O(1) pre-baked lines for `self.anim_tick` into `self.box_lines`."""
         tick = self.anim_tick if card.working else None
         card.painted_tick = tick
-        for offset, line in enumerate(card.baked.frame(tick)):
-            self.box_lines[card.x, card.y + offset] = (card.width, line)
+        for off, ln in enumerate(card.baked.frame(tick)):
+            self.box_lines[card.x, card.y + off] = (card.width, ln)
 
     def describe_member_activity(
         self,
@@ -1816,269 +1300,219 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         completed: bool = False,
     ) -> str:
         """Translate `(role, eff_state, step, slot_stage, item_ids)` into a concise status label."""
-        step = member.step or ""
-        active_ids = member.item_ids
-        item_tag = ", ".join(f"#{eid}" for eid in active_ids) if active_ids else ""
+        step, tr = member.step or "", self.app.tr
+        it_tag = ", ".join(f"#{e}" for e in member.item_ids)
         if eff_state == "running":
-            study_label = (
-                self.app.tr("Preparing eval environment…")
-                if member.workgroup == "experimenters"
-                else (
-                    self.app.tr("Auditing codebase & eval rules…")
-                    if member.workgroup == "watchdogs"
-                    else self.app.tr("Studying framework…")
-                )
-            )
-            implement_label = (
-                self.app.tr("Implementing {item}…").format(item=item_tag)
-                if item_tag
-                else self.app.tr("Implementing…")
-            )
-            blind_check_label = (
-                self.app.tr("Auditing {item} publication…").format(item=item_tag)
-                if item_tag
-                else self.app.tr("Auditing publication batch…")
-            )
-            step_map = {
-                "parse_task": self.app.tr("Parsing task…"),
-                "handle_team_inbox": self.app.tr("Handling escalation…"),
-                "resume_guidance": self.app.tr("Confirming resume plan…"),
-                "study": study_label,
-                "study_framework": study_label,
-                "study_primary": study_label,
-                "study_environment": study_label,
-                "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
-                "bootstrap_baseline": self.app.tr("Preparing #0 baseline…"),
-                "check_reference_adoption": self.app.tr("Reviewing reference adoption…"),
-                "adopt_reference": self.app.tr("Reviewing reference adoption…"),
-                "select_direction": self.app.tr("Selecting direction…"),
-                "scope_and_design": self.app.tr("Scoping design…"),
-                "work": implement_label,
-                "exploration": implement_label,
-                "implement_and_probe": implement_label,
-                "implement_slice_and_verify": implement_label,
-                "run_experiment": (
-                    self.app.tr("Running {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Running experiment…")
-                ),
-                "check_experiments": (
-                    self.app.tr("Running {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Checking running experiments…")
-                ),
-                "conclude_exploration": (
-                    self.app.tr("Concluding {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Analyzing results…")
-                ),
-                "settle_turn": (
-                    self.app.tr("Concluding {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Analyzing results…")
-                ),
-                "check_publication": blind_check_label,
-                "check_knowledge": self.app.tr("Verifying knowledge cards…"),
-                "blind_check": blind_check_label,
-                "pass1_blind_technical_review": blind_check_label,
-                "pass2_craft_and_verdict": blind_check_label,
-                "curate_batch": self.app.tr("Curating knowledge…"),
-                "curate_knowledge": self.app.tr("Curating knowledge…"),
-                "distill_reference": self.app.tr("Distilling reference knowledge…"),
-                "survey_and_screen": self.app.tr("Surveying primary sources…"),
-                "author_knowledge": self.app.tr("Authoring knowledge cards…"),
-                "watchdog_review": (
-                    self.app.tr("Inspecting target session…")
-                    if self.snapshot.context_cards
-                    else self.app.tr("Cross-branch review…")
-                ),
-                "check_workflow": (
-                    self.app.tr("Auditing {item} publication…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Auditing workflow…")
-                ),
-                "rsi_checker_pass1": (
-                    self.app.tr("Auditing {item} publication…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Auditing workflow…")
-                ),
-                "rsi_checker_pass2": (
-                    self.app.tr("Auditing {item} publication…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Auditing workflow…")
-                ),
-                "review_workflow": self.app.tr("Cross-branch review…"),
-                "diagnose_inner": self.app.tr("Diagnosing inner run…"),
-                "evolve_or_observe": (
-                    self.app.tr("Supervising {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Evolving workflow…")
-                ),
-                "supervise_workflow": (
-                    self.app.tr("Supervising {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Supervising inner run…")
-                ),
-            }
-            label = step_map.get(step) or (
-                humanize_custom_step(step, item_tag) if step else self.app.tr("Running…")
-            )
-            if member.active_subagents > 0:
-                sub_note = (
-                    self.app.tr("sub {active}/{limit}").format(
-                        active=member.active_subagents,
-                        limit=member.max_subagents,
+            if step in _RUNNING_STEPS:
+                lbl = tr(_RUNNING_STEPS[step])
+            elif step in ("study", "study_framework", "study_primary", "study_environment"):
+                lbl = tr(
+                    "Preparing eval environment…"
+                    if member.workgroup == "experimenters"
+                    else (
+                        "Auditing codebase & eval rules…"
+                        if member.workgroup == "watchdogs"
+                        else "Studying framework…"
                     )
-                    if member.max_subagents is not None and member.max_subagents > 0
-                    else self.app.tr("sub {active}").format(active=member.active_subagents)
                 )
-                return f"{label} ({sub_note})"
-            return label
+            elif step in (
+                "work",
+                "exploration",
+                "implement_and_probe",
+                "implement_slice_and_verify",
+            ):
+                lbl = (
+                    tr("Implementing {item}…").format(item=it_tag)
+                    if it_tag
+                    else tr("Implementing…")
+                )
+            elif step in ("run_experiment", "check_experiments"):
+                lbl = (
+                    tr("Running {item}…").format(item=it_tag)
+                    if it_tag
+                    else tr(
+                        "Running experiment…"
+                        if step == "run_experiment"
+                        else "Checking running experiments…"
+                    )
+                )
+            elif step in ("conclude_exploration", "settle_turn"):
+                lbl = (
+                    tr("Concluding {item}…").format(item=it_tag)
+                    if it_tag
+                    else tr("Analyzing results…")
+                )
+            elif step in (
+                "check_publication",
+                "blind_check",
+                "pass1_blind_technical_review",
+                "pass2_craft_and_verdict",
+                "check_workflow",
+                "rsi_checker_pass1",
+                "rsi_checker_pass2",
+            ):
+                lbl = (
+                    tr("Auditing {item} publication…").format(item=it_tag)
+                    if it_tag
+                    else tr(
+                        "Auditing workflow…"
+                        if step == "check_workflow"
+                        else "Auditing publication batch…"
+                    )
+                )
+            elif step == "watchdog_review":
+                lbl = tr(
+                    "Inspecting target session…"
+                    if self.snapshot.context_cards
+                    else "Cross-branch review…"
+                )
+            elif step in ("evolve_or_observe", "supervise_workflow"):
+                lbl = (
+                    tr("Supervising {item}…").format(item=it_tag)
+                    if it_tag
+                    else tr(
+                        "Evolving workflow…"
+                        if step == "evolve_or_observe"
+                        else "Supervising inner run…"
+                    )
+                )
+            else:
+                lbl = humanize_custom_step(step, it_tag) if step else tr("Running…")
+            if member.active_subagents > 0:
+                sub = (
+                    tr("sub {active}/{limit}").format(
+                        active=member.active_subagents, limit=member.max_subagents
+                    )
+                    if (member.max_subagents and member.max_subagents > 0)
+                    else tr("sub {active}").format(active=member.active_subagents)
+                )
+                return f"{lbl} ({sub})"
+            return lbl
 
         if eff_state == "auth_required":
-            if member.workgroup == "global" and self.snapshot.auth_required_harnesses:
-                return self.app.tr("Sign in required ({harnesses})").format(
+            return (
+                tr("Sign in required ({harnesses})").format(
                     harnesses=", ".join(self.snapshot.auth_required_harnesses)
                 )
-            return self.app.tr("Sign in required")
-
+                if (member.workgroup == "global" and self.snapshot.auth_required_harnesses)
+                else tr("Sign in required")
+            )
         if eff_state == "quota_exhausted":
-            return self.app.tr("Awaiting quota")
+            return tr("Awaiting quota")
 
         if eff_state not in PAUSED_PANE_STATES:
-            if member.slot_stage == "await_closeout":
-                if item_tag:
-                    return self.app.tr("Waiting on {item} closeout").format(item=item_tag)
-                return self.app.tr("Awaiting closeout")
-            if member.slot_stage == "await_experiment" and item_tag:
+            st = member.slot_stage
+            if st == "await_closeout":
+                return (
+                    tr("Waiting on {item} closeout").format(item=it_tag)
+                    if it_tag
+                    else tr("Awaiting closeout")
+                )
+            if st == "await_experiment" and it_tag:
                 if member.item_id in queued_ids:
-                    return self.app.tr("{item} queued for experiment").format(item=item_tag)
-                if member.item_id is not None and self._item_awaiting_conclusion(member.item_id):
-                    return self.app.tr("{item} awaiting conclusion").format(item=item_tag)
-                return self.app.tr("Waiting on {item} experiment").format(item=item_tag)
-            if (member.slot_stage == "blind_check" or member.step == "blind_check") and item_tag:
-                checker_active = member.item_id is not None and any(
+                    return tr("{item} queued for experiment").format(item=it_tag)
+                if member.item_id is not None and self._awaiting_conclusion(member.item_id):
+                    return tr("{item} awaiting conclusion").format(item=it_tag)
+                return tr("Waiting on {item} experiment").format(item=it_tag)
+            if (st == "blind_check" or step == "blind_check") and it_tag:
+                act_c = member.item_id is not None and any(
                     (m.workgroup == "checkers" or m.role == "Checker")
                     and m.state == "running"
                     and member.item_id in m.item_ids
                     for m in self.snapshot.members
                 )
-                if checker_active:
-                    return self.app.tr("Waiting on {item} review").format(item=item_tag)
-                return self.app.tr("{item} queued for review").format(item=item_tag)
+                return tr(
+                    "Waiting on {item} review" if act_c else "{item} queued for review"
+                ).format(item=it_tag)
             if (
                 member.leased_units or member.monitoring_gpu or member.workgroup == "experimenters"
-            ) and item_tag:
-                return self.app.tr("Monitoring {item}").format(item=item_tag)
+            ) and it_tag:
+                return tr("Monitoring {item}").format(item=it_tag)
             if (
                 member.workgroup == "supervisors"
                 or member.role == "Supervisor"
-                or member.slot_stage == "sleep_monitor_inner"
+                or st == "sleep_monitor_inner"
             ) and eff_state in ("waiting", "sleeping"):
-                if item_tag:
-                    return self.app.tr("Monitoring {item} inner run").format(item=item_tag)
-                return self.app.tr("Monitoring inner run")
+                return (
+                    tr("Monitoring {item} inner run").format(item=it_tag)
+                    if it_tag
+                    else tr("Monitoring inner run")
+                )
             if (
-                member.slot_stage == "await_instruction"
+                st == "await_instruction"
                 or (
                     (member.workgroup == "maintainers" or member.role == "Maintainer")
                     and eff_state == "sleeping"
                 )
             ) and eff_state in ("waiting", "sleeping"):
-                if item_tag:
-                    return self.app.tr("{item} awaiting instruction").format(item=item_tag)
-                return self.app.tr("Awaiting instruction")
+                return (
+                    tr("{item} awaiting instruction").format(item=it_tag)
+                    if it_tag
+                    else tr("Awaiting instruction")
+                )
             if eff_state in ("waiting", "queued", "sleeping"):
-                if item_tag and member.item_id is not None:
-                    if self._item_awaiting_conclusion(member.item_id):
-                        return self.app.tr("{item} awaiting conclusion").format(item=item_tag)
-                    bound_it = self.app.effective_items_by_id.get(member.item_id)
-                    if bound_it is not None:
-                        if bound_it.status in ("queued_for_experiment", "experimenting"):
-                            return self.app.tr("Awaiting {item} eval").format(item=item_tag)
-                        if bound_it.status == "pending_confirmation":
-                            return self.app.tr("Awaiting {item} review").format(item=item_tag)
+                if it_tag and member.item_id is not None:
+                    if self._awaiting_conclusion(member.item_id):
+                        return tr("{item} awaiting conclusion").format(item=it_tag)
+                    if (bi := self.app.effective_items_by_id.get(member.item_id)) is not None:
+                        if bi.status in ("queued_for_experiment", "experimenting"):
+                            return tr("Awaiting {item} eval").format(item=it_tag)
+                        if bi.status == "pending_confirmation":
+                            return tr("Awaiting {item} review").format(item=it_tag)
                     if (
                         eff_state == "queued"
                         or member.workgroup == "explorers"
                         or member.role == "Explorer"
                     ):
-                        return self.app.tr("{item} awaiting slot").format(item=item_tag)
+                        return tr("{item} awaiting slot").format(item=it_tag)
                 if member.workgroup == "experimenters" or member.role == "Experimenter":
-                    if queued_ids:
-                        first_q = next(iter(queued_ids))
-                        return self.app.tr("Awaiting {item} eval").format(item=f"#{first_q}")
-                    return self.app.tr("Awaiting experiment queue")
-                if member.workgroup == "checkers" or member.role == "Checker":
-                    ck_q = next(
-                        (qs for wg, qs in self.snapshot.pool_queues if wg == "checkers"),
-                        (),
+                    return (
+                        tr("Awaiting {item} eval").format(item=f"#{queued_ids[0]}")
+                        if queued_ids
+                        else tr("Awaiting experiment queue")
                     )
-                    if ck_q:
-                        first_ck = str(ck_q[0]).strip()
-                        tag_ck = first_ck if first_ck.startswith("#") else f"#{first_ck}"
-                        return self.app.tr("Awaiting {item} review").format(item=tag_ck)
-                    return self.app.tr("Awaiting review queue")
+                if member.workgroup == "checkers" or member.role == "Checker":
+                    if ck_q := next(
+                        (qs for wg, qs in self.snapshot.pool_queues if wg == "checkers"), ()
+                    ):
+                        tok = str(ck_q[0]).strip()
+                        return tr("Awaiting {item} review").format(
+                            item=tok if tok.startswith("#") else f"#{tok}"
+                        )
+                    return tr("Awaiting review queue")
                 if member.workgroup == "watchdogs" or member.role == "Watchdog":
-                    return self.app.tr("Oversight standby")
+                    return tr("Oversight standby")
                 if member.workgroup == "knowledge" or member.role == "Knowledge":
-                    return self.app.tr("Awaiting curation batch")
+                    return tr("Awaiting curation batch")
                 if eff_state != "sleeping":
-                    return self.app.tr("Awaiting slot")
+                    return tr("Awaiting slot")
+        return (
+            tr("Finished")
+            if (eff_state == "retired" and completed)
+            else tr(_STATIC_STATES.get(eff_state, eff_state.capitalize()))
+        )
 
-        if eff_state == "retired" and completed:
-            return self.app.tr("Finished")
-        state_labels = {
-            "ready": "Ready",
-            "queued": "Awaiting slot",
-            "auth_required": "Sign in required",
-            "quota_exhausted": "Awaiting quota",
-            "waiting": "Awaiting slot",
-            "sleeping": "Idle",
-            "paused": "Paused",
-            "retired": "Retired",
-            "failed": "Failed",
-        }
-        return self.app.tr(state_labels.get(eff_state, eff_state.capitalize()))
-
-    def _item_awaiting_conclusion(self, item_id: str) -> bool:
-        """Return `True` when `item_id` finished evaluation and awaits authoring conclusion."""
+    def _awaiting_conclusion(self, item_id: str) -> bool:
         if item_id in self.snapshot.pending_conclusion_ids:
             return True
-        bound_item = self.app.effective_items_by_id.get(item_id)
+        bi = self.app.effective_items_by_id.get(item_id)
         return bool(
-            bound_item is not None
-            and bound_item.status in ("exploring", "approved")
-            and not bound_item.branch_stop_reason
-            and has_current_round_evaluation(bound_item)
+            bi
+            and bi.status in ("exploring", "approved")
+            and not bi.branch_stop_reason
+            and has_current_round_evaluation(bi)
         )
 
     def vertical_pad_offset(self) -> int:
-        """Keep top header anchored cleanly with a 0 or centered offset on tall viewports."""
-        view_h = self.scrollable_content_region.height
-        if view_h > self.canvas_height + 1 and self.canvas_height > 0:
-            return min(1, (view_h - self.canvas_height) // 2)
-        return 0
-
-    def resolve_wire_cell(self, x: int, y: int) -> tuple[str, str | None]:
-        """Return `(glyph, style)` for team bus wire, `#ID` tag, or oversight tick cell `(x, y)`."""
-        if (lbl_entry := self.wire_label_cells.get((x, y))) is not None:
-            return lbl_entry
-        if (x, y) in self.arrows_right:
-            return ARROWHEAD, f"bold {COLOR_SKY}"
-        h_mask = self.edge_h_cells.get((x, y), 0)
-        v_mask = self.edge_v_cells.get((x, y), 0)
-        if h_mask == (LINE_LEFT | LINE_RIGHT) and v_mask == (LINE_UP | LINE_DOWN):
-            return BRIDGE_CROSS_GLYPH, COLOR_SKY
-        if mask := (h_mask | v_mask):
-            return BOX_LINE_GLYPHS.get(mask, " "), COLOR_SKY
-        if (tick_entry := self.oversight_tick_cells.get((x, y))) is not None:
-            return tick_entry
-        return " ", None
+        vh = self.scrollable_content_region.height
+        return (
+            min(1, (vh - self.canvas_height) // 2)
+            if (vh > self.canvas_height + 1 and self.canvas_height > 0)
+            else 0
+        )
 
     def build_canvas_row(self, y: int) -> Text:
-        """Compose horizontal canvas row `y` across zone headers, boxes, and live `#ID` wires."""
-        if y == _TEAM_PAD_Y and self.header_row is not None:
+        if y == _PAD_Y and self.header_row is not None:
             hdr = self.header_row.copy()
             hdr.truncate(self.canvas_width, overflow="ellipsis", pad=True)
             return hdr
@@ -2086,7 +1520,9 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             self.canvas_width,
             y,
             self.box_lines,
-            self.resolve_wire_cell,
+            lambda cx, cy: self.wires.resolve_cell(
+                cx, cy, base_style=COLOR_SKY, arrow_style=f"bold {COLOR_SKY}"
+            ),
         )
 
 
@@ -2097,149 +1533,93 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
         Binding("escape", "cancel", show=False),
         Binding("enter,r", "confirm", show=False),
     ]
-
     CSS = """
     CoordinatorRefreshModal {
-        align: center middle;
-        background: $background 78%;
-        #coord-refresh-dialog {
-            width: 72;
-            max-width: 94%;
-            height: auto;
-            background: $background;
-            color: $text;
-            border: round #c27803;
-            padding: 1 2;
-        }
-        #coord-refresh-title {
-            text-style: bold;
-            margin-bottom: 1;
-        }
-        #coord-refresh-body {
-            margin-bottom: 1;
-        }
-        #coord-refresh-actions {
-            height: 1;
-            align-horizontal: right;
-        }
-        #coord-refresh-actions > Button {
-            height: 1;
-            min-height: 1;
-            width: auto;
-            min-width: 0;
-            margin-left: 1;
-            padding: 0;
-            border: none !important;
-            tint: transparent;
-            text-style: bold;
-        }
-        #coord-refresh-confirm {
-            padding: 0 1;
-            background: #2563eb !important;
-            color: #ffffff !important;
-        }
-        #coord-refresh-confirm:hover, #coord-refresh-confirm:focus {
-            background: #1d4ed8 !important;
-            color: #ffffff !important;
-        }
-        #coord-refresh-cancel {
-            background: $background !important;
-            color: $text-muted !important;
-        }
-        #coord-refresh-cancel:hover, #coord-refresh-cancel:focus {
-            background: $background !important;
-            color: $text !important;
-        }
+        align: center middle; background: $background 78%;
+        #coord-refresh-dialog { width: 72; max-width: 94%; height: auto; background: $background; color: $text; border: round #c27803; padding: 1 2; }
+        #coord-refresh-title { text-style: bold; margin-bottom: 1; }
+        #coord-refresh-body { margin-bottom: 1; }
+        #coord-refresh-actions { height: 1; align-horizontal: right; }
+        #coord-refresh-actions > Button { height: 1; min-height: 1; width: auto; min-width: 0; margin-left: 1; padding: 0; border: none !important; tint: transparent; text-style: bold; }
+        #coord-refresh-confirm { padding: 0 1; background: #2563eb !important; color: #ffffff !important; }
+        #coord-refresh-confirm:hover, #coord-refresh-confirm:focus { background: #1d4ed8 !important; color: #ffffff !important; }
+        #coord-refresh-cancel { background: $background !important; color: $text-muted !important; }
+        #coord-refresh-cancel:hover, #coord-refresh-cancel:focus { background: $background !important; color: $text !important; }
     }
     """
 
     def __init__(
-        self,
-        *,
-        title_text: str,
-        body_text: str,
-        confirm_label: str,
-        cancel_label: str,
+        self, *, title_text: str, body_text: str, confirm_label: str, cancel_label: str
     ) -> None:
-        """Bind localized dialog strings for operator confirmation."""
         super().__init__()
-        self.title_text = title_text
-        self.body_text = body_text
-        self.confirm_label = confirm_label
-        self.cancel_label = cancel_label
+        self.title_text, self.body_text = title_text, body_text
+        self.confirm_label, self.cancel_label = confirm_label, cancel_label
 
     def compose(self) -> ComposeResult:
-        """Compose title, Class-1 carry-over explanation, and Confirm / Cancel buttons."""
-        cancel_clean = self.cancel_label.strip()
-        if not (cancel_clean.startswith("[") and cancel_clean.endswith("]")):
-            cancel_clean = f"[{cancel_clean}]"
+        c = self.cancel_label.strip()
+        cancel = c if (c.startswith("[") and c.endswith("]")) else f"[{c}]"
         with Vertical(id="coord-refresh-dialog"):
             yield Static(self.title_text, id="coord-refresh-title")
             yield Static(self.body_text, id="coord-refresh-body")
             with Horizontal(id="coord-refresh-actions"):
-                yield Button(Text(cancel_clean), id="coord-refresh-cancel")
+                yield Button(Text(cancel), id="coord-refresh-cancel")
                 yield Button(Text(self.confirm_label.strip()), id="coord-refresh-confirm")
 
     @on(Button.Pressed, "#coord-refresh-confirm")
     def action_confirm(self) -> None:
-        """Confirm lossless in-place Coordinator rotation."""
         self.dismiss(True)
 
     @on(Button.Pressed, "#coord-refresh-cancel")
     def action_cancel(self) -> None:
-        """Cancel Coordinator rotation without touching the live terminal pane."""
         self.dismiss(False)
 
 
-def _min_member_name_budget(agent_name: str) -> int:
-    """Return the minimum cell width required to keep `agent_name`'s seat suffix readable."""
-    head, _, _ = parse_member_seat_and_generation(agent_name)
-    if agent_name.startswith(f"{head}-") and len(head) < len(agent_name):
-        tail = agent_name[len(head) :]
-        first_head_w = max(1, Text(head[:1], no_wrap=True).cell_len)
-        return Text(tail, no_wrap=True).cell_len + first_head_w + 1
-    return 4
+def _min_name_budget(name: str) -> int:
+    head = parse_member_seat_and_generation(name)[0]
+    return (
+        (cell_len(name[len(head) :]) + max(1, cell_len(head[:1])) + 1)
+        if (name.startswith(f"{head}-") and len(head) < len(name))
+        else 4
+    )
 
 
-def _truncate_member_name_preserving_seat(agent_name: str, max_width: int) -> str:
-    """Shorten a numbered seat label (`experimenter-1-10` -> `ex…-1-10`) keeping its seat suffix."""
-    full_text = Text(agent_name, no_wrap=True)
-    if full_text.cell_len <= max_width:
-        return agent_name
-    head, _, _ = parse_member_seat_and_generation(agent_name)
-    if agent_name.startswith(f"{head}-") and len(head) < len(agent_name):
-        tail = agent_name[len(head) :]
-        tail_w = Text(tail, no_wrap=True).cell_len
-        if max_width >= tail_w + 2:
-            head_text = Text(head, no_wrap=True)
-            head_text.truncate(max_width - tail_w, overflow="ellipsis")
-            if head_text.plain and head_text.plain != "…":
-                return f"{head_text.plain}{tail}"
-    full_text.truncate(max_width, overflow="ellipsis")
-    return full_text.plain
+def _trunc_name(name: str, max_w: int) -> str:
+    if cell_len(name) <= max_w:
+        return name
+    head = parse_member_seat_and_generation(name)[0]
+    if (
+        name.startswith(f"{head}-")
+        and len(head) < len(name)
+        and max_w >= cell_len(tail := name[len(head) :]) + 2
+    ):
+        ht = Text(head, no_wrap=True)
+        ht.truncate(max_w - cell_len(tail), overflow="ellipsis")
+        if ht.plain and ht.plain != "…":
+            return f"{ht.plain}{tail}"
+    ft = Text(name, no_wrap=True)
+    ft.truncate(max_w, overflow="ellipsis")
+    return ft.plain
 
 
-def _collect_snapshot_account_peer_labels(snapshot: AgentTeamSnapshot) -> tuple[str, ...]:
-    """Collect all distinct account labels across enabled OAuth pools, pins, and team seats."""
-    labels: list[str] = []
-    seen: set[str] = set()
-    for pool in snapshot.oauth_pools:
-        id_to_lbl: dict[str, str] = {}
-        for pid, lbl in pool.enabled_profiles:
-            clean = str(lbl or "").strip()
-            if pid and clean:
-                id_to_lbl[str(pid).strip()] = clean
-            if clean and clean.lower() not in seen:
-                seen.add(clean.lower())
-                labels.append(clean)
-        for _, assigned_pid in pool.assignments:
-            cand = id_to_lbl.get(str(assigned_pid or "").strip()) or str(assigned_pid or "").strip()
-            if cand and cand.lower() not in seen:
-                seen.add(cand.lower())
-                labels.append(cand)
-    for member in snapshot.members:
-        clean = str(member.account_label or "").strip()
+def _collect_account_peers(snapshot: AgentTeamSnapshot) -> tuple[str, ...]:
+    out, seen = [], set()
+
+    def _add(raw: object) -> None:
+        clean = "" if raw is None else str(raw).strip()
         if clean and clean.lower() not in seen:
             seen.add(clean.lower())
-            labels.append(clean)
-    return tuple(labels)
+            out.append(clean)
+
+    for pool in snapshot.oauth_pools:
+        by_id = {}
+        for pid, lbl in pool.enabled_profiles:
+            clean = "" if lbl is None else str(lbl).strip()
+            if pid is not None and str(pid).strip() and clean:
+                by_id[str(pid).strip()] = clean
+            _add(clean)
+        for _, apid in pool.assignments:
+            ps = "" if apid is None else str(apid).strip()
+            _add(by_id.get(ps) or ps)
+    for m in snapshot.members:
+        _add(m.account_label)
+    return tuple(out)

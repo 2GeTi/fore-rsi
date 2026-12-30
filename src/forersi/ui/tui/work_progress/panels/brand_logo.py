@@ -11,52 +11,49 @@ from rich.style import Style
 from rich.text import Text
 from textual.widgets import Static
 
-__all__ = [
-    "EmptyBrandState",
-    "render_empty_brand_state",
-]
+__all__ = ["EmptyBrandState", "render_empty_brand_state"]
 
-FULL_LOCKUP_WIDTH = 59
-COMPACT_ICON_WIDTH = 13
-MINI_ICON_WIDTH = 7
-LOGO_CELL_ROWS = 7
-
-MINI_HEX_SUBPIXEL_ROWS: tuple[str, ...] = (
-    "..CCC..",
-    ".CS.SC.",
-    "CS.I.CN",
-    ".NCCCN.",
-    "..NNN..",
-    ".......",
-)
-
-DARK_LOGO_PALETTE: dict[str, str] = {
-    "N": "#1c386c",
-    "D": "#2a529e",
-    "C": "#3e72e4",
-    "B": "#5492f6",
-    "S": "#38bdf8",
-    "I": "#e0f2fe",
-    "F": "#f2f5fc",
-    "1": "#58a6ff",
-    "2": "#38bdf8",
-    "3": "#22d3ee",
+_MINI_HEX = ("..CCC..", ".CS.SC.", "CS.I.CN", ".NCCCN.", "..NNN..", ".......")
+_PAL_KEYS = "NDCBSIF123"
+_PAL_DARK = {
+    k: v
+    for k, v in zip(
+        _PAL_KEYS,
+        (
+            "#1c386c",
+            "#2a529e",
+            "#3e72e4",
+            "#5492f6",
+            "#38bdf8",
+            "#e0f2fe",
+            "#f2f5fc",
+            "#58a6ff",
+            "#38bdf8",
+            "#22d3ee",
+        ),
+        strict=True,
+    )
 }
-
-LIGHT_LOGO_PALETTE: dict[str, str] = {
-    "N": "#0e1e3e",
-    "D": "#183a74",
-    "C": "#2254d2",
-    "B": "#3470e8",
-    "S": "#0ca4e8",
-    "I": "#94dafc",
-    "F": "#0c1830",
-    "1": "#1c64ec",
-    "2": "#1284e8",
-    "3": "#089ad8",
+_PAL_LIGHT = {
+    k: v
+    for k, v in zip(
+        _PAL_KEYS,
+        (
+            "#0e1e3e",
+            "#183a74",
+            "#2254d2",
+            "#3470e8",
+            "#0ca4e8",
+            "#94dafc",
+            "#0c1830",
+            "#1c64ec",
+            "#1284e8",
+            "#089ad8",
+        ),
+        strict=True,
+    )
 }
-
-LOGO_SUBPIXEL_ROWS: tuple[str, ...] = (
+_LOGO_PX = (
     ".....CC....................................................",
     "...CCBBB...................................................",
     ".BCS...SBB.................................................",
@@ -75,29 +72,20 @@ LOGO_SUBPIXEL_ROWS: tuple[str, ...] = (
 
 
 class EmptyBrandState(Static):
-    """Centered ForeRSI brand lockup and live status subtitle for the empty graph canvas.
-
-    Mounted as `#empty` inside `WorkProgressApp`. Re-evaluates available cell geometry and active
-    dark/light theme on every render pass so terminal resizes and divider drags switch cleanly
-    between the full horizontal lockup, compact stacked mark, and single-line fallback.
-    """
+    """Centered ForeRSI brand lockup and status subtitle for the empty graph canvas."""
 
     ALLOW_SELECT = False
 
     def __init__(self, message: str = "", *, id: str | None = None) -> None:
-        """Initialize the empty-state widget with localized status `message`."""
         super().__init__(id=id, markup=False)
-        self.auto_links = False
-        self.message = message
+        self.auto_links, self.message = False, message
 
     def set_message(self, message: str) -> None:
-        """Update the status subtitle below the brand mark and schedule a repaint if changed."""
         if self.message != message:
             self.message = message
             self.refresh()
 
     def render(self) -> RenderableType:
-        """Render the ForeRSI brand mark adapted to current widget dimensions and theme."""
         return render_empty_brand_state(
             self.message,
             width=self.content_size.width,
@@ -106,152 +94,71 @@ class EmptyBrandState(Static):
         )
 
 
-def render_empty_brand_state(
-    message: str,
-    *,
-    width: int,
-    height: int,
-    light_theme: bool = False,
+def _wordmark(target: Text, pal: dict[str, str]) -> None:
+    for txt, key in (("Fore", "F"), ("R", "1"), ("S", "2"), ("I", "3")):
+        target.append(txt, Style(color=pal[key], bold=True))
+
+
+def _halfblocks(
+    rows: tuple[str, ...], cols: int, width: int, pal: dict[str, str], *, mini: bool = False
 ) -> Text:
-    """Build a horizontally centered Rich `Text` block showing the ForeRSI logo above `message`.
-
-    Layout selection by available `(width, height)`:
-        `width >= 61` and `height >= 9` --> 59x7 half-block icon + `ForeRSI` lockup + subtitle
-        `width >= 18` and `height >= 9` --> 13x7 half-block icon + styled `ForeRSI` + subtitle
-        `width >= 18` and `height >= 5` --> 7x3 half-block mark + inline `ForeRSI` + subtitle
-        smaller viewports               --> single-line `◆ ForeRSI  <message>` fallback
-    """
-    palette = LIGHT_LOGO_PALETTE if light_theme else DARK_LOGO_PALETTE
-    canvas_width = max(1, width)
-
-    if canvas_width >= FULL_LOCKUP_WIDTH + 2 and height >= LOGO_CELL_ROWS + 2:
-        out = render_halfblock_rows(
-            LOGO_SUBPIXEL_ROWS,
-            columns=FULL_LOCKUP_WIDTH,
-            canvas_width=canvas_width,
-            palette=palette,
-        )
-        out.append("\n\n" if height >= LOGO_CELL_ROWS + 3 else "\n")
-        append_centered_message(out, message, canvas_width=canvas_width)
-        return out
-
-    if canvas_width >= COMPACT_ICON_WIDTH + 5 and height >= LOGO_CELL_ROWS + 2:
-        out = render_halfblock_rows(
-            LOGO_SUBPIXEL_ROWS,
-            columns=COMPACT_ICON_WIDTH,
-            canvas_width=canvas_width,
-            palette=palette,
-        )
-        out.append("\n")
-        wordmark_pad = max(0, (canvas_width - 7) // 2)
-        if wordmark_pad:
-            out.append(" " * wordmark_pad)
-        append_wordmark(out, palette=palette)
-        out.append("\n")
-        append_centered_message(out, message, canvas_width=canvas_width)
-        return out
-
-    if canvas_width >= MINI_ICON_WIDTH + 11 and height >= 5:
-        out = render_mini_lockup(canvas_width=canvas_width, palette=palette)
-        out.append("\n")
-        append_centered_message(out, message, canvas_width=canvas_width)
-        return out
-
-    inline = Text(no_wrap=True, overflow="ellipsis")
-    inline_cells = 10 + (2 + cell_len(message) if message else 0)
-    if canvas_width > inline_cells:
-        inline.append(" " * ((canvas_width - inline_cells) // 2))
-    inline.append("◆ ", Style(color=palette["S"], bold=True))
-    append_wordmark(inline, palette=palette)
-    if message:
-        inline.append(f"  {message}", style="dim")
-    return inline
-
-
-def render_halfblock_rows(
-    subpixel_rows: tuple[str, ...],
-    *,
-    columns: int,
-    canvas_width: int,
-    palette: dict[str, str],
-) -> Text:
-    """Convert pairs of subpixel rows into `▀`/`▄` cells with transparent outer edges."""
     out = Text(no_wrap=True, overflow="ellipsis")
-    left_pad = " " * max(0, (canvas_width - columns) // 2)
-    for row_idx in range(len(subpixel_rows) // 2):
-        if row_idx:
+    pad = " " * max(0, (width - (cols + 8 if mini else cols)) // 2)
+    for r in range(len(rows) // 2):
+        if r:
             out.append("\n")
-        if left_pad:
-            out.append(left_pad)
-        top_row = subpixel_rows[row_idx * 2]
-        bottom_row = subpixel_rows[row_idx * 2 + 1]
-        active_cols = 0
-        for col_idx in range(columns - 1, -1, -1):
-            if top_row[col_idx] != "." or bottom_row[col_idx] != ".":
-                active_cols = col_idx + 1
-                break
-        append_halfblock_span(out, top_row, bottom_row, columns=active_cols, palette=palette)
-    return out
-
-
-def render_mini_lockup(*, canvas_width: int, palette: dict[str, str]) -> Text:
-    """Render the 3-row 7x5 half-block hexagon paired horizontally with `ForeRSI`."""
-    out = Text(no_wrap=True, overflow="ellipsis")
-    left_pad = " " * max(0, (canvas_width - (MINI_ICON_WIDTH + 8)) // 2)
-    for row_idx in range(len(MINI_HEX_SUBPIXEL_ROWS) // 2):
-        if row_idx:
-            out.append("\n")
-        if left_pad:
-            out.append(left_pad)
-        append_halfblock_span(
-            out,
-            MINI_HEX_SUBPIXEL_ROWS[row_idx * 2],
-            MINI_HEX_SUBPIXEL_ROWS[row_idx * 2 + 1],
-            columns=MINI_ICON_WIDTH,
-            palette=palette,
+        if pad:
+            out.append(pad)
+        top, bot = rows[r * 2], rows[r * 2 + 1]
+        active = (
+            cols
+            if mini
+            else max((c + 1 for c in range(cols) if top[c] != "." or bot[c] != "."), default=0)
         )
-        if row_idx == 1:
+        for i in range(active):
+            tc, bc = pal.get(top[i]), pal.get(bot[i])
+            if tc is None and bc is None:
+                out.append(" ")
+            elif bc is None:
+                out.append("▀", Style(color=tc))
+            elif tc is None:
+                out.append("▄", Style(color=bc))
+            else:
+                out.append("▀", Style(color=tc, bgcolor=bc))
+        if mini and r == 1:
             out.append(" ")
-            append_wordmark(out, palette=palette)
+            _wordmark(out, pal)
     return out
 
 
-def append_halfblock_span(
-    target: Text,
-    top_row: str,
-    bottom_row: str,
-    *,
-    columns: int,
-    palette: dict[str, str],
-) -> None:
-    """Append `columns` half-block cells combining `top_row` and `bottom_row` subpixels."""
-    for col_idx in range(columns):
-        top_color = palette.get(top_row[col_idx])
-        bottom_color = palette.get(bottom_row[col_idx])
-        if top_color is None and bottom_color is None:
-            target.append(" ")
-        elif top_color is not None and bottom_color is None:
-            target.append("▀", Style(color=top_color))
-        elif top_color is None and bottom_color is not None:
-            target.append("▄", Style(color=bottom_color))
-        else:
-            target.append("▀", Style(color=top_color, bgcolor=bottom_color))
-
-
-def append_wordmark(target: Text, *, palette: dict[str, str]) -> None:
-    """Append the styled `ForeRSI` typographic wordmark using `palette`."""
-    target.append("Fore", Style(color=palette["F"], bold=True))
-    target.append("R", Style(color=palette["1"], bold=True))
-    target.append("S", Style(color=palette["2"], bold=True))
-    target.append("I", Style(color=palette["3"], bold=True))
-
-
-def append_centered_message(target: Text, message: str, *, canvas_width: int) -> None:
-    """Append `message` centered within `canvas_width` in muted style."""
-    if not message:
-        return
-    msg_width = cell_len(message)
-    pad = max(0, (canvas_width - msg_width) // 2)
-    if pad:
-        target.append(" " * pad)
-    target.append(message, style="dim")
+def render_empty_brand_state(
+    message: str, *, width: int, height: int, light_theme: bool = False
+) -> Text:
+    """Build a horizontally centered Rich `Text` showing the ForeRSI logo above `message`."""
+    pal, w = (_PAL_LIGHT if light_theme else _PAL_DARK), max(1, width)
+    if w >= 61 and height >= 9:
+        out = _halfblocks(_LOGO_PX, 59, w, pal)
+        out.append("\n\n" if height >= 10 else "\n")
+    elif w >= 18 and height >= 9:
+        out = _halfblocks(_LOGO_PX, 13, w, pal)
+        out.append("\n" + " " * max(0, (w - 7) // 2))
+        _wordmark(out, pal)
+        out.append("\n")
+    elif w >= 18 and height >= 5:
+        out = _halfblocks(_MINI_HEX, 7, w, pal, mini=True)
+        out.append("\n")
+    else:
+        inline = Text(no_wrap=True, overflow="ellipsis")
+        cells = 10 + (2 + cell_len(message) if message else 0)
+        if w > cells:
+            inline.append(" " * ((w - cells) // 2))
+        inline.append("◆ ", Style(color=pal["S"], bold=True))
+        _wordmark(inline, pal)
+        if message:
+            inline.append(f"  {message}", style="dim")
+        return inline
+    if message:
+        if (pad := max(0, (w - cell_len(message)) // 2)) > 0:
+            out.append(" " * pad)
+        out.append(message, style="dim")
+    return out

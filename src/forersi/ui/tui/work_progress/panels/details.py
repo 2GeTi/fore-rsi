@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Lower detail pane controller, file-preview caches, and shared/knowledge views."""
+"""Lower detail pane controller, off-thread file caches, and shared/knowledge views."""
 
 from __future__ import annotations
 
@@ -78,88 +78,66 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
     from forersi.workflow_runtimes.knowledge.store import CompanionAsset, KnowledgeEntry
 
-__all__ = [
-    "SESSION_TABS",
-    "ProgressDetails",
-]
+__all__ = ["SESSION_TABS", "ProgressDetails"]
 
 SESSION_TABS = ("overview-tab", "cost-tab", "shared-tab", "knowledge-tab")
-TAB_PANES: dict[str, tuple[str, str]] = {
-    "overview-tab": ("overview-pane", "overview-body"),
-    "cost-tab": ("cost-pane", "cost-body"),
-    "shared-tab": ("shared-pane", "shared-body"),
-    "knowledge-tab": ("knowledge-pane", "knowledge-body"),
-    "proposal-tab": ("proposal-pane", "proposal-body"),
-    "experiment": ("experiment-pane", "experiment-body"),
-    "watchdog-tab": ("watchdog-pane", "watchdog-body"),
-}
-CHANNEL_MESSAGE_HEADING_RE = re.compile(
-    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
+_TAB_META = (
+    ("overview-tab", "overview-pane", "overview-body", "Overview"),
+    ("cost-tab", "cost-pane", "cost-body", "Cost & usage"),
+    ("shared-tab", "shared-pane", "shared-body", "Message space"),
+    ("knowledge-tab", "knowledge-pane", "knowledge-body", "Knowledge"),
+    ("proposal-tab", "proposal-pane", "proposal-body", "Proposal"),
+    ("experiment", "experiment-pane", "experiment-body", "Experiments"),
+    ("watchdog-tab", "watchdog-pane", "watchdog-body", "Watchdog report"),
+)
+TAB_PANES: dict[str, tuple[str, str]] = {t: (p, b) for t, p, b, _ in _TAB_META}
+_MSG_HEAD_RE = re.compile(
+    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+"
+    r"`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
     flags=re.MULTILINE,
 )
-SHARED_FILE_KIND_LABELS: dict[str, str] = {
-    ".md": "Doc",
-    ".markdown": "Doc",
-    ".py": "Python",
-    ".c": "C",
-    ".cc": "C++",
-    ".cpp": "C++",
-    ".cxx": "C++",
-    ".h": "C/C++",
-    ".hpp": "C++",
-    ".cu": "CUDA",
-    ".cuh": "CUDA",
-    ".rs": "Rust",
-    ".sh": "Shell",
-    ".bash": "Shell",
-    ".zsh": "Shell",
-    ".sql": "SQL",
-    ".lua": "Lua",
-    ".json": "Config",
-    ".toml": "Config",
-    ".yaml": "Config",
-    ".yml": "Config",
-    ".csv": "Data",
+_SHARED_GROUPS = {
+    "benchmarks": "Shared benchmarks",
+    "profiles": "Shared profiles",
+    "tools": "Shared tools",
+    "sim": "Shared simulators",
+    "scripts": "Shared scripts",
+    "fixtures": "Shared fixtures",
 }
-SYNTAX_LEXERS_BY_SUFFIX: dict[str, str] = {
-    ".py": "python",
-    ".j2": "jinja",
-    ".jinja": "jinja",
-    ".jinja2": "jinja",
-    ".sh": "bash",
-    ".bash": "bash",
-    ".cu": "cpp",
-    ".cuh": "cpp",
-    ".cpp": "cpp",
-    ".cc": "cpp",
-    ".c": "c",
-    ".h": "c",
-    ".hpp": "cpp",
-    ".rs": "rust",
-    ".sql": "sql",
-    ".patch": "diff",
-    ".diff": "diff",
-    ".json": "json",
-    ".toml": "toml",
-    ".yaml": "yaml",
-    ".yml": "yaml",
-}
+
+
+def _file_kind_and_lexer(suffix: str) -> tuple[str, str]:
+    s = suffix.lower()
+    if s in (".md", ".markdown"):
+        return ("Doc", "markdown")
+    if s == ".py":
+        return ("Python", "python")
+    if s in (".cu", ".cuh"):
+        return ("CUDA", "cpp")
+    if s in (".cc", ".cpp", ".cxx", ".hpp"):
+        return ("C++", "cpp")
+    if s in (".c", ".h"):
+        return ("C" if s == ".c" else "C/C++", "c")
+    if s in (".sh", ".bash", ".zsh"):
+        return ("Shell", "bash")
+    if s in (".json", ".toml", ".yaml", ".yml"):
+        return ("Config", "yaml" if s == ".yml" else s[1:])
+    if s in (".j2", ".jinja", ".jinja2"):
+        return ("", "jinja")
+    if s in (".patch", ".diff"):
+        return ("", "diff")
+    return (
+        {"rs": "Rust", "sql": "SQL", "lua": "Lua", "csv": "Data"}.get(s[1:], ""),
+        {"rs": "rust", "sql": "sql"}.get(s[1:], "text"),
+    )
 
 
 class ProgressDetails(Vertical):
-    """Render session-wide tabs (`Overview`, `Cost & usage`, `Knowledge`) and selected node details.
-
-    Owned by `WorkProgressApp`. Keeps `#detail-bar` strictly static (left-aligned tabs only),
-    switches pre-mounted `ContentSwitcher` panes in O(1), and delegates `Overview`, `Cost & usage`,
-    and node `Proposal`/`Experiments` rendering to focused view modules.
-    """
+    """Render session-wide tabs and node detail panes with off-thread file caching."""
 
     def __init__(self) -> None:
-        """Initialize tab state, progressive-disclosure toggles, and per-pane render caches."""
         super().__init__(id="details")
-        self.tab = "overview-tab"
-        self.node_tab = "proposal-tab"
-        self.pinned_session_tab = True
+        self.tab, self.node_tab, self.pinned_session_tab = "overview-tab", "proposal-tab", True
         self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_knowledge_asset_keys: set[str] = set()
@@ -174,191 +152,139 @@ class ProgressDetails(Vertical):
             tuple[object, list[RenderableType], list[RenderableType]] | None
         ) = None
         self.overview_benchmark_cache: tuple[object, object] | None = None
-        self._next_render_token: int = 1
-        self.last_resize_width: int = -1
-        self.read_error = ""
+        self._next_render_token, self.last_resize_width, self.read_error = 1, -1, ""
 
     @property
     def app(self) -> WorkProgressApp:
-        """Return the owning `WorkProgressApp` instance."""
         return cast("WorkProgressApp", super().app)
 
     def compose(self) -> ComposeResult:
-        """Mount the static left-aligned tab strip above pre-mounted `ContentSwitcher` panes."""
         with Horizontal(id="detail-bar"):
             tabs = Tabs(
-                Tab(self.app.tr("Overview"), id="overview-tab"),
-                Tab(self.app.tr("Cost & usage"), id="cost-tab"),
-                Tab(self.app.tr("Message space"), id="shared-tab"),
-                Tab(self.app.tr("Knowledge"), id="knowledge-tab"),
-                Tab(self.app.tr("Proposal"), id="proposal-tab"),
-                Tab(self.app.tr("Experiments"), id="experiment"),
-                Tab(self.app.tr("Watchdog report"), id="watchdog-tab"),
-                id="detail-tabs",
+                *(Tab(self.app.tr(lbl), id=tid) for tid, _, _, lbl in _TAB_META), id="detail-tabs"
             )
             tabs.can_focus = False
             yield tabs
         with ContentSwitcher(initial="overview-pane", id="detail-switcher"):
-            for pane_id, body_id in TAB_PANES.values():
+            for _, pane_id, body_id, _ in _TAB_META:
                 pane = DetailScroll(id=pane_id, classes="detail-pane")
                 pane.can_focus = False
                 with pane:
                     yield SelectableBody(id=body_id)
 
-    # ------------------------------------------------------------------
-    # Tab synchronization, selection dispatch, and tab events
-    # ------------------------------------------------------------------
-
     def reset_node_state(self) -> None:
-        """Collapse node-scoped disclosures and clear file errors when switching graph nodes."""
-        for key in [k for k in self.section_states if k.startswith("node:")]:
-            self.section_states.pop(key, None)
+        for k in [k for k in self.section_states if k.startswith("node:")]:
+            self.section_states.pop(k, None)
         self.read_error = ""
 
     def is_section_expanded(self, section_key: str, *, default: bool = True) -> bool:
-        """Return whether `section_key` is currently expanded (`default` when untouched)."""
         return self.section_states.get(section_key, default)
 
     def toggle_section(self, section_key: str, *, default: bool = True) -> None:
-        """Flip the expanded/collapsed state of `section_key`."""
         self.section_states[section_key] = not self.section_states.get(section_key, default)
 
     def discard_entry_companion_keys(self, entry_key: str) -> None:
-        """Clear expanded companion-file disclosure keys belonging to `entry_key`."""
-        prefix = f"{entry_key}::asset::"
-        for key in [k for k in self.expanded_knowledge_asset_keys if k.startswith(prefix)]:
-            self.expanded_knowledge_asset_keys.discard(key)
+        pfx = f"{entry_key}::asset::"
+        self.expanded_knowledge_asset_keys = {
+            k for k in self.expanded_knowledge_asset_keys if not k.startswith(pfx)
+        }
 
     def scroll_active_home(self) -> None:
-        """Reset scroll position of the currently active tab pane without animation."""
-        pane_id, _ = TAB_PANES.get(self.tab, ("overview-pane", "overview-body"))
+        pane_id = TAB_PANES.get(self.tab, ("overview-pane", "overview-body"))[0]
         self.query_one(f"#{pane_id}", VerticalScroll).scroll_home(animate=False)
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
-        """Keep unhandled scroll-up ticks over `#detail-bar` inside `#details`."""
         event.stop()
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
-        """Keep unhandled scroll-down ticks over `#detail-bar` inside `#details`."""
         event.stop()
 
     def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
-        """Keep horizontal trackpad ticks over `#details` isolated from `#graphs`."""
         event.stop()
 
     def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
-        """Keep horizontal trackpad ticks over `#details` isolated from `#graphs`."""
         event.stop()
 
-    def _lookup_cached_pane_render(
-        self,
-        pane_id: str,
-        signature: object,
-    ) -> tuple[int, RenderableType] | None:
-        """Return `(token_id, renderable)` if `signature` is in `pane_id`'s bounded recent LRU."""
-        entries = self.pane_render_history.get(pane_id)
-        if not entries:
-            return None
-        for idx, (saved_sig, tok, saved_renderable) in enumerate(entries):
-            if saved_sig == signature:
+    def _cached_pane(self, pane_id: str, sig: object) -> tuple[int, RenderableType] | None:
+        entries = self.pane_render_history.get(pane_id) or []
+        for idx, (s, tok, rend) in enumerate(entries):
+            if s == sig:
                 if idx != len(entries) - 1:
                     entries.append(entries.pop(idx))
-                return (tok, saved_renderable)
+                return (tok, rend)
         return None
 
     def update_pane_if_changed(
-        self,
-        pane_id: str,
-        body_id: str,
-        signature: object,
-        content: RenderableType,
+        self, pane_id: str, body_id: str, sig: object, content: RenderableType
     ) -> None:
-        """Update `#<body_id>` only when `signature` differs from its last rendered value."""
-        if self.pane_signatures.get(pane_id) == signature:
+        if self.pane_signatures.get(pane_id) == sig:
             return
-        self.pane_signatures[pane_id] = signature
-        hit = self._lookup_cached_pane_render(pane_id, signature)
-        if hit is not None:
-            token_id, resolved_content = hit
+        self.pane_signatures[pane_id] = sig
+        if (hit := self._cached_pane(pane_id, sig)) is not None:
+            tok, resolved = hit
         else:
-            token_id = self._next_render_token
+            tok, resolved = self._next_render_token, content
             self._next_render_token += 1
-            resolved_content = content
-            history = self.pane_render_history.setdefault(pane_id, [])
-            if len(history) >= 6:
-                history.pop(0)
-            history.append((signature, token_id, resolved_content))
-        self.query_one(f"#{body_id}", SelectableBody).set_renderable(
-            resolved_content,
-            cache_token=token_id,
-        )
+            hist = self.pane_render_history.setdefault(pane_id, [])
+            if len(hist) >= 6:
+                hist.pop(0)
+            hist.append((sig, tok, resolved))
+        self.query_one(f"#{body_id}", SelectableBody).set_renderable(resolved, cache_token=tok)
 
     def sync_tabs_for_selection(self, *, node_clicked: bool = False) -> None:
-        """Update visible tabs and active tab selection to match `self.app.selected`."""
-        selected = self.app.selected
-        is_watchdog = self.app.selected_watchdog_report is not None
-        is_provisional = isinstance(selected, ProvisionalNode)
-        has_item = self.app.selected_exploration_item is not None
-        has_proposal = has_item or is_provisional
-        is_knowledge_node = isinstance(selected, KnowledgeCardNode) or (
-            isinstance(selected, CheckerVerdictNode) and selected.verdict == "knowledge_verified"
+        app, sel = self.app, self.app.selected
+        is_wd, is_prov = app.selected_watchdog_report is not None, isinstance(sel, ProvisionalNode)
+        has_item = app.selected_exploration_item is not None
+        has_prop = has_item or is_prov
+        is_kb = isinstance(sel, KnowledgeCardNode) or (
+            isinstance(sel, CheckerVerdictNode) and sel.verdict == "knowledge_verified"
         )
-        has_shared = bool(self.app.shared_entries)
-        has_knowledge = bool(self.app.knowledge_entries)
+        has_sh, has_kb = bool(app.shared_entries), bool(app.knowledge_entries)
+        for tid, vis in (
+            ("#overview-tab", True),
+            ("#cost-tab", True),
+            ("#shared-tab", has_sh),
+            ("#knowledge-tab", has_kb),
+            ("#proposal-tab", has_prop),
+            ("#experiment", has_item),
+            ("#watchdog-tab", is_wd),
+        ):
+            self.query_one(tid, Tab).display = vis
 
-        self.query_one("#overview-tab", Tab).display = True
-        self.query_one("#cost-tab", Tab).display = True
-        self.query_one("#shared-tab", Tab).display = has_shared
-        self.query_one("#knowledge-tab", Tab).display = has_knowledge
-        self.query_one("#proposal-tab", Tab).display = has_proposal
-        self.query_one("#experiment", Tab).display = has_item
-        self.query_one("#watchdog-tab", Tab).display = is_watchdog
-
+        valid_sess = (
+            self.tab in ("overview-tab", "cost-tab")
+            or (self.tab == "shared-tab" and has_sh)
+            or (self.tab == "knowledge-tab" and has_kb)
+        )
         if node_clicked:
-            if is_knowledge_node and has_knowledge:
-                self.pinned_session_tab = True
-                self.tab = "knowledge-tab"
-            elif is_watchdog and not has_item:
-                self.pinned_session_tab = False
-                self.tab = "watchdog-tab"
-            elif has_item and is_watchdog:
+            if is_kb and has_kb:
+                self.pinned_session_tab, self.tab = True, "knowledge-tab"
+            elif is_wd and not has_item:
+                self.pinned_session_tab, self.tab = False, "watchdog-tab"
+            elif has_item and is_wd:
                 self.pinned_session_tab = False
                 if self.tab not in ("proposal-tab", "experiment", "watchdog-tab"):
                     self.tab = "watchdog-tab"
-            elif is_provisional:
-                self.pinned_session_tab = False
-                self.tab = "proposal-tab"
+            elif is_prov:
+                self.pinned_session_tab, self.tab = False, "proposal-tab"
             elif has_item:
-                self.pinned_session_tab = False
-                self.tab = self.node_tab
+                self.pinned_session_tab, self.tab = False, self.node_tab
             else:
-                self.pinned_session_tab = True
-                self.tab = "overview-tab"
-        elif self.pinned_session_tab and (
-            self.tab == "cost-tab"
-            or (self.tab == "shared-tab" and has_shared)
-            or (self.tab == "knowledge-tab" and has_knowledge)
-        ):
+                self.pinned_session_tab, self.tab = True, "overview-tab"
+        elif self.pinned_session_tab and valid_sess and self.tab != "overview-tab":
             pass
-        elif (not is_watchdog and not has_proposal) or (
-            self.pinned_session_tab
-            and (bool(self.app.task_goal) or self.app.has_task_report or not has_proposal)
+        elif (not is_wd and not has_prop) or (
+            self.pinned_session_tab and (bool(app.task_goal) or app.has_task_report or not has_prop)
         ):
-            if (
-                self.tab not in ("overview-tab", "cost-tab")
-                and not (self.tab == "shared-tab" and has_shared)
-                and not (self.tab == "knowledge-tab" and has_knowledge)
-            ):
+            if not valid_sess:
                 self.tab = "overview-tab"
-        elif has_item and is_watchdog:
+        elif has_item and is_wd:
             if self.tab not in ("proposal-tab", "experiment", "watchdog-tab"):
                 self.tab = "watchdog-tab"
-        elif is_watchdog:
+        elif is_wd:
             self.tab = "watchdog-tab"
-        elif is_provisional:
-            self.tab = "proposal-tab"
         else:
-            self.tab = self.node_tab
+            self.tab = "proposal-tab" if is_prov else self.node_tab
 
         tabs = self.query_one("#detail-tabs", Tabs)
         if tabs.active != self.tab:
@@ -366,285 +292,243 @@ class ProgressDetails(Vertical):
                 tabs.active = self.tab
 
     def on_resize(self, event: events.Resize) -> None:
-        """Reflow responsive `Overview`, `Cost & usage`, `Proposal`, and `Experiments` views on resize."""
-        if event.size.width <= 0 or event.size.width == self.last_resize_width:
-            return
-        self.last_resize_width = event.size.width
-        if self.is_mounted and self.tab in (
-            "overview-tab",
-            "cost-tab",
-            "proposal-tab",
-            "experiment",
-        ):
-            self.show_selection()
+        if event.size.width > 0 and event.size.width != self.last_resize_width:
+            self.last_resize_width = event.size.width
+            if self.is_mounted and self.tab in (
+                "overview-tab",
+                "cost-tab",
+                "proposal-tab",
+                "experiment",
+            ):
+                self.show_selection()
 
     def available_content_width(self) -> int:
-        """Return usable inner character width of `ProgressDetails` for adaptive table layout.
+        return max(32, (self.size.width or self.app.size.width or TABLE_MAX_WIDTH) - 5)
 
-        Subtracts the `.detail-pane` horizontal padding (`2 + 2`) and its 1-cell vertical
-        scrollbar so right-aligned table columns never lose their last cell to the scrollbar.
-        """
-        raw_width = self.size.width or self.app.size.width or TABLE_MAX_WIDTH
-        return max(32, raw_width - 5)
+    def _acct_sig(self) -> tuple[object, ...]:
+        ms = self.app.team_snapshot.members
+        return (
+            self.app.team_snapshot.oauth_pools,
+            tuple((m.workgroup, m.agent, m.account_profile, m.account_label) for m in ms),
+        )
 
     def show_selection(self) -> None:
         """Switch `#detail-switcher` to the active tab and refresh its body only if changed."""
         self.sync_tabs_for_selection()
-        selected = self.app.selected
-        lang = self.app.language
         pane_id, body_id = TAB_PANES[self.tab]
         switcher = self.query_one("#detail-switcher", ContentSwitcher)
         if switcher.current != pane_id:
             switcher.current = pane_id
 
-        is_root = self.app.is_root_view
-        session_scope = (self.app.session_directory, is_root)
-        section_sig = tuple(sorted(self.section_states.items()))
-        charts_view = getattr(self.app, "charts_view", None)
-        active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
-        active_y_mode = getattr(charts_view, "y_mode", "raw")
-        pause_target = self.app.resolve_pause_alerts().active_bar_target
-        pause_sig = (
-            pause_target.diagnostic
-            if pause_target is not None
-            else self.app.current_pause_diagnostic()
-        )
+        app, w = self.app, self.available_content_width()
+        scope = (app.session_directory, app.is_root_view, app.language)
+        sec_sig = tuple(sorted(self.section_states.items()))
+        pt = app.resolve_pause_alerts().active_bar_target
+        p_sig = pt.diagnostic if pt is not None else app.current_pause_diagnostic()
 
-        # Mode 1a: Leftmost session-wide `Overview` (concise goal, highlights, metrics, branches).
         if self.tab == "overview-tab":
-            baseline_sig = tuple(
-                (key, base.value, base.source.exploration_id)
-                for key, base in sorted(self.app.baselines.items())
+            cv = getattr(app, "charts_view", None)
+            base_sig = tuple(
+                (k, b.value, b.source.exploration_id) for k, b in sorted(app.baselines.items())
             )
-            avail_width = self.available_content_width()
-            prenode_sig = tuple(active_prenode_activities(self))
-            active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
-            acct_sig = (
-                self.app.team_snapshot.oauth_pools,
-                tuple(
-                    (m.workgroup, m.agent, m.account_profile, m.account_label)
-                    for m in self.app.team_snapshot.members
-                ),
-            )
-            sig = (
-                session_scope,
-                lang,
-                avail_width,
-                self.app.task_goal,
-                self.app.workflow_state,
-                self.app.stop_reason,
-                self.app.task_stop,
-                self.app.show_live_progress,
-                round(self.app.usage_summary.active_seconds or 0.0) // 60,
-                pause_sig,
-                self.app.has_task_report,
-                tuple(self.app.report_paths),
-                self.app.session_progress,
-                prenode_sig,
-                active_timing_sig,
-                tuple(self.app.items),
-                self.app.root_inner_sessions if is_root else (),
-                getattr(self.app, "inner_experiment_pulse", None) if is_root else None,
-                getattr(self.app, "resource_telemetry", None),
-                baseline_sig,
-                acct_sig,
-                active_chart_kind,
-                active_y_mode,
-                section_sig,
+            sig: object = (
+                scope,
+                w,
+                app.task_goal,
+                app.workflow_state,
+                app.stop_reason,
+                app.task_stop,
+                app.show_live_progress,
+                round(app.usage_summary.active_seconds or 0.0) // 60,
+                p_sig,
+                app.has_task_report,
+                tuple(app.report_paths),
+                app.session_progress,
+                tuple(active_prenode_activities(self)),
+                app.active_nodes_timing_signature(include_minutes=True),
+                tuple(app.items),
+                app.root_inner_sessions if app.is_root_view else (),
+                getattr(app, "inner_experiment_pulse", None) if app.is_root_view else None,
+                getattr(app, "resource_telemetry", None),
+                base_sig,
+                self._acct_sig(),
+                getattr(cv, "chart_kind", "milestones"),
+                getattr(cv, "y_mode", "raw"),
+                sec_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
-                hit = self._lookup_cached_pane_render(pane_id, sig)
+                hit = self._cached_pane(pane_id, sig)
                 self.update_pane_if_changed(
-                    pane_id,
-                    body_id,
-                    sig,
-                    hit[1] if hit is not None else render_overview_view(self),
+                    pane_id, body_id, sig, hit[1] if hit else render_overview_view(self)
                 )
             return
 
-        # Mode 1b: Session-wide `Cost & usage` breakdown (`<session>/runtime/usage.json`).
         if self.tab == "cost-tab":
-            usage = self.app.usage_summary
-            hb_sig = tuple(sorted(self.app.task_budgets.harness_budgets.items()))
-            members_sig = tuple(
-                (m.workgroup, m.agent, m.role, m.harness, m.models, m.usage) for m in usage.members
+            u, tb = app.usage_summary, app.task_budgets
+            mem_sig = tuple(
+                (m.workgroup, m.agent, m.role, m.harness, m.models, m.usage) for m in u.members
             )
-            node_titles_sig = tuple(
-                (it.exploration_id, it.name, it.reused_from) for it in self.app.items
+            item_sig = tuple((it.exploration_id, it.name, it.reused_from) for it in app.items)
+            eff_spent = getattr(app, "pause_effective_spent_usd", None)
+            budget_sig = (
+                tb.time_budget,
+                tb.token_budget,
+                tb.cost_budget,
+                getattr(app, "pause_at_cost_usd", None),
+                round(eff_spent, 2) if eff_spent is not None else None,
+                tuple(sorted(tb.harness_budgets.items())),
             )
             sig = (
-                session_scope,
-                lang,
-                self.available_content_width(),
-                usage.total,
-                tuple(usage.by_harness.items()),
-                tuple(usage.by_role.items()),
-                tuple(usage.by_model.items()),
-                self.app.task_budgets.time_budget,
-                self.app.task_budgets.token_budget,
-                self.app.task_budgets.cost_budget,
-                hb_sig,
-                self.app.team_snapshot.quota_notices,
-                self.app.team_snapshot.oauth_pools,
-                tuple(
-                    (m.workgroup, m.agent, m.account_profile, m.account_label)
-                    for m in self.app.team_snapshot.members
-                ),
-                self.app.workflow_state,
-                self.app.stop_reason,
-                pause_sig,
-                usage.experiment_seconds,
-                usage.experiment_unit_seconds,
-                round(usage.active_seconds or 0.0),
-                members_sig,
-                tuple(usage.by_node.items()),
-                node_titles_sig,
-                usage.unpriced_models,
-                getattr(self.app, "resource_telemetry", None),
-                self.app.active_nodes_timing_signature(include_minutes=True),
-                section_sig,
+                scope,
+                w,
+                u.total,
+                tuple(u.by_harness.items()),
+                tuple(u.by_role.items()),
+                tuple(u.by_model.items()),
+                budget_sig,
+                app.team_snapshot.quota_notices,
+                self._acct_sig(),
+                app.workflow_state,
+                app.stop_reason,
+                p_sig,
+                u.experiment_seconds,
+                u.experiment_unit_seconds,
+                round(u.active_seconds or 0.0),
+                mem_sig,
+                tuple(u.by_node.items()),
+                item_sig,
+                u.unpriced_models,
+                getattr(app, "resource_telemetry", None),
+                app.active_nodes_timing_signature(include_minutes=True),
+                sec_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
-                self.update_pane_if_changed(pane_id, body_id, sig, render_cost_view(self, usage))
+                self.update_pane_if_changed(pane_id, body_id, sig, render_cost_view(self, u))
             return
 
-        # Mode 1c: Session-wide `Message space` (`<session>/shared/`).
         if self.tab == "shared-tab":
-            expanded_sigs = tuple(
-                (entry.key, self.file_cache.get(entry.path, (0, 0))[0])
-                for entry in self.app.shared_entries
-                if self.is_shared_entry_expanded(entry)
+            esigs = tuple(
+                (e.key, self.file_cache.get(e.path, (0, 0))[0])
+                for e in app.shared_entries
+                if self.is_shared_entry_expanded(e)
             )
             sig = (
-                session_scope,
-                lang,
-                tuple(self.app.shared_entries),
+                scope,
+                tuple(app.shared_entries),
                 frozenset(self.expanded_shared_keys),
                 frozenset(self.toggled_shared_keys),
-                expanded_sigs,
-                section_sig,
+                esigs,
+                sec_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(pane_id, body_id, sig, self.render_shared_view())
             return
 
-        # Mode 1d: Session-wide `Knowledge` (`<session>/knowledge/` & mounted packages).
         if self.tab == "knowledge-tab":
-            expanded_sigs = tuple(
+            esigs = tuple(
                 (
-                    key,
-                    self.file_cache.get(entry.path, (0, 0))[:2],
+                    k,
+                    self.file_cache.get(e.path, (0, 0))[:2],
                     tuple(
                         (
-                            asset.relative_path,
-                            asset.origin,
-                            asset_key in self.expanded_knowledge_asset_keys,
-                            self.file_cache.get(asset.path, (0, 0))[:2]
-                            if asset_key in self.expanded_knowledge_asset_keys
-                            else (asset.mtime_ns, asset.size_bytes),
+                            a.relative_path,
+                            a.origin,
+                            ak in self.expanded_knowledge_asset_keys,
+                            self.file_cache.get(a.path, (0, 0))[:2]
+                            if ak in self.expanded_knowledge_asset_keys
+                            else (a.mtime_ns, a.size_bytes),
                         )
-                        for asset in entry.companion_assets
-                        for asset_key in (_companion_asset_key(key, asset.relative_path),)
+                        for a in e.companion_assets
+                        for ak in (_asset_key(k, a.relative_path),)
                     ),
                 )
-                for entry in self.app.knowledge_entries
-                if (key := entry.unique_key) in self.expanded_knowledge_keys
+                for e in app.knowledge_entries
+                if (k := e.unique_key) in self.expanded_knowledge_keys
             )
             sig = (
-                session_scope,
-                lang,
-                tuple(self.app.knowledge_entries),
+                scope,
+                tuple(app.knowledge_entries),
                 frozenset(self.expanded_knowledge_keys),
                 frozenset(self.expanded_knowledge_asset_keys),
-                expanded_sigs,
-                section_sig,
+                esigs,
+                sec_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(pane_id, body_id, sig, self.render_knowledge_view())
             return
 
-        # Mode 2: Watchdog or standalone Checker Markdown review selected from `ExplorationGraph`.
-        selected_report = self.app.selected_watchdog_report
-        if selected_report is not None and (
-            self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
+        self._show_node_tab(pane_id, body_id, scope, w, sec_sig)
+
+    def _show_node_tab(
+        self,
+        pane_id: str,
+        body_id: str,
+        scope: tuple[object, ...],
+        w: int,
+        sec_sig: tuple[object, ...],
+    ) -> None:
+        app, sel = self.app, self.app.selected
+        if (rep := app.selected_watchdog_report) is not None and (
+            self.tab == "watchdog-tab" or app.selected_exploration_item is None
         ):
-            fallback_idx = (
-                self.app.report_paths.index(selected_report) + 1
-                if selected_report in self.app.report_paths
-                else 1
-            )
-            number = (
-                selected.review_number
-                if isinstance(selected, WatchdogAuditNode)
-                else (
-                    selected.review_number
-                    if (
-                        isinstance(selected, CheckerVerdictNode)
-                        and selected.review_number is not None
-                    )
-                    else extract_watchdog_review_number(selected_report, fallback=fallback_idx)
-                )
-            )
-            report_title_key = (
-                "Review report" if self.app.is_checker_report_view else "Watchdog report"
-            )
-            cached = self.file_cache.get(selected_report)
-            stamp_subtitle = self.app.report_timestamps.get(selected_report, "")
-            sig = (
-                session_scope,
-                lang,
-                selected_report,
-                number,
-                report_title_key,
-                stamp_subtitle,
-                tuple(self.app.report_paths),
+            fb = app.report_paths.index(rep) + 1 if rep in app.report_paths else 1
+            if isinstance(sel, WatchdogAuditNode) or (
+                isinstance(sel, CheckerVerdictNode) and sel.review_number is not None
+            ):
+                num = sel.review_number
+            else:
+                num = extract_watchdog_review_number(rep, fallback=fb)
+            tkey = "Review report" if app.is_checker_report_view else "Watchdog report"
+            cached, stamp = self.file_cache.get(rep), app.report_timestamps.get(rep, "")
+            sig: object = (
+                scope,
+                rep,
+                num,
+                tkey,
+                stamp,
+                tuple(app.report_paths),
                 cached[:2] if cached else None,
                 self.read_error,
-                section_sig,
+                sec_sig,
             )
-            if self.pane_signatures.get(pane_id) == sig:
-                return
-            header = section_heading(
-                f"{self.app.tr(report_title_key)} #{number}",
-                stamp_subtitle,
-            )
-            if self.read_error:
-                review_body: RenderableType = Text(
-                    f"{self.app.tr('Cannot read file')}: {self.read_error}"
+            if self.pane_signatures.get(pane_id) != sig:
+                if self.read_error:
+                    body: RenderableType = Text(f"{app.tr('Cannot read file')}: {self.read_error}")
+                elif cached is not None and cached[3] is not None:
+                    body = self.render_watchdog_markdown_sections(
+                        number=num if num is not None else 0,
+                        raw_text=cached[2],
+                        fallback_markdown=cached[3],
+                    )
+                else:
+                    body = Text(f"  {app.tr('Loading report…')}", style="dim")
+                self.update_pane_if_changed(
+                    pane_id,
+                    body_id,
+                    sig,
+                    Group(section_heading(f"{app.tr(tkey)} #{num}", stamp), Text(""), body),
                 )
-            elif cached is not None and cached[3] is not None:
-                review_body = self.render_watchdog_markdown_sections(
-                    number=number,
-                    raw_text=cached[2],
-                    fallback_markdown=cached[3],
-                )
-            else:
-                review_body = Text(f"  {self.app.tr('Loading report…')}", style="dim")
-            self.update_pane_if_changed(pane_id, body_id, sig, Group(header, Text(""), review_body))
             return
 
-        # Mode 2b: Provisional pre-node authoring seat selected from `ExplorationGraph`.
-        if isinstance(selected, ProvisionalNode):
-            elapsed_s, has_elapsed = self.app.resolve_provisional_timing(selected)
-            member_usage = next(
+        if isinstance(sel, ProvisionalNode):
+            el_s, has_e = app.resolve_provisional_timing(sel)
+            mu = next(
                 (
                     m
-                    for m in self.app.usage_summary.members
-                    if m.agent == selected.agent
-                    and (not selected.workgroup or m.workgroup == selected.workgroup)
+                    for m in app.usage_summary.members
+                    if m.agent == sel.agent and (not sel.workgroup or m.workgroup == sel.workgroup)
                 ),
                 None,
             )
             sig = (
-                session_scope,
-                lang,
-                self.available_content_width(),
-                selected,
-                self.app.show_live_progress,
-                self.app.is_completed_session,
-                provisional_timing_signature(elapsed_s, has_elapsed=has_elapsed),
-                member_usage.usage if member_usage is not None else None,
-                section_sig,
+                scope,
+                w,
+                sel,
+                app.show_live_progress,
+                app.is_completed_session,
+                provisional_timing_signature(el_s, has_elapsed=has_e),
+                mu.usage if mu else None,
+                sec_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
                 self.update_pane_if_changed(
@@ -652,96 +536,60 @@ class ProgressDetails(Vertical):
                     body_id,
                     sig,
                     render_provisional_proposal_view(
-                        self,
-                        selected,
-                        elapsed_seconds=elapsed_s,
-                        has_elapsed=has_elapsed,
+                        self, sel, elapsed_seconds=el_s, has_elapsed=has_e
                     ),
                 )
             return
 
-        # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
-        item = self.app.selected_exploration_item
-        if item is None:
-            self.update_pane_if_changed(pane_id, body_id, (session_scope, lang, None), Text(""))
+        if (item := app.selected_exploration_item) is None:
+            self.update_pane_if_changed(pane_id, body_id, (scope, None), Text(""))
             return
 
-        vis = self.app.node_visual(item)
-        status_label = vis.label
-        blocker = vis.blocker
-        timings_sig = self.app.resolve_item_phase_timings(
-            item,
-            status=vis.status,
-            subphase=vis.subphase,
+        vis = app.node_visual(item)
+        tsig = app.resolve_item_phase_timings(
+            item, status=vis.status, subphase=vis.subphase
         ).display_signature()
-        avail_width = self.available_content_width()
-        eff_baselines = self.app.effective_baselines
-        eff_items_by_id = self.app.effective_items_by_id
-        baseline_sig = tuple(
-            (key, base.value, base.source.exploration_id)
-            for key, base in sorted(eff_baselines.items())
+        bsig = tuple(
+            (k, b.value, b.source.exploration_id)
+            for k, b in sorted(app.effective_baselines.items())
         )
-        parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
-        parent_items_sig = tuple(it for eid, it in eff_items_by_id.items() if eid in parent_id_set)
-        node_usage_sig = (
-            self.app.usage_summary.by_node.get(item.exploration_id)
+        pids = set(item.parent_exploration_ids) | {BASELINE_ID}
+        psig = tuple(it for eid, it in app.effective_items_by_id.items() if eid in pids)
+        nu = (
+            app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None
             else None
         )
-        node_sessions_sig = self.app.node_inner_sessions.get(item.exploration_id or "", ())
-        acct_sig = (
-            self.app.team_snapshot.oauth_pools,
-            tuple(
-                (m.workgroup, m.agent, m.account_profile, m.account_label)
-                for m in self.app.team_snapshot.members
-            ),
+        ns = app.node_inner_sessions.get(item.exploration_id or "", ())
+        base_node_sig = (
+            scope,
+            w,
+            item,
+            vis.label,
+            tsig,
+            bsig,
+            psig,
+            nu,
+            ns,
+            self._acct_sig(),
+            sec_sig,
         )
         if self.tab == "experiment":
-            sig = (
-                session_scope,
-                lang,
-                avail_width,
-                item,
-                status_label,
-                timings_sig,
-                baseline_sig,
-                parent_items_sig,
-                node_usage_sig,
-                node_sessions_sig,
-                acct_sig,
-                section_sig,
-            )
-            if self.pane_signatures.get(pane_id) != sig:
+            if self.pane_signatures.get(pane_id) != base_node_sig:
                 self.update_pane_if_changed(
-                    pane_id, body_id, sig, render_experiments_view(self, item)
+                    pane_id, body_id, base_node_sig, render_experiments_view(self, item)
                 )
             return
-
-        record_path = self.item_record_path(item)
-        record_cached = self.file_cache.get(record_path) if record_path is not None else None
-        sig = (
-            session_scope,
-            lang,
-            avail_width,
-            item,
-            acct_sig,
-            status_label,
-            blocker,
-            timings_sig,
-            baseline_sig,
-            parent_items_sig,
-            self.app.team_snapshot.members,
-            node_usage_sig,
-            node_sessions_sig,
-            record_cached[:2] if record_cached else None,
-            section_sig,
-        )
-        if self.pane_signatures.get(pane_id) != sig:
-            self.update_pane_if_changed(pane_id, body_id, sig, render_proposal_view(self, item))
+        rp = self.item_record_path(item)
+        rc = self.file_cache.get(rp) if rp is not None else None
+        prop_sig = (base_node_sig, vis.blocker, app.team_snapshot.members, rc[:2] if rc else None)
+        if self.pane_signatures.get(pane_id) != prop_sig:
+            self.update_pane_if_changed(
+                pane_id, body_id, prop_sig, render_proposal_view(self, item)
+            )
 
     @on(Tabs.TabActivated, "#detail-tabs")
     async def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
-        """Switch active tab in O(1), remember node tab preference, and load uncached files."""
         if event.tab.id is None:
             return
         self.tab = event.tab.id
@@ -752,552 +600,390 @@ class ProgressDetails(Vertical):
         self.show_selection()
         await self.refresh_file()
 
-    # ------------------------------------------------------------------
-    # `Message space` (`shared/`) and `Knowledge` (`knowledge/`)
-    # ------------------------------------------------------------------
-
     def render_knowledge_view(self) -> RenderableType:
-        """Render expandable session `knowledge/` and mounted knowledge package articles."""
-        knowledge_entries: list[KnowledgeEntry] = self.app.knowledge_entries
-        if not knowledge_entries:
+        entries: list[KnowledgeEntry] = self.app.knowledge_entries
+        if not entries:
             return Text(self.app.tr("No knowledge entries yet"), style="dim")
-
-        session_entries = [e for e in knowledge_entries if e.source == "session"]
-        mounted_entries = [e for e in knowledge_entries if e.source != "session"]
-        parts: list[RenderableType] = []
-        sections = (
-            ("kb:session", "Session knowledge", session_entries),
-            ("kb:mounted", "Mounted knowledge", mounted_entries),
+        sess, mnt = (
+            [e for e in entries if e.source == "session"],
+            [e for e in entries if e.source != "session"],
         )
-        active_sections = [(k, lbl, items) for k, lbl, items in sections if items]
-        if len(active_sections) == 1:
-            active_sections = [("kb:all", "Knowledge", active_sections[0][2])]
-
-        for sec_key, label_key, entries in active_sections:
+        active = [
+            (k, lbl, es)
+            for k, lbl, es in (
+                ("kb:session", "Session knowledge", sess),
+                ("kb:mounted", "Mounted knowledge", mnt),
+            )
+            if es
+        ]
+        if len(active) == 1:
+            active = [("kb:all", "Knowledge", active[0][2])]
+        parts: list[RenderableType] = []
+        for sk, lk, es in active:
             if parts:
                 parts.append(Text(""))
-            sec_heading, sec_expanded = self.collapsible_section_heading(
-                self.app.tr(label_key),
-                section_key=sec_key,
-                subtitle=str(len(entries)),
+            sh, se = self.collapsible_section_heading(
+                self.app.tr(lk), section_key=sk, subtitle=str(len(es))
             )
-            parts.append(sec_heading)
-            if not sec_expanded:
+            parts.append(sh)
+            if not se:
                 continue
-
-            by_category: dict[str, list[KnowledgeEntry]] = defaultdict(list)
-            for entry in entries:
-                cat_label = localize_knowledge_category(entry.category_title, self.app.language)
-                by_category[cat_label].append(entry)
-            use_category_groups = len(by_category) >= 2 and len(entries) >= 4
-            if use_category_groups:
-                for cat_idx, (cat_title, cat_entries) in enumerate(by_category.items()):
-                    if cat_idx > 0:
+            by_cat: dict[str, list[KnowledgeEntry]] = defaultdict(list)
+            for e in es:
+                by_cat[localize_knowledge_category(e.category_title, self.app.language)].append(e)
+            if len(by_cat) >= 2 and len(es) >= 4:
+                for ci, (ct, ces) in enumerate(by_cat.items()):
+                    if ci:
                         parts.append(Text(""))
-                    cat_heading, cat_expanded = self.collapsible_section_heading(
-                        cat_title,
-                        section_key=f"{sec_key}:cat:{cat_title}",
-                        subtitle=str(len(cat_entries)),
-                        indent="  ",
+                    ch, ce = self.collapsible_section_heading(
+                        ct, section_key=f"{sk}:cat:{ct}", subtitle=str(len(ces)), indent="  "
                     )
-                    parts.append(cat_heading)
-                    if cat_expanded:
-                        self.append_knowledge_entry_rows(
-                            parts,
-                            cat_entries,
-                            indent="    ",
-                            show_category_badge=False,
-                        )
+                    parts.append(ch)
+                    if ce:
+                        self._append_kb_rows(parts, ces, "    ", False)
             else:
-                self.append_knowledge_entry_rows(
-                    parts,
-                    entries,
-                    indent="  ",
-                    show_category_badge=True,
-                )
+                self._append_kb_rows(parts, es, "  ", True)
         return Group(*parts)
 
-    def append_knowledge_entry_rows(
+    def _append_kb_rows(
         self,
         parts: list[RenderableType],
         entries: list[KnowledgeEntry],
-        *,
         indent: str,
-        show_category_badge: bool,
+        show_cat: bool,
     ) -> None:
-        """Append expandable knowledge article headers, default-collapsed companion rows, and collapse pills."""
-        for idx, entry in enumerate(entries):
-            if idx > 0:
+        tr = self.app.tr
+        for idx, e in enumerate(entries):
+            if idx:
                 parts.append(Text(""))
-            entry_key = entry.unique_key
-            expanded = entry_key in self.expanded_knowledge_keys
-            companion_assets = entry.companion_assets
-            local_asset_count = sum(1 for asset in companion_assets if asset.origin == "local")
-            if not companion_assets:
-                files_tag = ""
-            elif entry.package_origin not in ("local", "user", "session") and local_asset_count > 0:
-                files_tag = self.app.tr("{count} files ({local_count} local)").format(
-                    count=len(companion_assets),
-                    local_count=local_asset_count,
-                )
-            elif len(companion_assets) == 1:
-                files_tag = self.app.tr("1 file")
+            ek, exp, assets = (
+                e.unique_key,
+                e.unique_key in self.expanded_knowledge_keys,
+                e.companion_assets,
+            )
+            loc_n = sum(1 for a in assets if a.origin == "local")
+            ftag = ""
+            if assets:
+                if e.package_origin not in ("local", "user", "session") and loc_n:
+                    ftag = tr("{count} files ({local_count} local)").format(
+                        count=len(assets), local_count=loc_n
+                    )
+                else:
+                    ftag = (
+                        tr("1 file")
+                        if len(assets) == 1
+                        else tr("{count} files").format(count=len(assets))
+                    )
+            if e.source == "session":
+                ptag = tr("Session entry")
+            elif e.package_origin in ("local", "user"):
+                ptag = f"{e.package_name} ({tr('local')})" if e.package_name else tr("local")
             else:
-                files_tag = self.app.tr("{count} files").format(count=len(companion_assets))
-
-            if entry.source == "session":
-                pkg_tag = self.app.tr("Session entry")
-            elif entry.package_origin in ("local", "user"):
-                local_lbl = self.app.tr("local")
-                pkg_tag = f"{entry.package_name} ({local_lbl})" if entry.package_name else local_lbl
-            else:
-                pkg_tag = entry.package_name
-            badge_bits: list[str] = []
-            if pkg_tag:
-                badge_bits.append(pkg_tag)
-            if show_category_badge:
-                badge_bits.append(
-                    localize_knowledge_category(entry.category_title, self.app.language)
-                )
-            if files_tag:
-                badge_bits.append(files_tag)
-            badge = "  ".join(badge_bits)
+                ptag = e.package_name
+            ctag = (
+                localize_knowledge_category(e.category_title, self.app.language) if show_cat else ""
+            )
+            badge = "  ".join(b for b in (ptag, ctag, ftag) if b)
             parts.append(
                 self.collapsible_header(
-                    entry.title,
-                    expanded=expanded,
-                    action=f"app.toggle_knowledge_entry({entry_key!r})",
+                    e.title,
+                    expanded=exp,
+                    action=f"app.toggle_knowledge_entry({ek!r})",
                     badge=badge,
                     indent=indent,
                 )
             )
-            if expanded:
-                body = self.render_disclosed_document(
-                    entry.path, fallback=entry.summary, title=entry.title
-                )
-                doc_sig = self.file_cache.get(entry.path, (0, 0))[:2]
-                expanded_blocks: list[RenderableType] = [
-                    MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
-                ]
-                asset_sigs: list[tuple[str, str, bool, int, int]] = []
-                if companion_assets:
-                    expanded_blocks.append(Text(""))
-                    expanded_blocks.append(
-                        Text(
-                            self.app.tr("Companion files ({count})").format(
-                                count=len(companion_assets)
-                            ),
-                            style="bold",
-                        )
-                    )
-                    for asset in companion_assets:
-                        asset_key = _companion_asset_key(entry_key, asset.relative_path)
-                        asset_expanded = asset_key in self.expanded_knowledge_asset_keys
-                        origin_lbl, stats_lbl = self.companion_asset_meta_badge(asset)
-                        expanded_blocks.append(
-                            self.render_companion_asset_header(
-                                asset.relative_path,
-                                expanded=asset_expanded,
-                                action=f"app.toggle_knowledge_asset({asset_key!r})",
-                                origin_label=origin_lbl,
-                                is_local=(asset.origin == "local"),
-                                stats_label=stats_lbl,
-                            )
-                        )
-                        if asset_expanded:
-                            cached_asset = self.file_cache.get(asset.path)
-                            is_md_asset = asset.path.suffix.lower() in (".md", ".markdown")
-                            asset_max_w = PROSE_MAX_WIDTH if is_md_asset else TABLE_MAX_WIDTH
-                            if cached_asset is None:
-                                asset_sigs.append(
-                                    (
-                                        asset.relative_path,
-                                        asset.origin,
-                                        True,
-                                        asset.mtime_ns,
-                                        asset.size_bytes,
-                                    )
-                                )
-                                asset_preview: RenderableType = Text(
-                                    self.app.tr("Loading file…"),
-                                    style="dim",
-                                )
-                            elif cached_asset[3] is None:
-                                asset_sigs.append(
-                                    (
-                                        asset.relative_path,
-                                        asset.origin,
-                                        True,
-                                        cached_asset[0],
-                                        cached_asset[1],
-                                    )
-                                )
-                                asset_preview = Text(
-                                    f"({self.app.tr('Empty file')})",
-                                    style="dim",
-                                )
-                            else:
-                                asset_sigs.append(
-                                    (
-                                        asset.relative_path,
-                                        asset.origin,
-                                        True,
-                                        cached_asset[0],
-                                        cached_asset[1],
-                                    )
-                                )
-                                asset_preview = cached_asset[3]
-                            collapse_file_btn = format_inline_disclosure_button(
-                                expanded=True,
-                                expand_label=self.app.tr("Expand"),
-                                collapse_label=self.app.tr("Collapse file"),
-                                action=f"app.collapse_knowledge_asset({asset_key!r})",
-                            )
-                            expanded_blocks.append(
-                                OverviewNoteBlock(
-                                    Group(asset_preview, Text(""), collapse_file_btn),
-                                    max_width=asset_max_w,
-                                    rail_text="  │ ",
-                                )
-                            )
-                        else:
-                            asset_sigs.append(
-                                (
-                                    asset.relative_path,
-                                    asset.origin,
-                                    False,
-                                    asset.mtime_ns,
-                                    asset.size_bytes,
-                                )
-                            )
-                expanded_blocks.append(Text(""))
-                expanded_blocks.append(
-                    format_inline_disclosure_button(
-                        expanded=True,
-                        expand_label=self.app.tr("Expand"),
-                        collapse_label=self.app.tr("Collapse entry"),
-                        action=f"app.collapse_knowledge_entry({entry_key!r})",
-                    )
-                )
-                parts.append(
-                    DisclosureBody(
-                        Group(*expanded_blocks),
-                        cache_key=(
-                            "kb_entry",
-                            entry_key,
-                            doc_sig,
-                            tuple(asset_sigs),
-                            self.app.language,
-                        ),
-                        cache_store=self.disclosed_lines_cache,
-                    )
-                )
-            elif entry.summary:
-                cleaned_summary = strip_markdown_inline(entry.summary)
-                snippet, _ = summarize_lead_text(cleaned_summary, OVERVIEW_NOTE_CELLS)
+            if exp:
+                parts.append(self._kb_disclosure(e, ek))
+            elif e.summary:
+                lead = summarize_lead_text(strip_markdown_inline(e.summary), OVERVIEW_NOTE_CELLS)[0]
                 parts.append(
                     MaxWidthBlock(
-                        ProseText(snippet, style="dim"),
+                        ProseText(lead, style="dim"),
                         max_width=PROSE_MAX_WIDTH,
                         indent=f"{indent}  ",
                     )
                 )
 
-    def companion_asset_meta_badge(self, asset: CompanionAsset) -> tuple[str, str]:
-        """Format `(origin_label, stats_label)` purely from off-thread `CompanionAsset` fields."""
-        origin_label = self.app.tr(asset.origin)
-        size_str = _format_companion_byte_size(asset.size_bytes)
-        if asset.line_count is None:
-            stats_label = self.app.tr("binary ({size})").format(size=size_str)
-        elif asset.line_count == 1:
-            stats_label = (
-                self.app.tr("1 line ({size})").format(size=size_str).replace("1 ", "1\u00a0", 1)
+    def _kb_disclosure(self, e: KnowledgeEntry, ek: str) -> DisclosureBody:
+        tr = self.app.tr
+        doc_sig = self.file_cache.get(e.path, (0, 0))[:2]
+        eb: list[RenderableType] = [
+            MaxWidthBlock(
+                self.render_disclosed_document(e.path, fallback=e.summary, title=e.title),
+                max_width=PROSE_MAX_WIDTH,
             )
-        else:
-            prefix = f"{asset.line_count} "
-            stats_label = (
-                self.app.tr("{count} lines ({size})")
-                .format(count=asset.line_count, size=size_str)
-                .replace(prefix, f"{asset.line_count}\u00a0", 1)
+        ]
+        asigs = []
+        if e.companion_assets:
+            eb.extend(
+                (
+                    Text(""),
+                    Text(
+                        tr("Companion files ({count})").format(count=len(e.companion_assets)),
+                        style="bold",
+                    ),
+                )
             )
-        return (origin_label, stats_label)
-
-    def render_companion_asset_header(
-        self,
-        relative_path: str,
-        *,
-        expanded: bool,
-        action: str,
-        origin_label: str,
-        is_local: bool,
-        stats_label: str,
-    ) -> ProseText:
-        """Build a clean single-line `▸ code_refs.md  公开  28 行 (1.1 KB)` disclosure header."""
-        click_meta = {"@click": action}
-        link_style = Style(color=COLOR_BLUE, bold=expanded, meta=click_meta)
-        icon = "▾" if expanded else "▸"
-        header = ProseText(justify="left")
-        header.append(f"{icon}\u00a0{relative_path}", style=link_style)
-        origin_style = (
-            Style(color=COLOR_AMBER, bold=True, meta=click_meta)
-            if is_local
-            else Style(dim=True, meta=click_meta)
+            for a in e.companion_assets:
+                ak = _asset_key(ek, a.relative_path)
+                aexp = ak in self.expanded_knowledge_asset_keys
+                ol, sl = _asset_badge(tr, a)
+                ck = {"@click": f"app.toggle_knowledge_asset({ak!r})"}
+                hd = ProseText(justify="left")
+                hd.append(
+                    f"{'▾' if aexp else '▸'}\u00a0{a.relative_path}",
+                    style=Style(color=COLOR_BLUE, bold=aexp, meta=ck),
+                )
+                hd.append(
+                    f"  {ol}",
+                    style=Style(color=COLOR_AMBER, bold=True, meta=ck)
+                    if a.origin == "local"
+                    else Style(dim=True, meta=ck),
+                )
+                hd.append(f"  {sl}", style=Style(dim=True, meta=ck))
+                eb.append(hd)
+                if aexp:
+                    ca = self.file_cache.get(a.path)
+                    asigs.append(
+                        (
+                            a.relative_path,
+                            a.origin,
+                            True,
+                            *(ca[:2] if ca else (a.mtime_ns, a.size_bytes)),
+                        )
+                    )
+                    prev: RenderableType = (
+                        Text(tr("Loading file…"), style="dim")
+                        if ca is None
+                        else (
+                            Text(f"({tr('Empty file')})", style="dim") if ca[3] is None else ca[3]
+                        )
+                    )
+                    cbtn = format_inline_disclosure_button(
+                        expanded=True,
+                        expand_label=tr("Expand"),
+                        collapse_label=tr("Collapse file"),
+                        action=f"app.collapse_knowledge_asset({ak!r})",
+                    )
+                    mw = (
+                        PROSE_MAX_WIDTH
+                        if a.path.suffix.lower() in (".md", ".markdown")
+                        else TABLE_MAX_WIDTH
+                    )
+                    eb.append(
+                        OverviewNoteBlock(
+                            Group(prev, Text(""), cbtn), max_width=mw, rail_text="  │ "
+                        )
+                    )
+                else:
+                    asigs.append((a.relative_path, a.origin, False, a.mtime_ns, a.size_bytes))
+        eb.extend(
+            (
+                Text(""),
+                format_inline_disclosure_button(
+                    expanded=True,
+                    expand_label=tr("Expand"),
+                    collapse_label=tr("Collapse entry"),
+                    action=f"app.collapse_knowledge_entry({ek!r})",
+                ),
+            )
         )
-        header.append(f"  {origin_label}", style=origin_style)
-        header.append(f"  {stats_label}", style=Style(dim=True, meta=click_meta))
-        return header
+        return DisclosureBody(
+            Group(*eb),
+            cache_key=("kb_entry", ek, doc_sig, tuple(asigs), self.app.language),
+            cache_store=self.disclosed_lines_cache,
+        )
 
     def scroll_anchor_if_above(
-        self,
-        pane_id: str,
-        body_id: str,
-        header_action: str,
-        *,
-        before_scroll_y: float,
+        self, pane_id: str, body_id: str, header_action: str, *, before_scroll_y: float
     ) -> None:
-        """Smoothly keep a collapsed section, card, or companion file header in view."""
         pane = self.query_one(f"#{pane_id}", VerticalScroll)
-        body = self.query_one(f"#{body_id}", SelectableBody)
-        target_line = body.find_action_line(header_action)
-        if target_line is None or before_scroll_y <= target_line:
-            return
-        desired_y = max(0, target_line - 1)
-        pane.scroll_to(y=desired_y, animate=False)
-        self.app.call_after_refresh(lambda: pane.scroll_to(y=desired_y, animate=False))
+        t_line = self.query_one(f"#{body_id}", SelectableBody).find_action_line(header_action)
+        if t_line is not None and before_scroll_y > t_line:
+            dy = max(0, t_line - 1)
+            pane.scroll_to(y=dy, animate=False)
+            self.app.call_after_refresh(lambda: pane.scroll_to(y=dy, animate=False))
 
     def is_shared_entry_expanded(self, entry: SharedDocEntry) -> bool:
-        """Return whether `entry` is expanded (`runtime/messages/global.md` opens by default)."""
         if entry.key in self.toggled_shared_keys:
             return entry.key in self.expanded_shared_keys
-        if entry.key in self.expanded_shared_keys:
-            return True
-        return (
+        return entry.key in self.expanded_shared_keys or (
             entry.key in ("runtime/messages/global.md", "shared/messages/global.md")
             and entry.message_count > 0
         )
 
     def render_shared_view(self) -> RenderableType:
-        """Render expandable cross-workgroup messages and files from `<session>/shared/`."""
-        entries: list[SharedDocEntry] = self.app.shared_entries
+        entries, tr = self.app.shared_entries, self.app.tr
         if not entries:
-            return Text(self.app.tr("No messages in message space yet"), style="dim")
+            return Text(tr("No messages in message space yet"), style="dim")
+        by_grp: dict[str, list[SharedDocEntry]] = defaultdict(list)
+        for e in entries:
+            by_grp[e.group].append(e)
 
-        by_group: dict[str, list[SharedDocEntry]] = defaultdict(list)
-        for entry in entries:
-            by_group[entry.group].append(entry)
+        def _rank(g: str) -> tuple[int, str]:
+            return (
+                (0, "")
+                if g == "messages (global)"
+                else (
+                    (1, g)
+                    if g.startswith("workgroup:")
+                    else ((2, "") if g == "messages (direct)" else ((3, "") if g == "" else (4, g)))
+                )
+            )
 
-        def shared_group_rank(group_key: str) -> tuple[int, str]:
-            if group_key == "messages (global)":
-                return (0, "")
-            if group_key.startswith("workgroup:"):
-                return (1, group_key)
-            if group_key == "messages (direct)":
-                return (2, "")
-            if group_key == "":
-                return (3, "")
-            return (4, group_key)
-
-        folder_label_keys = {
-            "benchmarks": "Shared benchmarks",
-            "profiles": "Shared profiles",
-            "tools": "Shared tools",
-            "sim": "Shared simulators",
-            "scripts": "Shared scripts",
-            "fixtures": "Shared fixtures",
-        }
-        group_order = sorted(by_group, key=shared_group_rank)
         parts: list[RenderableType] = []
-        for group in group_order:
-            group_entries = by_group[group]
-            if not group_entries:
+        for grp in sorted(by_grp, key=_rank):
+            ges = by_grp[grp]
+            if not ges:
                 continue
             if parts:
                 parts.append(Text(""))
-            count = len(group_entries)
-            if group == "":
-                heading = self.app.tr("Global shared")
-            elif group == "messages (global)":
-                heading = self.app.tr("Global messages")
-            elif group.startswith("workgroup:"):
-                wg_name = localize_workgroup_name(
-                    group.removeprefix("workgroup:"), self.app.language
+            if grp == "":
+                hd_t = tr("Global shared")
+            elif grp == "messages (global)":
+                hd_t = tr("Global messages")
+            elif grp.startswith("workgroup:"):
+                hd_t = tr("Workgroup {name}").format(
+                    name=localize_workgroup_name(grp.removeprefix("workgroup:"), self.app.language)
                 )
-                heading = self.app.tr("Workgroup {name}").format(name=wg_name)
-            elif group == "messages (direct)":
-                heading = self.app.tr("Direct messages")
-            elif folder_key := folder_label_keys.get(group):
-                heading = self.app.tr(folder_key)
-            elif self.app.language == "zh":
-                heading = self.app.tr("Shared module {name}").format(name=group)
+            elif grp == "messages (direct)":
+                hd_t = tr("Direct messages")
+            elif fk := _SHARED_GROUPS.get(grp):
+                hd_t = tr(fk)
             else:
-                heading = group
-            group_heading, group_expanded = self.collapsible_section_heading(
-                heading,
-                section_key=f"shared:group:{group or 'global'}",
-                subtitle=str(count),
+                hd_t = (
+                    tr("Shared module {name}").format(name=grp)
+                    if self.app.language == "zh"
+                    else grp
+                )
+            gh, ge = self.collapsible_section_heading(
+                hd_t, section_key=f"shared:group:{grp or 'global'}", subtitle=str(len(ges))
             )
-            parts.append(group_heading)
-            if not group_expanded:
+            parts.append(gh)
+            if not ge:
                 continue
-            for idx, entry in enumerate(group_entries):
-                if idx > 0:
+            for idx, e in enumerate(ges):
+                if idx:
                     parts.append(Text(""))
-                expanded = self.is_shared_entry_expanded(entry)
-                display_title = format_shared_entry_title(self, entry)
+                exp = self.is_shared_entry_expanded(e)
                 parts.append(
                     self.collapsible_header(
-                        display_title,
-                        expanded=expanded,
-                        action=f"app.toggle_shared_entry({entry.key!r})",
-                        badge=format_shared_entry_badge(self, entry),
+                        _shared_title(self, e),
+                        expanded=exp,
+                        action=f"app.toggle_shared_entry({e.key!r})",
+                        badge=_shared_badge(self, e),
                         indent="  ",
                     )
                 )
-                if expanded:
-                    if entry.is_message_channel:
-                        body = self.render_disclosed_message_channel(
-                            entry.path,
-                            fallback=self.app.tr("Loading file…"),
+                if exp:
+                    fb = tr("Loading file…")
+                    body = (
+                        self.render_disclosed_message_channel(e.path, fallback=fb)
+                        if e.is_message_channel
+                        else self.render_disclosed_document(
+                            e.path, fallback=fb, title=(e.title if e.is_markdown else None)
                         )
-                    else:
-                        body = self.render_disclosed_document(
-                            entry.path,
-                            fallback=self.app.tr("Loading file…"),
-                            title=entry.title if entry.is_markdown else None,
-                        )
-                    max_w = PROSE_MAX_WIDTH if entry.is_markdown else TABLE_MAX_WIDTH
-                    file_sig = self.file_cache.get(entry.path, (0, 0))[:2]
-                    cache_k = (
-                        ("shared", entry.key, file_sig, self.app.language)
-                        if file_sig != (0, 0)
-                        else None
                     )
+                    fsig = self.file_cache.get(e.path, (0, 0))[:2]
+                    mw = PROSE_MAX_WIDTH if e.is_markdown else TABLE_MAX_WIDTH
+                    ckey = ("shared", e.key, fsig, self.app.language) if fsig != (0, 0) else None
                     parts.append(
                         DisclosureBody(
                             body,
-                            max_width=max_w,
-                            cache_key=cache_k,
+                            max_width=mw,
+                            cache_key=ckey,
                             cache_store=self.disclosed_lines_cache,
                         )
                     )
-                elif entry.summary:
-                    cleaned_summary = strip_markdown_inline(entry.summary)
-                    snippet, _ = summarize_lead_text(cleaned_summary, OVERVIEW_NOTE_CELLS)
+                elif e.summary:
+                    lead = summarize_lead_text(
+                        strip_markdown_inline(e.summary), OVERVIEW_NOTE_CELLS
+                    )[0]
                     parts.append(
                         MaxWidthBlock(
-                            ProseText(snippet, style="dim"),
-                            max_width=PROSE_MAX_WIDTH,
-                            indent="    ",
+                            ProseText(lead, style="dim"), max_width=PROSE_MAX_WIDTH, indent="    "
                         )
                     )
         return Group(*parts)
 
     def render_disclosed_message_channel(self, path: Path, *, fallback: str) -> RenderableType:
-        """Format an expanded message channel newest-first with localized `sender → target   time` headers."""
-        cached = self.file_cache.get(path)
-        raw_source = cached[2] if (cached is not None and cached[3] is not None) else ""
-        if not raw_source.strip():
+        c = self.file_cache.get(path)
+        raw = c[2] if (c is not None and c[3] is not None) else ""
+        if not raw.strip():
             return Text(fallback, style="dim")
-        source = raw_source.lstrip("\ufeff").strip()
-        lines = source.splitlines()
+        src = raw.lstrip("\ufeff").strip()
+        lines = src.splitlines()
         if lines and lines[0].lstrip().startswith("# "):
-            source = "\n".join(lines[1:]).strip()
-
-        matches = list(CHANNEL_MESSAGE_HEADING_RE.finditer(source))
+            src = "\n".join(lines[1:]).strip()
+        matches = list(_MSG_HEAD_RE.finditer(src))
         if not matches:
-            return self.cached_markdown(source) if source else Text(fallback, style="dim")
-
-        lang = self.app.language
-        formatted_messages: list[str] = []
-        total = len(matches)
-        for idx, match in enumerate(matches):
-            stamp = match.group(2).strip()
-            sender = format_message_endpoint(match.group(3).strip(), lang, self.app.tr)
-            target = format_message_endpoint(match.group(4).strip(), lang, self.app.tr)
-            body_start = match.end()
-            body_end = matches[idx + 1].start() if idx + 1 < total else len(source)
-            body = source[body_start:body_end].strip()
-            header = f"#### {sender} → {target}   {stamp}"
-            formatted_messages.append(f"{header}\n\n{body}" if body else header)
-
-        formatted_messages.reverse()
-        combined = "\n\n---\n\n".join(formatted_messages).strip()
-        return self.cached_markdown(combined) if combined else Text(fallback, style="dim")
+            return self.cached_markdown(src) if src else Text(fallback, style="dim")
+        msgs = []
+        for i, m in enumerate(matches):
+            body = src[
+                m.end() : (matches[i + 1].start() if i + 1 < len(matches) else len(src))
+            ].strip()
+            hd = f"#### {_msg_endpoint(m.group(3), self.app.language, self.app.tr)} → {_msg_endpoint(m.group(4), self.app.language, self.app.tr)}   {m.group(2).strip()}"
+            msgs.append(f"{hd}\n\n{body}" if body else hd)
+        comb = "\n\n---\n\n".join(reversed(msgs)).strip()
+        return self.cached_markdown(comb) if comb else Text(fallback, style="dim")
 
     def render_disclosed_document(
         self, path: Path, *, fallback: str, title: str | None
     ) -> RenderableType:
-        """Render a cached preview, omitting a leading Markdown heading that repeats the title."""
-        cached = self.file_cache.get(path)
-        if cached is None:
+        c = self.file_cache.get(path)
+        if c is None:
             return Text(fallback, style="dim")
-        if cached[3] is None:
+        if c[3] is None:
             return (
                 Text(fallback, style="dim")
-                if fallback and fallback != self.app.tr("Loading file…")
+                if (fallback and fallback != self.app.tr("Loading file…"))
                 else Text(f"({self.app.tr('Empty file')})", style="dim")
             )
         if title is None:
-            return cached[3]
-
-        source = cached[2].lstrip("\ufeff").lstrip()
-        while comment := HTML_COMMENT_RE.match(source):
-            source = source[comment.end() :].lstrip()
-        heading, _, body = source.partition("\n")
-        prefix = re.match(r"#{1,6}[ \t]+", heading)
-        if prefix and HTML_COMMENT_RE.sub("", heading[prefix.end() :]).strip() == title:
-            stripped_body = body.strip()
+            return c[3]
+        src = c[2].lstrip("\ufeff").lstrip()
+        while cm := HTML_COMMENT_RE.match(src):
+            src = src[cm.end() :].lstrip()
+        head, _, body = src.partition("\n")
+        if (pm := re.match(r"#{1,6}[ \t]+", head)) and HTML_COMMENT_RE.sub(
+            "", head[pm.end() :]
+        ).strip() == title:
             return (
-                self.cached_markdown(stripped_body)
-                if stripped_body
-                else Text(fallback, style="dim")
+                self.cached_markdown(body.strip()) if body.strip() else Text(fallback, style="dim")
             )
-        return cached[3]
+        return c[3]
 
     def render_watchdog_markdown_sections(
-        self,
-        *,
-        number: int,
-        raw_text: str,
-        fallback_markdown: RenderableType,
+        self, *, number: int, raw_text: str, fallback_markdown: RenderableType
     ) -> RenderableType:
-        """Render a Watchdog review with collapsible `##` sections when 2+ sections exist."""
-        preamble, h2_sections = split_markdown_h2_sections(raw_text)
-        if len(h2_sections) < 2:
+        pre, secs = split_markdown_h2_sections(raw_text)
+        if len(secs) < 2:
             return MaxWidthBlock(fallback_markdown, max_width=PROSE_MAX_WIDTH, indent="  ")
         blocks: list[RenderableType] = []
-        if preamble:
-            lead_lines = preamble.splitlines()
-            if lead_lines and re.match(r"^#[ \t]+", lead_lines[0].strip()):
-                preamble = "\n".join(lead_lines[1:]).strip()
-            if preamble:
+        if pre:
+            ls = pre.splitlines()
+            if ls and re.match(r"^#[ \t]+", ls[0].strip()):
+                pre = "\n".join(ls[1:]).strip()
+            if pre:
                 blocks.append(
-                    MaxWidthBlock(
-                        self.cached_markdown(preamble),
-                        max_width=PROSE_MAX_WIDTH,
-                        indent="  ",
-                    )
+                    MaxWidthBlock(self.cached_markdown(pre), max_width=PROSE_MAX_WIDTH, indent="  ")
                 )
-        for idx, (sec_title, sec_body) in enumerate(h2_sections):
+        for idx, (st, sb) in enumerate(secs):
             if blocks:
                 blocks.append(Text(""))
-            sec_heading, sec_expanded = self.collapsible_section_heading(
-                sec_title,
-                section_key=f"watchdog:{number}:{idx}",
-                indent="  ",
+            sh, se = self.collapsible_section_heading(
+                st, section_key=f"watchdog:{number}:{idx}", indent="  "
             )
-            blocks.append(sec_heading)
-            if sec_expanded and sec_body:
+            blocks.append(sh)
+            if se and sb:
                 blocks.append(
                     DisclosureBody(
-                        MaxWidthBlock(self.cached_markdown(sec_body), max_width=PROSE_MAX_WIDTH)
+                        MaxWidthBlock(self.cached_markdown(sb), max_width=PROSE_MAX_WIDTH)
                     )
                 )
         return Group(*blocks)
-
-    # ------------------------------------------------------------------
-    # Shared disclosure header and Markdown file-caching helpers
-    # ------------------------------------------------------------------
 
     def collapsible_section_heading(
         self,
@@ -1309,81 +995,57 @@ class ProgressDetails(Vertical):
         indent: str = "",
         action: str | None = None,
     ) -> tuple[ProseText, bool]:
-        """Build a clickable `▍ ▾/▸ Title   subtitle` major section header and return `(heading, expanded)`."""
-        expanded = self.is_section_expanded(section_key, default=default_expanded)
-        resolved_action = (
+        exp = self.is_section_expanded(section_key, default=default_expanded)
+        act = (
             action
             if action is not None
             else f"app.toggle_section({section_key!r}, {default_expanded!r})"
         )
-        icon = "▾" if expanded else "▸"
-        clean_title = clean_inline_latex(title.replace("`", ""))
-        heading = ProseText(indent, justify="left")
+        icon, ct, ck = (
+            ("▾" if exp else "▸"),
+            clean_inline_latex(title.replace("`", "")),
+            {"@click": act},
+        )
+        hd = ProseText(indent, justify="left")
         if not indent:
-            heading.append(
-                "▍\u00a0",
-                style=Style(color=COLOR_BLUE, bold=True, meta={"@click": resolved_action}),
-            )
-            heading.append(
-                f"{icon}\u00a0",
-                style=Style(color=COLOR_BLUE, meta={"@click": resolved_action}),
-            )
-            heading.append(
-                clean_title,
-                style=Style(bold=True, meta={"@click": resolved_action}),
-            )
+            hd.append("▍\u00a0", style=Style(color=COLOR_BLUE, bold=True, meta=ck))
+            hd.append(f"{icon}\u00a0", style=Style(color=COLOR_BLUE, meta=ck))
+            hd.append(ct, style=Style(bold=True, meta=ck))
         else:
-            heading.append(
-                f"{icon}\u00a0{clean_title}",
-                style=Style(
-                    color=COLOR_BLUE,
-                    bold=expanded,
-                    meta={"@click": resolved_action},
-                ),
-            )
+            hd.append(f"{icon}\u00a0{ct}", style=Style(color=COLOR_BLUE, bold=exp, meta=ck))
         if subtitle:
-            heading.append(f"   {subtitle}", style="dim")
-        return heading, expanded
+            hd.append(f"   {subtitle}", style="dim")
+        return hd, exp
 
     def collapsible_header(
-        self,
-        title: str,
-        *,
-        expanded: bool,
-        action: str,
-        badge: str = "",
-        indent: str = "",
+        self, title: str, *, expanded: bool, action: str, badge: str = "", indent: str = ""
     ) -> ProseText:
-        """Build a clean minimal `▸/▾ Title  badge` clickable disclosure header."""
-        link_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
-        code_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
-        icon = "▾" if expanded else "▸"
-        header = ProseText(indent, justify="left")
-        header.append(f"{icon}\u00a0", style=link_style)
-        header.append_text(
-            format_inline_code_title(title, base_style=link_style, code_style=code_style)
+        ck = {"@click": action}
+        ls = Style(color=COLOR_BLUE, bold=expanded, meta=ck)
+        hd = ProseText(indent, justify="left")
+        hd.append(f"{'▾' if expanded else '▸'}\u00a0", style=ls)
+        hd.append_text(
+            format_inline_code_title(
+                title, base_style=ls, code_style=Style(color=COLOR_BLUE, bold=True, meta=ck)
+            )
         )
         if badge:
-            header.append(f"  {badge}", style="dim")
-        return header
+            hd.append(f"  {badge}", style="dim")
+        return hd
 
     def item_record_path(self, item: ExplorationItem) -> Path | None:
-        """Return `<session>/explorations/<id>-<name>/record.md` for `item`, or `None`."""
-        resolved = self.app.resolve_item_record_path(item)
-        return resolved[0] if resolved is not None else None
+        return res[0] if (res := self.app.resolve_item_record_path(item)) is not None else None
 
     def cached_markdown(self, source: str) -> Markdown:
-        """Return an LRU-cached `CleanMarkdown` instance for `source` across node switches."""
-        normalized = normalize_prose_markdown(source)
-        cached = self.markdown_cache.get(normalized)
-        if cached is not None:
-            self.markdown_cache.move_to_end(normalized)
-            return cached
-        rendered = CleanMarkdown(normalized)
-        self.markdown_cache[normalized] = rendered
+        norm = normalize_prose_markdown(source)
+        if (c := self.markdown_cache.get(norm)) is not None:
+            self.markdown_cache.move_to_end(norm)
+            return c
+        rend = CleanMarkdown(norm)
+        self.markdown_cache[norm] = rend
         while len(self.markdown_cache) > 256:
             self.markdown_cache.popitem(last=False)
-        return rendered
+        return rend
 
     async def cache_markdown_file(
         self,
@@ -1392,13 +1054,13 @@ class ProgressDetails(Vertical):
         *,
         allow_binary: bool = False,
         record_item: ExplorationItem | None = None,
+        resolve_root_parent_depth: int = 0,
     ) -> tuple[bool, str]:
         """Stat, read, and parse `path` off-thread when `(mtime_ns, size)` changes."""
-        cached = self.file_cache.get(path)
-        prev_signature = cached[:2] if cached is not None else None
+        prev_sig = self.file_cache[path][:2] if path in self.file_cache else None
         is_light = not self.app.current_theme.dark
 
-        def stat_and_parse() -> tuple[
+        def _work() -> tuple[
             Literal["missing", "unchanged", "loaded"],
             tuple[int, int] | None,
             str,
@@ -1410,12 +1072,14 @@ class ProgressDetails(Vertical):
                 sig = (st.st_mtime_ns, st.st_size)
             except OSError:
                 return ("missing", None, "", None, None)
-            if prev_signature is not None and sig == prev_signature:
+            if prev_sig is not None and sig == prev_sig:
                 return ("unchanged", sig, "", None, None)
-
+            eff = root
+            if eff is None and resolve_root_parent_depth > 0:
+                eff = path.parents[resolve_root_parent_depth - 1].resolve()
             if allow_binary:
-                raw_text, is_binary = read_companion_preview(path, root)
-                if is_binary:
+                raw, is_bin = read_companion_preview(path, eff)
+                if is_bin:
                     return (
                         "loaded",
                         sig,
@@ -1424,40 +1088,37 @@ class ProgressDetails(Vertical):
                         None,
                     )
             else:
-                raw_text = read_document(path, root)
-            stripped_text = raw_text.strip()
-            if not stripped_text:
-                return ("loaded", sig, raw_text, None, None)
+                raw = read_document(path, eff)
+            stripped = raw.strip()
+            if not stripped:
+                return ("loaded", sig, raw, None, None)
             if record_item is not None:
-                cleaned_record = clean_inline_record_markdown(
-                    raw_text,
-                    item=record_item,
+                norm_r = normalize_prose_markdown(
+                    clean_inline_record_markdown(raw, item=record_item)
                 )
-                norm_record = normalize_prose_markdown(cleaned_record)
-                prewarmed_record = (
-                    (norm_record, CleanMarkdown(norm_record)) if norm_record.strip() else None
+                return (
+                    "loaded",
+                    sig,
+                    raw,
+                    None,
+                    (norm_r, CleanMarkdown(norm_r)) if norm_r.strip() else None,
                 )
-                return ("loaded", sig, raw_text, None, prewarmed_record)
             if path.suffix.lower() in (".md", ".markdown"):
-                return ("loaded", sig, raw_text, CleanMarkdown(stripped_text), None)
-            lexer = SYNTAX_LEXERS_BY_SUFFIX.get(path.suffix.lower(), "text")
-            code_lines = stripped_text.splitlines()
-            max_preview_lines = 240
-            if len(code_lines) > max_preview_lines:
-                omitted = len(code_lines) - max_preview_lines
-                preview_text = (
-                    "\n".join(code_lines[:max_preview_lines])
-                    + f"\n\n# … ({omitted} more lines in {path.name})"
-                )
-            else:
-                preview_text = stripped_text
+                return ("loaded", sig, raw, CleanMarkdown(stripped), None)
+            ls = stripped.splitlines()
+            prev = (
+                "\n".join(ls[:240]) + f"\n\n# … ({len(ls) - 240} more lines in {path.name})"
+                if len(ls) > 240
+                else stripped
+            )
+            _, lex = _file_kind_and_lexer(path.suffix)
             return (
                 "loaded",
                 sig,
-                raw_text,
+                raw,
                 Syntax(
-                    preview_text,
-                    lexer,
+                    prev,
+                    lex,
                     theme=syntax_theme_for_light(is_light),
                     word_wrap=True,
                     background_color="default",
@@ -1466,171 +1127,136 @@ class ProgressDetails(Vertical):
             )
 
         try:
-            outcome, signature, text, rendered_doc, prewarmed = await asyncio.to_thread(
-                stat_and_parse
-            )
-            if outcome == "missing" or signature is None:
-                removed = self.file_cache.pop(path, None) is not None
-                return (removed, "")
+            outcome, sig, txt, doc, pre = await asyncio.to_thread(_work)
+            if outcome == "missing" or sig is None:
+                return (self.file_cache.pop(path, None) is not None, "")
             if outcome == "unchanged":
                 return (False, "")
-            if prewarmed is not None:
-                norm_key, md_obj = prewarmed
-                self.markdown_cache[norm_key] = md_obj
-                self.markdown_cache.move_to_end(norm_key)
+            if pre is not None:
+                self.markdown_cache[pre[0]] = pre[1]
+                self.markdown_cache.move_to_end(pre[0])
                 while len(self.markdown_cache) > 256:
                     self.markdown_cache.popitem(last=False)
-            self.file_cache[path] = (signature[0], signature[1], text, rendered_doc)
+            self.file_cache[path] = (sig[0], sig[1], txt, doc)
             return (True, "")
         except (OSError, UnicodeError) as exc:
             self.file_cache.pop(path, None)
             return (True, str(exc))
 
     async def refresh_file(self) -> None:
-        """Load expanded shared/knowledge/record entries or Watchdog/Checker Markdown when changed."""
         if self.tab == "shared-tab":
-            await self.refresh_expanded_shared_files()
-            return
-        if self.tab == "knowledge-tab":
-            await self.refresh_expanded_knowledge_files()
-            return
-        selected_report = self.app.selected_watchdog_report
-        if selected_report is not None and (
+            updated = False
+            for e in self.app.shared_entries:
+                if self.is_shared_entry_expanded(e):
+                    updated = (await self.cache_markdown_file(e.path, e.root))[0] or updated
+            if updated and self.tab == "shared-tab":
+                self.show_selection()
+        elif self.tab == "knowledge-tab":
+            updated = False
+            for e in self.app.knowledge_entries:
+                if (ek := e.unique_key) not in self.expanded_knowledge_keys:
+                    continue
+                updated = (
+                    await self.cache_markdown_file(e.path, None, resolve_root_parent_depth=2)
+                )[0] or updated
+                for a in e.companion_assets:
+                    if _asset_key(ek, a.relative_path) in self.expanded_knowledge_asset_keys:
+                        updated = (
+                            await self.cache_markdown_file(
+                                a.path, a.containment_root, allow_binary=True
+                            )
+                        )[0] or updated
+            if updated and self.tab == "knowledge-tab":
+                self.show_selection()
+        elif (rep := self.app.selected_watchdog_report) is not None and (
             self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
         ):
-            changed, error = await self.cache_markdown_file(
-                selected_report, self.app.watchdog_reports.directory
-            )
-            if self.app.selected_watchdog_report != selected_report:
-                return
-            if changed or error != self.read_error:
-                self.read_error = error
+            wdir = self.app.watchdog_reports.directory if self.app.watchdog_reports else rep.parent
+            changed, err = await self.cache_markdown_file(rep, wdir)
+            if self.app.selected_watchdog_report == rep and (changed or err != self.read_error):
+                self.read_error = err
                 self.show_selection()
-            return
-        selected_item = self.app.selected_exploration_item
-        if selected_item is not None and self.tab == "proposal-tab":
-            resolved_rec = self.app.resolve_item_record_path(selected_item)
-            if resolved_rec is not None:
-                record_path, record_root = resolved_rec
-                changed, _ = await self.cache_markdown_file(
-                    record_path,
-                    record_root,
-                    record_item=selected_item,
-                )
-                if (
-                    changed
-                    and self.app.selected_exploration_item == selected_item
-                    and self.tab == "proposal-tab"
-                ):
-                    self.show_selection()
-
-    async def refresh_expanded_shared_files(self) -> None:
-        """Load and cache any expanded `Message space` documents or files when changed."""
-        updated = False
-        for entry in self.app.shared_entries:
-            if not self.is_shared_entry_expanded(entry):
-                continue
-            changed, _ = await self.cache_markdown_file(entry.path, entry.root)
-            updated = updated or changed
-        if updated and self.tab == "shared-tab":
-            self.show_selection()
-
-    async def refresh_expanded_knowledge_files(self) -> None:
-        """Load and cache expanded knowledge Markdown articles and only explicitly expanded companion files."""
-        updated = False
-        for entry in self.app.knowledge_entries:
-            entry_key = entry.unique_key
-            if entry_key not in self.expanded_knowledge_keys:
-                continue
-            entry_root = entry.path.parent.parent.resolve()
-            changed, _ = await self.cache_markdown_file(entry.path, entry_root)
-            updated = updated or changed
-            for asset in entry.companion_assets:
-                asset_key = _companion_asset_key(entry_key, asset.relative_path)
-                if asset_key not in self.expanded_knowledge_asset_keys:
-                    continue
-                asset_changed, _ = await self.cache_markdown_file(
-                    asset.path,
-                    asset.containment_root,
-                    allow_binary=True,
-                )
-                updated = updated or asset_changed
-        if updated and self.tab == "knowledge-tab":
-            self.show_selection()
+        elif (
+            (it := self.app.selected_exploration_item) is not None
+            and self.tab == "proposal-tab"
+            and (rec := self.app.resolve_item_record_path(it)) is not None
+        ):
+            changed, _ = await self.cache_markdown_file(rec[0], rec[1], record_item=it)
+            if changed and self.app.selected_exploration_item == it and self.tab == "proposal-tab":
+                self.show_selection()
 
 
 class DetailScroll(VerticalScroll):
-    """Vertical detail scroller keeping trackpad scroll ticks strictly isolated inside `#details`."""
-
     def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
-        """Absorb diagonal horizontal trackpad ticks inside `#details` so `#graphs` never jitters."""
         event.stop()
 
     def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
-        """Absorb diagonal horizontal trackpad ticks inside `#details` so `#graphs` never jitters."""
         event.stop()
 
 
-def format_message_endpoint(raw: str, language: str, tr: object) -> str:
-    """Format `watchdogs/watchdog-1`, `workgroup:explorers`, or `global` into a clean human label."""
-    translate_fn = tr if callable(tr) else (lambda s: s)
-    cleaned = raw.strip()
-    if cleaned == "global":
-        return str(translate_fn("Team broadcast"))
-    if cleaned.startswith("workgroup:"):
-        wg = cleaned.removeprefix("workgroup:").strip()
-        return localize_workgroup_name(wg, "zh" if language == "zh" else "en")
-    if cleaned.startswith("member:"):
-        cleaned = cleaned.removeprefix("member:").strip()
-    if "/" in cleaned:
-        wg, agent = cleaned.split("/", 1)
-        wg_label = localize_workgroup_name(wg, "zh" if language == "zh" else "en")
-        return f"{wg_label} / `{agent}`"
-    return f"`{cleaned}`" if cleaned else "—"
-
-
-def format_shared_entry_title(details: ProgressDetails, entry: SharedDocEntry) -> str:
-    """Format a localized, non-repetitive title for `Message space` channels and shared files."""
-    app = details.app
-    if not entry.is_message_channel:
-        return entry.title
-    if entry.scope == "global":
-        return app.tr("Team broadcast")
-    if entry.scope == "workgroup":
-        return app.tr("Group channel")
-    if "/" in entry.audience:
-        wg, agent = entry.audience.split("/", 1)
-        return f"{localize_workgroup_name(wg, app.language)} / {agent}"
-    return entry.audience
-
-
-def _companion_asset_key(entry_key: str, relative_path: str) -> str:
-    """Build a collision-free disclosure key for one companion file under `entry_key`."""
+def _asset_key(entry_key: str, relative_path: str) -> str:
     return f"{entry_key}::asset::{relative_path}"
 
 
-def _format_companion_byte_size(size_bytes: int) -> str:
-    """Format byte size concisely with non-breaking unit spaces (`780\u00a0B`, `1.4\u00a0KB`)."""
-    if size_bytes < 1024:
-        return f"{size_bytes}\u00a0B"
-    if size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f}\u00a0KB"
-    return f"{size_bytes / (1024 * 1024):.1f}\u00a0MB"
+def _asset_badge(tr: object, asset: CompanionAsset) -> tuple[str, str]:
+    tfn = tr if callable(tr) else (lambda s: s)
+    b = asset.size_bytes
+    sz = (
+        f"{b}\u00a0B"
+        if b < 1024
+        else (f"{b / 1024:.1f}\u00a0KB" if b < 1048576 else f"{b / 1048576:.1f}\u00a0MB")
+    )
+    if asset.line_count is None:
+        st = str(tfn("binary ({size})")).format(size=sz)
+    elif asset.line_count == 1:
+        st = str(tfn("1 line ({size})")).format(size=sz).replace("1 ", "1\u00a0", 1)
+    else:
+        st = (
+            str(tfn("{count} lines ({size})"))
+            .format(count=asset.line_count, size=sz)
+            .replace(f"{asset.line_count} ", f"{asset.line_count}\u00a0", 1)
+        )
+    return (str(tfn(asset.origin)), st)
 
 
-def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:
-    """Build a concise `Message space` metadata badge with file-type tags and message timestamps."""
+def _msg_endpoint(raw: str, language: str, tr: object) -> str:
+    c = raw.strip()
+    if c == "global":
+        return str(tr("Team broadcast")) if callable(tr) else "Team broadcast"
+    lang: Literal["zh", "en"] = "zh" if language == "zh" else "en"
+    if c.startswith("workgroup:"):
+        return localize_workgroup_name(c.removeprefix("workgroup:").strip(), lang)
+    c = c.removeprefix("member:").strip()
+    if "/" in c:
+        wg, ag = c.split("/", 1)
+        return f"{localize_workgroup_name(wg, lang)} / `{ag}`"
+    return f"`{c}`" if c else "—"
+
+
+def _shared_title(details: ProgressDetails, entry: SharedDocEntry) -> str:
     app = details.app
+    if not entry.is_message_channel:
+        return entry.title
+    if entry.scope in ("global", "workgroup"):
+        return app.tr("Team broadcast" if entry.scope == "global" else "Group channel")
+    if "/" in entry.audience:
+        wg, ag = entry.audience.split("/", 1)
+        return f"{localize_workgroup_name(wg, app.language)} / {ag}"
+    return entry.audience
+
+
+def _shared_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:
+    tr = details.app.tr
     size_part = entry.badge.rpartition("  ")[2].strip() or entry.badge
     bits: list[str] = []
     if entry.is_message_channel:
         if entry.message_count > 0:
-            bits.append(app.tr("{count} msgs").format(count=entry.message_count))
+            bits.append(tr("{count} msgs").format(count=entry.message_count))
         if entry.latest_timestamp:
-            bits.append(app.tr("latest {time}").format(time=entry.latest_timestamp))
+            bits.append(tr("latest {time}").format(time=entry.latest_timestamp))
     else:
-        if kind_key := SHARED_FILE_KIND_LABELS.get(entry.path.suffix.lower()):
-            bits.append(app.tr(kind_key))
+        if kk := _file_kind_and_lexer(entry.path.suffix)[0]:
+            bits.append(tr(kk))
         if entry.scope == "member" or (
             entry.scope == "workgroup" and not entry.group.startswith("workgroup:")
         ):
