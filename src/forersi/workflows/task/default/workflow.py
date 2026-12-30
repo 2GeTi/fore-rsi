@@ -2380,8 +2380,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     return "slot"
                 break
         if agent.role_name == "Experimenter" and eff_state in ("waiting", "queued"):
-            if self.experiments.fifo_queue:
-                return f"eval:#{self.experiments.fifo_queue[0]}"
+            if claimed := self.experiments.claimed_candidate_ids_for_seat(agent.agent_name):
+                return f"eval:#{claimed[0]}"
+            if unclaimed := self.experiments.first_unclaimed_candidate_id(agent.agent_name):
+                return f"eval:#{unclaimed}"
             return "eval"
         if agent.role_name == "Checker" and eff_state in ("waiting", "queued"):
             with suppress(OSError, sqlite3.Error):

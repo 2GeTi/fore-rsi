@@ -1286,17 +1286,17 @@ class ExperimenterAgent(BaseAgent):
             self._turn_candidate_ids.append(clean)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose candidate IDs handled in this turn (even after popping `fifo_queue`)."""
+        """Expose active candidate IDs for this seat (`claimed` while waiting; per-turn handled IDs while running)."""
+        if self.state == AgentState.SLEEPING:
+            return ()
+        if self.state != AgentState.RUNNING:
+            return self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name)
         if self._turn_candidate_ids:
             return tuple(self._turn_candidate_ids)
         if self._turn_fallback_candidate_ids:
             return self._turn_fallback_candidate_ids
-        if self.state == AgentState.SLEEPING:
-            return ()
         if claimed := self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name):
             return claimed
-        if self.state == AgentState.RUNNING and (queue := self.workflow.experiments.fifo_queue):
-            return (queue[0],)
         return ()
 
     def has_inflight_external_wait(self) -> bool:
@@ -1413,14 +1413,7 @@ class ExperimenterAgent(BaseAgent):
     ) -> dict[str, object]:
         """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_paths` exit wakeups and ETA updates."""
         self.require_tool_submission("schedule_checkin", allow_multiple=True)
-        tracked = (
-            candidate_ids
-            if candidate_ids is not None
-            else self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name)
-        )
-        for cid in tracked:
-            self._record_turn_candidate_id(cid)
-        return self.workflow.experiments.schedule_checkin(
+        result = self.workflow.experiments.schedule_checkin(
             self.agent_name,
             wake_after_seconds=wake_after_seconds,
             note=note,
@@ -1429,6 +1422,9 @@ class ExperimenterAgent(BaseAgent):
             watch_pids=watch_pids,
             watch_paths=watch_paths,
         )
+        for cid in self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name):
+            self._record_turn_candidate_id(cid)
+        return result
 
     async def return_experiment(
         self,

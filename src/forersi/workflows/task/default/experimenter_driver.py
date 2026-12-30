@@ -456,6 +456,7 @@ class ExperimenterDriver:
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
         self.queued_modes.pop(eid, None)
+        self._experiment_started_at_elapsed.pop(eid, None)
         for claim_map in (
             self._worker_claimed_ids,
             self._worker_turn_claimed_ids,
@@ -660,6 +661,12 @@ class ExperimenterDriver:
             w_idx, set()
         )
         return tuple(sorted(cid for cid in combined if cid in self.fifo_queue))
+
+    def first_unclaimed_candidate_id(self, seat_name: str) -> str | None:
+        """Return the first queued candidate not claimed by another Experimenter seat."""
+        w_idx = self._worker_index_for_seat(seat_name)
+        claimed_by_others = self._claimed_by_other_workers(w_idx) if w_idx is not None else set()
+        return next((cid for cid in self.fifo_queue if cid not in claimed_by_others), None)
 
     async def wait_until_measured(self, exploration_id: str) -> None:
         """Zero-token wait until `exploration_id` leaves `queued_for_experiment`/`experimenting`."""
@@ -915,6 +922,13 @@ class ExperimenterDriver:
             ):
                 updates["experiment_duration_seconds"] = max(
                     1, round(normalized_record.elapsed_seconds)
+                )
+            elif (
+                (started_at := self._experiment_started_at_elapsed.get(cid)) is not None
+                and elapsed_snapshot >= started_at
+            ):
+                updates["experiment_duration_seconds"] = max(
+                    1, round(elapsed_snapshot - started_at)
                 )
             if workspace_fingerprint is not None:
                 updates["verified_workspace_fingerprint"] = workspace_fingerprint
@@ -1416,10 +1430,18 @@ class ExperimenterDriver:
                     )
                     & active_queue_ids
                 )
+                first_unclaimed = next(
+                    (
+                        str(e["candidate_id"])
+                        for e in queue_snapshot
+                        if not str(e.get("claimed_by") or "").strip()
+                    ),
+                    None,
+                )
                 fallback_ids = (
                     tuple(claimed_for_turn)
                     if claimed_for_turn
-                    else tuple(str(e["candidate_id"]) for e in queue_snapshot[:1])
+                    else ((first_unclaimed,) if first_unclaimed is not None else ())
                 )
                 agent.reset_turn_tracking(fallback_candidate_ids=fallback_ids)
                 prompt = await self._build_prompt(

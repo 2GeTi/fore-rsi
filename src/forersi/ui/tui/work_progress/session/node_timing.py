@@ -158,8 +158,6 @@ class SessionPhaseTimingContext:
     live_turn_starts_by_node: Mapping[str, tuple[tuple[ActiveNodePhase, float], ...]] = field(
         default_factory=dict
     )
-    sole_measuring_turn_nodes: frozenset[str] = field(default_factory=frozenset)
-    lead_measuring_turn_nodes: frozenset[str] = field(default_factory=frozenset)
     queued_starts_by_node: Mapping[str, tuple[float | None, float | None]] = field(
         default_factory=dict
     )
@@ -326,7 +324,6 @@ def build_phase_timing_context(
         else None
     )
     live_turns: dict[str, list[tuple[ActiveNodePhase, float]]] = defaultdict(list)
-    sole_m, lead_m = set(), set()
     q_starts: dict[str, tuple[float | None, float | None]] = {}
     rec_q: dict[str, float] = {}
     pre_set: dict[tuple[str, str, int], float] = {}
@@ -403,9 +400,6 @@ def build_phase_timing_context(
                 phase = "reviewing"
             elif kind == "measuring" or role == "experimenter":
                 phase = "experimenting"
-                lead_m.add(cids[0])
-                if len(cids) == 1:
-                    sole_m.add(cids[0])
             elif kind in _EXP_KINDS:
                 phase = "exploring"
             if phase:
@@ -428,8 +422,6 @@ def build_phase_timing_context(
         activity_index.closed_review,
         activity_index.multi_review,
         {k: tuple(v) for k, v in live_turns.items()},
-        frozenset(sole_m),
-        frozenset(lead_m),
         q_starts,
         rec_q,
         leases,
@@ -511,7 +503,7 @@ def extract_active_leases_from_snapshots(
         items = list(active.items())
         for i, (eid_a, la) in enumerate(items):
             if not la.shared_pipeline and any(
-                (bool(set(la.units) & set(lb.units)) if (la.units and lb.units) else True)
+                bool(la.units and lb.units and (set(la.units) & set(lb.units)))
                 for _, lb in items[i + 1 :]
             ):
                 active[eid_a] = replace(la, shared_pipeline=True)
@@ -531,7 +523,7 @@ def is_active_lease_standby(eid: str, active_leases: Mapping[str, _ActiveLeaseTi
         lse.order_index,
     )
     for oid, o in active_leases.items():
-        if oid == eid or (o.units and lse.units and not (set(o.units) & set(lse.units))):
+        if oid == eid or not (o.units and lse.units and (set(o.units) & set(lse.units))):
             continue
         okey = (
             o.started_at_elapsed if o.started_at_elapsed is not None else float("inf"),
@@ -555,8 +547,6 @@ def is_co_lease_standby_node(
     eid = item.exploration_id
     if eid in context.active_leases_by_node:
         return is_active_lease_standby(eid, context.active_leases_by_node)
-    if context.active_leases_by_node:
-        return eid not in context.sole_measuring_turn_nodes
     return False
 
 
@@ -905,12 +895,15 @@ def resolve_node_phase_timings(
 
     # 3. Queued (recorded + historical gap + live wait)
     exp_ts = tuple(ts for ph, ts in turns if ph == "exploring")
+    meas_ts = tuple(ts for ph, ts in turns if ph == "experimenting")
     hist_q = _historical_queued_secs(
         item,
         c_exp,
         c_meas,
+        c_lead_meas,
         c_in,
         exp_ts,
+        meas_ts,
         None if standby else lease,
         standby,
         context,
@@ -936,7 +929,15 @@ def resolve_node_phase_timings(
             el
             if el is not None
             else _open_queue_wait(
-                item, eid, c_exp, c_meas, context, show_live_progress, live_s, now_epoch
+                item,
+                eid,
+                c_exp,
+                c_meas,
+                c_lead_meas,
+                context,
+                show_live_progress,
+                live_s,
+                now_epoch,
             )
         )
     elif (
@@ -945,7 +946,15 @@ def resolve_node_phase_timings(
         or act == "queued"
     ):
         live_q = _open_queue_wait(
-            item, eid, c_exp, c_meas, context, show_live_progress, live_s, now_epoch
+            item,
+            eid,
+            c_exp,
+            c_meas,
+            c_lead_meas,
+            context,
+            show_live_progress,
+            live_s,
+            now_epoch,
         )
     que_f = max(float(context.recorded_queued_by_node.get(eid, 0.0)), hist_q) + live_q
 
@@ -1115,6 +1124,7 @@ def _open_queue_wait(
     eid: str,
     c_exp: Sequence[_Iv],
     c_meas: Sequence[_Iv],
+    c_lead_meas: Sequence[_Iv],
     ctx: SessionPhaseTimingContext,
     live: bool,
     live_s: float | None,
@@ -1130,7 +1140,7 @@ def _open_queue_wait(
     if c_exp:
         anchors.append(c_exp[-1][1])
         if eid in ctx.recorded_queued_by_node or item.status == "pending_confirmation":
-            anchors.extend(e for s, e in c_meas if s >= c_exp[-1][1] - 1.0)
+            anchors.extend(e for s, e in (*c_meas, *c_lead_meas) if s >= c_exp[-1][1] - 1.0)
     if item.status == "pending_confirmation" and item.measured_at_seconds is not None:
         anchors.append(float(item.measured_at_seconds))
     if item.started_at_seconds is not None:
@@ -1209,8 +1219,10 @@ def _historical_queued_secs(
     item: ExplorationItem,
     c_exp: Sequence[_Iv],
     c_meas: Sequence[_Iv],
+    c_lead_meas: Sequence[_Iv],
     c_in: Sequence[_Iv],
     live_exp: Sequence[float],
+    live_meas: Sequence[float],
     lease: _ActiveLeaseTiming | None,
     standby: bool,
     ctx: SessionPhaseTimingContext,
@@ -1220,6 +1232,7 @@ def _historical_queued_secs(
 ) -> float:
     if not c_exp or item.reused_from:
         return 0.0
+    all_meas = sorted((*c_meas, *c_lead_meas))
     evals = [
         (float(s.measured_at_seconds), float(s.effective_duration_seconds()))
         for s in item.prior_stage_evaluations
@@ -1245,27 +1258,33 @@ def _historical_queued_secs(
         enq = pe[-1]
         used.add(enq)
         cands = [max(enq, ma - dur)] if dur > 0 else []
-        if (fm := next((s for s, _ in c_meas if enq - 1.0 <= s <= ma + 1.0), None)) is not None:
+        if (fm := next((s for s, _ in all_meas if enq - 1.0 <= s <= ma + 1.0), None)) is not None:
             cands.append(max(enq, fm))
         if cands:
             tot_q += max(0.0, min(cands) - enq)
     if (
         item.status == "experimenting"
-        and lease
-        and not lease.is_inline_fast_screen
+        and not standby
+        and not (lease and lease.is_inline_fast_screen)
         and (un := [e for _, e in c_exp if e not in used])
     ):
         enq = un[-1]
         used.add(enq)
-        ct = _start_sec(lease.started_at_elapsed, lease.started_at_epoch, ctx, live_s, live, now)
-        if ct is None and c_meas:
-            ct = next((s for s, _ in c_meas if s >= enq - 1.0), None)
+        ct = (
+            _start_sec(lease.started_at_elapsed, lease.started_at_epoch, ctx, live_s, live, now)
+            if lease
+            else None
+        )
+        if ct is None:
+            meas_starts = [s for s, _ in all_meas if s >= enq - 1.0]
+            meas_starts.extend(ts for ts in live_meas if ts >= enq - 1.0)
+            ct = min(meas_starts) if meas_starts else None
         if ct is not None and ct > enq:
             tot_q += ct - enq
     for i, (_, ee) in enumerate(c_exp[:-1]):
         if (
             ee not in used
-            and (rc := next((s for s, _ in c_meas if ee - 1.0 <= s < c_exp[i + 1][0]), None))
+            and (rc := next((s for s, _ in all_meas if ee - 1.0 <= s < c_exp[i + 1][0]), None))
             is not None
             and rc > ee
         ):
