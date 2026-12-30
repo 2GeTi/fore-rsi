@@ -155,7 +155,7 @@ house-prices  rsi-default  running         running
 
 当会话因触达时长、美元（默认 `$80`）或 Token 预算上限暂停时，执行 `forersi --session house-prices` 打开面板点击顶部提示栏的 `[+2h 并恢复]` 或 `[+$80 并恢复]`（或按 `b` 修改预算上限）。想开启新一轮会话并只读继承上一轮已验证的前沿节点时，传入 `--reference house-prices`。
 
-正式启动长任务前，可用 `forersi check` 做半秒级零 Token 静态校验或打开交互式只读走查，核对工作流状态图、工具签名与完整渲染提示词（无头 `--timeout` 与 `--budget` 参数见 [CLI 参考](docs/cli_zh.md)）：
+正式启动长任务前，可用 `forersi check` 做半秒级零 Token 静态检查或只读源码走查，核对工作流状态图、工具签名与模板（`--timeout` 与 `--budget` 参数见 [CLI 参考](docs/cli_zh.md)）：
 
 ```bash
 forersi check --task house-prices-cpu_zh --static-only

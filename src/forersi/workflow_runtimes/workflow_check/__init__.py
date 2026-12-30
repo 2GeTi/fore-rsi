@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Cross-language static contract verification and read-only source-mounted pre-flight checks."""
+"""Static contract verification and zero-history read-only LLM logic walkthroughs for `forersi check`."""
 
 from __future__ import annotations
 
@@ -11,76 +11,52 @@ from .cognitive_runner import (
     resolve_check_harness,
     run_workflow_cognitive_check,
 )
-from .cross_sections import (
-    collect_check_context_documents,
-    render_call_site_cross_sections,
-    snapshot_reference_reality_in_sandbox,
+from .hygiene import (
+    EXCLUDED_WALK_DIRECTORIES,
+    WorkflowHygieneReport,
+    check_workflow_hygiene,
+    find_stray_build_artifacts,
+    has_excluded_directory,
 )
 from .models import (
-    ContextDocument,
-    ConversationContinuityKind,
-    LifecycleEntrypoint,
     PillarGateStatus,
     PillarVerdict,
-    PromptCrossSection,
-    ReferenceRealitySnapshot,
     StateGraphSummary,
-    StateStepSummary,
     WorkflowCheckBundle,
     WorkflowCognitiveCheckResult,
-    format_check_seconds,
-    format_check_usd_cap,
-    format_static_check_report,
     format_walkthrough_terminal_report,
     parse_pillar_verdicts,
     persist_workflow_check_report,
 )
-from .sandbox_mount import (
-    build_navigation_index_markdown,
-    readonly_source_sandbox,
-    verify_all_builtin_workflows,
-    verify_workflow_contracts,
-)
 from .static_contracts import (
-    WorkflowIntrospectionUnit,
     extract_and_lint_mcp_schemas,
-    infer_role_continuity_policy,
+    verify_all_builtin_workflows,
     verify_state_graph,
-    verify_workflow_templates_ast,
+    verify_workflow_contracts,
+    verify_workflow_templates,
 )
 
 __all__ = [
     "DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS",
-    "ContextDocument",
-    "ConversationContinuityKind",
-    "LifecycleEntrypoint",
+    "EXCLUDED_WALK_DIRECTORIES",
     "PillarGateStatus",
     "PillarVerdict",
-    "PromptCrossSection",
-    "ReferenceRealitySnapshot",
     "StateGraphSummary",
-    "StateStepSummary",
     "WorkflowCheckBundle",
     "WorkflowCognitiveCheckResult",
-    "WorkflowIntrospectionUnit",
-    "build_navigation_index_markdown",
+    "WorkflowHygieneReport",
     "build_source_walkthrough_prompt",
-    "collect_check_context_documents",
+    "check_workflow_hygiene",
     "extract_and_lint_mcp_schemas",
-    "format_check_seconds",
-    "format_check_usd_cap",
-    "format_static_check_report",
+    "find_stray_build_artifacts",
     "format_walkthrough_terminal_report",
-    "infer_role_continuity_policy",
+    "has_excluded_directory",
     "parse_pillar_verdicts",
     "persist_workflow_check_report",
-    "readonly_source_sandbox",
-    "render_call_site_cross_sections",
     "resolve_check_harness",
     "run_workflow_cognitive_check",
-    "snapshot_reference_reality_in_sandbox",
     "verify_all_builtin_workflows",
     "verify_state_graph",
     "verify_workflow_contracts",
-    "verify_workflow_templates_ast",
+    "verify_workflow_templates",
 ]

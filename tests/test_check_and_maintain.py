@@ -17,9 +17,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 import forersi
-from forersi.config import AgentConfig, Config, WorkflowConfig
-from forersi.ui.tui.workflow_check import WorkflowCheckApp
-from forersi.ui.tui.workflow_check.tab_views import build_contracts_renderable
+from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.handoffs.briefing import consume_pending_turn1_briefing
@@ -29,6 +27,9 @@ from forersi.workflow_runtimes.handoffs.register import (
 )
 from forersi.workflow_runtimes.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.workflow_check import (
+    build_source_walkthrough_prompt,
+    check_workflow_hygiene,
+    parse_pillar_verdicts,
     verify_all_builtin_workflows,
     verify_workflow_contracts,
 )
@@ -50,13 +51,13 @@ from forersi.workflows.maintain.default.tools import (
     validate_slice_execution,
 )
 
-from .conftest import ForersiSandbox, scoped_environment, wait_until_async, write_cli_launcher
+from .conftest import ForersiSandbox, write_cli_launcher
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
 
 __all__ = [
     "test_all_builtin_workflows_and_broken_overlay_static_contract_check",
     "test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse",
-    "test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector",
+    "test_workflow_check_cli_readonly_source_walkthrough",
 ]
 
 
@@ -91,17 +92,10 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "    prompt = frame['message']['content']\n"
         "assert '--sandbox' in args, f'missing --sandbox in {args}'\n"
         "add_dirs = [pathlib.Path(args[i + 1]) for i, a in enumerate(args[:-1]) if a == '--add-dir']\n"
-        "mount_root = next((d for d in add_dirs if (d / 'INDEX.md').is_file()), None)\n"
-        "assert mount_root is not None, f'missing readonly_mount with INDEX.md in {add_dirs}'\n"
-        "assert (mount_root / 'cross_sections' / 'prompt_growth.md').is_file(), 'missing prompt_growth.md'\n"
-        "assert (mount_root / 'workflow' / 'workflow.py').is_file(), 'missing real workflow.py source'\n"
-        "ctx_texts = [\n"
-        "    p.read_text(encoding='utf-8')\n"
-        "    for p in sorted((mount_root / 'context').glob('*')) if p.is_file()\n"
-        "]\n"
-        "combined_payload = prompt + '\\n' + '\\n'.join(ctx_texts)\n"
-        "assert 'def step_219() -> int:' in combined_payload, 'missing untruncated shared script in context mount'\n"
-        "assert '... [truncated]' not in combined_payload, 'payload was unexpectedly truncated'\n"
+        "assert any((d / 'workflow.py').is_file() for d in add_dirs), f'missing real workflow dir in {add_dirs}'\n"
+        "assert any((d / 'shared' / 'run_eval.py').is_file() for d in add_dirs), f'missing real --reference dir in {add_dirs}'\n"
+        "assert 'workflows/task/default/workflow.py' in prompt, 'missing real workflow.py path in prompt'\n"
+        "assert 'readonly_mount' not in prompt and 'cross_sections' not in prompt\n"
         f"log_p = pathlib.Path({json.dumps(str(invocations_log))})\n"
         "records = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "records.append('agy')\n"
@@ -110,12 +104,13 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "    'model': 'gemini-4-carbon',\n"
         "    'status': 'SUCCESS',\n"
         "    'response': (\n"
-        "        '| Pillar | Verdict | Primary Source Evidence & Consequence (`path.py:line`) |\\n'\n"
+        "        '| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |\\n'\n"
         "        '| --- | --- | --- |\\n'\n"
-        "        '| Pillar 1 | READY | Positive expectations verified in `workflow/workflow.py:1`. |\\n'\n"
-        "        '| Pillar 2 | READY | Wakeup cadences verified in `workflow/explorer_driver.py:1`. |\\n'\n"
-        "        '| Pillar 3 | READY | Context handoff verified in `cross_sections/prompt_growth.md:1`. |\\n\\n'\n"
-        "        '## Lifecycle Trace Ledger\\n- Verified clean single-turn walkthrough.\\n'\n"
+        "        '| Pillar 1 | READY | Verified real `workflow.py:1`. |\\n'\n"
+        "        '| Pillar 2 | READY | Verified real `explorer_driver.py:1`. |\\n'\n"
+        "        '| Pillar 3 | READY | Verified real `.j2` prompts. |\\n\\n'\n"
+        "        '## Findings\\n- Checked Pillar 2: BLOCKED criteria does not apply because lock releases cleanly.\\n'\n"
+        "        '- Verified clean read-only source walkthrough.\\n'\n"
         "    ),\n"
         "    'usage': {\n"
         "        'input_tokens': 50000,\n"
@@ -135,7 +130,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
     pi_script = bin_dir / "pi_check_driver.py"
     write_private_text(
         pi_script,
-        "import json, os, pathlib, sys\n"
+        "import json, pathlib, sys\n"
         "from forersi.utils.paths import write_private_text\n"
         "args = sys.argv[1:]\n"
         "if '--list-models' in args:\n"
@@ -146,17 +141,10 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "    raise SystemExit(0)\n"
         "assert '--tools' in args and 'read,grep,find,ls' in args, f'expected read-only tools in {args}'\n"
         "pi_prompt = sys.stdin.read()\n"
-        "assert '# Mounted Workflow Navigation Index' in pi_prompt, 'missing inline INDEX.md on stdin'\n"
-        "assert '... [truncated]' not in pi_prompt, 'pi prompt unexpectedly truncated'\n"
+        "assert 'workflows/task/default/workflow.py' in pi_prompt, 'missing real workflow.py path on stdin'\n"
+        "assert 'readonly_mount' not in pi_prompt and 'cross_sections' not in pi_prompt\n"
         "cwd = pathlib.Path.cwd()\n"
         "assert not list(cwd.iterdir()), f'expected empty isolated cwd, got {list(cwd.iterdir())}'\n"
-        "if os.name != 'nt' and hasattr(os, 'geteuid') and os.geteuid() != 0:\n"
-        "    try:\n"
-        "        (cwd / 'illegal.sqlite3').write_bytes(b'x')\n"
-        "    except PermissionError:\n"
-        "        pass\n"
-        "    else:\n"
-        "        raise AssertionError('expected 0o500 read-only cwd to block file creation')\n"
         f"log_p = pathlib.Path({json.dumps(str(invocations_log))})\n"
         "records = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "records.append('pi')\n"
@@ -169,12 +157,12 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "        'provider': 'openai',\n"
         "        'model': 'gpt-5.4',\n"
         "        'content': (\n"
-        "            '| Pillar | Verdict | Primary Source Evidence & Consequence (`path.py:line`) |\\n'\n"
+        "            '| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |\\n'\n"
         "            '| --- | --- | --- |\\n'\n"
-        "            '| Pillar 1 | READY | Clean expectation expansion in `workflow/workflow.py:1`. |\\n'\n"
-        "            f'| Pillar 2 | {verdict_mode} | Pacing finding in `workflow/explorer_driver.py:1`. |\\n'\n"
-        "            '| Pillar 3 | READY | Read-only sandbox verified in `workflow/state_machine.py:1`. |\\n\\n'\n"
-        "            '## Actionable Code Fixes\\n- Default pi walkthrough verified (`workflow/explorer_driver.py:1`).'\n"
+        "            '| Pillar 1 | READY | Verified real `workflow.py:1`. |\\n'\n"
+        "            f'| Pillar 2 | {verdict_mode} | Pacing finding in `explorer_driver.py:1`. |\\n'\n"
+        "            '| Pillar 3 | READY | Prompt contract verified in `state_machine.py:1`. |\\n\\n'\n"
+        "            '## Actionable Fixes\\n- Default pi walkthrough verified (`explorer_driver.py:1`).'\n"
         "        ),\n"
         "        'usage': {'input': 40000, 'cacheRead': 0, 'cacheWrite': 0, 'output': 1000},\n"
         "    },\n"
@@ -191,7 +179,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
 def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Verify all 9 built-in workflows pass Layer-1 checks and real broken custom packages fail."""
+    """Verify all 9 built-in workflows pass Layer-1 checks and broken custom packages fail."""
     unrelated_cwd = isolated_forersi_sandbox.root / "unrelated_cwd"
     unrelated_cwd.mkdir(parents=True, exist_ok=True)
     write_private_text(unrelated_cwd / "AGENTS.md", "# Unrelated directory\n")
@@ -208,46 +196,45 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     assert set(bundles) == expected_names
     for wf_name, bundle in bundles.items():
         assert not bundle.violations, f"{wf_name} violations: {bundle.violations}"
-        assert not bundle.advisories, f"{wf_name} advisories: {bundle.advisories}"
         assert bundle.templates_checked > 0
         assert bundle.mcp_tools_checked > 0
-        assert bundle.cross_sections
         assert bundle.package_dir is not None and bundle.package_dir.is_dir()
         assert bundle.package_dir != unrelated_cwd.resolve()
-        assert 100 < len(bundle.navigation_index_markdown.encode("utf-8")) <= 12_000
-        for sec in bundle.cross_sections:
-            assert "... [truncated]" not in sec.rendered_text, (
-                f"{wf_name}::{sec.template_name} was truncated"
-            )
-            assert "`sample`" not in sec.rendered_text, (
-                f"{wf_name}::{sec.template_name} leaked literal sample token"
-            )
-            assert "[Inherits Shared Principles ::" not in sec.rendered_text, (
-                f"{wf_name}::{sec.template_name} folded shared principles instead of 100% unfolded"
-            )
+        assert bundle.source_dirs
+        prompt = build_source_walkthrough_prompt(bundle)
+        assert str(bundle.package_dir) in prompt
+        assert "readonly_mount" not in prompt and "cross_sections" not in prompt
 
-    td = bundles["task-default"]
-    assert td.companion_workflows == (
-        "sidecar-checker",
-        "sidecar-watchdog",
-        "sidecar-knowledge-live",
+    # `rsi-default` exposes its coupled inner Task-layer workflow directory directly in `source_dirs`.
+    rsi_bundle = bundles["rsi-default"]
+    assert any(
+        path.as_posix().endswith("/workflows/task/default") for path in rsi_bundle.source_dirs
     )
-    assert {"Checker", "Watchdog", "Knowledge"}.issubset(td.mcp_schemas)
-    by_tpl = {}
-    for sec in td.cross_sections:
-        by_tpl.setdefault(sec.template_name, []).append(sec.rendered_text)
-    baseline_texts = "\n".join(by_tpl["explorer/prepare_baseline.j2"])
-    assert "submit_reference_adoption" in baseline_texts
-    run_exp_texts = "\n".join(by_tpl["experimenter/run_experiment.j2"])
-    assert "Queued Candidates Ready for Triage or Claim" in run_exp_texts
-    assert any(sec.role_name == "Checker" for sec in td.cross_sections)
-    assert any(sec.role_name == "Watchdog" for sec in td.cross_sections)
+
+    # `task-inference` prompt includes all discovered `.j2` templates without silent truncation.
+    ti_bundle = bundles["task-inference"]
+    ti_prompt = build_source_walkthrough_prompt(ti_bundle)
+    assert "more `.j2` templates" not in ti_prompt
+
+    # Verdict parser ignores inline prose sentences mentioning `Pillar N: BLOCKED` after a READY table.
+    prose_after_ready = (
+        "| Pillar | Verdict | Evidence |\n"
+        "| --- | --- | --- |\n"
+        "| Pillar 1 | READY | ok |\n"
+        "| Pillar 2 | READY | ok |\n"
+        "| Pillar 3 | READY | ok |\n\n"
+        "Checked Pillar 2: BLOCKED criteria does not apply here.\n"
+    )
+    parsed = parse_pillar_verdicts(prose_after_ready)
+    assert [verdict.status for verdict in parsed] == ["READY", "READY", "READY"]
 
     # Build a real broken custom workflow directory on disk and run `forersi check --static-only`:
-    # verifies livelock StateGraph traps, dead `{% block %}` overrides, and Jinja2 syntax errors.
+    # verifies livelock traps, zero-in-degree unreachable states, dead block overrides,
+    # Jinja2 syntax errors, and missing `index.md` inside a sibling `knowledge/` directory.
     broken_dir = isolated_forersi_sandbox.root / "broken-custom-wf"
     (broken_dir / "prompts" / "explorer").mkdir(parents=True, exist_ok=True)
     (broken_dir / "prompts" / "experimenter").mkdir(parents=True, exist_ok=True)
+    (broken_dir / "knowledge").mkdir(parents=True, exist_ok=True)
     write_private_text(broken_dir / "README.md", "# Broken Custom Workflow\n")
     write_private_text(
         broken_dir / "workflow.py",
@@ -259,7 +246,8 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
         "__all__ = ['BROKEN_GRAPH', 'BrokenCustomWorkflow']\n\n"
         "class BrokenStep(StrEnum):\n"
         "    START = 'start'\n"
-        "    TRAP = 'trap'\n\n"
+        "    TRAP = 'trap'\n"
+        "    DEAD = 'dead'\n\n"
         "BROKEN_GRAPH = StateGraph(\n"
         "    'explorer/broken_trap',\n"
         "    (\n"
@@ -276,6 +264,13 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
         "            template='explorer/exploration.j2',\n"
         "            exit_tools=frozenset({'submit_exploration_update'}),\n"
         "            allowed_next=frozenset({BrokenStep.TRAP}),\n"
+        "        ),\n"
+        "        StepSpec(\n"
+        "            state=BrokenStep.DEAD,\n"
+        "            purpose='unreachable zero-in-degree state',\n"
+        "            template='explorer/exploration.j2',\n"
+        "            exit_tools=frozenset({'submit_exploration_update'}),\n"
+        "            allowed_next=frozenset({BrokenStep.START}),\n"
         "        ),\n"
         "    ),\n"
         "    reset_origins=frozenset({BrokenStep.START}),\n"
@@ -297,6 +292,9 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
         "{% if missing_endif %}Broken template syntax\n",
     )
 
+    hygiene_report = check_workflow_hygiene(broken_dir)
+    assert any("Invalid knowledge tree" in item for item in hygiene_report.violations)
+
     cli_broken = isolated_forersi_sandbox.run_cli(
         ["check", "--workflow", str(broken_dir), "--static-only"],
         cwd=unrelated_cwd,
@@ -304,15 +302,17 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     assert cli_broken.returncode == 1
     combined = f"{cli_broken.stdout}\n{cli_broken.stderr}"
     assert "Livelock trap" in combined
+    assert "Unreachable state(s)" in combined and "dead" in combined
     assert "Dead block override" in combined and "typo_nonexistent_hook" in combined
     assert "Jinja2 AST syntax error" in combined
+    assert "Invalid knowledge tree" in combined
 
 
 @pytest.mark.asyncio
-async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
+async def test_workflow_check_cli_readonly_source_walkthrough(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Verify `forersi check --detach` harness routing, read-only sandbox, pricing, and TUI viewports."""
+    """Verify `forersi check` harness routing, real-source read-only walkthrough, pricing, and exit codes."""
     async with asyncio.timeout(90.0):
         ref_dir = isolated_forersi_sandbox.output_dir / "ref-quantum"
         (ref_dir / "runtime").mkdir(parents=True, exist_ok=True)
@@ -323,15 +323,8 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
             ),
         )
         (ref_dir / "shared").mkdir(parents=True, exist_ok=True)
-        long_eval = "\n".join(f"def step_{idx}() -> int:\n    return {idx}" for idx in range(220))
-        write_private_text(ref_dir / "shared" / "run_eval.py", f"{long_eval}\n")
         write_private_text(
-            ref_dir / "shared" / "operator_intent.md", "# Charter\nUse `agy` backend.\n"
-        )
-        (ref_dir / "knowledge" / "algorithms").mkdir(parents=True, exist_ok=True)
-        write_private_text(
-            ref_dir / "knowledge" / "algorithms" / "bounds.md",
-            "# Tested Bounds\n\nSingle-pass greedy sweep plateaus at 0.81 on condition A.\n",
+            ref_dir / "shared" / "run_eval.py", "def eval_score() -> float:\n    return 0.9\n"
         )
         seed_pool = ExplorationPool(ref_dir)
         seed_pool.add(
@@ -361,9 +354,9 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         before_ref_exp_mtime = (ref_dir / "explorations").stat().st_mtime_ns
         before_out = snapshot_tree_stats(isolated_forersi_sandbox.output_dir)
 
-        # 1. With `--task` naming `--harness agy`, `forersi check --detach` selects `agy`, passes full
-        #    `--reference/shared/` and `knowledge/` files, snapshots `lineage.sqlite3` via sandbox
-        #    byte-copy, reports USD cost, and mutates 0 bytes or directory timestamps in `--reference`.
+        # 1. With `--task` naming `--harness agy`, `forersi check` selects `agy`, exposes real
+        #    workflow & `--reference` directories read-only with zero copying, reports USD cost,
+        #    ignores inline prose `Pillar 2: BLOCKED` after a READY table, and mutates 0 bytes.
         agy_res = isolated_forersi_sandbox.run_cli(
             [
                 "check",
@@ -381,19 +374,16 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         )
         assert agy_res.returncode == 0, agy_res.stderr
         assert json.loads(invocations_log.read_text(encoding="utf-8")) == ["agy"]
-        assert "Workflow pre-flight check READY (all 3 pillars READY)" in agy_res.stdout
-        assert (
-            "Reference snapshots (zero-touch sandbox copy): ref-quantum (1 nodes" in agy_res.stdout
-        )
+        assert "Workflow check READY" in agy_res.stdout
         assert "Full report:" in agy_res.stdout
-        assert "Verified clean single-turn walkthrough." in agy_res.stdout
-        assert "$0.24" in agy_res.stdout
+        assert "Verified clean read-only source walkthrough." in agy_res.stdout
+        assert "$0.242" in agy_res.stdout
         assert snapshot_tree_stats(ref_dir) == before_ref
         assert (ref_dir / "explorations").stat().st_mtime_ns == before_ref_exp_mtime
         assert snapshot_tree_stats(isolated_forersi_sandbox.output_dir) == before_out
 
-        # 2. Without `--task`, omitted `--harness` defaults to `pi` in a `0o500` read-only sandbox,
-        #    and any `BLOCKED` pillar fails `forersi check` with exit code 1 + persisted report.
+        # 2. Without `--task`, omitted `--harness` defaults to `pi` in an empty isolated cwd
+        #    with `--tools read,grep,find,ls`, and `BLOCKED` exits with code 1.
         pi_res = isolated_forersi_sandbox.run_cli(
             [
                 "check",
@@ -407,13 +397,12 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         )
         assert pi_res.returncode == 1, pi_res.stderr
         assert json.loads(invocations_log.read_text(encoding="utf-8")) == ["agy", "pi"]
-        broken_banner = "Workflow pre-flight check BLOCKED (blocked pillars: Pillar 2)"
-        assert pi_res.stdout.count(broken_banner) == 2
+        assert pi_res.stdout.count("Workflow check BLOCKED") == 2
         assert "Full report:" in pi_res.stdout
         assert "Default pi walkthrough verified" in pi_res.stdout
         assert snapshot_tree_stats(isolated_forersi_sandbox.output_dir) == before_out
 
-        # 2b. `RISK` exits with code 3 by default and code 0 when `--allow-risk` is explicitly passed.
+        # 3. `RISK` exits with code 3 by default and code 0 when `--allow-risk` is passed.
         risk_res = isolated_forersi_sandbox.run_cli(
             [
                 "check",
@@ -426,7 +415,7 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
             extra_env=check_env,
         )
         assert risk_res.returncode == 3, risk_res.stderr
-        assert "Workflow pre-flight check RISK (risk pillars: Pillar 2" in risk_res.stdout
+        assert "Workflow check RISK" in risk_res.stdout
 
         allow_risk_res = isolated_forersi_sandbox.run_cli(
             [
@@ -443,65 +432,10 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         assert allow_risk_res.returncode == 0, allow_risk_res.stderr
         assert snapshot_tree_stats(isolated_forersi_sandbox.output_dir) == before_out
 
-        # 3. Interactive Textual `WorkflowCheckApp` runs the real read-only subprocess walkthrough across viewports.
-        bundle = verify_workflow_contracts("task-default")
-        rsi_bundle = verify_workflow_contracts("rsi-default")
-        from rich.console import Console
-
-        for inspected_bundle in (bundle, rsi_bundle):
-            console = Console(width=160, record=True)
-            console.print(build_contracts_renderable(bundle=inspected_bundle, language="en"))
-            rendered_tab2 = console.export_text()
-            assert "FastMCP" in rendered_tab2 or "MCP" in rendered_tab2
-        cfg = Config(session_action="check")
-        cfg.workflow.workflow_name = "task-default"
-        cfg.workflow.harness = "agy"
-        cfg.workflow.entry_model = "gemini-4-carbon"
-
-        with scoped_environment(**check_env):
-            for size in ((144, 42), (90, 34)):
-                app = WorkflowCheckApp(
-                    bundle=bundle,
-                    config=cfg,
-                    reference_directories=(ref_dir,),
-                    persist_language=False,
-                )
-                async with app.run_test(size=size) as pilot:
-                    await pilot.pause()
-                    assert app.compact_layout is (size[0] < 112)
-
-                    await pilot.press("2")
-                    await pilot.pause()
-                    assert app.active_tab == "contracts"
-
-                    await pilot.press("3")
-                    await pilot.pause()
-                    assert app.active_tab == "sections"
-                    await pilot.press("j")
-                    await pilot.pause()
-                    assert app.selected_index == 1
-
-                    await pilot.press("l")
-                    await pilot.pause()
-                    assert app.language in ("en", "zh")
-
-                    await pilot.press("1")
-                    await wait_until_async(
-                        lambda current_app=app: current_app.phase == "completed",
-                        timeout=10.0,
-                        description="real cognitive walkthrough subprocess",
-                    )
-                    await pilot.pause()
-                    assert app.cognitive_result is not None
-                    assert app.cognitive_result.fails_gate is False
-                    assert (
-                        app.cognitive_result.report_path is not None
-                        and app.cognitive_result.report_path.is_file()
-                    )
-                    assert app.cognitive_result.cost_usd == pytest.approx(0.242)
-
-                    await pilot.press("q")
-                assert app.return_value == 0
+        # 4. Direct Python API `verify_workflow_contracts` stays deterministic across calls.
+        bundle_a = verify_workflow_contracts("task-default")
+        bundle_b = verify_workflow_contracts("task-default")
+        assert bundle_a.source_dirs == bundle_b.source_dirs
 
 
 @pytest.mark.asyncio

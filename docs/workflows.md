@@ -290,31 +290,25 @@ Token usage and cost roll up into the parent session automatically, and the chil
 
 ## Check workflow contracts
 
-Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 finishes in about a second at zero LLM tokens, checking package layout, `StateGraph` reachability, companion sidecars, FastMCP tool parity, Jinja2 variable bindings, multi-turn prompt growth, checkpoint closure, slot capacity, and blocking calls inside async functions. When `--reference` is passed, Layer 1 checks `shared/*.py` syntax and inspects sandbox copies of exploration databases without touching a single byte or timestamp in the referenced directories.
+Before starting a multi-hour session, verify your workflow package, task file, and any `--reference` sessions with `forersi check`. Layer 1 finishes in under a second at zero LLM tokens, checking `StateGraph` reachability and reset-origin liveness, `.j2` template syntax, links, and block overrides, live FastMCP tool schemas, and package hygiene (`__all__` exports, orphan `__pycache__` directories, and knowledge trees).
 
-Layer 2 mounts a read-only snapshot of workflow Python and Jinja2 files, base classes, runtime helpers, unfolded prompt cross-sections, `prompt_growth.md`, and `--reference` context alongside `INDEX.md`, pairing `rsi-default` automatically with its inner task workflow so a read-only reviewer can inspect exact implementation lines.
+Layer 2 starts a zero-history read-only reviewer and passes the real on-disk workflow Python modules, `.j2` templates, inherited base packages, companion sidecars, coupled inner task workflow (for `rsi-default`), `--task`, and `--reference` directories directly through read-only tool permissions without copying files or modifying `--output-dir` or `--reference`. The reviewer reads complete source files firsthand to catch concurrency races, state-machine deadlocks, rollback or isolation gaps, prompt-to-code contradictions, and principle violations.
 
-Open the interactive TUI inspector to browse the gate report, `StateGraph` steps, static check tables, MCP signatures, `INDEX.md`, and full unfolded prompts while Layer 2 runs in the background:
-
-```bash
-forersi check --workflow ./my_workflow --task task.md
-```
-
-Use `--static-only` in CI hooks or `--detach` for headless plain-text output with token and USD cost estimates. Add `--timeout` to cap wall-clock seconds, `--budget` on `pi` to cap estimated USD spend, or `--allow-risk` after reviewing conditional `RISK` findings:
+Run a full pre-flight check or add `--static-only` in CI hooks for the zero-token static check. Use `--timeout` to cap wall-clock seconds, `--budget` on `pi` to cap estimated USD spend, or `--allow-risk` after reviewing conditional `RISK` findings:
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
-forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --budget 0.50
-forersi check --workflow ./my_workflow --task task.md --detach --allow-risk
+forersi check --workflow ./my_workflow --task task.md --timeout 600 --budget 0.50
+forersi check --workflow ./my_workflow --task task.md --allow-risk
 ```
 
-The Layer 2 report opens with a three-pillar gate table rating each pillar against exact `path.py:line` citations in the read-only mount, and saves every full report under `check-reports/` in the ForeRSI state directory without modifying `--output-dir` or `--reference`:
+The Layer 2 output prints a three-pillar verdict table with token and USD estimates to standard output and saves the full report under `check-reports/` in the ForeRSI state directory:
 
-| Gate outcome | Exit code | Meaning |
+| Outcome | Exit code | Meaning |
 | --- | --- | --- |
-| All three pillars `READY` | `0` | Contracts, prompts, and concurrency paths are verified ready to launch |
-| Conditional `RISK` (no `BLOCKED`) | `3` (`0` with `--allow-risk`) | Core path works, with throughput, startup, or herding risks noted for review |
-| Any `BLOCKED` or invalid citation | `1` | Prints `Workflow pre-flight check BLOCKED` and halts before spending run budget |
+| All three pillars `READY` | `0` | Static contracts and read-only source walkthrough passed |
+| Conditional `RISK` (no `BLOCKED`) | `3` (`0` with `--allow-risk`) | Core path works, with non-blocking risks noted for review |
+| Any `BLOCKED`, incomplete table, or budget/timeout stop | `1` | Prints `Workflow check BLOCKED` and halts before launch |
 
 ## Package as a plugin
 

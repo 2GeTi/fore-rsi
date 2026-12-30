@@ -222,7 +222,7 @@ class Config:
     output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")
     # Shared reusable cache directory across branches and sessions (repos, builds, environments).
     cache_dir: Annotated[Path, arg(name="cache-dir", prefix_name=False)] = Path("./cache")
-    # Start or resume a session in the background, or run `forersi check` headlessly without opening the TUI.
+    # Start or resume a session in the background (also accepted as a no-op on `forersi check`).
     detach: Annotated[bool, arg(prefix_name=False)] = False
     # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False

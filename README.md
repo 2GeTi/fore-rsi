@@ -155,7 +155,7 @@ house-prices  rsi-default  running         running
 
 When a runtime, USD (default `$80`), or token budget cap pauses a session, reopen `forersi --session house-prices` and click `[+2h & Resume]` or `[+$80 & Resume]` in the top alert bar (or press `b` to edit budgets). To start a fresh round inheriting a prior session's verified frontier nodes read-only, pass `--reference house-prices`.
 
-Before launching a long run, run `forersi check` to verify workflow state graphs, tool schemas, and rendered prompts with a sub-second 0-token static check or an interactive read-only walkthrough (see [CLI Reference](docs/cli.md) for headless `--timeout` and `--budget` flags):
+Before launching a long run, run `forersi check` to verify workflow state graphs, tool schemas, and templates with a sub-second 0-token static check or a read-only source walkthrough (see [CLI Reference](docs/cli.md) for `--timeout` and `--budget` flags):
 
 ```bash
 forersi check --task house-prices-cpu --static-only

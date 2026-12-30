@@ -24,7 +24,7 @@ forersi --session rsi-inference \
   --task tasks/rsi-default/rsi-inference.md
 ```
 
-Run `forersi check` before a multi-hour run to verify both `rsi-default` and its coupled inner task workflow together, or add `--static-only` for a sub-second 0-token check. Stopping, pausing, or resuming the outer session (`forersi stop`, `forersi resume`, `Ctrl+C` twice) cascades cleanly to managed inner sessions, while `Watchdog` remains optional via team quota allocation.
+Run `forersi check` before a multi-hour run to verify `rsi-default` static contracts and run a read-only source walkthrough covering both `rsi-default` and its coupled inner task workflow, or add `--static-only` for a sub-second 0-token check. Stopping, pausing, or resuming the outer session (`forersi stop`, `forersi resume`, `Ctrl+C` twice) cascades cleanly to managed inner sessions, while `Watchdog` remains optional via team quota allocation.
 
 ## Inputs and outputs
 

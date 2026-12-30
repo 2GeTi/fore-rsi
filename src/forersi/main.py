@@ -209,20 +209,15 @@ async def dispatch_workflow_check(
     *,
     explicit_output_dir: bool = False,
 ) -> None:
-    """Execute `forersi check` across `--static-only`, `--detach`/non-TTY, or interactive TUI modes.
+    """Execute `forersi check`: Layer-1 physical static check followed by read-only LLM walkthrough.
 
     Dispatch flow:
-        resolve `--reference` dirs --> run Layer-1 `verify_workflow_contracts` (< 2.0s, 0 tokens)
-          +-- `--static-only`          --> print static report (exit 1 on violations, else 0)
-          +-- `--detach` or non-TTY    --> exit 1 on violations; else run read-only source-mounted
-                                           three-pillar gate & print report + USD cost
-                                           (exit 0 on READY, 3 on RISK or 0 with `--allow-risk`,
-                                           1 on BLOCKED or incomplete/unverified matrix)
-          +-- interactive TTY          --> mount `WorkflowCheckApp` immediately
-                                           while Layer-2 runs asynchronously in background
-                                       --> on `q` / `Ctrl+C`, print static + completed report
-                                           into terminal scrollback and exit 0 / 3 / 1 under the
-                                           same Layer-2 verdict gate
+        resolve `--reference` dirs --> run Layer-1 `verify_workflow_contracts` (0 tokens)
+          +-- violations present       --> print static report to stderr (exit 1)
+          +-- `--static-only`          --> print static report (exit 0)
+          +-- full pre-flight check    --> print static report --> run zero-history read-only
+                                           source walkthrough --> print report + usage
+                                           (exit 0 READY, 3 RISK or 0 with `--allow-risk`, 1 BLOCKED)
     """
     from forersi.logging import setup_logging
     from forersi.sessions.manager import read_session_bindings
@@ -264,7 +259,6 @@ async def dispatch_workflow_check(
             verify_workflow_contracts,
             config.workflow.workflow_name,
             task_file=config.workflow.task,
-            reference_directories=reference_dirs,
             skills=config.workflow.skills,
             knowledge=config.workflow.knowledge,
         )
@@ -272,57 +266,27 @@ async def dispatch_workflow_check(
         raise SystemExit(f"forersi: {error}") from None
 
     static_report = bundle.format_static_report()
-    if config.static_only:
-        if bundle.violations:
-            print(static_report, file=sys.stderr)
-            raise SystemExit(1)
-        print(static_report)
-        return
-
-    interactive_tty = not config.detach and sys.stdin.isatty() and sys.stdout.isatty()
-    if not interactive_tty:
-        if bundle.violations:
-            print(static_report, file=sys.stderr)
-            raise SystemExit(1)
-        print(static_report)
-        try:
-            cognitive = await run_workflow_cognitive_check(
-                bundle,
-                config=config,
-                reference_directories=reference_dirs,
-            )
-        except (OSError, ValueError, RuntimeError) as error:
-            raise SystemExit(f"forersi: {error}") from None
-        print(format_walkthrough_terminal_report(cognitive))
-        gate_code = cognitive.exit_code(allow_risk=config.allow_risk)
-        if gate_code:
-            raise SystemExit(gate_code)
-        return
-
-    from forersi.ui.tui.workflow_check import WorkflowCheckApp
-
-    inspector_app = WorkflowCheckApp(
-        bundle=bundle,
-        config=config,
-        reference_directories=reference_dirs,
-    )
-    exit_code = await inspector_app.run_async()
-
     if bundle.violations:
         print(static_report, file=sys.stderr)
         raise SystemExit(1)
 
     print(static_report)
-    if inspector_app.cognitive_result is not None:
-        print(format_walkthrough_terminal_report(inspector_app.cognitive_result))
-        gate_code = inspector_app.cognitive_result.exit_code(allow_risk=config.allow_risk)
-        if gate_code:
-            raise SystemExit(gate_code)
-    elif inspector_app.cognitive_error:
-        print(f"forersi: {inspector_app.cognitive_error}", file=sys.stderr)
-        raise SystemExit(1)
-    if exit_code:
-        raise SystemExit(exit_code)
+    if config.static_only:
+        return
+
+    try:
+        cognitive = await run_workflow_cognitive_check(
+            bundle,
+            config=config,
+            reference_directories=reference_dirs,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise SystemExit(f"forersi: {error}") from None
+
+    print(format_walkthrough_terminal_report(cognitive))
+    gate_code = cognitive.exit_code(allow_risk=config.allow_risk)
+    if gate_code:
+        raise SystemExit(gate_code)
 
 
 async def dispatch_local_session_action(
