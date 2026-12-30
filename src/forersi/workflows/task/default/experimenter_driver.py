@@ -476,6 +476,43 @@ class ExperimenterDriver:
         seat = live.agent_name if live is not None else self._seat_name(worker_index)
         return _logical_seat_name(seat) in self._checkin_timers
 
+    def _sync_queue_experimenting_statuses(self) -> None:
+        """Align queued item statuses in `ExplorationPool` with live Experimenter worker claims."""
+        claimed_owners: dict[str, str] = {}
+        for claim_map in (self._worker_claimed_ids, self._worker_turn_claimed_ids):
+            for w_idx, cids in list(claim_map.items()):
+                if not self._worker_has_active_claim(w_idx):
+                    continue
+                live = self._live_worker_agents.get(w_idx)
+                owner = live.agent_name if live is not None else self._seat_name(w_idx)
+                for cid in cids:
+                    claimed_owners.setdefault(cid, owner)
+
+        changed = False
+        for cid in list(self.fifo_queue):
+            try:
+                item = self.workflow.exploration_pool.get(cid)
+            except FileNotFoundError:
+                continue
+            if item.status not in _ACTIVE_EVAL_STATUSES:
+                continue
+            owner = claimed_owners.get(cid)
+            if owner is not None and item.status == "queued_for_experiment":
+                self.workflow.exploration_pool.update(
+                    cid,
+                    status="experimenting",
+                    experimenter_name=owner,
+                )
+                changed = True
+            elif owner is None and item.status == "experimenting":
+                self.workflow.exploration_pool.update(
+                    cid,
+                    status="queued_for_experiment",
+                )
+                changed = True
+        if changed:
+            self.workflow.request_report_refresh()
+
     def _claimed_by_other_workers(self, worker_index: int) -> set[str]:
         claimed: set[str] = set()
         for other_idx, cids in list(self._worker_claimed_ids.items()):
@@ -1079,6 +1116,7 @@ class ExperimenterDriver:
                     else:
                         self._worker_turn_claimed_ids.pop(worker_index, None)
                     self._active_turn_workers.add(worker_index)
+                    self._sync_queue_experimenting_statuses()
                     EXPERIMENTER_STATE_GRAPH.validate_transition(
                         state, ExperimenterStep.RUN_EXPERIMENT
                     )
@@ -1191,6 +1229,7 @@ class ExperimenterDriver:
                         self._worker_claimed_ids[worker_index] = next_bg
                     else:
                         self._worker_claimed_ids.pop(worker_index, None)
+                self._sync_queue_experimenting_statuses()
                 if agent is not None:
                     agent.reset_turn_tracking()
                 if self.fifo_queue and (
