@@ -1959,8 +1959,23 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             let confirm_buf = confirm_frame.to_ratatui_buffer().expect("confirm buffer");
             let confirm_cell =
                 &confirm_buf[(state.hits.sidebar_finish.x + 1, state.hits.sidebar_finish.y)];
-            assert_eq!(confirm_cell.bg, ratatui::style::Color::Rgb(197, 48, 70));
-            assert_eq!(confirm_cell.fg, ratatui::style::Color::Rgb(255, 255, 255));
+            assert_eq!(confirm_cell.bg, ratatui::style::Color::Rgb(58, 26, 36));
+            assert_eq!(confirm_cell.fg, ratatui::style::Color::Rgb(255, 192, 202));
+            // At standard desktop heights (>= 28 rows), controls render as 3-row rounded outline buttons.
+            let tall_confirm_frame = state
+                .compose(106, 32)
+                .expect("compose tall confirm finish")
+                .frame;
+            let tall_confirm_text = rendered_lines(&tall_confirm_frame).join("\n");
+            assert!(
+                tall_confirm_text.contains("╭") && tall_confirm_text.contains("╰"),
+                "{tall_confirm_text}"
+            );
+            assert_eq!(state.hits.sidebar_pause.height, 3);
+            assert_eq!(state.hits.sidebar_finish.height, 3);
+            let _ = state
+                .compose(106, 24)
+                .expect("restore 24-row confirm finish");
             let confirm_hit = state.hits.sidebar_finish;
             let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
