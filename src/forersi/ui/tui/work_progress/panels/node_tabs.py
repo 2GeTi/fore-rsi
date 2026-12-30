@@ -403,6 +403,18 @@ def render_provisional_proposal_view(
 
 def _provisional_stage_desc(step: str, is_zh: bool) -> str:
     c = step.strip().lower()
+    if c == "select_direction":
+        return (
+            "该席位正在对比当前成熟前沿分支与主瓶颈，确定下一轮探索假设、父节点起点与预期目标。"
+            if is_zh
+            else "Comparing mature frontier branches and open bottlenecks to choose the next hypothesis, parent anchor, and target metrics."
+        )
+    if c == "reflect":
+        return (
+            "该席位正在对照上一轮真实结果与审查结论做反思复盘，梳理预期偏离原因并更新后续判断；完成后将转入调研学习或选方向。"
+            if is_zh
+            else "Reflecting on recent outcomes and Checker conclusions to reconcile missed expectations and update assumptions before moving to study or direction selection."
+        )
     if c in (
         "study",
         "study_primary",
@@ -426,16 +438,34 @@ def _provisional_stage_desc(step: str, is_zh: bool) -> str:
             if is_zh
             else "Verifying the initial workspace and evaluation commands to register baseline #0; switches automatically once submitted."
         )
-    if c in ("scope_and_design", "diagnose_inner", "evolve_or_observe"):
+    if c in ("supervise", "scope_and_design", "diagnose_inner", "evolve_or_observe"):
         return (
-            "该席位正在结合运行证据与上游状态规划下一轮候选方案；提交后此卡片会自动切换为对应 #ID 节点。"
+            "该席位正在结合运行证据与上游状态评估当前进展并规划下一轮演进动作；提交后此卡片会自动切换为对应 #ID 节点。"
             if is_zh
-            else "Analyzing runtime evidence and scoping the next candidate plan before registering a formal #ID node."
+            else "Analyzing live run evidence and upstream state to supervise progress and scope the next candidate update."
+        )
+    if c in ("work", "implement_and_probe", "implement_slice_and_verify"):
+        return (
+            "该席位正在工作区内实现方案并做本地核验，完成后将提交评测或送交独立审查。"
+            if is_zh
+            else "Implementing changes and running local checks inside the workspace before queueing evaluation or blind review."
+        )
+    if c == "settle_turn":
+        return (
+            "该席位正在收口当前轮次并整理提交结果，随后将自动流转至下一阶段。"
+            if is_zh
+            else "Settling the current turn and finalizing its structured submission before moving to the next step."
+        )
+    if c == "author_knowledge":
+        return (
+            "该席位正在基于一手代码、产物与文献沉淀或修订知识卡片。"
+            if is_zh
+            else "Authoring or revising knowledge cards from firsthand code, artifacts, and primary sources."
         )
     return (
-        "该席位正在对比当前成熟前沿分支与主瓶颈，确定下一轮探索假设、父节点起点与预期目标。"
+        "该席位正在推进当前阶段任务，完成后将自动流转到下一步。"
         if is_zh
-        else "Comparing mature frontier branches and open bottlenecks to choose the next hypothesis, parent anchor, and target metrics."
+        else "Working through the current stage and advancing automatically once submitted."
     )
 
 

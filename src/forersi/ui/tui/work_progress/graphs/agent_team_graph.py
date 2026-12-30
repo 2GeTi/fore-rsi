@@ -73,6 +73,9 @@ _POOL_TITLES = {
 _RUNNING_STEPS = {
     "parse_task": "Parsing task…",
     "handle_team_inbox": "Handling escalation…",
+    "arbitrate_escalation": "Handling escalation…",
+    "review_checkpoint": "Reviewing checkpoint…",
+    "verify_closeout": "Verifying closeout…",
     "resume_guidance": "Confirming resume plan…",
     "prepare_baseline": "Preparing #0 baseline…",
     "bootstrap_baseline": "Preparing #0 baseline…",
@@ -88,6 +91,7 @@ _RUNNING_STEPS = {
     "survey_and_screen": "Surveying primary sources…",
     "author_knowledge": "Authoring knowledge cards…",
     "review_workflow": "Cross-branch review…",
+    "supervise": "Supervising inner run…",
     "diagnose_inner": "Diagnosing inner run…",
 }
 _STATIC_STATES = {
