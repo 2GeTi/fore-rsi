@@ -81,6 +81,8 @@ class InvalidatedNodeBackup(BaseModel):
     prior_status: str
     prior_adopted_conditions: list[str] = Field(default_factory=list)
     prior_measurements: list[dict[str, Any]] = Field(default_factory=list)
+    prior_experiment_results: list[dict[str, Any]] = Field(default_factory=list)
+    prior_experiment_result: str | None = None
     prior_analysis_summary: str | None = None
     prior_checker_conclusion: str | None = None
     prior_verified_workspace_fingerprint: str | None = None

@@ -3101,10 +3101,17 @@ def build_default_healthy_role_skeleton(
 
 def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | None:
     """Format a compact 1-line summary of the 0-token default role skeleton for Coordinator intake."""
+    available_roles = {*workflow.agent_roles, *workflow.companion_role_names}
     if workflow.workflow_name == "rsi-default":
         role_quotas: tuple[tuple[str, int], ...] = (("Supervisor", 1), ("Checker", 1))
-    elif "Explorer" in workflow.agent_roles and "Checker" in workflow.agent_roles:
-        role_quotas = (("Explorer", 1), ("Checker", 1), ("Watchdog", 1))
+    elif "Explorer" in available_roles and "Checker" in available_roles:
+        quotas: list[tuple[str, int]] = [("Explorer", 1)]
+        if "Experimenter" in available_roles:
+            quotas.append(("Experimenter", 1))
+        quotas.append(("Checker", 1))
+        if "Watchdog" in available_roles:
+            quotas.append(("Watchdog", 1))
+        role_quotas = tuple(quotas)
     else:
         return None
     skeleton = build_default_healthy_role_skeleton(workflow, role_quotas=role_quotas)

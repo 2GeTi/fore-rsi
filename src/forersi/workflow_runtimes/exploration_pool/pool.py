@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.evaluation.report import (
     ResultVisibilityRole,
     RetryEvaluationRecord,
     StageEvaluationRecord,
+    format_explorer_result_block,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
 from forersi.workflow_runtimes.exploration_pool.models import (
@@ -756,6 +757,7 @@ class ExplorationPool:
         has_report_files = report_json.is_file() or report_md.is_file()
         had_evaluation = bool(
             item.experiment_result
+            or item.experiment_results
             or item.measurements
             or item.experiment_duration_seconds is not None
             or item.execution_mode is not None
@@ -823,24 +825,40 @@ class ExplorationPool:
                     ).exists():
                         archive_stem = f"{base_stem}-{collision_idx}"
                         collision_idx += 1
-        elif had_evaluation:
-            retry_history = item.prior_retry_evaluations
-            attempt = (retry_history[-1].attempt + 1) if retry_history else 1
-            if has_report_files:
-                while any(directory.glob(f"experiment_report.attempt-{attempt}*.json")) or any(
-                    directory.glob(f"experiment_report.attempt-{attempt}*.md")
-                ):
-                    attempt += 1
-                tag_suffix = f"-{duration_secs}s" if duration_secs > 0 else ""
-                archive_stem = f"experiment_report.attempt-{attempt}{tag_suffix}"
-            if duration_secs > 0 or item.measured_at_seconds is not None:
-                retry_record = RetryEvaluationRecord(
-                    attempt=attempt,
-                    duration_seconds=duration_secs,
-                    unit_seconds=unit_secs,
-                    measured_at_seconds=item.measured_at_seconds,
-                )
-                changes["prior_retry_evaluations"] = [*retry_history, retry_record]
+        elif mode == "retry":
+            changes["experiment_results"] = []
+            if had_evaluation:
+                retry_history = item.prior_retry_evaluations
+                attempt = (retry_history[-1].attempt + 1) if retry_history else 1
+                if has_report_files or item.experiment_results:
+                    while (
+                        any(directory.glob(f"experiment_report.attempt-{attempt}*.json"))
+                        or any(directory.glob(f"experiment_report.attempt-{attempt}*.md"))
+                        or (directory / f"experiment_results.attempt-{attempt}.json").exists()
+                    ):
+                        attempt += 1
+                    if has_report_files:
+                        tag_suffix = f"-{duration_secs}s" if duration_secs > 0 else ""
+                        archive_stem = f"experiment_report.attempt-{attempt}{tag_suffix}"
+                    if item.experiment_results and directory.is_dir():
+                        results_archive = directory / f"experiment_results.attempt-{attempt}.json"
+                        safe_payload = [
+                            rec.for_viewer("explorer").model_dump(mode="json")
+                            for rec in item.experiment_results
+                        ]
+                        write_private_text(
+                            results_archive,
+                            json.dumps(safe_payload, indent=2, ensure_ascii=False) + "\n",
+                        )
+                        undo.callback(results_archive.unlink)
+                if duration_secs > 0 or item.measured_at_seconds is not None:
+                    retry_record = RetryEvaluationRecord(
+                        attempt=attempt,
+                        duration_seconds=duration_secs,
+                        unit_seconds=unit_secs,
+                        measured_at_seconds=item.measured_at_seconds,
+                    )
+                    changes["prior_retry_evaluations"] = [*retry_history, retry_record]
 
         if archive_stem is not None:
             for report in (report_json, report_md):
@@ -1047,10 +1065,28 @@ class ExplorationPool:
                 reason=clean_reason,
                 target_conditions=target_conds,
             )
-            has_remaining_active_valid = any(m.status == "valid" for m in new_measurements)
+            removed_results = [
+                rec
+                for rec in item.experiment_results
+                if target_conds is None or rec.label in target_conds
+            ]
+            remaining_results = [
+                rec
+                for rec in item.experiment_results
+                if target_conds is not None and rec.label not in target_conds
+            ]
+            results_changed = bool(removed_results)
+            for rec in removed_results:
+                if rec.label not in affected_conditions:
+                    affected_conditions.append(rec.label)
+
+            has_remaining_active_valid = any(m.status == "valid" for m in new_measurements) or (
+                not new_measurements
+                and any(not r.checks or all(r.checks.values()) for r in remaining_results)
+            )
             has_remaining_active_usable = any(
                 m.status in ("valid", "reference") for m in new_measurements
-            )
+            ) or bool(remaining_results)
             has_remaining_prior_usable = any(
                 m.status in ("valid", "reference")
                 for stage in new_prior_evals
@@ -1086,6 +1122,7 @@ class ExplorationPool:
             if (
                 not active_changed
                 and not prior_changed
+                and not results_changed
                 and not needs_claim_scrub
                 and not needs_status_or_checker
             ):
@@ -1136,6 +1173,17 @@ class ExplorationPool:
                 new_experiment_summary = None
                 new_reusable_contributions = []
 
+            if all_usable_gone or (not has_remaining_active_usable and not remaining_results):
+                new_experiment_result: str | None = None
+            elif results_changed:
+                new_experiment_result = (
+                    "\n\n".join(format_explorer_result_block(r) for r in remaining_results)
+                    if remaining_results
+                    else None
+                )
+            else:
+                new_experiment_result = item.experiment_result
+
             candidate = ExplorationItem.model_validate(
                 {
                     **item.model_dump(),
@@ -1144,6 +1192,8 @@ class ExplorationPool:
                     "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
                     "prior_stage_evaluations": new_prior_evals,
+                    "experiment_results": remaining_results,
+                    "experiment_result": new_experiment_result,
                     "adopted_conditions": remaining_adopted,
                     "verified_workspace_fingerprint": remaining_verified_fp,
                     "analysis_summary": new_analysis_summary,
@@ -1198,6 +1248,20 @@ class ExplorationPool:
             note_sections = [
                 f"Measurements invalidated to `failed`{cond_clause}: {clean_reason}",
             ]
+            if removed_results:
+                archived_blocks = [
+                    f"- `[{safe.label}]`: "
+                    + (
+                        safe.summary
+                        or ", ".join(f"{k}={v:g}" for k, v in safe.metrics.items())
+                        or "recorded"
+                    )
+                    for rec in removed_results
+                    for safe in (rec.for_viewer("explorer"),)
+                ]
+                note_sections.append(
+                    "Invalidated experiment results:\n" + "\n".join(archived_blocks)
+                )
             if all_usable_gone:
                 if orig_analysis:
                     note_sections.append(f"Original analysis: {orig_analysis}")
@@ -1241,6 +1305,8 @@ class ExplorationPool:
         status: str,
         adopted_conditions: Sequence[str],
         measurements: Sequence[Mapping[str, object]],
+        experiment_results: Sequence[Mapping[str, object]] | None = None,
+        experiment_result: str | None = None,
         analysis_summary: str | None = None,
         checker_conclusion: str | None = None,
         verified_workspace_fingerprint: str | None = None,
@@ -1249,6 +1315,14 @@ class ExplorationPool:
         """Atomically restore an invalidated node's status, adopted conditions, measurements, and metadata."""
         clean_reason = " ".join(reason.split()).strip() or "Restored prior node state."
         restored_measurements = [ExperimentMetricResult.model_validate(m) for m in measurements]
+        restored_results = (
+            [
+                ExperimentResultRecord.model_validate(r, context={"from_storage": True})
+                for r in experiment_results
+            ]
+            if experiment_results is not None
+            else None
+        )
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
             restored = ExplorationItem.model_validate(
@@ -1258,6 +1332,20 @@ class ExplorationPool:
                     "status": status,
                     "adopted_conditions": list(adopted_conditions),
                     "measurements": restored_measurements,
+                    "experiment_results": (
+                        restored_results
+                        if restored_results is not None
+                        else item.experiment_results
+                    ),
+                    "experiment_result": (
+                        experiment_result
+                        if experiment_result is not None
+                        else (
+                            "\n\n".join(format_explorer_result_block(r) for r in restored_results)
+                            if restored_results
+                            else item.experiment_result
+                        )
+                    ),
                     "analysis_summary": (
                         analysis_summary if analysis_summary is not None else item.analysis_summary
                     ),

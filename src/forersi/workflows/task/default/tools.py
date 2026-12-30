@@ -193,10 +193,12 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             )
         if not roles:
             unit_count = len(resolved_submission.constraints.resources.experiment_resources.units)
-            default_quotas: list[tuple[str, int]] = [("Explorer", max(1, unit_count))]
-            if unit_count > 0:
-                default_quotas.append(("Experimenter", unit_count))
-            default_quotas.extend((("Checker", 1), ("Watchdog", 1)))
+            default_quotas: list[tuple[str, int]] = [
+                ("Explorer", max(1, unit_count)),
+                ("Experimenter", max(1, unit_count)),
+                ("Checker", 1),
+                ("Watchdog", 1),
+            ]
             roles = build_default_healthy_role_skeleton(
                 workflow,
                 role_quotas=default_quotas,
@@ -643,20 +645,26 @@ class ExplorerAgent(BaseAgent):
         }
 
     async def report_no_viable_direction(self, reason: str) -> dict[str, object]:
-        """Park this Explorer slot at 0 tokens and notify Watchdog."""
+        """Park this Explorer slot at 0 tokens and notify Watchdog (urgently if all slots stall)."""
         self.require_tool_submission("report_no_viable_direction")
         cleaned = reason.strip()
         if self.bound_slot is not None:
             self.bound_slot.suggested_direction = None
             self.bound_slot.no_viable_direction_parked = True
-        self.workflow.request_watchdog_review(
-            f"explorer_reported_no_viable_direction("
-            f"member={self.get_full_name()},reason={' '.join(cleaned.split())[:180] or 'unspecified'})",
-            urgent=False,
+        all_parked = self.workflow.explorers.publish_all_parked_stall_if_needed(
+            member=self.get_full_name(),
+            reason=cleaned,
         )
+        if not all_parked:
+            self.workflow.request_watchdog_review(
+                f"explorer_reported_no_viable_direction("
+                f"member={self.get_full_name()},reason={' '.join(cleaned.split())[:180] or 'unspecified'})",
+                urgent=False,
+            )
         self.step_next_state = ExplorerStep.SELECT_DIRECTION
         return {
             "parked": True,
+            "all_slots_parked": all_parked,
             "next_step": str(ExplorerStep.SELECT_DIRECTION),
             "reason": cleaned,
         }
@@ -787,13 +795,16 @@ class ExplorerAgent(BaseAgent):
         has_unarchived = bool(
             item.status == "exploring"
             and not item.cleanup_pending
-            and (item.experiment_result is not None or item.measurements)
+            and (item.experiment_result is not None or item.measurements or item.experiment_results)
         )
         is_canon = is_canonical_evaluation_mode(evaluation_mode)
         has_verified_screen = bool(
             has_unarchived
             and matches_verified
-            and any(m.status != "failed" and m.value is not None for m in item.measurements)
+            and (
+                any(m.status != "failed" and m.value is not None for m in item.measurements)
+                or any(not r.checks or all(r.checks.values()) for r in item.experiment_results)
+            )
         )
         archive_mode: Literal["retry", "advance"] | None = (
             ("advance" if (is_canon and has_verified_screen) else "retry")

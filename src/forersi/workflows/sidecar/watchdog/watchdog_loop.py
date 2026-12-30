@@ -552,7 +552,7 @@ async def apply_watchdog_decision(
                 continue
             if pool is not None:
                 with suppress(Exception):
-                    item = pool.get(nid)
+                    item = pool.get(nid, viewer="watchdog")
                     workflow.checkpoint.invalidated_nodes[nid] = InvalidatedNodeBackup(
                         node_id=nid,
                         review_number=review_number,
@@ -562,6 +562,10 @@ async def apply_watchdog_decision(
                         prior_status=item.status,
                         prior_adopted_conditions=list(item.adopted_conditions),
                         prior_measurements=[m.model_dump(mode="json") for m in item.measurements],
+                        prior_experiment_results=[
+                            r.model_dump(mode="json") for r in item.experiment_results
+                        ],
+                        prior_experiment_result=item.experiment_result,
                         prior_analysis_summary=item.analysis_summary,
                         prior_checker_conclusion=item.checker_conclusion,
                         prior_verified_workspace_fingerprint=item.verified_workspace_fingerprint,
@@ -1002,6 +1006,8 @@ def _restore_node_in_pool(pool: object, backup: InvalidatedNodeBackup) -> bool:
                 status=backup.prior_status,
                 adopted_conditions=backup.prior_adopted_conditions,
                 measurements=backup.prior_measurements,
+                experiment_results=backup.prior_experiment_results,
+                experiment_result=backup.prior_experiment_result,
                 analysis_summary=backup.prior_analysis_summary,
                 checker_conclusion=backup.prior_checker_conclusion,
                 verified_workspace_fingerprint=backup.prior_verified_workspace_fingerprint,

@@ -47,6 +47,7 @@ from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentMetricResult,
     ExperimentResultRecord,
+    format_explorer_result_block,
 )
 from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
@@ -58,6 +59,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
 )
+from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
@@ -69,6 +71,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
+from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 
 from .checkpoint import (
@@ -213,32 +216,6 @@ def _reap_local_eval_processes(session_directory: Path, workers_root: Path) -> l
                 proc.kill()
         psutil.wait_procs(alive, timeout=1.0)
     return reaped_pids
-
-
-def _format_explorer_result_block(record: ExperimentResultRecord) -> str:
-    """Format one `ExperimentResultRecord` as Explorer-safe prose (never exposing `hidden_detail_paths`)."""
-    all_checks_ok = all(record.checks.values()) if record.checks else True
-    fallback_msg = "Evaluation completed." if all_checks_ok else "Evaluation checks failed."
-    lines = [f"[{record.label}] {record.summary.strip() or fallback_msg}"]
-    if record.metrics:
-        lines.append("- Metrics: " + ", ".join(f"{k}={v:g}" for k, v in record.metrics.items()))
-    if record.checks:
-        lines.append(
-            "- Checks: "
-            + ", ".join(f"{k}={'pass' if ok else 'fail'}" for k, ok in record.checks.items())
-        )
-    if record.elapsed_seconds is not None:
-        lines.append(f"- Elapsed: {record.elapsed_seconds:.1f}s")
-    public_artifacts = [p.strip() for p in record.artifacts if p.strip()]
-    if public_artifacts:
-        lines.append("- Artifacts: " + ", ".join(f"`{p}`" for p in public_artifacts))
-    if record.hidden_detail_paths:
-        lines.append(
-            "- Hidden holdout logs stored in `runtime/private_eval/` (Checker/Watchdog only)."
-        )
-    if record.submitted_by:
-        lines.append(f"- Submitted by: {record.submitted_by}")
-    return "\n".join(lines)
 
 
 async def cleanup_eval_workers_on_stop(
@@ -602,7 +579,7 @@ class ExperimenterDriver:
                     value=val,
                     evidence=evidence,
                 )
-            explorer_blocks = [_format_explorer_result_block(r) for r in all_records]
+            explorer_blocks = [format_explorer_result_block(r) for r in all_records]
             updates: dict[str, Any] = {
                 "experiment_result": "\n\n".join(explorer_blocks),
                 "experiment_summary": summary_line[:240],
@@ -830,7 +807,7 @@ class ExperimenterDriver:
                         if self.workflow.has_baseline_item()
                         else None
                     )
-                    prompt = self._build_prompt(
+                    prompt = await self._build_prompt(
                         agent,
                         "experimenter/study_framework.j2",
                         {
@@ -838,6 +815,7 @@ class ExperimenterDriver:
                             "baseline_workspace_path": base.code_workspace_path if base else None,
                             "baseline_experiment_spec": base.experiment_spec if base else None,
                         },
+                        step=ExperimenterStep.STUDY_ENVIRONMENT,
                     )
                     ok, agent = await self._run_turn(
                         worker_index=worker_index,
@@ -873,9 +851,17 @@ class ExperimenterDriver:
                 group = self.workflow.workgroups.workgroups_by_name.get(
                     EXPERIMENTERS_WORKGROUP_NAME
                 )
+                reserved = self.workflow.saved_workgroup_member_names(EXPERIMENTERS_WORKGROUP_NAME)
                 has_inbox = bool(
                     (agent is not None and agent.inbox)
-                    or (group is not None and group.saved_inboxes.get(seat_name))
+                    or (
+                        group is not None
+                        and group.has_saved_inbox_for(
+                            seat_name,
+                            role_prefix="experimenter",
+                            extra_reserved_names=reserved,
+                        )
+                    )
                 )
                 logical_seat = _logical_seat_name(seat_name)
                 timer, now = self._checkin_timers.get(logical_seat), time.monotonic()
@@ -910,7 +896,7 @@ class ExperimenterDriver:
             agent = await self._ensure_worker_agent(worker_index, workspace_id, agent)
             agent.reset_turn_tracking()
             turn_epoch = self._queue_epoch
-            prompt = self._build_prompt(
+            prompt = await self._build_prompt(
                 agent,
                 "experimenter/run_experiment.j2",
                 {
@@ -918,6 +904,7 @@ class ExperimenterDriver:
                     "checkin_note": pending_checkin_note,
                     "comparison_catalog": self.workflow.comparison_catalog_summary(),
                 },
+                step=ExperimenterStep.RUN_EXPERIMENT,
             )
             pending_checkin_note = ""
             ok, agent = await self._run_turn(
@@ -999,27 +986,52 @@ class ExperimenterDriver:
             self.saved_agent_names.pop()
         return trimmed
 
-    def _build_prompt(
+    async def _build_prompt(
         self,
         agent: ExperimenterAgent,
         template: str,
         extra: dict[str, object],
+        *,
+        step: ExperimenterStep,
     ) -> str:
+        wf = self.workflow
+        user_hdr = wf.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": agent.workgroup.workgroup_name,
+                "viewer_member": agent.get_full_name(),
+            },
+        )
+        reanchor_due, compaction_due = agent.reanchor_due, agent.compaction_reanchor_due
+        agent.dispatched_step_turns += 1
+        reanchor = [
+            wf.operator_intent_path,
+            *resolve_principle_paths(("eval", "oversight", "code_style")),
+        ]
+        if wf.reference_landmarks_path.is_file():
+            reanchor.insert(1, wf.reference_landmarks_path)
+        wdir = self.worker_dir(agent.agent_name)
         base_ctx: dict[str, object] = {
-            "eval_worker_dir": self.worker_dir(agent.agent_name),
+            "eval_worker_dir": wdir,
             "eval_workers_root": self.eval_workers_root(),
             "private_eval_dir": self.private_eval_dir(),
             "peer_experimenters": self.peer_worker_dirs(agent.agent_name),
-            "is_greenfield": self.workflow.is_greenfield_task(),
+            "is_greenfield": wf.is_greenfield_task(),
+            "compaction_reanchor_due": compaction_due,
+            "principle_reanchor_paths": reanchor,
             **extra,
         }
-        return merge_prompts(
-            [
-                self.workflow.render_role_prompt(
-                    "common/user.j2", {"role_name": agent.role_name, "agent_name": agent.agent_name}
-                ),
-                self.workflow.render_role_prompt(template, base_ctx),
-            ]
+        body = wf.render_role_prompt(template, base_ctx)
+        return await asyncio.to_thread(
+            append_working_register_reminder,
+            merge_prompts([user_hdr, body]),
+            wf.session_directory,
+            active_step=str(step),
+            active_member=agent.get_full_name(),
+            compaction_events=agent.observed_compaction_events,
+            compaction_reanchor_due=reanchor_due,
+            active_workspace=wdir,
+            default_topics=("eval", "oversight", "code_style"),
         )
 
     async def _sleep_until_wake(self, worker_index: int, *, timeout: float | None) -> None:
@@ -1081,6 +1093,13 @@ class ExperimenterDriver:
                 and not active.state.is_terminal
                 and not await self._retire_worker_if_over_quota(worker_index, active)
             ):
+                group.drain_saved_inbox_into(
+                    active,
+                    role_prefix="experimenter",
+                    extra_reserved_names=self.workflow.saved_workgroup_member_names(
+                        EXPERIMENTERS_WORKGROUP_NAME
+                    ),
+                )
                 self._live_worker_agents[worker_index] = active
                 return active
             if active is not None and self._live_worker_agents.get(worker_index) is active:

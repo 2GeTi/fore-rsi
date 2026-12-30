@@ -302,6 +302,27 @@ class Workgroup:
             consume=True,
         )
 
+    def drain_saved_inbox_into(
+        self,
+        agent: BaseAgent,
+        *,
+        role_prefix: str | None = None,
+        extra_reserved_names: Sequence[str] = (),
+    ) -> int:
+        """Drain eligible `saved_inboxes` notices for live `agent` into `agent.inbox` in place."""
+        queued = self.pop_saved_inbox(
+            agent.agent_name,
+            role_prefix=role_prefix or agent.role_name.lower(),
+            extra_reserved_names=extra_reserved_names,
+        )
+        if not queued:
+            return 0
+        agent.inbox = coalesce_inbox_messages(
+            [*agent.inbox, *queued],
+            max_messages=BaseAgent.MAX_INBOX_MESSAGES,
+        )
+        return len(queued)
+
     def _collect_saved_inbox(
         self,
         agent_name: str,

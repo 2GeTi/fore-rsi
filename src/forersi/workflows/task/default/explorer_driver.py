@@ -114,7 +114,10 @@ class ExplorerPoolDriver:
                 seat, role_prefix="explorer", extra_reserved_names=reserved
             )
         )
+        was_parked = slot.no_viable_direction_parked
         slot.no_viable_direction_parked = slot.no_viable_direction_parked and not has_mail
+        if was_parked and not slot.no_viable_direction_parked:
+            self._clear_published_blocker()
         idle = slot.active_item_id is None
         has_dir = bool(slot.suggested_direction or wf.checkpoint.requested_directions)
         parked = (
@@ -123,6 +126,8 @@ class ExplorerPoolDriver:
             and slot.state == ExplorerStep.SELECT_DIRECTION
             and not has_dir
         )
+        if parked and slot.slot_index < desired and not self.has_published_blocker:
+            self.publish_all_parked_stall_if_needed(member=seat)
         over_cap = idle and slot.slot_index >= desired and not (has_mail and slot.slot_index < auth)
         if not (parked or over_cap or (wf.has_pending_closeout_request() and idle)):
             return False
@@ -512,19 +517,71 @@ class ExplorerPoolDriver:
     def clear_slot_tasks(self) -> None:
         self._slot_tasks.clear()
 
+    def is_all_slots_parked(self) -> bool:
+        """Return `True` when every eligible Explorer slot is parked with zero active items or queue."""
+        if (
+            self._pending_directions_count() > 0
+            or self.workflow.experiments.fifo_queue
+            or any(s.active_item_id is not None for s in self.slots)
+        ):
+            return False
+        desired = max(1, min(self.desired_active_slots(), len(self.slots)))
+        eligible = self.slots[:desired]
+        return bool(eligible) and all(
+            s.no_viable_direction_parked and s.state == ExplorerStep.SELECT_DIRECTION
+            for s in eligible
+        )
+
+    def publish_all_parked_stall_if_needed(
+        self,
+        *,
+        member: str = "",
+        reason: str = "",
+    ) -> bool:
+        """Publish `experiment_blocker` and trigger urgent Watchdog review when all Explorer slots stall."""
+        if not self.is_all_slots_parked():
+            return False
+        desired = max(1, min(self.desired_active_slots(), len(self.slots)))
+        summary = " ".join(reason.split())[:180] or "no viable direction reported"
+        blocker = (
+            f"All {desired} active Explorer slot(s) parked via report_no_viable_direction "
+            f"({summary})"
+        )
+        if not self.has_published_blocker and not self.workflow.storage_abandoned:
+            with suppress(OSError, PermissionError):
+                self.workflow.exploration_pool.set_experiment_blocker(blocker)
+                self.has_published_blocker = True
+        member_tag = member.strip() or "explorers"
+        self.workflow.request_watchdog_review(
+            f"all_explorer_slots_parked(slots={desired},member={member_tag},reason={summary})",
+            urgent=True,
+        )
+        if self.workflow.is_resident_coordinator_enabled():
+            self.workflow.emit_coordinator_event(
+                kind="escalation_request",
+                source="explorer-impasse",
+                coalesce_key="all_slots_parked_impasse",
+                summary=blocker,
+            )
+        return True
+
+    def _clear_published_blocker(self) -> None:
+        if self.has_published_blocker and not self.workflow.storage_abandoned:
+            self.has_published_blocker = False
+            with suppress(OSError, PermissionError):
+                self.workflow.exploration_pool.set_experiment_blocker(None)
+
     def wake_all(self, *, reconsider_parked: bool = True) -> None:
         """Wake waiting `ExplorerSlot` coroutines."""
         if reconsider_parked:
             for s in self.slots:
                 s.no_viable_direction_parked = False
         if (
-            self.has_published_blocker
-            and (reconsider_parked or self._pending_directions_count() > 0)
-            and not self.workflow.storage_abandoned
+            reconsider_parked
+            or self._pending_directions_count() > 0
+            or not self.is_all_slots_parked()
         ):
-            self.has_published_blocker = False
-            with suppress(OSError, PermissionError):
-                self.workflow.exploration_pool.set_experiment_blocker(None)
+            self._clear_published_blocker()
         prior, self._slot_wake = self._slot_wake, asyncio.Event()
         prior.set()
 
@@ -673,6 +730,13 @@ class ExplorerPoolDriver:
             if (ex := slot.agent) is not None:
                 alive = not ex.agent_runtime.closed and not ex.state.is_terminal
                 if alive and not await self._retire_slot_agent_if_over_quota(slot):
+                    group.drain_saved_inbox_into(
+                        ex,
+                        role_prefix="explorer",
+                        extra_reserved_names=wf.saved_workgroup_member_names(
+                            EXPLORERS_WORKGROUP_NAME
+                        ),
+                    )
                     return ex
                 if not alive:
                     slot.agent = None

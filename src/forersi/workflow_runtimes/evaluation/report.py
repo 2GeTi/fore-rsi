@@ -47,6 +47,7 @@ __all__ = [
     "RetryEvaluationRecord",
     "StageEvaluationRecord",
     "evidence_path_candidates",
+    "format_explorer_result_block",
     "strip_evidence_locator",
     "validate_local_evidence",
     "validate_local_profile_path",
@@ -183,6 +184,33 @@ class ExperimentResultRecord(BaseModel):
                 "hidden_detail_paths": [],
             }
         )
+
+
+def format_explorer_result_block(record: ExperimentResultRecord) -> str:
+    """Format one `ExperimentResultRecord` as Explorer-safe prose without exposing `hidden_detail_paths`."""
+    safe = record.for_viewer("explorer")
+    all_checks_ok = all(safe.checks.values()) if safe.checks else True
+    fallback_msg = "Evaluation completed." if all_checks_ok else "Evaluation checks failed."
+    lines = [f"[{safe.label}] {safe.summary.strip() or fallback_msg}"]
+    if safe.metrics:
+        lines.append("- Metrics: " + ", ".join(f"{k}={v:g}" for k, v in safe.metrics.items()))
+    if safe.checks:
+        lines.append(
+            "- Checks: "
+            + ", ".join(f"{k}={'pass' if ok else 'fail'}" for k, ok in safe.checks.items())
+        )
+    if safe.elapsed_seconds is not None:
+        lines.append(f"- Elapsed: {safe.elapsed_seconds:.1f}s")
+    public_artifacts = [p.strip() for p in safe.artifacts if p.strip()]
+    if public_artifacts:
+        lines.append("- Artifacts: " + ", ".join(f"`{p}`" for p in public_artifacts))
+    if record.hidden_detail_paths:
+        lines.append(
+            "- Hidden holdout logs stored in `runtime/private_eval/` (Checker/Watchdog only)."
+        )
+    if safe.submitted_by:
+        lines.append(f"- Submitted by: {safe.submitted_by}")
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------------------
