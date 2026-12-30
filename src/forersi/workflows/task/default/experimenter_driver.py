@@ -111,6 +111,35 @@ class _CheckinTimer:
     wake_at_monotonic: float
     note: str
     queue_epoch_at_schedule: int
+    watch_pids: tuple[int, ...] = ()
+    watch_paths: tuple[tuple[Path, float | None], ...] = ()
+
+
+def _path_mtime_or_none(path: Path) -> float | None:
+    with suppress(OSError):
+        return path.stat().st_mtime
+    return None
+
+
+def _check_timer_watch_triggered(timer: _CheckinTimer) -> str | None:
+    """Return a wakeup reason at $0 tokens when any watched PID exits or watched path appears/updates."""
+    for pid in timer.watch_pids:
+        if pid <= 1:
+            continue
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return f"Watched background process PID {pid} exited."
+        except psutil.NoSuchProcess:
+            return f"Watched background process PID {pid} exited."
+        except psutil.Error:
+            continue
+    for path, initial_mtime in timer.watch_paths:
+        current_mtime = _path_mtime_or_none(path)
+        if current_mtime is None:
+            continue
+        if initial_mtime is None or current_mtime > initial_mtime:
+            return f"Watched output path updated: {path}."
+    return None
 
 
 def _cleanup_done_marker_path(session_directory: Path) -> Path:
@@ -945,6 +974,8 @@ class ExperimenterDriver:
         note: str = "",
         candidate_ids: Sequence[str] | None = None,
         estimated_seconds_by_candidate: Mapping[str, int] | None = None,
+        watch_pids: Sequence[int] | None = None,
+        watch_paths: Sequence[str] | None = None,
     ) -> dict[str, object]:
         """Schedule (or clear when `<= 0`) this logical seat's simple periodic check-in timer."""
         logical_seat = _logical_seat_name(seat_name)
@@ -978,8 +1009,27 @@ class ExperimenterDriver:
             if w_idx is not None
             else self._queue_epoch
         )
+        clean_pids = tuple(
+            dict.fromkeys(
+                int(p)
+                for p in (watch_pids or ())
+                if not isinstance(p, bool) and isinstance(p, int) and p > 1
+            )
+        )
+        clean_path_objs = tuple(
+            dict.fromkeys(
+                Path(raw.strip()).expanduser()
+                for raw in (watch_paths or ())
+                if isinstance(raw, str) and raw.strip()
+            )
+        )
+        clean_paths = tuple((p, _path_mtime_or_none(p)) for p in clean_path_objs)
         self._checkin_timers[logical_seat] = _CheckinTimer(
-            time.monotonic() + seconds, cleaned, observed_epoch
+            time.monotonic() + seconds,
+            cleaned,
+            observed_epoch,
+            watch_pids=clean_pids,
+            watch_paths=clean_paths,
         )
         if w_idx is not None:
             active_fifo = set(self.fifo_queue)
@@ -1015,6 +1065,10 @@ class ExperimenterDriver:
         }
         if updated_estimates:
             result["updated_estimates"] = updated_estimates
+        if clean_pids:
+            result["watch_pids"] = list(clean_pids)
+        if clean_path_objs:
+            result["watch_paths"] = [str(p) for p in clean_path_objs]
         return result
 
     def has_pending_checkin(self, seat_name: str) -> bool:
@@ -1282,7 +1336,12 @@ class ExperimenterDriver:
                 )
                 logical_seat = _logical_seat_name(seat_name)
                 timer, now = self._checkin_timers.get(logical_seat), time.monotonic()
-                timer_due = timer is not None and now >= timer.wake_at_monotonic
+                watch_reason = (
+                    _check_timer_watch_triggered(timer) if timer is not None else None
+                )
+                timer_due = timer is not None and (
+                    now >= timer.wake_at_monotonic or watch_reason is not None
+                )
                 claimed_by_others = self._claimed_by_other_workers(worker_index)
                 unclaimed_ids = [
                     str(entry["candidate_id"])
@@ -1305,7 +1364,11 @@ class ExperimenterDriver:
                 if timer_due or has_inbox or new_queue:
                     pending_checkin_note = ""
                     if timer_due and timer is not None:
-                        pending_checkin_note = timer.note
+                        pending_checkin_note = (
+                            f"{watch_reason} {timer.note}".strip()
+                            if watch_reason
+                            else timer.note
+                        )
                         self._checkin_timers.pop(logical_seat, None)
                         self.workflow.checkpoint.experimenter_checkins.pop(logical_seat, None)
                     claim_pool = unclaimed_for_timer if timer is not None else unclaimed_ids
@@ -1329,10 +1392,13 @@ class ExperimenterDriver:
                         AgentState.WAITING if timer is not None else AgentState.SLEEPING
                     )
                     self.workflow.publish_agent_states()
-                await self._sleep_until_wake(
-                    worker_index,
-                    timeout=max(0.5, timer.wake_at_monotonic - now) if timer is not None else None,
-                )
+                sleep_timeout: float | None = None
+                if timer is not None:
+                    rem = max(0.5, timer.wake_at_monotonic - now)
+                    sleep_timeout = (
+                        min(5.0, rem) if (timer.watch_pids or timer.watch_paths) else rem
+                    )
+                await self._sleep_until_wake(worker_index, timeout=sleep_timeout)
                 continue
 
             self._active_turn_workers.add(worker_index)

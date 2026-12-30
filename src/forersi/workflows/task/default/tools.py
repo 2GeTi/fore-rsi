@@ -1408,8 +1408,10 @@ class ExperimenterAgent(BaseAgent):
         note: str = "",
         candidate_ids: list[str] | None = None,
         estimated_seconds_by_candidate: dict[str, int] | None = None,
+        watch_pids: list[int] | None = None,
+        watch_paths: list[str] | None = None,
     ) -> dict[str, object]:
-        """Schedule a check-in timer (`<= 0` clears timer and sleeps at $0) and optionally update candidate ETA seconds."""
+        """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_paths` exit wakeups and ETA updates."""
         self.require_tool_submission("schedule_checkin", allow_multiple=True)
         tracked = (
             candidate_ids
@@ -1424,6 +1426,8 @@ class ExperimenterAgent(BaseAgent):
             note=note,
             candidate_ids=candidate_ids,
             estimated_seconds_by_candidate=estimated_seconds_by_candidate,
+            watch_pids=watch_pids,
+            watch_paths=watch_paths,
         )
 
     async def return_experiment(

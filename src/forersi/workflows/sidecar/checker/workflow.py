@@ -9,6 +9,7 @@ import asyncio
 import json
 import re
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -118,6 +119,8 @@ class SidecarCheckerWorkflow(
         self._verdict_commit_lock = asyncio.Lock()
         self._pool_condition = asyncio.Condition()
         self._busy_checkers: set[CheckerAgent] = set()
+        self._checker_last_dispatched_at: dict[str, float] = {}
+        self._checker_dispatch_counts: dict[str, int] = {}
         self._spawning_checkers: int = 0
         self._preempted_in_turn: dict[str, list[str]] = {}
         self._inflight_reviews: dict[str, tuple[str, bool, str]] = {}
@@ -599,14 +602,21 @@ class SidecarCheckerWorkflow(
                     raise asyncio.CancelledError(
                         "`sidecar-checker` is stopping while acquiring a Checker seat."
                     )
-                idle = [
-                    m
-                    for m in group.members_of_role(CheckerAgent)
-                    if m not in self._busy_checkers
-                    and not m.is_starting
-                    and not m.agent_runtime.closed
-                    and m.state.is_dispatchable_idle
-                ]
+                idle = sorted(
+                    (
+                        m
+                        for m in group.members_of_role(CheckerAgent)
+                        if m not in self._busy_checkers
+                        and not m.is_starting
+                        and not m.agent_runtime.closed
+                        and m.state.is_dispatchable_idle
+                    ),
+                    key=lambda m: (
+                        self._checker_last_dispatched_at.get(m.agent_name, 0.0),
+                        self._checker_dispatch_counts.get(m.agent_name, 0),
+                        m.agent_name,
+                    ),
+                )
                 chosen = (
                     next(
                         (
@@ -625,6 +635,10 @@ class SidecarCheckerWorkflow(
                 )
                 if chosen is not None:
                     self._busy_checkers.add(chosen)
+                    self._checker_last_dispatched_at[chosen.agent_name] = time.monotonic()
+                    self._checker_dispatch_counts[chosen.agent_name] = (
+                        self._checker_dispatch_counts.get(chosen.agent_name, 0) + 1
+                    )
                     return chosen
 
                 raw_cap = self.agent_scheduler.max_concurrent_role(CheckerAgent)
@@ -686,6 +700,12 @@ class SidecarCheckerWorkflow(
                         elif idle:
                             fallback = idle[0]
                             self._busy_checkers.add(fallback)
+                            self._checker_last_dispatched_at[fallback.agent_name] = (
+                                time.monotonic()
+                            )
+                            self._checker_dispatch_counts[fallback.agent_name] = (
+                                self._checker_dispatch_counts.get(fallback.agent_name, 0) + 1
+                            )
                             return fallback
                         elif not can_spawn:
                             await self._pool_condition.wait()
@@ -697,6 +717,12 @@ class SidecarCheckerWorkflow(
                         if idle:
                             fallback = idle[0]
                             self._busy_checkers.add(fallback)
+                            self._checker_last_dispatched_at[fallback.agent_name] = (
+                                time.monotonic()
+                            )
+                            self._checker_dispatch_counts[fallback.agent_name] = (
+                                self._checker_dispatch_counts.get(fallback.agent_name, 0) + 1
+                            )
                             return fallback
                         await self._pool_condition.wait()
                         continue
@@ -721,6 +747,10 @@ class SidecarCheckerWorkflow(
                 nonlocal unconstructed_claimed
                 holder.append(member)
                 self._busy_checkers.add(member)
+                self._checker_last_dispatched_at[member.agent_name] = time.monotonic()
+                self._checker_dispatch_counts[member.agent_name] = (
+                    self._checker_dispatch_counts.get(member.agent_name, 0) + 1
+                )
                 if not unconstructed_claimed:
                     unconstructed_claimed = True
                     self._spawning_checkers = max(0, self._spawning_checkers - 1)

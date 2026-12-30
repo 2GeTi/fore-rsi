@@ -490,7 +490,7 @@ def _render_hot_index(
                 if is_zh
                 else f"- Unabsorbed stepping stones & reusable assets (outside `#{unabs.primary_leader_id}`): {'; '.join(bits)}"
             )
-    if triples := extract_dead_end_triples(items, by_id, limit=4):
+    if triples := extract_dead_end_triples(items, by_id, limit=10):
         rows.append("- 最近已证伪死路三元组：" if is_zh else "- Recent falsified dead-end triples:")
         rows.extend(f"  {t}" for t in triples)
     return (["## 当前要点" if is_zh else "## Current Snapshot", "", *rows, ""]) if rows else []
