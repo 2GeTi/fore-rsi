@@ -76,10 +76,12 @@ __all__ = [
     "collect_richer_session_usage",
     "compute_oversight_spend_breakdown",
     "compute_proportional_pacing",
+    "ensure_inner_session_attachable",
     "exhausted_budget_axes",
     "find_managed_inner_directories",
     "format_oversight_split_clause",
     "is_outer_supervising_session",
+    "is_owned_by_outer_session",
     "operator_pause_state_path",
     "parent_outer_session_path",
     "read_operator_pause_state",
@@ -880,12 +882,46 @@ def read_parent_outer_session_dir(
     return None
 
 
+def is_owned_by_outer_session(
+    inner_session_dir: Path,
+    outer_session_dir: Path,
+) -> bool:
+    """Return `True` when `inner_session_dir` is unowned or points to `outer_session_dir`."""
+    resolved_outer = outer_session_dir.resolve()
+    owner = read_parent_outer_session_dir(inner_session_dir)
+    return owner is None or owner == resolved_outer
+
+
+def ensure_inner_session_attachable(
+    inner_session_dir: Path,
+    requesting_outer_dir: Path,
+) -> None:
+    """Reject attaching `inner_session_dir` while a different live outer session owns it."""
+    from forersi.workflow_runtimes.types import WorkflowState
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    resolved_inner = inner_session_dir.resolve()
+    resolved_outer = requesting_outer_dir.resolve()
+    prev_outer = read_parent_outer_session_dir(resolved_inner)
+    if prev_outer is None or prev_outer == resolved_outer:
+        return
+    rec = WorkflowRunner.read_workflow_session(prev_outer)
+    if (
+        isinstance(rec, Mapping)
+        and str(rec.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
+    ):
+        raise ValueError(
+            f"Inner session {resolved_inner.name!r} is currently managed by running outer "
+            f"session {prev_outer.name!r}; stop or pause {prev_outer.name!r} first."
+        )
+
+
 def find_managed_inner_directories(
     outer_session_dir: Path,
     *,
     companion_inner_directory: Path | None = None,
 ) -> tuple[Path, ...]:
-    """Return deduplicated on-disk managed inner session directories recorded on `outer_session_dir`."""
+    """Return deduplicated on-disk managed inner session directories currently owned by `outer_session_dir`."""
     raw_refs: list[str] = []
     if companion_inner_directory is not None and companion_inner_directory.is_dir():
         raw_refs.append(str(companion_inner_directory))
@@ -905,7 +941,12 @@ def find_managed_inner_directories(
     seen_resolved: set[Path] = set()
     for ref in raw_refs:
         candidate = resolve_session_reference_directory(parent_dir, ref)
-        if candidate is None or candidate in seen_resolved or candidate == outer_resolved:
+        if (
+            candidate is None
+            or candidate in seen_resolved
+            or candidate == outer_resolved
+            or not is_owned_by_outer_session(candidate, outer_resolved)
+        ):
             continue
         seen_resolved.add(candidate)
         resolved_dirs.append(candidate)

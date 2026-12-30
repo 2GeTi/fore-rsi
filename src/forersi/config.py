@@ -88,6 +88,11 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="reference", prefix_name=False, help_behavior_hint=""),
     ] = ()
+    # Existing Task-layer session name or directory path to adopt and supervise under rsi-default.
+    attach_inner: Annotated[
+        str | None,
+        arg(name="attach-inner", prefix_name=False, help_behavior_hint=""),
+    ] = None
     # Optional Agent Skill name(s), category folder(s), or directory path(s) mounted into working roles.
     skills: Annotated[
         tuple[str, ...],
@@ -128,6 +133,8 @@ class WorkflowConfig:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
+        if self.attach_inner is not None:
+            self.attach_inner = self.attach_inner.strip() or None
         normalized_refs: list[str] = []
         for entry in self.references:
             parts = (

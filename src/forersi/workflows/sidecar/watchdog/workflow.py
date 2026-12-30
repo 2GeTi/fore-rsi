@@ -33,6 +33,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.monitoring.budget_pacing import is_owned_by_outer_session
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
@@ -174,7 +175,11 @@ class SidecarWatchdogWorkflow(
                     resolved_target.parent, raw_ref
                 )
                 resolved_inner = candidate_dir.resolve()
-                if resolved_inner.is_dir() and resolved_inner != resolved_target:
+                if (
+                    resolved_inner.is_dir()
+                    and resolved_inner != resolved_target
+                    and is_owned_by_outer_session(resolved_inner, resolved_target)
+                ):
                     return resolved_inner
         return None
 

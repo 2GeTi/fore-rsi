@@ -587,7 +587,10 @@ class BaseCoordinatorAgent(BaseAgent):
                 ),
                 self.workflow.render_role_prompt(
                     "coordinator/parse_task.j2",
-                    {"startup_task_file": str(startup_task_file)},
+                    {
+                        "startup_task_file": str(startup_task_file),
+                        "attached_inner_session": self.workflow.config.attach_inner,
+                    },
                 ),
                 startup_intake_block,
                 submission_file_hint,

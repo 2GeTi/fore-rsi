@@ -111,6 +111,7 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             "--session",
             "--ssh",
             "--workflow",
+            "--attach-inner",
             "--output-dir",
             "--cache-dir",
             "--timeout",
@@ -134,6 +135,8 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             config.ssh = value
         elif normalized == "--workflow":
             config.workflow.workflow_name = value
+        elif normalized == "--attach-inner":
+            config.workflow.attach_inner = value
         elif normalized == "--output-dir":
             config.output_dir = Path(value)
         elif normalized == "--cache-dir":

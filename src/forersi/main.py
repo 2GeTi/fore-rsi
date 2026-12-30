@@ -146,6 +146,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         ):
             from forersi.workflow_runtimes.monitoring.budget_pacing import (
                 arm_operator_pause_after_cost,
+                collect_richer_session_usage,
                 operator_pause_state_path,
             )
 
@@ -156,10 +157,18 @@ async def main(args: Sequence[str] | None = None) -> None:
             prearmed_pause_path = operator_pause_state_path(target_session_dir)
             if prearmed_pause_path.is_file():
                 prior_pause_bytes = prearmed_pause_path.read_bytes()
+            initial_cost: float | None = None
+            if not inspected_target.saved_record_exists:
+                if config.workflow.attach_inner and Path(config.workflow.attach_inner).is_dir():
+                    initial_cost = collect_richer_session_usage(
+                        Path(config.workflow.attach_inner)
+                    ).total.cost_usd
+                else:
+                    initial_cost = 0.0
             arm_operator_pause_after_cost(
                 target_session_dir,
                 config.pause_after_cost,
-                current_cost_usd=(0.0 if not inspected_target.saved_record_exists else None),
+                current_cost_usd=initial_cost,
             )
         if handed_off := maybe_handoff_to_gpu_terminal(
             inspected_target.session_name,

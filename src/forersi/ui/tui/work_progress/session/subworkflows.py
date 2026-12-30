@@ -23,6 +23,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
     resolve_session_knowledge_directory,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import is_owned_by_outer_session
 from forersi.workflow_runtimes.subworkflows import SubworkflowBinding, discover_session_subworkflows
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -364,8 +365,29 @@ def summarize_inner_sessions(
         k in raw_checkpoint for k in RSI_CHECKPOINT_KEYS
     )
     rm, ra = extract_managed_checkpoint_refs(raw_checkpoint)
-    m_order = list(dict.fromkeys(r for e in rm if (r := _reg(e)) is not None))
-    act_name = _reg(ra) if ra is not None else None
+    owned_rm = [
+        e
+        for e in rm
+        if (cand := resolve_session_ref_dir(e, session_root=sroot, output_root=out_r, sub_root=sub_r))
+        is not None
+        and is_owned_by_outer_session(cand, sroot)
+    ]
+    owned_ra = (
+        ra
+        if (
+            ra is not None
+            and (
+                cand_a := resolve_session_ref_dir(
+                    ra, session_root=sroot, output_root=out_r, sub_root=sub_r
+                )
+            )
+            is not None
+            and is_owned_by_outer_session(cand_a, sroot)
+        )
+        else None
+    )
+    m_order = list(dict.fromkeys(r for e in owned_rm if (r := _reg(e)) is not None))
+    act_name = _reg(owned_ra) if owned_ra is not None else None
     if act_name and act_name not in m_order:
         m_order.append(act_name)
     m_set, act_m = set(m_order), act_name or (m_order[-1] if m_order else None)

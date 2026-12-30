@@ -13,7 +13,7 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 
 ## 内置工作流导航
 
-命令行省略 `--workflow` 时默认启动 `rsi-default`，自动托管内层任务会话并在遇到共性流程瓶颈时在线演进工作流。需要单层直接运行任务时，显式传入 `--workflow task-default` 或 `--workflow task-inference`。
+命令行省略 `--workflow` 时默认启动 `rsi-default`，自动托管内层任务会话（也可通过 `--attach-inner <会话>` 直接接管一个跑到一半的底层任务会话），并在遇到共性流程瓶颈时在线演进工作流。需要单层直接运行任务时，显式传入 `--workflow task-default` 或 `--workflow task-inference`。
 
 每个内置工作流都在它自己的 `workflow.py` 同目录下维护一份 `README.md`，说明角色分工、目录约定与扩展点：
 

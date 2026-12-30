@@ -74,8 +74,12 @@ def test_cli_console_entrypoints_and_version(isolated_forersi_sandbox: ForersiSa
         ["list", "--task", "nonexistent.md"],
         ["list", "--cache-dir", "unused-cache"],
         ["list", "--reference", "prior-a"],
+        ["list", "--attach-inner", "prior-a"],
         ["resume", "--session", "prior-b", "--reference", "prior-a"],
+        ["resume", "--session", "prior-b", "--attach-inner", "prior-a"],
         ["run", "--session", "same", "--reference", "same"],
+        ["run", "--session", "same", "--attach-inner", "same"],
+        ["run", "--workflow", "task-default", "--session", "s2", "--attach-inner", "s1"],
         ["list", "--detach"],
         ["stop", "--detach", "--session", "prior-a"],
         ["delete", "--detach", "--session", "prior-a"],
@@ -88,6 +92,7 @@ def test_cli_console_entrypoints_and_version(isolated_forersi_sandbox: ForersiSa
         ["run", "--allow-risk"],
         ["check", "--session", "s1"],
         ["check", "--ssh", "remote-box"],
+        ["check", "--attach-inner", "prior-a"],
         ["check", "--max-attempts", "2"],
         ["check", "--elastic-slots"],
     ],
@@ -102,8 +107,12 @@ def test_cli_boundary_validation_exit_code_two(
     assert not list(isolated_forersi_sandbox.output_dir.iterdir())
 
 
-def test_cli_reference_and_detach_parsing() -> None:
-    """Coalesce positional, repeated, comma-separated, and `-`-prefixed `--reference` arguments."""
+def test_cli_reference_and_detach_parsing(
+    isolated_forersi_sandbox: ForersiSandbox,
+) -> None:
+    """Coalesce `--reference` arguments and validate `--attach-inner` decoupling boundaries."""
+    import json
+
     parsed_multi = parse_args(["--session", "exp-v2", "--reference", "s1", "s2"])
     parsed_repeat = parse_args(["--session", "exp-v2", "--reference", "s1", "--reference", "s2"])
     parsed_comma = parse_args(["--session", "exp-v2", "--reference", "s1,s2,s1"])
@@ -123,6 +132,86 @@ def test_cli_reference_and_detach_parsing() -> None:
     assert detach_run.workflow.workflow_name == "rsi-default"
     assert detach_resume.detach is True
     assert detach_resume.session_action == "resume"
+
+    # `--attach-inner`: accept existing Task-layer session (auto-inheriting source_task.md on --detach),
+    # and reject recursive rsi-default, sidecar, or --reference overlap.
+    inner_dir = isolated_forersi_sandbox.output_dir / "midrun-task"
+    (inner_dir / "runtime" / "task").mkdir(parents=True)
+    write_private_text(
+        inner_dir / "runtime" / "workflow.json",
+        json.dumps(
+            {
+                "session_name": "midrun-task",
+                "workflow_name": "task-default",
+                "workflow_spec": "task-default",
+                "state": "stopped",
+            }
+        )
+        + "\n",
+    )
+    source_task = inner_dir / "runtime" / "task" / "source_task.md"
+    write_private_text(source_task, "# Existing Layer-1 Task\n")
+
+    parsed_attach = parse_args(
+        [
+            "run",
+            "--detach",
+            "--workflow",
+            "rsi-default",
+            "--session",
+            "fresh-outer",
+            "--output-dir",
+            str(isolated_forersi_sandbox.output_dir),
+            "--attach-inner",
+            "midrun-task",
+        ]
+    )
+    assert parsed_attach.workflow.attach_inner == str(inner_dir.resolve())
+    assert parsed_attach.workflow.task == source_task.resolve()
+
+    with pytest.raises(SystemExit) as overlap_exc:
+        parse_args(
+            [
+                "run",
+                "--session",
+                "fresh-outer",
+                "--output-dir",
+                str(isolated_forersi_sandbox.output_dir),
+                "--attach-inner",
+                "midrun-task",
+                "--reference",
+                "midrun-task",
+            ]
+        )
+    assert overlap_exc.value.code == 2
+
+    bad_rsi_dir = isolated_forersi_sandbox.output_dir / "other-rsi"
+    (bad_rsi_dir / "runtime").mkdir(parents=True)
+    write_private_text(
+        bad_rsi_dir / "runtime" / "workflow.json",
+        json.dumps(
+            {
+                "session_name": "other-rsi",
+                "workflow_name": "rsi-default",
+                "workflow_spec": "rsi-default",
+                "state": "stopped",
+            }
+        )
+        + "\n",
+    )
+    with pytest.raises(SystemExit) as recursive_exc:
+        parse_args(
+            [
+                "run",
+                "--session",
+                "fresh-outer",
+                "--output-dir",
+                str(isolated_forersi_sandbox.output_dir),
+                "--attach-inner",
+                "other-rsi",
+            ]
+        )
+    assert recursive_exc.value.code == 2
 
 
 def test_cli_check_parsing_and_boundary_validation(

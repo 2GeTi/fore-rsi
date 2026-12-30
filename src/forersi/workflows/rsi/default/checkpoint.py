@@ -58,6 +58,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     last_review_elapsed_seconds: float | None = None
     sleep_started_elapsed_seconds: float | None = None
     first_lap_hypothesis: FirstLapHypothesis | None = None
+    staged_inner_session: str | None = None
     staged_inner_workflow: str | None = None
     staged_inner_roles: dict[str, list[dict[str, object]]] = Field(default_factory=dict)
     staged_inner_task_file: str | None = None

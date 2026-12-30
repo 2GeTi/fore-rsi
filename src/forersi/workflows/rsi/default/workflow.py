@@ -52,6 +52,10 @@ from forersi.workflow_runtimes.loader import (
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     EffectiveSessionBudgetSnapshot,
+    arm_operator_pause_after_cost,
+    ensure_inner_session_attachable,
+    is_owned_by_outer_session,
+    read_operator_pause_state,
     resolve_effective_session_budget_and_usage,
     write_parent_outer_session_pointer,
 )
@@ -237,6 +241,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         and target != outer
                         and target not in readonly
                         and target not in found
+                        and is_owned_by_outer_session(target, outer)
                     ):
                         found.append(target)
         return tuple(found)
@@ -478,6 +483,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return
         if resolved in self.reference_session_directories():
             raise ValueError(f"Refusing to manage read-only `--reference` session `{session_ref}`.")
+        if resolved.is_dir():
+            ensure_inner_session_attachable(resolved, self.session_directory)
         if key not in self.checkpoint.managed_inner_sessions:
             self.checkpoint.managed_inner_sessions.append(key)
         if make_active:
@@ -493,6 +500,26 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 default_harness=self.config.harness_or_default,
             )
             self.sync_outer_operator_intent_to_inner(resolved)
+
+    def reanchor_operator_pause_for_attached_inner(self) -> None:
+        """Align operator pause baseline after adopting an existing mid-run inner session."""
+        self.save_checkpoint()
+        combined_cost = round(self._effective_usage().combined_usage.total.cost_usd, 6)
+        if self.checkpoint.pause_cost_baseline_usd <= 0.0 and combined_cost > 0.0:
+            self.checkpoint.pause_cost_baseline_usd = combined_cost
+            self.save_checkpoint()
+        op_state = read_operator_pause_state(self.session_directory)
+        if (
+            op_state is not None
+            and not op_state.triggered
+            and op_state.baseline_cost_usd <= 0.0
+            and combined_cost > 0.0
+        ):
+            arm_operator_pause_after_cost(
+                self.session_directory,
+                op_state.pause_after_cost_usd,
+                current_cost_usd=combined_cost,
+            )
 
     def record_candidate_inner_session(
         self, candidate_id: str | None, session_ref: str | None, *, register_managed: bool = False

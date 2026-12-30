@@ -13,7 +13,7 @@ For everyday session commands, see the [User Guide](guide.md) and [CLI Reference
 
 ## Built-in workflows
 
-Omitting `--workflow` starts `rsi-default`, which launches a managed inner task session while an outer supervisor evolves workflow code and prompts when recurring process bottlenecks appear. Pass `--workflow task-default` or `--workflow task-inference` when you want a direct single-layer task run.
+Omitting `--workflow` starts `rsi-default`, which launches a managed inner task session (or adopts an existing mid-run Layer-1 session directly via `--attach-inner <session>`) while an outer supervisor evolves workflow code and prompts when recurring process bottlenecks appear. Pass `--workflow task-default` or `--workflow task-inference` when you want a direct single-layer task run.
 
 Each built-in workflow documents its own roles, directory conventions, and extension points in a `README.md` next to its `workflow.py` source:
 

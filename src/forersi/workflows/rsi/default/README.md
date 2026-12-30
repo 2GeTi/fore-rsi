@@ -5,12 +5,32 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `rsi-default`
 
-`RsiDefaultWorkflow` (`--workflow rsi-default`) is ForeRSI's Layer-2 workflow supervision and evolution layer.
+`RsiDefaultWorkflow` (`--workflow rsi-default`) is ForeRSI's default Layer-2 workflow. It supervises an inner Task-layer session (`task-default`, `task-inference`, or a custom workflow) and evolves immutable workflow versions when recurring process bottlenecks appear.
 
-## Core design
+## Quick start
 
-- Immutable workflow versions and clean-boundary switching: Both cold-start domain derivation (such as `auto research -> v1/`) and live evolution (`v1 -> v2/`) write standalone immutable workflow directories under `workspaces/<id>-<slug>/`. Before switching, the host verifies Python syntax, module import, and Jinja2 template parsing, cooperatively pauses the inner session at a clean step boundary (never killing running background experiments or using `.stop-<pid>` force-kills), and reloads the inner session on the new directory. Startup or mid-run faults roll back automatically to the previous healthy version while logging the failure reason in `runtime/workflow_archive/history.jsonl` and `runtime/active_workflow.json`. Switching to `#0` rolls back cleanly to `v0` anytime evolution gets messy.
-- Single combined spend ledger and symmetric pause-after-cost: Outer and managed inner sessions share one combined budget ledger owned by the outer `TaskRevision`. Private `--pause-after-cost` pauses both layers symmetrically without exposing the threshold to in-session agents or leaving stale `operator_pause.json` locks.
-- Pause-safe timers and zero idle bloat: Sleep timers track `task.elapsed_seconds` across pauses (`#70`), wake gently on timer or settled inner waves without 10 Hz polling or swinging cooldown formulas, run zero idle outer knowledge sidecars, and place outer `Supervisor` under the same unified `Watchdog` oversight.
-- Strict three-layer ownership: Single-seat hiccups belong to `Watchdog`, recurring cross-node workflow flaws belong to `rsi-default`, and verified platform/runtime bugs are logged into plain Markdown `upstream_issues.md` at the session root for Layer-3 `forersi-maintain` rather than patched around in workflows.
-- Zero-history blind Checker: Reviews candidates against clean `v0` (`#0`) using First-Screen Physical Inversion (raw files and inner trajectories first, author claims last) and verifies `proposed_measurements` (`#107`).
+Start a fresh two-layer run (launches an inner task session automatically):
+
+```bash
+forersi --session my-run --task path/to/task.md
+```
+
+Attach a fresh Layer-2 supervisor onto an existing mid-run Layer-1 session without restarting it:
+
+```bash
+forersi run --workflow rsi-default \
+  --session my-outer-v2 \
+  --attach-inner existing-inner-session
+```
+
+## How it works
+
+1. **Supervise and evolve**: `Supervisor` sleeps at zero tokens while the inner session runs healthy. When timer or wave triggers fire, it inspects raw inner trajectories and artifacts firsthand, either leaving healthy runs untouched (`observe`) or writing a clean immutable workflow directory under `workspaces/<id>-<slug>/`.
+2. **Safe switching and rollback**: Before switching the inner session, the host checks Python syntax, imports, and Jinja2 templates, pauses the inner session cleanly at a step boundary without killing running background evaluations, and rolls back automatically to the previous version on startup or mid-run faults. Switching to `#0` restores `v0` anytime.
+3. **Blind verification**: A zero-context `Checker` compares each candidate workflow against `v0` using raw files and inner evidence before promotion.
+
+## Decoupling and ownership
+
+- **Single-owner handoff**: `<inner>/runtime/parent_outer_session.json` is the single source of truth for outer ownership. When a stopped prior outer session is replaced via `--attach-inner`, the old outer session stops claiming budget, UI ownership, or stop/delete cascades for that inner session; live outer sessions cannot be hijacked.
+- **Unified budget and Watchdog**: Outer and managed inner sessions share one combined budget and symmetric `--pause-after-cost` ledger (anchored above pre-existing inner spend when adopting a mid-run session), supervised by one unified `Watchdog`.
+- **Three-layer boundary**: Single-seat hiccups belong to `Watchdog`, recurring workflow flaws belong to `rsi-default`, and verified platform bugs go to root `upstream_issues.md` for Layer-3 `forersi-maintain`.

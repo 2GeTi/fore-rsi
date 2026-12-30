@@ -994,6 +994,33 @@ class WorkflowRunner:
                     requested_dirs.append(resolved_reference_dir)
             if reference_failed or tuple(requested_dirs) != saved_references:
                 conflicts.append("--reference")
+        if "--attach-inner" in supplied_options:
+            from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                find_managed_inner_directories,
+            )
+
+            attach_conflict = True
+            if requested.attach_inner:
+                effective_attach_output = (
+                    reference_output_dir.resolve()
+                    if reference_output_dir is not None
+                    else output_root.resolve()
+                )
+                with suppress(OSError, ValueError):
+                    inspected_attach = inspect_cli_session_target(
+                        requested.attach_inner,
+                        effective_attach_output,
+                        explicit_output_dir=explicit_output_dir,
+                        allow_new_directory=False,
+                        bind_storage=False,
+                        allow_bound_fallback=True,
+                    )
+                    if inspected_attach.saved_record_exists:
+                        attached_dir = inspected_attach.session_directory.resolve()
+                        if attached_dir in find_managed_inner_directories(session_root):
+                            attach_conflict = False
+            if attach_conflict:
+                conflicts.append("--attach-inner")
         if "--skill" in supplied_options:
             from forersi.workflow_runtimes.knowledge.skills import (
                 load_snapshotted_session_skills,

@@ -169,12 +169,18 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
             if config.pause_after_cost is not None:
                 from forersi.workflow_runtimes.monitoring.budget_pacing import (
                     arm_operator_pause_after_cost,
+                    collect_richer_session_usage,
                 )
 
+                initial_cost = (
+                    collect_richer_session_usage(Path(config.workflow.attach_inner)).total.cost_usd
+                    if config.workflow.attach_inner and Path(config.workflow.attach_inner).is_dir()
+                    else 0.0
+                )
                 arm_operator_pause_after_cost(
                     session_dir,
                     config.pause_after_cost,
-                    current_cost_usd=0.0,
+                    current_cost_usd=initial_cost,
                 )
             await start_interactive_host(config, record, workspace_id, arguments, mode="run")
             started = True
@@ -870,6 +876,7 @@ def _deserialize_host_config(payload: str) -> Config:
             workflow_name=wf["workflow_name"],
             task=Path(wf["task"]) if wf.get("task") is not None else None,
             references=tuple(wf.get("references") or ()),
+            attach_inner=wf.get("attach_inner"),
             skills=tuple(wf.get("skills") or ()),
             knowledge=tuple(wf.get("knowledge") or ()),
             account_profiles=tuple(wf.get("account_profiles") or ()),

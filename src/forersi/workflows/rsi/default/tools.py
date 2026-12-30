@@ -77,7 +77,10 @@ from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     load_workflow_class_from_directory,
 )
-from forersi.workflow_runtimes.monitoring.budget_pacing import write_parent_outer_session_pointer
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    ensure_inner_session_attachable,
+    write_parent_outer_session_pointer,
+)
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_session_telemetry_metrics,
     resolve_monitored_session_target,
@@ -188,6 +191,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         task_submission: TaskSubmissionInput = None,
         submission_file: SubmissionFileInput = None,
         *,
+        attach_inner_session: str | None = None,
         inner_workflow: str | None = None,
         inner_roles: list[InnerRoleAllocation] | None = None,
         inner_task_file: str | None = None,
@@ -200,6 +204,24 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             clean_wf == workflow.workflow_name or clean_wf.startswith("sidecar-")
         ):
             raise ToolError(f"`inner_workflow` must be a Task-layer workflow, never `{clean_wf}`.")
+        raw_attach = (
+            attach_inner_session.strip()
+            if attach_inner_session and attach_inner_session.strip()
+            else (workflow.config.attach_inner or "").strip()
+        )
+        attached_inner_dir: Path | None = None
+        if raw_attach:
+            attached_inner_dir, _ = await validate_non_recursive_inner_session(
+                workflow, raw_attach, require_existing_record=True
+            )
+            if attached_inner_dir.resolve() in workflow.reference_session_directories():
+                raise ToolError(
+                    f"Cannot attach read-only `--reference` session `{raw_attach}` as managed inner."
+                )
+            try:
+                ensure_inner_session_attachable(attached_inner_dir, workflow.session_directory)
+            except ValueError as error:
+                raise ToolError(str(error)) from error
         parsed = resolve_coordinator_task_submission(
             task_submission, submission_file, session_directory=workflow.session_directory
         )
@@ -248,6 +270,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow=workflow,
             role_guidance="Allocate `Supervisor` and `Checker` >= 1.",
         )
+        if attached_inner_dir is not None:
+            workflow.checkpoint.staged_inner_session = str(attached_inner_dir)
         if clean_wf is not None:
             workflow.checkpoint.staged_inner_workflow = clean_wf
         if normalized_roles:
@@ -361,11 +385,17 @@ class SupervisorAgent(BaseAgent):
         )
         cleaned = target_inner_session.strip()
         if managed:
-            self.workflow.register_managed_inner_session(cleaned, make_active=True)
+            try:
+                ensure_inner_session_attachable(inner_dir, self.workflow.session_directory)
+                self.workflow.register_managed_inner_session(cleaned, make_active=True)
+            except ValueError as error:
+                raise ToolError(str(error)) from error
         else:
             self.workflow.checkpoint.active_inner_session = cleaned
         if cid := (candidate_id or self.active_candidate_id or "").strip().lstrip("#"):
             self.workflow.record_candidate_inner_session(cid, cleaned, register_managed=managed)
+        if managed:
+            self.workflow.reanchor_operator_pause_for_attached_inner()
         self.workflow.save_checkpoint()
         return {
             "attached_inner_session": inner_dir.name,
@@ -430,6 +460,10 @@ class SupervisorAgent(BaseAgent):
         if not inner_ref:
             raise ToolError("Specify `target_inner_session` or bind `active_inner_session` first.")
         inner_dir, _ = await validate_non_recursive_inner_session(self.workflow, inner_ref)
+        try:
+            ensure_inner_session_attachable(inner_dir, self.workflow.session_directory)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
         prev_dir = read_inner_workflow_dir(inner_dir) or (
             str(p) if (p := self.workflow.baseline_workspace_path()) else None
         )
@@ -1175,6 +1209,11 @@ async def validate_non_recursive_inner_session(
             f"Inner session `{inner_ref.strip()}` has no `runtime/workflow.json` on disk."
         )
     inferred = WorkflowRunner.infer_saved_workflow_name(resolved, raw_rec) if raw_rec else ""
+    if inferred.startswith("sidecar-"):
+        raise ToolError(
+            f"Inner session `{resolved.name}` uses sidecar workflow `{inferred}`; "
+            "attach a Task-layer session instead."
+        )
     if (
         inferred == workflow.workflow_name
         or str((raw_rec or {}).get("workflow_spec") or "").strip() == workflow.workflow_name

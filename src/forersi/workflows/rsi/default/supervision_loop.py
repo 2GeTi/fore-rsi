@@ -47,6 +47,10 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    ensure_inner_session_attachable,
+    is_owned_by_outer_session,
+)
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_monitored_session_context,
     build_status_header,
@@ -56,6 +60,7 @@ from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sid
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workspaces.change_ledger import compute_directory_overlay_ledger
 
 from .tools import (
@@ -70,6 +75,7 @@ from .tools import (
     run_detached_inner_cli,
     stage_managed_inner_session_files,
     supervisor_principle_file_paths,
+    validate_non_recursive_inner_session,
     validate_workflow_check,
 )
 
@@ -133,11 +139,14 @@ def _enter_stage(workflow: RsiDefaultWorkflow, current: RsiStep, target: RsiStep
 
 
 async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
-    """Drive `RSI_STATE_GRAPH` with 0-token bootstrap, pause-safe sleep timers, and auto-rollback."""
-    if await _bootstrap_inner_zero_token(workflow):
+    """Drive `RSI_STATE_GRAPH` with 0-token bootstrap/attach, pause-safe sleep timers, and auto-rollback."""
+    bootstrap_mode = await _bootstrap_inner_zero_token(workflow)
+    if bootstrap_mode == "sleep":
         workflow.checkpoint.pending_wake_reasons.clear()
         workflow.save_checkpoint()
         state = RsiStep.SLEEP_MONITOR_INNER
+    elif bootstrap_mode == "supervise":
+        state = RsiStep.SUPERVISE
     elif (
         not workflow.exploration_pool.is_empty()
         and workflow.has_live_running_inner_session()
@@ -722,6 +731,7 @@ def _resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
         if target.is_dir()
         and target != workflow.session_directory.resolve()
         and target not in workflow.reference_session_directories()
+        and is_owned_by_outer_session(target, workflow.session_directory)
         else None
     )
 
@@ -844,25 +854,123 @@ def _inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, str]:
     }
 
 
-async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> bool:
-    """Seed `#0` (`v0`) and launch detached inner Task-layer session at 0 outer LLM tokens."""
+def _inner_exploration_count(inner_dir: Path) -> int:
+    """Return total explorations recorded in `<inner>/explorations/lineage.sqlite3`, or 0 if absent."""
+    db_path = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    if not db_path.is_file():
+        return 0
+    with suppress(OSError, sqlite3.Error, ValueError):
+        return len(ExplorationPool(inner_dir).list())
+    return 0
+
+
+async def _adopt_existing_inner_zero_token(
+    workflow: RsiDefaultWorkflow,
+    target_ref: str,
+) -> str | None:
+    """Adopt an existing mid-run Task-layer session cleanly into a fresh outer `rsi-default` session."""
     ckpt = workflow.checkpoint
+    ws0_dir: Path | None = None
+    try:
+        inner_dir, inner_wf_name = await validate_non_recursive_inner_session(
+            workflow, target_ref, require_existing_record=True
+        )
+        if inner_dir.resolve() in workflow.reference_session_directories():
+            raise ValueError(f"Refusing to adopt read-only `--reference` session `{target_ref}`.")
+        ensure_inner_session_attachable(inner_dir, workflow.session_directory)
+
+        explicit_wf = (
+            ckpt.staged_inner_workflow.strip()
+            if ckpt.staged_inner_workflow and ckpt.staged_inner_workflow.strip()
+            else None
+        )
+        current_wf_dir = read_inner_workflow_dir(inner_dir)
+        inner_rec = WorkflowRunner.read_workflow_session(inner_dir) or {}
+        saved_spec = str(inner_rec.get("workflow_spec") or "").strip() or None
+        source_wf = (
+            explicit_wf
+            or current_wf_dir
+            or saved_spec
+            or inner_wf_name
+            or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+        )
+        seeded = await allocate_workflow_candidate(
+            workflow,
+            source_workflow=source_wf,
+            actor_name="host-bootstrap",
+            actor_model=workflow.config.entry_model,
+        )
+        ws0_dir = Path(str(seeded["workspace_path"])).resolve()
+        workflow.register_managed_inner_session(str(inner_dir), make_active=True)
+        workflow.record_candidate_inner_session(BASELINE_ID, str(inner_dir), register_managed=True)
+        workflow.reanchor_operator_pause_for_attached_inner()
+
+        if explicit_wf is not None and (
+            current_wf_dir is None or Path(current_wf_dir).resolve() != ws0_dir
+        ):
+            ok, err = await reload_inner_session_with_workflow(
+                inner_dir,
+                target_workflow_dir=ws0_dir,
+                previous_workflow_dir=Path(current_wf_dir) if current_wf_dir else None,
+            )
+            if not ok:
+                logger.warning(
+                    "Attached inner session `{}` kept its existing workflow after switch error: {}",
+                    inner_dir.name,
+                    err,
+                )
+        else:
+            is_live = (
+                str(inner_rec.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
+            )
+            if not is_live:
+                await workflow.resume_paused_managed_inner_sessions()
+
+        ckpt.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
+        has_midrun_history = _inner_exploration_count(inner_dir) >= 1
+        if has_midrun_history:
+            ckpt.pending_wake_reasons.append("attached_existing_inner_session")
+        workflow.save_checkpoint()
+        workflow.publish_agent_states()
+        await sync_workflow_sidebar_panes(workflow)
+        return "supervise" if has_midrun_history else "sleep"
+    except Exception as error:
+        logger.warning("Zero-token existing-inner adoption fell back to SUPERVISE: {}", error)
+        if (
+            workflow.exploration_pool.remove_unsettled_baseline(allow_settled_bootstrap=True)
+            and ws0_dir
+        ):
+            remove_directory_tree(ws0_dir, ignore_errors=True)
+        workflow.save_checkpoint()
+        return None
+
+
+async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> str | None:
+    """Seed `#0` (`v0`) and attach an existing mid-run inner session or launch a new inner session."""
+    ckpt = workflow.checkpoint
+    attach_target = (ckpt.staged_inner_session or workflow.config.attach_inner or "").strip()
     if (
         not workflow.exploration_pool.is_empty()
         or ckpt.active_inner_session
         or ckpt.managed_inner_sessions
         or ckpt.pending_closeout_due
-        or ckpt.auto_launch_inner_session is False
         or workflow.task.current_task is None
-        or (
-            ckpt.auto_launch_inner_session is None
-            and not (
-                ckpt.staged_inner_workflow or ckpt.staged_inner_roles or ckpt.staged_inner_task_file
-            )
-            and bool(workflow.reference_sessions)
-        )
     ):
-        return False
+        return None
+    if attach_target:
+        workflow.inner_bootstrap_in_progress = True
+        try:
+            return await _adopt_existing_inner_zero_token(workflow, attach_target)
+        finally:
+            workflow.inner_bootstrap_in_progress = False
+    if ckpt.auto_launch_inner_session is False or (
+        ckpt.auto_launch_inner_session is None
+        and not (
+            ckpt.staged_inner_workflow or ckpt.staged_inner_roles or ckpt.staged_inner_task_file
+        )
+        and bool(workflow.reference_sessions)
+    ):
+        return None
     workflow.inner_bootstrap_in_progress = True
     try:
         harness = canonical_harness_name(
@@ -872,7 +980,7 @@ async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> bool:
             if not await get_agent_runtime_class(harness).can_open_standby(
                 model=workflow.config.entry_model, session_dir=workflow.session_directory
             ):
-                return False
+                return None
         output_root = workflow.session_directory.parent.resolve()
         bound: set[str] = set()
         with suppress(OSError, sqlite3.Error):
@@ -941,13 +1049,13 @@ async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> bool:
             ):
                 remove_directory_tree(ws0_dir, ignore_errors=True)
             workflow.save_checkpoint()
-            return False
+            return None
         workflow.register_managed_inner_session(inner_name, make_active=True)
         workflow.record_candidate_inner_session(BASELINE_ID, inner_name, register_managed=True)
         ckpt.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
         workflow.save_checkpoint()
         workflow.publish_agent_states()
         await sync_workflow_sidebar_panes(workflow)
-        return True
+        return "sleep"
     finally:
         workflow.inner_bootstrap_in_progress = False
