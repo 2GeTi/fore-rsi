@@ -727,7 +727,15 @@ def format_card_phase_breakdown_row(
             st = _PHASE_STYLES[pk]
             line.append(f"{lbl} {dur}", style=st)
             if sfx:
-                line.append(sfx, style=COLOR_SKY if sfx.startswith(" (") else st)
+                overrun = bool(pk == "experimenting" and est_s and timings.experiment_seconds > est_s)
+                line.append(
+                    sfx,
+                    style=(
+                        COLOR_AMBER
+                        if overrun
+                        else (COLOR_SKY if sfx.startswith(" (") else st)
+                    ),
+                )
         elif p_focus == pk:
             line.append(f"{lbl} ", style="dim")
             line.append(f"{dur}{sfx}", style="")
@@ -854,7 +862,7 @@ def resolve_node_phase_timings(
     else:
         exp_f = 0.0
 
-    # 2. Experiment & anti-inversion estimate
+    # 2. Experiment & honest estimate (never auto-inflated; Experimenter updates via schedule_checkin)
     raw_est = (
         lease.live_target_seconds
         if (lease and lease.live_target_seconds is not None)
@@ -883,11 +891,7 @@ def resolve_node_phase_timings(
             now_epoch,
         )
         run_f = prior + run
-        est_exp = (
-            (max(0, round(prior)) + _live_estimate(int(raw_est), run, show_live_progress))
-            if raw_est is not None
-            else None
-        )
+        est_exp = (max(0, round(prior)) + int(raw_est)) if raw_est is not None else None
     else:
         run_f = _completed_round_secs(item, c_exp, c_meas, c_in, exclude_open=False)
         est_exp = (
@@ -1268,13 +1272,6 @@ def _historical_queued_secs(
             used.add(ee)
             tot_q += rc - ee
     return tot_q
-
-
-def _live_estimate(base_est: int, live_run: float, live: bool) -> int:
-    base, rnd = max(1, int(base_est)), max(0, round(live_run))
-    if live and live_run > 0.0 and live_run >= max(1.0, base - min(15.0, base * 0.1)):
-        return max(base, rnd + min(60, max(5, round(base * 0.15))))
-    return max(base, rnd)
 
 
 def _seat_key(wg: str, ag: str) -> tuple[str, str, int]:

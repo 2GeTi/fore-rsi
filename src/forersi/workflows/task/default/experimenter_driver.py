@@ -28,7 +28,7 @@ import signal
 import sys
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -341,6 +341,7 @@ class ExperimenterDriver:
         self._worker_claimed_ids: dict[int, set[str]] = {}
         self._worker_turn_claimed_ids: dict[int, set[str]] = {}
         self._worker_explicit_checkin_ids: dict[int, set[str]] = {}
+        self._experiment_started_at_elapsed: dict[str, float] = {}
         self._preferred_worker_settings: dict[
             int, tuple[ModelSettings, AllocationProfileTuple]
         ] = {}
@@ -490,6 +491,14 @@ class ExperimenterDriver:
                     claimed_owners.setdefault(cid, owner)
 
         changed = False
+        now_elapsed = float(self.workflow.task.elapsed_seconds)
+        active_fifo = set(self.fifo_queue)
+        for eid in list(self._experiment_started_at_elapsed):
+            if eid not in active_fifo:
+                self._experiment_started_at_elapsed.pop(eid, None)
+        for cid in claimed_owners:
+            if cid in active_fifo:
+                self._experiment_started_at_elapsed.setdefault(cid, now_elapsed)
         for cid in list(self.fifo_queue):
             try:
                 item = self.workflow.exploration_pool.get(cid)
@@ -661,9 +670,25 @@ class ExperimenterDriver:
             and it.exploration_id not in self.fifo_queue
         ]
         entries: list[dict[str, object]] = []
+        now_elapsed = float(self.workflow.task.elapsed_seconds)
         for eid in ordered:
             item = by_id[eid]
             item_dir = self.workflow.exploration_pool.item_directory(eid, item.name).resolve()
+            est_sec = (
+                int(item.estimated_seconds)
+                if item.estimated_seconds is not None
+                else (
+                    int(item.expected_duration_seconds)
+                    if item.expected_duration_seconds is not None
+                    else None
+                )
+            )
+            started_at = self._experiment_started_at_elapsed.get(eid)
+            if started_at is None and item.active_work_started_at_seconds is not None:
+                started_at = float(item.active_work_started_at_seconds)
+            elapsed_sec = (
+                max(0, round(now_elapsed - float(started_at))) if started_at is not None else None
+            )
             entries.append(
                 {
                     "candidate_id": eid,
@@ -671,6 +696,14 @@ class ExperimenterDriver:
                     "status": item.status,
                     "claimed_by": self._claim_owner_for_candidate(eid),
                     "requested_label": self.queued_modes.get(eid, "full"),
+                    "estimated_seconds": est_sec,
+                    "elapsed_seconds": elapsed_sec,
+                    "overdue": bool(
+                        item.status == "experimenting"
+                        and est_sec is not None
+                        and elapsed_sec is not None
+                        and elapsed_sec > est_sec
+                    ),
                     "parents": list(item.parent_exploration_ids),
                     "author": item.explorer_name or "",
                     "code_workspace_path": item.code_workspace_path or "",
@@ -867,10 +900,26 @@ class ExperimenterDriver:
         wake_after_seconds: float,
         note: str = "",
         candidate_ids: Sequence[str] | None = None,
+        estimated_seconds_by_candidate: Mapping[str, int] | None = None,
     ) -> dict[str, object]:
         """Schedule (or clear when `<= 0`) this logical seat's simple periodic check-in timer."""
         logical_seat = _logical_seat_name(seat_name)
         w_idx = self._worker_index_for_seat(seat_name)
+        updated_estimates: dict[str, int] = {}
+        if estimated_seconds_by_candidate:
+            active_fifo = set(self.fifo_queue)
+            for raw_cid, raw_sec in estimated_seconds_by_candidate.items():
+                cid = str(raw_cid).strip().lstrip("#")
+                if not cid or cid not in active_fifo or isinstance(raw_sec, bool):
+                    continue
+                try:
+                    sec = int(raw_sec)
+                except (TypeError, ValueError):
+                    continue
+                if sec > 0:
+                    with suppress(FileNotFoundError):
+                        self.workflow.exploration_pool.update(cid, estimated_seconds=sec)
+                        updated_estimates[cid] = sec
         if wake_after_seconds <= 0:
             self._checkin_timers.pop(logical_seat, None)
             self.workflow.checkpoint.experimenter_checkins.pop(logical_seat, None)
@@ -914,12 +963,15 @@ class ExperimenterDriver:
             self._sync_queue_experimenting_statuses()
         self.workflow.checkpoint.experimenter_checkins[logical_seat] = cleaned or "background run"
         self.workflow.save_checkpoint()
-        return {
+        result: dict[str, object] = {
             "seat": logical_seat,
             "scheduled": True,
             "wake_after_seconds": round(seconds, 1),
             "note": cleaned,
         }
+        if updated_estimates:
+            result["updated_estimates"] = updated_estimates
+        return result
 
     def has_pending_checkin(self, seat_name: str) -> bool:
         """Return `True` when `seat_name`'s logical seat has an active background check-in timer."""
