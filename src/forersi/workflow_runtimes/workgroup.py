@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.account_profiles import release_member_session_oauth_lease
 from forersi.agent_runtimes.usage.store import (
     next_seat_member_name,
     parse_member_seat_and_generation,
@@ -546,6 +547,13 @@ class Workgroup:
                 current_files = agent.agent_runtime.conversation_files() or prior_files
                 self.retired_records[key] = tuple(
                     dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
+                )
+                await asyncio.to_thread(
+                    release_member_session_oauth_lease,
+                    agent.agent_runtime.harness_name,
+                    agent.base_workflow.session_directory,
+                    self.workgroup_name,
+                    agent.agent_name,
                 )
             self.agents.pop(agent.agent_name, None)
 

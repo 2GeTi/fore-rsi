@@ -30,6 +30,7 @@ from forersi.agent_runtimes.account_profiles import (
     describe_session_auth,
     harness_launch_environment_overrides,
     has_local_pi_credentials,
+    ordered_session_oauth_profiles_for_auth,
     resolve_profile_config_dir,
     session_key_launch_overrides,
 )
@@ -58,7 +59,6 @@ from forersi.agent_runtimes.isolation import (
     isolated_harness_cli_flags,
 )
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
-from forersi.agent_runtimes.session_profiles import ordered_session_oauth_profiles_for_auth
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage.pricing import load_pricing_overrides

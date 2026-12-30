@@ -31,32 +31,30 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     DesktopAgyAccountStatus,
     SavedAccountProfile,
+    SeatAccountBinding,
     active_account_profile_stamp,
+    apply_account_pool_action,
     clear_session_auth_override,
     configure_session_oauth_mode,
     delete_account_profile,
     describe_session_auth,
+    describe_session_oauth_pool,
+    format_seat_model_family,
     harness_model_matches_quota_key,
     has_explicit_env_credentials,
     import_desktop_agy_account,
     inspect_desktop_agy_account,
     list_account_profiles,
+    load_account_pool_snapshot,
     parse_member_seat_and_generation,
     profile_exhausted_models,
+    summarize_matched_model_bucket_quota,
 )
 from forersi.agent_runtimes.authentication import run_isolated_or_default_sign_in
 from forersi.agent_runtimes.quota_monitor import (
     AccountQuota,
     has_depleted_model_bucket,
     refresh_account,
-)
-from forersi.agent_runtimes.session_profiles import (
-    SeatAccountBinding,
-    apply_account_pool_action,
-    describe_session_oauth_pool,
-    format_seat_model_family,
-    load_account_pool_snapshot,
-    summarize_matched_model_bucket_quota,
 )
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
 from forersi.ui.tui.tui_runner import active_terminal_session_name

@@ -961,7 +961,7 @@ class ExplorerPoolDriver:
             pending_acct = agent.needs_boundary_seat_account_switch()
             successor = await self._handoff_slot_seat(slot, agent, reason=reason, planned=True)
             if pending_acct:
-                from forersi.agent_runtimes.session_profiles import bind_member_session_oauth_lease
+                from forersi.agent_runtimes.account_profiles import bind_member_session_oauth_lease
 
                 await asyncio.to_thread(
                     bind_member_session_oauth_lease,

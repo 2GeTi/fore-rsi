@@ -29,6 +29,7 @@ from forersi.agent_runtimes.account_profiles import (
     SessionAuthMode,
     active_account_profile_id,
     active_account_profile_stamp,
+    bind_member_session_oauth_lease,
     classify_profile_quota_or_auth_fault,
     clear_profile_quota_exhaustion,
     describe_session_auth,
@@ -36,12 +37,15 @@ from forersi.agent_runtimes.account_profiles import (
     harness_launch_environment_overrides,
     infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
+    list_session_enabled_profiles,
     parse_burst_retry_delay_seconds,
     probe_session_api_key_pool,
     record_profile_quota_exhausted,
+    resolve_member_session_oauth_profile_id,
     resolve_profile_config_dir,
     resolve_quota_exhaustion_key,
     select_ephemeral_session_api_key,
+    select_ephemeral_session_oauth_profile,
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
@@ -63,12 +67,6 @@ from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.lifecycle.pane_activation import get_pane_activation_manager
 from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
-from forersi.agent_runtimes.session_profiles import (
-    bind_member_session_oauth_lease,
-    list_session_enabled_profiles,
-    resolve_member_session_oauth_profile_id,
-    select_ephemeral_session_oauth_profile,
-)
 from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,

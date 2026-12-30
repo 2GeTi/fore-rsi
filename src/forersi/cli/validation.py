@@ -364,7 +364,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             raise SystemExit(2)
 
     if config.workflow.account_profiles:
-        from forersi.agent_runtimes.session_profiles import (
+        from forersi.agent_runtimes.account_profiles import (
             parse_cli_account_profile_specs,
             validate_cli_account_profile_specs,
         )

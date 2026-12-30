@@ -1982,7 +1982,7 @@ class LeadCheckerPoolWorkflow[
         if workgroup.saved_agent_names.get(role_name) in (None, prior_name):
             workgroup.saved_agent_names[role_name] = successor_name
         if pending_acct_switch:
-            from forersi.agent_runtimes.session_profiles import bind_member_session_oauth_lease
+            from forersi.agent_runtimes.account_profiles import bind_member_session_oauth_lease
 
             await asyncio.to_thread(
                 bind_member_session_oauth_lease,

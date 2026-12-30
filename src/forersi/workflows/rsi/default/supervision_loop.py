@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
-from forersi.agent_runtimes.session_profiles import export_session_account_profile_specs
+from forersi.agent_runtimes.account_profiles import export_session_account_profile_specs
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS

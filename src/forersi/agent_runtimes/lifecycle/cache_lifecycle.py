@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
-from forersi.agent_runtimes.account_profiles.key_probes import resolve_runtime_endpoint_hints
+from forersi.agent_runtimes.account_profiles import resolve_runtime_endpoint_hints
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.account_profiles.session_keys import SessionApiKeyEntry

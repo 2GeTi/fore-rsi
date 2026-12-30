@@ -18,6 +18,7 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.account_profiles import (
+    AccountLockTimeoutError,
     resolve_host_home,
 )
 from forersi.agent_runtimes.antigravity.telemetry.usage import (
@@ -258,7 +259,7 @@ async def run_agy_ephemeral_subagent(
                     env,
                     wait_timeout_seconds=effective_auth_wait,
                 )
-            except RuntimeError as error:
+            except (RuntimeError, AccountLockTimeoutError) as error:
                 raise ToolError(f"Ephemeral `agy -p` failed: {error}") from error
 
             stdout, stderr, code, timed_out = await run_headless_cli(

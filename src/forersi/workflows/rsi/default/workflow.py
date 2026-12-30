@@ -1358,7 +1358,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if make_active:
             self.checkpoint.active_inner_session = canonical
         if inner_dir is not None:
-            from forersi.agent_runtimes.session_profiles import (
+            from forersi.agent_runtimes.account_profiles import (
                 seed_child_session_oauth_profiles,
             )
 

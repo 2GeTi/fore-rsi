@@ -29,6 +29,7 @@ from forersi.agent_runtimes.account_profiles import (
     harness_launch_environment_overrides,
     inspect_profile_directory,
     materialize_session_key_home,
+    probe_session_oauth_pool_login,
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.authentication import (
@@ -75,7 +76,6 @@ from forersi.agent_runtimes.ephemeral import (
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
 from forersi.agent_runtimes.isolation import stage_merged_codex_home
-from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_login
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort

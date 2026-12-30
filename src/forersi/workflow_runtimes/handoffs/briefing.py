@@ -564,6 +564,7 @@ async def retire_agent_onto_successor_seat(
     """Archive `agent` as `RETIRED` in its workgroup and arm a 4D Turn-1 handoff onto its `-2/-3/-4` successor seat."""
     import asyncio
 
+    from forersi.agent_runtimes.account_profiles import release_member_session_oauth_lease
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
 
@@ -589,6 +590,13 @@ async def retire_agent_onto_successor_seat(
     )
     successor_full = f"{wg.workgroup_name}/{successor_name}"
     await wg.discard_member(agent, forget_saved_name=True)
+    await asyncio.to_thread(
+        release_member_session_oauth_lease,
+        agent.agent_runtime.harness_name,
+        workflow.session_directory,
+        wg.workgroup_name,
+        prior_short,
+    )
     if (
         not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
         and successor_name not in wg.saved_member_names

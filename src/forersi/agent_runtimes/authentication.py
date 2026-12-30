@@ -37,8 +37,8 @@ from forersi.agent_runtimes.account_profiles import (
     prepare_staged_login_directory,
     remove_isolated_profile_storage,
     resolve_profile_config_dir,
+    write_active_profile_marker,
 )
-from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
 from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
 from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS

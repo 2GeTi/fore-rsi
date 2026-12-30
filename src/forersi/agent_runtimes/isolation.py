@@ -641,7 +641,7 @@ def stage_merged_codex_home(
 
 def agy_isolated_homes_root(*, home: Path | None = None) -> Path:
     """Return `<state_root>/account_profiles/antigravity/isolated_homes` outside project trees."""
-    from forersi.agent_runtimes.account_profiles.provisioning import harness_profiles_root
+    from forersi.agent_runtimes.account_profiles.profile_store import harness_profiles_root
 
     return (harness_profiles_root("antigravity", home=home) / "isolated_homes").resolve()
 
@@ -894,7 +894,7 @@ def _collect_codex_extraneous_skill_files(
     if host_home is not None:
         resolved_home = host_home.expanduser().resolve()
     else:
-        from forersi.agent_runtimes.account_profiles.inspection import resolve_host_home
+        from forersi.agent_runtimes.account_profiles.profile_store import resolve_host_home
 
         resolved_home = resolve_host_home().expanduser().resolve()
     home_agents_skills = resolved_home / ".agents" / "skills"

@@ -463,7 +463,7 @@ def build_session_overview(
         f"- Exploration tree: {counts_txt}; {kb_n} session knowledge card(s){pkg_txt}; "
         f"{len(WatchdogReports(sdir).list())} Watchdog review(s) logged.",
     ]
-    from forersi.agent_runtimes.session_profiles import (
+    from forersi.agent_runtimes.account_profiles import (
         format_session_model_family_readiness_line,
     )
 

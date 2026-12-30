@@ -1313,8 +1313,8 @@ async def check_team_backends_ready(
             ISOLATED_PROFILE_HARNESSES,
             classify_harness_model_quota_family,
             describe_session_auth,
+            summarize_session_oauth_pool_health,
         )
-        from forersi.agent_runtimes.session_profiles import summarize_session_oauth_pool_health
         from forersi.workflow_runtimes.handoffs.roster import is_opus_model
 
         if is_opus_model(model) and not is_opus_model(entry_model):

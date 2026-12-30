@@ -962,7 +962,7 @@ class WorkflowRunner:
                 if not set(requested_kb_slugs).issubset(set(saved_kb_slugs)):
                     conflicts.append("--knowledge")
         if "--account-profile" in supplied_options:
-            from forersi.agent_runtimes.session_profiles import (
+            from forersi.agent_runtimes.account_profiles import (
                 describe_session_oauth_pool,
                 validate_cli_account_profile_specs,
             )
