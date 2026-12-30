@@ -433,7 +433,7 @@ def _rank_candidates(
     home: Path | None,
     now: float,
 ) -> list[ProfileRunwayAssessment]:
-    """Waterfall drain: earliest `min(weekly_reset_at, membership_expires_at)` day first, balancing same-day seats, non-desktop first."""
+    """Waterfall drain: earliest `min(weekly_reset_at, membership_expires_at)` 24h wave first, balancing same-wave seats, non-desktop first."""
     desktop_identity = (
         _desktop_agy_identity_fingerprint(home=home) if normalized == "antigravity" else ("", "")
     )
@@ -458,17 +458,29 @@ def _rank_candidates(
         return []
     count = max(1, len(assessed))
     order_index = {item.profile.profile_id: index for index, item in enumerate(assessed)}
+    finite_deadlines = [
+        item.effective_deadline_at
+        for item in assessed
+        if item.effective_deadline_at is not None and not item.is_desktop_active
+    ] or [
+        item.effective_deadline_at for item in assessed if item.effective_deadline_at is not None
+    ]
+    earliest_deadline = min(finite_deadlines) if finite_deadlines else None
 
     def sort_key(item: ProfileRunwayAssessment) -> tuple[object, ...]:
         deadline = (
             item.effective_deadline_at if item.effective_deadline_at is not None else float("inf")
         )
-        deadline_day = int(deadline // 86400) if math.isfinite(deadline) else float("inf")
+        deadline_wave: float = (
+            float(int(max(0.0, deadline - earliest_deadline) // 86400))
+            if (math.isfinite(deadline) and earliest_deadline is not None)
+            else float("inf")
+        )
         return (
             item.pi_tier,
             0 if (item.needs_long_ignition or item.needs_urgent_short_ignition) else 1,
             1 if item.is_desktop_active else 0,
-            deadline_day,
+            deadline_wave,
             int(item.active_seat_count),
             item.active_seat_count,
             deadline,
@@ -484,7 +496,7 @@ def _should_preempt_warm_lease(
     current: ProfileRunwayAssessment,
     best: ProfileRunwayAssessment,
 ) -> bool:
-    """Yield a warm lease at turn end when another eligible profile expires on an earlier day."""
+    """Yield a warm lease at turn end for a >=24h earlier wave or >=2-seat skew inside the same 24h wave."""
     if best.profile.profile_id == current.profile.profile_id:
         return False
     if best.pi_tier > current.pi_tier:
@@ -493,7 +505,10 @@ def _should_preempt_warm_lease(
         return False
     if current.effective_deadline_at is None or best.effective_deadline_at is None:
         return False
-    return int(best.effective_deadline_at // 86400) < int(current.effective_deadline_at // 86400)
+    delta_deadline = current.effective_deadline_at - best.effective_deadline_at
+    if delta_deadline >= 86400.0:
+        return True
+    return delta_deadline > -86400.0 and (current.active_seat_count - best.active_seat_count) >= 2.0
 
 
 def _desired_seat_profile(
@@ -876,12 +891,14 @@ def reconcile_seat_oauth_lease_after_turn(
             now=now,
             allow_switch=allow_conversation_switch,
         )
+        loads = _weighted_profile_loads(normalized, pool, exclude_seat=base_full, home=home)
         current_assessment = (
             evaluate_profile_runway_slack(
                 normalized,
                 current_profile,
                 model=model,
                 lease=existing,
+                active_seat_count=loads.get(current_profile.profile_id, 0.0),
                 desktop_identity=(
                     _desktop_agy_identity_fingerprint(home=home)
                     if normalized == "antigravity"

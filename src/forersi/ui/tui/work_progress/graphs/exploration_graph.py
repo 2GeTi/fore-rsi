@@ -242,12 +242,26 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         statuses = {k: v.status for k, v in vis.items()}
         sel_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         live, now = self.app.show_live_progress, time.time()
+        referenced_as_parent = {
+            pid for it in items for pid in it.parent_exploration_ids if pid
+        }
+        floating_selecting_ids = [
+            it.exploration_id
+            for it in items
+            if it.exploration_id is not None
+            and it.exploration_id != BASELINE_ID
+            and it.status == "selecting"
+            and not it.direction_committed
+            and not it.parent_exploration_ids
+            and it.exploration_id not in referenced_as_parent
+        ]
+        floating_set = set(floating_selecting_ids)
         pgraph = {
             it.exploration_id: list(dict.fromkeys(it.parent_exploration_ids))
             for it in items
-            if it.exploration_id is not None
+            if it.exploration_id is not None and it.exploration_id not in floating_set
         }
-        all_k = set(pgraph) | {p for ps in pgraph.values() for p in ps if p}
+        all_k = set(pgraph) | {p for ps in pgraph.values() for p in ps if p} | floating_set
 
         hdrs = {}
         for k in all_k:
@@ -326,6 +340,84 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             body_row_counts_for_widths=_counts,
         )
         self._draw_dag_wires(pos, edges, heights, depths, col_w, gut_w, lineages)
+
+        if floating_selecting_ids:
+            pos = dict(pos)
+            heights = dict(heights)
+            depths = dict(depths)
+            col_w = dict(col_w)
+            float_depth = (max(depths.values()) + 1) if depths else 0
+            fcw = (
+                min_w
+                if mini
+                else max(min_w, min(max_w, max(_measure(k) for k in floating_selecting_ids)))
+            )
+            col_w[float_depth] = fcw
+            f_heights: dict[str, int] = {}
+            for k in floating_selecting_ids:
+                it = by_id.get(k)
+                br = self._zoom_body_rows(
+                    it, statuses.get(k), hdrs[k][9] if k in hdrs else None, fcw
+                )
+                body_map[k] = br
+                tl = (
+                    ("",)
+                    if it is None
+                    else (
+                        (it.name,)
+                        if mini
+                        else wrap_card_title(it.name, max(8, fcw - 4), max_lines=2)
+                    )
+                )
+                title_map[k] = tl
+                extra_rows = 0 if mini else (len(br) + max(0, len(tl) - 1))
+                f_heights[k] = card_h + extra_rows
+            if pos:
+                gap = 4 if mini else (5 if compact else max(6, round(7 * scale)))
+                act_p = [
+                    k
+                    for k in pos
+                    if isinstance(k, str)
+                    and (
+                        statuses.get(k) in ACTIVE_STATUSES
+                        or statuses.get(k) == "queued_for_experiment"
+                    )
+                    and not (by_id.get(k) and by_id[k].branch_stop_reason)
+                ]
+                mat_p = [
+                    k
+                    for k in pos
+                    if isinstance(k, str) and statuses.get(k) in ("mature", "reference")
+                ]
+                pool_k = act_p or mat_p or [k for k in pos if isinstance(k, str)]
+                deep = max((depths[k] for k in pool_k), default=0)
+                ancs = [k for k in pool_k if depths[k] == deep]
+                mids = [node_midpoint(pos[k][1], heights[k]) for k in ancs] or [CANVAS_PAD_Y]
+                tot_fh = sum(f_heights[k] for k in floating_selecting_ids) + max(
+                    0, len(floating_selecting_ids) - 1
+                ) * row_gap
+                sy = max(CANVAS_PAD_Y, round(sum(mids) / len(mids)) - tot_fh // 2)
+                bt, bb = sy - row_gap, sy + tot_fh + row_gap
+                ex = max((pos[k][0] + col_w[depths[k]] for k in ancs), default=CANVAS_PAD_X)
+                for k, (kx, ky) in pos.items():
+                    if ky < bb and ky + heights[k] > bt:
+                        ex = max(ex, kx + col_w[depths[k]])
+                for cx, cy_w in (
+                    *(c for c, m in self.wires.bits.items() if m),
+                    *self.wires.arrows,
+                    *self.wires.bridges,
+                ):
+                    if bt <= cy_w < bb:
+                        ex = max(ex, cx + 1)
+                fx = ex + gap
+            else:
+                fx, sy = CANVAS_PAD_X, CANVAS_PAD_Y
+            cy = sy
+            for k in floating_selecting_ids:
+                pos[k] = (fx, cy)
+                heights[k] = f_heights[k]
+                depths[k] = float_depth
+                cy += f_heights[k] + row_gap
 
         for k, (x, y) in pos.items():
             if not isinstance(k, str):
@@ -1917,7 +2009,20 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         if vh <= 0:
             return
         pr = (
-            next((r for r, n in self.node_regions.items() if isinstance(n, ProvisionalNode)), None)
+            next(
+                (
+                    r
+                    for r, n in self.node_regions.items()
+                    if isinstance(n, ProvisionalNode)
+                    or (
+                        isinstance(n, ExplorationItem)
+                        and n.exploration_id != BASELINE_ID
+                        and n.status == "selecting"
+                        and not n.direction_committed
+                    )
+                ),
+                None,
+            )
             if self.app.show_live_progress
             else None
         )
