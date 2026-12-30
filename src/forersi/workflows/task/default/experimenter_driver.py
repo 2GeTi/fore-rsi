@@ -554,6 +554,64 @@ class ExperimenterDriver:
                 return _logical_seat_name(seat)
         return ""
 
+    def snapshot_claims(self) -> dict[str, list[str]]:
+        """Return `{logical_seat: sorted_candidate_ids}` for persisted Experimenter claims."""
+        active_fifo = set(self.fifo_queue)
+        claims: dict[str, list[str]] = {}
+        for w_idx, cids in sorted(self._worker_claimed_ids.items()):
+            live_cids = sorted(cid for cid in cids if cid in active_fifo)
+            if not live_cids:
+                continue
+            live = self._live_worker_agents.get(w_idx)
+            seat = _logical_seat_name(live.agent_name if live is not None else self._seat_name(w_idx))
+            claims[seat] = live_cids
+        return claims
+
+    def claim_candidates(
+        self,
+        seat_name: str,
+        candidate_ids: Sequence[str],
+    ) -> dict[str, object]:
+        """Atomically claim queued candidate IDs for `seat_name` and persist ownership."""
+        logical_seat = _logical_seat_name(seat_name)
+        w_idx = self._worker_index_for_seat(seat_name)
+        if w_idx is None:
+            return {
+                "owner": logical_seat,
+                "claimed": [],
+                "already_claimed_by": {},
+                "not_queued": [str(raw).strip().lstrip("#") for raw in candidate_ids],
+            }
+        active_fifo = set(self.fifo_queue)
+        claimed: list[str] = []
+        already_claimed_by: dict[str, str] = {}
+        not_queued: list[str] = []
+        seen: set[str] = set()
+        for raw in candidate_ids:
+            cid = str(raw).strip().lstrip("#")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            if cid not in active_fifo:
+                not_queued.append(cid)
+                continue
+            owner = self._claim_owner_for_candidate(cid)
+            if owner and owner != logical_seat:
+                already_claimed_by[cid] = owner
+                continue
+            self._worker_claimed_ids.setdefault(w_idx, set()).add(cid)
+            self._worker_turn_claimed_ids.setdefault(w_idx, set()).add(cid)
+            claimed.append(cid)
+        if claimed:
+            self._sync_queue_experimenting_statuses()
+            self.workflow.save_checkpoint()
+        return {
+            "owner": logical_seat,
+            "claimed": claimed,
+            "already_claimed_by": already_claimed_by,
+            "not_queued": not_queued,
+        }
+
     def claimed_candidate_ids_for_seat(self, seat_name: str) -> tuple[str, ...]:
         """Return candidate IDs currently claimed or monitored by `seat_name`'s worker slot."""
         w_idx = self._worker_index_for_seat(seat_name)
@@ -951,6 +1009,28 @@ class ExperimenterDriver:
                     time.monotonic(), note, self._queue_epoch
                 )
         ckpt.experimenter_checkins = normalized_checkins
+        self._worker_claimed_ids.clear()
+        active_fifo = set(self.fifo_queue)
+        normalized_claims: dict[str, list[str]] = {}
+        for seat, raw_cids in (ckpt.experimenter_claims or {}).items():
+            if not seat or not raw_cids:
+                continue
+            logical = _logical_seat_name(seat)
+            w_idx = self._worker_index_for_seat(logical)
+            if w_idx is None:
+                continue
+            valid = sorted({str(c).strip().lstrip("#") for c in raw_cids} & active_fifo)
+            if not valid:
+                continue
+            self._worker_claimed_ids[w_idx] = set(valid)
+            normalized_claims[logical] = valid
+            if logical not in self._checkin_timers:
+                note = f"Resumed with claimed candidate(s): {', '.join('#' + c for c in valid)}"
+                self._checkin_timers[logical] = _CheckinTimer(
+                    time.monotonic(), note, self._queue_epoch
+                )
+                ckpt.experimenter_checkins[logical] = note
+        ckpt.experimenter_claims = normalized_claims
 
     async def run_experimenter_worker(self, worker_index: int, workspace_id: str) -> None:
         """Drive one `Experimenter` seat across `STUDY_ENVIRONMENT -> AWAIT_QUEUE <-> RUN_EXPERIMENT`."""
@@ -1221,10 +1301,8 @@ class ExperimenterDriver:
                     existing_bg = self._worker_claimed_ids.get(worker_index, set()) & active_fifo
                     if explicit_checkin is not None:
                         next_bg = explicit_checkin & active_fifo
-                    elif existing_bg:
-                        next_bg = existing_bg
                     else:
-                        next_bg = turn_claimed & active_fifo
+                        next_bg = (existing_bg | turn_claimed) & active_fifo
                     if next_bg:
                         self._worker_claimed_ids[worker_index] = next_bg
                     else:

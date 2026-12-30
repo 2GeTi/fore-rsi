@@ -584,6 +584,9 @@ class CheckerAgent(BaseAgent):
             )
 
         primary_eid = specs[0].exploration_id if len(specs) == 1 else None
+        concurrent_reviews = self.workflow.describe_other_inflight_reviews(
+            exclude_ids={s.exploration_id for s in specs}
+        )
         return self.workflow.render_role_prompt(
             "checker/verify_publication.j2",
             {
@@ -598,6 +601,7 @@ class CheckerAgent(BaseAgent):
                 "exploration_map_path": (
                     target_dir / "explorations" / "exploration_map.md"
                 ).resolve(),
+                "concurrent_reviews": concurrent_reviews,
                 "eval_workers_dir": snapshot.eval_workers_dir,
                 "private_eval_dir": snapshot.private_eval_dir,
                 "candidate_entries": candidate_entries,
@@ -632,6 +636,23 @@ class CheckerAgent(BaseAgent):
             self.temporary_bound_node_ids = tuple(
                 s.exploration_id for s in specs if s.exploration_id != BASELINE_ID
             )
+            pool_for_names = self.workflow.effective_target_pool() or ExplorationPool(
+                target_dir, read_only=True
+            )
+            inflight_entries: list[tuple[str, str, str, str]] = []
+            for spec in specs:
+                node_name = ""
+                with suppress(FileNotFoundError, OSError):
+                    node_name = pool_for_names.get(spec.exploration_id, viewer="checker").name
+                inflight_entries.append(
+                    (
+                        spec.exploration_id,
+                        self.get_full_name(),
+                        spec.effective_intent,
+                        node_name,
+                    )
+                )
+            self.workflow.register_inflight_reviews(inflight_entries)
             try:
                 prompt = await asyncio.to_thread(
                     self.build_publication_verification_prompt,
@@ -659,6 +680,7 @@ class CheckerAgent(BaseAgent):
                 )
                 return request.verdict
             finally:
+                self.workflow.unregister_inflight_reviews([s.exploration_id for s in specs])
                 self.temporary_bound_node_ids = prior_bound
                 if self._active_publication_request is request:
                     self._active_publication_request = None
@@ -761,21 +783,22 @@ class CheckerAgent(BaseAgent):
                     f"`stop_confirmation.stop_condition` must match one of {allowed_stops!r}."
                 )
 
-        # Persist feedback durably to disk so it is never lost and future re-reviews can reference it.
+        # Serialize final verdict persistence cleanly across parallel Checkers.
         history_dir = self.workflow.workflow_runtime_directory / REVIEW_HISTORY_DIR_NAME
-        for verdict in normalized_verdicts:
-            await asyncio.to_thread(
-                persist_checker_verdict,
-                history_dir,
-                verdict,
-                checker_name=self.get_full_name(),
-                checker_model=self.agent_runtime.agent_config.model or "",
-            )
+        async with self.workflow._verdict_commit_lock:
+            for verdict in normalized_verdicts:
+                await asyncio.to_thread(
+                    persist_checker_verdict,
+                    history_dir,
+                    verdict,
+                    checker_name=self.get_full_name(),
+                    checker_model=self.agent_runtime.agent_config.model or "",
+                )
 
-        active_req.verdict = PublicationCheck(
-            verdicts=normalized_verdicts,
-            stop_confirmation=check.stop_confirmation,
-        )
+            active_req.verdict = PublicationCheck(
+                verdicts=normalized_verdicts,
+                stop_confirmation=check.stop_confirmation,
+            )
         return {"recorded": True, "count": len(normalized_verdicts)}
 
 

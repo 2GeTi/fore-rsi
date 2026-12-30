@@ -1356,6 +1356,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experimenter_env_ready": self.experiments.env_ready,
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
                 "experimenter_checkins": self.experiments.snapshot_checkins(),
+                "experimenter_claims": self.experiments.snapshot_claims(),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
                 "queued_experiments": self.experiments.snapshot_queue(),
                 "pending_checks": self.explorers.snapshot_pending_checks(),

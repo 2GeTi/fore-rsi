@@ -1243,6 +1243,7 @@ class ExperimenterAgent(BaseAgent):
         tools = [
             register_agent_tool(self.complete_environment_study),
             register_agent_tool(self.list_experiment_queue),
+            register_agent_tool(self.claim_experiment),
             register_agent_tool(self.submit_result),
             register_agent_tool(self.schedule_checkin),
             register_agent_tool(self.return_experiment),
@@ -1336,6 +1337,21 @@ class ExperimenterAgent(BaseAgent):
             "worker_dir": str(self.workflow.experiments.worker_dir(self.agent_name)),
             "peers": self.workflow.experiments.peer_worker_dirs(self.agent_name),
         }
+
+    async def claim_experiment(self, candidate_ids: list[str]) -> dict[str, object]:
+        """Atomically claim one or more queued `candidate_ids` before launching evaluation jobs.
+
+        Prevents sibling Experimenters from double-running the same candidate and persists
+        ownership across pause/resume restarts. Skip any candidate returned in `already_claimed_by`.
+        """
+        if not candidate_ids:
+            raise ToolError("Pass at least one candidate ID to `claim_experiment`.")
+        result = self.workflow.experiments.claim_candidates(self.agent_name, candidate_ids)
+        claimed_raw = result.get("claimed")
+        if isinstance(claimed_raw, list):
+            for cid in claimed_raw:
+                self._record_turn_candidate_id(str(cid))
+        return result
 
     async def submit_result(
         self,

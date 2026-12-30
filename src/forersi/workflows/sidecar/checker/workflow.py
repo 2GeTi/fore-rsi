@@ -115,10 +115,12 @@ class SidecarCheckerWorkflow(
         self.attached_ready = asyncio.Event()
         self.attached_close_event = asyncio.Event()
         self._steering_lock = asyncio.Lock()
+        self._verdict_commit_lock = asyncio.Lock()
         self._pool_condition = asyncio.Condition()
         self._busy_checkers: set[CheckerAgent] = set()
         self._spawning_checkers: int = 0
         self._preempted_in_turn: dict[str, list[str]] = {}
+        self._inflight_reviews: dict[str, tuple[str, str, str]] = {}
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Serve resident attached parent reviews, or run standalone `--reference` blind verification."""
@@ -494,6 +496,29 @@ class SidecarCheckerWorkflow(
             with suppress(Exception):
                 await self.coordinator.send_message(reason, mode="queue")
         stop_pool_workflow(self, reason, finish_task=False)
+
+    def register_inflight_reviews(
+        self,
+        entries: Sequence[tuple[str, str, str, str]],
+    ) -> None:
+        """Record active `(exploration_id, checker_name, intent, node_name)` entries for sibling Checkers."""
+        for eid, checker_name, intent, node_name in entries:
+            self._inflight_reviews[eid] = (checker_name, intent, node_name)
+
+    def unregister_inflight_reviews(self, exploration_ids: Sequence[str]) -> None:
+        """Remove finished `exploration_ids` from the concurrent in-flight review registry."""
+        for eid in exploration_ids:
+            self._inflight_reviews.pop(eid, None)
+
+    def describe_other_inflight_reviews(self, *, exclude_ids: set[str]) -> list[str]:
+        """Return concise lines describing sibling Checker reviews currently running in parallel."""
+        lines: list[str] = []
+        for eid, (checker_name, intent, node_name) in sorted(self._inflight_reviews.items()):
+            if eid in exclude_ids:
+                continue
+            label = f" (`{node_name}`)" if node_name else ""
+            lines.append(f"#{eid}{label} [intent={intent}, reviewer={checker_name}]")
+        return lines
 
     def has_active_checker_leases(self) -> bool:
         """Return `True` when any `CheckerAgent` is currently leased or mid-spawn."""

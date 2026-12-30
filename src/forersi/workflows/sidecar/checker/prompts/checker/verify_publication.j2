@@ -17,7 +17,8 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 
 {{ snapshot_brief }}
 - Full global exploration tree & per-slice overview (freely inspect this map plus any sibling workspace, other node's `record.md`/`artifacts/`, `knowledge/`, `shared/`, prior Checker verdicts, or teammate transcript under `{{ target_session_directory }}` whenever global context helps judge variance, overlap, or merge value): `{{ exploration_map_path }}`
-{% if eval_workers_dir %}
+{% if concurrent_reviews %}- Concurrent Checker reviews currently in flight (check for symmetric mutual-yield collisions and inspect `Checker verdict history dir` right before submitting): {{ concurrent_reviews | join("; ") }}
+{% endif %}{% if eval_workers_dir %}
 - Experimenter eval scripts/logs (inspect if scores or timings look anomalous): `{{ eval_workers_dir }}`
 {% endif %}{% if private_eval_dir %}
 - Private hidden holdout directory (restricted to Experimenter/Checker/Watchdog; inspect to catch hidden regression/cheating, never leak raw items, answers, or per-item logs into `feedback`): `{{ private_eval_dir }}`
