@@ -1735,7 +1735,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             let focused_zh_text = focused_zh_rows.join("\n");
             assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
             assert!(
-                focused_zh_text.contains("‖ 当前状态  已暂停"),
+                focused_zh_rows
+                    .iter()
+                    .any(|row| row.contains("‖ 当前状态") && row.contains("已暂停")),
                 "{focused_zh_text}"
             );
             // At 24 rows a 1-column scrollbar trims content_width to 24, so the 6-cell Chinese
@@ -1836,7 +1838,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 .frame;
             let running_text = rendered_lines(&running_frame).join("\n");
             assert!(
-                running_text.contains("• 当前状态  运行中"),
+                running_text
+                    .lines()
+                    .any(|row| row.contains("• 当前状态") && row.contains("运行中")),
                 "{running_text}"
             );
             assert!(
@@ -1961,18 +1965,22 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 &confirm_buf[(state.hits.sidebar_finish.x + 1, state.hits.sidebar_finish.y)];
             assert_eq!(confirm_cell.bg, ratatui::style::Color::Rgb(58, 26, 36));
             assert_eq!(confirm_cell.fg, ratatui::style::Color::Rgb(255, 192, 202));
-            // At standard desktop heights (>= 28 rows), controls render as 3-row rounded outline buttons.
+            // At standard desktop heights (>= 28 rows), controls stay crisp 1-row soft-tinted pills
+            // with balanced vertical breathing room and unified horizontal dock alignment.
             let tall_confirm_frame = state
                 .compose(106, 32)
                 .expect("compose tall confirm finish")
                 .frame;
             let tall_confirm_text = rendered_lines(&tall_confirm_frame).join("\n");
             assert!(
-                tall_confirm_text.contains("╭") && tall_confirm_text.contains("╰"),
+                tall_confirm_text.contains("‖ 暂停")
+                    && tall_confirm_text.contains("■ 确认终止")
+                    && !tall_confirm_text.contains("╭")
+                    && !tall_confirm_text.contains("╰"),
                 "{tall_confirm_text}"
             );
-            assert_eq!(state.hits.sidebar_pause.height, 3);
-            assert_eq!(state.hits.sidebar_finish.height, 3);
+            assert_eq!(state.hits.sidebar_pause.height, 1);
+            assert_eq!(state.hits.sidebar_finish.height, 1);
             let _ = state
                 .compose(106, 24)
                 .expect("restore 24-row confirm finish");
