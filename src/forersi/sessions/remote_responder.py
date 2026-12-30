@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Self-contained stdlib SSH stdio responder streaming remote session deltas and executing controls.
+"""Self-contained stdlib SSH stdio responder streaming remote session deltas with zero zombies (#51).
 
 Executed remotely over `ssh -T` via `remote_mirror.remote_python_shell_command` using only the
-Python standard library (compatible down to system Python 3.8+) so remote hosts need no open ports,
-background daemons, or matched virtualenv imports on `sys.path`. Keeping this responder in a
-standalone typed `.py` module ensures Ruff, multi-OS `ty`, and repo hygiene checks validate every line.
+Python standard library plus bundled `forersi.utils.host_resources.sample_host_resources`.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ import ctypes
 import json
 import math
 import os
-import platform
 import queue
 import shlex
 import shutil
@@ -33,7 +30,10 @@ from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
+from forersi.utils.host_resources import sample_host_resources
+
 __all__ = [
+    "HEARTBEAT_INTERVAL_SECONDS",
     "INNER_MIRROR_PREFIX",
     "REMOTE_HOST_RESOURCES_RELATIVE_PATH",
     "REMOTE_PROTOCOL_PREFIX",
@@ -42,96 +42,38 @@ __all__ = [
     "sample_host_resources",
 ]
 
-WINDOWS_KERNEL32: Any = None
+_WINDOWS_KERNEL32: Any = None
 if os.name == "nt":
     from ctypes import wintypes
 
-    WINDOWS_KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    WINDOWS_KERNEL32.OpenProcess.argtypes = (
-        wintypes.DWORD,
-        wintypes.BOOL,
-        wintypes.DWORD,
-    )
-    WINDOWS_KERNEL32.OpenProcess.restype = wintypes.HANDLE
-    WINDOWS_KERNEL32.GetExitCodeProcess.argtypes = (
+    _WINDOWS_KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _WINDOWS_KERNEL32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _WINDOWS_KERNEL32.OpenProcess.restype = wintypes.HANDLE
+    _WINDOWS_KERNEL32.GetExitCodeProcess.argtypes = (
         wintypes.HANDLE,
         ctypes.POINTER(wintypes.DWORD),
     )
-    WINDOWS_KERNEL32.GetExitCodeProcess.restype = wintypes.BOOL
-    WINDOWS_KERNEL32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    WINDOWS_KERNEL32.CloseHandle.restype = wintypes.BOOL
-
-_DARWIN_HOST_VM_INFO64 = 4
-_DARWIN_LIBC: Any = None
-_DARWIN_TASK_SELF: int = 0
-
-
-class _DarwinVmStatistics64(ctypes.Structure):
-    """XNU `<mach/vm_statistics.h>` `struct vm_statistics64` rev1 layout (`38` 32-bit words)."""
-
-    _fields_ = [
-        ("free_count", ctypes.c_uint32),
-        ("active_count", ctypes.c_uint32),
-        ("inactive_count", ctypes.c_uint32),
-        ("wire_count", ctypes.c_uint32),
-        ("zero_fill_count", ctypes.c_uint64),
-        ("reactivations", ctypes.c_uint64),
-        ("pageins", ctypes.c_uint64),
-        ("pageouts", ctypes.c_uint64),
-        ("faults", ctypes.c_uint64),
-        ("cow_faults", ctypes.c_uint64),
-        ("lookups", ctypes.c_uint64),
-        ("hits", ctypes.c_uint64),
-        ("purges", ctypes.c_uint64),
-        ("purgeable_count", ctypes.c_uint32),
-        ("speculative_count", ctypes.c_uint32),
-        ("decompressions", ctypes.c_uint64),
-        ("compressions", ctypes.c_uint64),
-        ("swapins", ctypes.c_uint64),
-        ("swapouts", ctypes.c_uint64),
-        ("compressor_page_count", ctypes.c_uint32),
-        ("throttled_count", ctypes.c_uint32),
-        ("external_page_count", ctypes.c_uint32),
-        ("internal_page_count", ctypes.c_uint32),
-        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
-    ]
-
-
-if sys.platform == "darwin":
-    with suppress(OSError, AttributeError, ValueError, TypeError):
-        _darwin_cdll = ctypes.CDLL(None)
-        _darwin_cdll.mach_host_self.argtypes = ()
-        _darwin_cdll.mach_host_self.restype = ctypes.c_uint32
-        _darwin_cdll.host_statistics64.argtypes = (
-            ctypes.c_uint32,
-            ctypes.c_int,
-            ctypes.POINTER(_DarwinVmStatistics64),
-            ctypes.POINTER(ctypes.c_uint32),
-        )
-        _darwin_cdll.host_statistics64.restype = ctypes.c_int
-        _darwin_cdll.mach_port_deallocate.argtypes = (ctypes.c_uint32, ctypes.c_uint32)
-        _darwin_cdll.mach_port_deallocate.restype = ctypes.c_int
-        _DARWIN_TASK_SELF = int(ctypes.c_uint32.in_dll(_darwin_cdll, "mach_task_self_").value)
-        _DARWIN_LIBC = _darwin_cdll
+    _WINDOWS_KERNEL32.GetExitCodeProcess.restype = wintypes.BOOL
+    _WINDOWS_KERNEL32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _WINDOWS_KERNEL32.CloseHandle.restype = wintypes.BOOL
 
 REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 INNER_MIRROR_PREFIX = "@inner/"
 REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
 HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
+ACCOUNT_SNAPSHOT_INTERVAL_SECONDS = 30.0
 WORKFLOW_LOG_TAIL_BYTE_CAP = 131_072
 APPEND_STREAM_CHUNK_BYTES = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
-# Standalone remote SSH script (stdin) cannot import `forersi.utils.paths`.
-WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
-WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
-REMOTE_SUBPROCESS_CREATIONFLAGS = (
-    getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-)
-CACHED_REMOTE_FORERSI_PYTHON: str | None = None
-WORKFLOW_STATE_SIGNATURE_CODES: dict[str, int] = {
+_WINDOWS_REPLACE_WINERRORS = frozenset({5, 32})
+_WINDOWS_REPLACE_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
+_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_CACHED_FORERSI_PYTHON: str | None = None
+_ACCOUNT_SNAPSHOT_LOCK = threading.Lock()
+_STATE_CODES: dict[str, int] = {
     "running": 1,
     "stopped": 2,
     "completed": 3,
@@ -139,8 +81,8 @@ WORKFLOW_STATE_SIGNATURE_CODES: dict[str, int] = {
     "interrupted": 5,
 }
 
-ALLOWED_DOT_DIRECTORIES: frozenset[str] = frozenset({".system_generated", ".claude-plugin"})
-EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
+_ALLOWED_DOT_DIRS = frozenset({".system_generated", ".claude-plugin"})
+_EXCLUDED_DIRS = frozenset(
     {
         "workspaces",
         "artifacts",
@@ -162,7 +104,7 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
         ".mypy_cache",
     }
 )
-EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
+_EXCLUDED_FILES = frozenset(
     {
         ".account-control.jsonl",
         ".client-kitty",
@@ -177,7 +119,7 @@ EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
         "transcript_full.jsonl",
     }
 )
-EXCLUDED_SUFFIXES: tuple[str, ...] = (
+_EXCLUDED_SUFFIXES = (
     ".lock",
     ".sock",
     ".pid",
@@ -222,78 +164,58 @@ EXCLUDED_SUFFIXES: tuple[str, ...] = (
 
 
 def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
-    """Decode Base64 startup arguments and serve `list`, control, or continuous delta streaming.
-
-    Responder flow:
-        decode Base64 JSON request
-            +-- mode == "list"                     --> emit session inventory rows --> END
-            +-- mode in ("stop", "resume_detach")  --> invoke remote `forersi` CLI --> emit result --> END
-            +-- mode in ("stream", "resume_and_stream")
-                    --> optional detached `resume` when stopped
-                    --> emit bounded initial `delta` batch (`lineage.sqlite3` backup + metadata)
-                    --> loop: drain stdin control queue (`ack`) + emit batched `delta` / `keepalive`
-    """
-    argument_token = encoded_argument if encoded_argument is not None else sys.argv[1]
-    request_config = json.loads(base64.b64decode(argument_token).decode("utf-8"))
-    mode = str(request_config["mode"])
-    raw_output_dir = request_config.get("output_dir")
-    explicit_output_dir = str(raw_output_dir) if isinstance(raw_output_dir, str) else None
+    """Decode Base64 startup arguments and serve `list`, control, or continuous delta streaming."""
+    arg_token = encoded_argument if encoded_argument is not None else sys.argv[1]
+    req = json.loads(base64.b64decode(arg_token).decode("utf-8"))
+    mode = str(req["mode"])
+    raw_out = req.get("output_dir")
+    explicit_out = str(raw_out) if isinstance(raw_out, str) else None
 
     if mode == "list":
-        emit_protocol_frame(
-            {"type": "list", "rows": list_remote_sessions_table(explicit_output_dir)}
-        )
+        _emit_frame({"type": "list", "rows": _list_remote_sessions_table(explicit_out)})
         return
 
-    session_name = str(request_config["session"])
-    session_directory = resolve_remote_session_directory(session_name, explicit_output_dir)
+    session_name = str(req["session"])
+    session_dir = _resolve_remote_session_directory(session_name, explicit_out)
 
     if mode in ("stop", "resume_detach"):
-        subcommand = ("stop",) if mode == "stop" else ("resume", "--detach")
-        completed = subprocess.run(
-            build_remote_forersi_cli_command(
-                *subcommand, session_name=session_name, session_directory=session_directory
-            ),
+        subcmd = ("stop",) if mode == "stop" else ("resume", "--detach")
+        done = subprocess.run(
+            _build_cli_cmd(*subcmd, session_name=session_name, session_directory=session_dir),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             check=False,
-            creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+            creationflags=_SUBPROCESS_FLAGS,
         )
-        emit_protocol_frame(
+        _emit_frame(
             {
                 "type": "control_result",
-                "returncode": completed.returncode,
-                "stdout": completed.stdout,
-                "stderr": completed.stderr,
+                "returncode": done.returncode,
+                "stdout": done.stdout,
+                "stderr": done.stderr,
             }
         )
         return
 
-    record_file = session_directory / "runtime" / "workflow.json"
+    record_file = session_dir / "runtime" / "workflow.json"
     if not record_file.is_file():
-        emit_protocol_frame(
+        _emit_frame(
             {
                 "type": "error",
-                "message": f"Session {session_name!r} does not exist on remote host ({session_directory}).",
+                "message": f"Session {session_name!r} does not exist on remote host ({session_dir}).",
             }
         )
         return
 
     if mode == "resume_and_stream":
-        _, effective_state, _ = reconcile_remote_workflow_record(
-            _read_json(record_file),
-            session_directory=session_directory,
-        )
-        if effective_state != "running":
-            completed = subprocess.run(
-                build_remote_forersi_cli_command(
-                    "resume",
-                    "--detach",
-                    session_name=session_name,
-                    session_directory=session_directory,
+        _, eff_state, _ = _reconcile_record(_read_json(record_file), session_directory=session_dir)
+        if eff_state != "running":
+            done = subprocess.run(
+                _build_cli_cmd(
+                    "resume", "--detach", session_name=session_name, session_directory=session_dir
                 ),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -301,149 +223,808 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
                 encoding="utf-8",
                 errors="replace",
                 check=False,
-                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                creationflags=_SUBPROCESS_FLAGS,
             )
-            if completed.returncode != 0:
-                message = (completed.stderr or completed.stdout or "Remote resume failed.").strip()
-                emit_protocol_frame({"type": "error", "message": message})
+            if done.returncode != 0:
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "message": (done.stderr or done.stdout or "Remote resume failed.").strip(),
+                    }
+                )
                 return
 
-    command_queue: queue.Queue[bytes | None] = queue.Queue()
+    cmd_queue: queue.Queue[bytes | None] = queue.Queue()
 
-    def read_stdin_lines() -> None:
+    def _read_stdin() -> None:
         with suppress(OSError, ValueError):
             for raw_line in sys.stdin.buffer:
-                command_queue.put(raw_line)
-        command_queue.put(None)
+                cmd_queue.put(raw_line)
+        cmd_queue.put(None)
 
-    threading.Thread(target=read_stdin_lines, daemon=True).start()
+    threading.Thread(target=_read_stdin, daemon=True).start()
 
-    known_signatures: dict[str, tuple[int, ...]] = {}
+    known_sigs: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
-    codex_rollout_cache: dict[str, tuple[Path | None, float]] = {}
-    refresh_remote_account_pools_snapshot(session_directory)
-    last_account_snapshot_at = time.monotonic()
-    host_resources_bytes = _serialize_host_resources(session_directory)
-    last_host_sample_at = time.monotonic()
-    initial_updates, initial_appends, initial_removed = collect_session_delta(
-        session_directory,
-        known_signatures,
-        streamed_offsets,
-        codex_rollout_cache,
-        host_resources_bytes,
+    codex_cache: dict[str, tuple[Path | None, float]] = {}
+    _refresh_account_pools_snapshot(session_dir, background=False)
+    last_acct_at = time.monotonic()
+    host_res_bytes = _serialize_host_resources(session_dir)
+    last_host_at = time.monotonic()
+    u0, a0, r0 = _collect_session_delta(
+        session_dir, known_sigs, streamed_offsets, codex_cache, host_res_bytes
     )
-    emit_delta_frames(initial_updates, initial_appends, initial_removed, initial=True)
-    last_heartbeat_at = time.monotonic()
+    _emit_delta_frames(u0, a0, r0, initial=True)
+    last_hb_at = time.monotonic()
 
     while True:
-        batch = drain_pending_commands(command_queue, timeout=0.5)
-        for raw_command in batch:
-            if raw_command is None:
+        for raw_cmd in _drain_commands(cmd_queue, timeout=0.5):
+            if raw_cmd is None:
                 return
-            decoded_line = raw_command.decode("utf-8", errors="replace").strip()
-            if not decoded_line:
+            decoded = raw_cmd.decode("utf-8", errors="replace").strip()
+            if not decoded:
                 continue
             try:
-                command_message = json.loads(decoded_line)
+                msg = json.loads(decoded)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(command_message, dict):
+            if not isinstance(msg, dict):
                 continue
-            command_name = str(command_message.get("cmd") or "")
-            if command_name == "quit":
+            cmd_name = str(msg.get("cmd") or "")
+            if cmd_name == "quit":
                 return
-            command_error: str | None = None
+            cmd_err: str | None = None
             try:
-                handle_remote_control_command(command_message, session_directory, session_name)
+                _handle_control_command(msg, session_dir, session_name)
             except Exception as error:
-                command_error = str(error)
-            ack_frame: dict[str, object] = {"type": "ack", "cmd": command_name}
-            if command_error is not None:
-                ack_frame["error"] = command_error
-            emit_protocol_frame(ack_frame)
+                cmd_err = str(error)
+            ack: dict[str, object] = {"type": "ack", "cmd": cmd_name}
+            if cmd_err is not None:
+                ack["error"] = cmd_err
+            _emit_frame(ack)
 
-        now_monotonic = time.monotonic()
-        if now_monotonic - last_host_sample_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
-            host_resources_bytes = _serialize_host_resources(session_directory)
-            last_host_sample_at = now_monotonic
-        if now_monotonic - last_account_snapshot_at >= 30.0:
-            refresh_remote_account_pools_snapshot(session_directory, background=True)
-            last_account_snapshot_at = now_monotonic
-        updates, appends, removed = collect_session_delta(
-            session_directory,
-            known_signatures,
-            streamed_offsets,
-            codex_rollout_cache,
-            host_resources_bytes,
+        now = time.monotonic()
+        if now - last_host_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
+            host_res_bytes = _serialize_host_resources(session_dir)
+            last_host_at = now
+        if now - last_acct_at >= ACCOUNT_SNAPSHOT_INTERVAL_SECONDS:
+            _refresh_account_pools_snapshot(session_dir, background=True)
+            last_acct_at = now
+        updates, appends, removed = _collect_session_delta(
+            session_dir, known_sigs, streamed_offsets, codex_cache, host_res_bytes
         )
         if updates or appends or removed:
-            emit_delta_frames(updates, appends, removed, initial=False)
-            last_heartbeat_at = time.monotonic()
-        elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
-            emit_protocol_frame({"type": "keepalive"})
-            last_heartbeat_at = time.monotonic()
+            _emit_delta_frames(updates, appends, removed, initial=False)
+            last_hb_at = time.monotonic()
+        elif time.monotonic() - last_hb_at >= HEARTBEAT_INTERVAL_SECONDS:
+            _emit_frame({"type": "keepalive"})
+            last_hb_at = time.monotonic()
 
 
-def resolve_workflow_record_python(
-    record: Mapping[str, object],
-    *,
-    session_directory: Path,
-) -> str:
+def resolve_workflow_record_python(record: Mapping[str, object], *, session_directory: Path) -> str:
     """Resolve the remote Python executable owning `record` without dereferencing venv symlinks."""
-    raw_recorded_python = record.get("python_executable")
-    if isinstance(raw_recorded_python, str) and raw_recorded_python.strip():
-        recorded_path = Path(raw_recorded_python.strip())
+    if isinstance(raw_py := record.get("python_executable"), str) and raw_py.strip():
         with suppress(OSError):
-            if recorded_path.is_file():
-                return str(recorded_path)
+            if Path(raw_py.strip()).is_file():
+                return raw_py.strip()
+    pid = record.get("pid")
+    if os.name != "nt" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        with suppress(OSError):
+            arg0 = (
+                Path(f"/proc/{pid}/cmdline")
+                .read_bytes()
+                .split(b"\x00", 1)[0]
+                .decode("utf-8", errors="ignore")
+                .strip()
+            )
+            if arg0 and Path(arg0).is_file() and "python" in Path(arg0).name.lower():
+                return arg0
+    bin_sub = Path("Scripts") if os.name == "nt" else Path("bin")
+    py_name, cli_name = ("python.exe", "forersi.exe") if os.name == "nt" else ("python", "forersi")
+    raw_wd = record.get("working_directory")
+    roots = [
+        *([Path(raw_wd.strip())] if isinstance(raw_wd, str) and raw_wd.strip() else []),
+        session_directory.parent.parent,
+    ]
+    for root in roots:
+        with suppress(OSError):
+            vbin = root / ".venv" / bin_sub
+            if (vbin / py_name).is_file() and (vbin / cli_name).is_file():
+                return str(vbin / py_name)
+    return _discover_forersi_python()
 
-    pid_value = record.get("pid")
-    if (
-        os.name != "nt"
-        and isinstance(pid_value, int)
-        and not isinstance(pid_value, bool)
-        and pid_value > 0
-    ):
-        proc_cmdline = Path(f"/proc/{pid_value}/cmdline")
-        with suppress(OSError):
-            if proc_cmdline.is_file():
-                raw_cmdline = proc_cmdline.read_bytes()
-                first_arg = (
-                    raw_cmdline.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+
+# ------------------------------------------------------------------
+# Zero-zombie background execution (#51) and control handlers
+# ------------------------------------------------------------------
+
+
+def _spawn_reaped_background(argv: Sequence[str], *, start_new_session: bool = False) -> None:
+    """Spawn a background child and immediately attach a daemon reaper thread (zero zombies #51)."""
+    with suppress(OSError, subprocess.SubprocessError):
+        proc = subprocess.Popen(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(start_new_session and os.name != "nt"),
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        threading.Thread(target=proc.wait, daemon=True).start()
+
+
+def _refresh_account_pools_snapshot(session_directory: Path, *, background: bool) -> None:
+    """Run `--snapshot-remote-accounts` without leaking `<defunct>` zombies or overlapping (#51)."""
+    remote_py = resolve_workflow_record_python(
+        _read_json(session_directory / "runtime" / "workflow.json"),
+        session_directory=session_directory,
+    )
+    argv = [
+        remote_py,
+        "-m",
+        "forersi.agent_runtimes.session_profiles",
+        "--snapshot-remote-accounts",
+        str(session_directory),
+    ]
+
+    def _run_once() -> None:
+        try:
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=15.0 if background else 5.0,
+                    check=False,
+                    creationflags=_SUBPROCESS_FLAGS,
                 )
-                if first_arg:
-                    arg0_path = Path(first_arg)
-                    if arg0_path.is_file() and "python" in arg0_path.name.lower():
-                        return str(arg0_path)
+        finally:
+            if background:
+                _ACCOUNT_SNAPSHOT_LOCK.release()
 
-    bin_subdir = Path("Scripts") if os.name == "nt" else Path("bin")
-    python_name = "python.exe" if os.name == "nt" else "python"
-    cli_name = "forersi.exe" if os.name == "nt" else "forersi"
-    search_roots: list[Path] = []
-    raw_workdir = record.get("working_directory")
-    if isinstance(raw_workdir, str) and raw_workdir.strip():
-        search_roots.append(Path(raw_workdir.strip()))
-    search_roots.append(session_directory.parent.parent)
-    for root_dir in search_roots:
+    if background:
+        if not _ACCOUNT_SNAPSHOT_LOCK.acquire(blocking=False):
+            return
+        threading.Thread(target=_run_once, daemon=True).start()
+    else:
+        _run_once()
+
+
+def _handle_control_command(
+    msg: Mapping[str, object], session_dir: Path, session_name: str
+) -> None:
+    kind = str(msg.get("cmd") or "")
+    target_dir = _resolve_target_workflow_dir(session_dir, msg.get("subworkflow"))
+    if target_dir is None:
+        return
+    target_name = session_name if target_dir == session_dir else target_dir.name
+    rec_file = target_dir / "runtime" / "workflow.json"
+
+    if kind == "stop_request":
+        stop_mode = "finish" if msg.get("mode") == "finish" else "pause"
+        raw_rec = _read_json(rec_file)
+        _, eff_state, standby_live = _reconcile_record(raw_rec, session_directory=target_dir)
+        if stop_mode == "finish" and eff_state != "running" and not standby_live:
+            py = resolve_workflow_record_python(raw_rec, session_directory=target_dir)
+            finalized_ok = False
+            with suppress(OSError, subprocess.SubprocessError):
+                res = subprocess.run(
+                    [
+                        py,
+                        "-m",
+                        "forersi.workflow_runtimes.handoffs.quota_recovery",
+                        "--finalize-paused-stop",
+                        str(target_dir),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=15.0,
+                    check=False,
+                    creationflags=_SUBPROCESS_FLAGS,
+                )
+                finalized_ok = res.returncode == 0
+            if not finalized_ok:
+                _write_atomic_bytes(target_dir / "runtime" / ".stop-request", b"finish\n")
+                _spawn_reaped_background(
+                    _build_cli_cmd(
+                        "stop",
+                        session_name=target_name,
+                        session_directory=target_dir,
+                        record=raw_rec,
+                    ),
+                    start_new_session=True,
+                )
+        else:
+            _write_atomic_bytes(target_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode())
+    elif kind == "resume_request":
+        raw_rec = _read_json(rec_file)
+        _, _, standby_live = _reconcile_record(raw_rec, session_directory=target_dir)
+        if standby_live:
+            _write_atomic_bytes(target_dir / "runtime" / ".resume-request", b"resume\n")
+        else:
+            _spawn_reaped_background(
+                _build_cli_cmd(
+                    "resume",
+                    "--detach",
+                    session_name=target_name,
+                    session_directory=target_dir,
+                    record=raw_rec,
+                ),
+                start_new_session=True,
+            )
+    elif kind == "push_task_revision":
+        fname = str(msg.get("filename") or "")
+        if (
+            fname.startswith("revision_")
+            and fname.endswith(".json")
+            and "/" not in fname
+            and "\\" not in fname
+        ):
+            dest = target_dir / "runtime" / "task" / fname
+            if not dest.exists():
+                _write_atomic_bytes(dest, base64.b64decode(str(msg.get("content_b64") or "")))
+    elif kind == "clear_task_stop":
+        stop_file = target_dir / "runtime" / "task" / "stop.json"
+        exp_cause, exp_rev = msg.get("cause"), msg.get("revision_number")
+        has_cause = isinstance(exp_cause, str) and bool(exp_cause)
+        has_rev = isinstance(exp_rev, int) and not isinstance(exp_rev, bool)
+        should_clear = True
+        if (has_cause or has_rev) and stop_file.is_file():
+            cur = _read_json(stop_file)
+            if (has_cause and cur.get("cause") != exp_cause) or (
+                has_rev and cur.get("revision_number") != exp_rev
+            ):
+                should_clear = False
+        if should_clear:
+            with suppress(OSError):
+                stop_file.unlink(missing_ok=True)
+    elif kind == "update_workflow_preferences" and rec_file.is_file():
+        _apply_workflow_preferences(target_name, target_dir, rec_file, msg)
+    elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
+        py = resolve_workflow_record_python(_read_json(rec_file), session_directory=target_dir)
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [
+                    py,
+                    "-m",
+                    "forersi.agent_runtimes.session_profiles",
+                    "--apply-account-control",
+                    str(target_dir),
+                    payload_b64,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30.0,
+                check=False,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+
+
+def _apply_workflow_preferences(
+    session_name: str, session_dir: Path, rec_file: Path, msg: Mapping[str, object]
+) -> None:
+    auto_res = msg.get("auto_resume_on_quota_reset")
+    raw_harness, has_model, raw_model = (
+        msg.get("harness"),
+        "entry_model" in msg,
+        msg.get("entry_model"),
+    )
+    prior_stat = None
+    with suppress(OSError):
+        prior_stat = rec_file.stat()
+    parsed = _read_json(rec_file)
+    _, eff_state, _ = _reconcile_record(parsed, session_directory=session_dir)
+    auto_changed = changed = False
+    if parsed:
+        if isinstance(auto_res, bool) and (
+            parsed.get("auto_resume_on_quota_reset") != auto_res
+            or not parsed.get("auto_resume_configured")
+        ):
+            parsed["auto_resume_on_quota_reset"] = auto_res
+            parsed["auto_resume_configured"] = True
+            auto_changed = changed = True
+        if isinstance(raw_harness, str) and raw_harness and parsed.get("harness") != raw_harness:
+            parsed["harness"] = raw_harness
+            changed = True
+        if (
+            has_model
+            and (raw_model is None or isinstance(raw_model, str))
+            and parsed.get("entry_model") != raw_model
+        ):
+            parsed["entry_model"] = raw_model
+            changed = True
+        if changed:
+            _write_atomic_bytes(
+                rec_file, (json.dumps(parsed, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            )
+            if prior_stat is not None and eff_state != "running":
+                with suppress(OSError):
+                    os.utime(rec_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
+
+    if (
+        isinstance(auto_res, bool)
+        and session_dir.parent.name != "subworkflows"
+        and (
+            auto_changed
+            or (auto_res and eff_state != "running")
+            or (
+                not auto_res
+                and any(
+                    (session_dir / "runtime" / f).is_file()
+                    for f in (".host-guardian.json", ".quota-auto-resume.json")
+                )
+            )
+        )
+    ):
+        py = resolve_workflow_record_python(parsed, session_directory=session_dir)
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [
+                    py,
+                    "-m",
+                    "forersi.workflow_runtimes.handoffs.quota_recovery",
+                    "--set-auto-resume",
+                    session_name,
+                    str(session_dir),
+                    "1" if auto_res else "0",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15.0,
+                check=False,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+
+
+# ------------------------------------------------------------------
+# Delta scanning, append streaming, and external harness transcripts
+# ------------------------------------------------------------------
+
+
+def _collect_session_delta(
+    session_dir: Path,
+    known_sigs: dict[str, tuple[int, ...]],
+    streamed_offsets: dict[str, tuple[int, int, int, int, int]],
+    codex_cache: dict[str, tuple[Path | None, float]],
+    host_res_bytes: bytes | None,
+) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
+    updates: dict[str, str] = {}
+    appends: list[tuple[str, str]] = []
+    current_paths: set[str] = set()
+    scan_targets = [
+        (session_dir, ""),
+        *((d, f"{INNER_MIRROR_PREFIX}{n}/") for n, d in _discover_managed_inners(session_dir)),
+    ]
+    rollouts, history_blobs = _collect_codex_virtual_entries(scan_targets, codex_cache)
+    rollouts.update(_collect_external_agy_and_claude_entries(scan_targets))
+
+    for root_dir, vprefix in scan_targets:
+        for walk_root, dir_names, file_names in os.walk(root_dir):
+            wpath = Path(walk_root)
+            rel_root = wpath.relative_to(root_dir)
+            if wpath.name == "workflow_archive" or rel_root.parts[-2:] == (
+                ".system_generated",
+                "logs",
+            ):
+                dir_names[:] = []
+            elif wpath.name == ".system_generated":
+                dir_names[:] = ["logs"] if "logs" in dir_names else []
+            else:
+                dir_names[:] = [d for d in sorted(dir_names) if _is_syncable_dir(d)]
+            for fname in sorted(file_names):
+                rel_path = (rel_root / fname) if rel_root.parts else Path(fname)
+                if not _should_sync_path(rel_path.parts):
+                    continue
+                rel_posix = f"{vprefix}{rel_path.as_posix()}"
+                if rel_posix in rollouts:
+                    continue
+                full = wpath / fname
+                try:
+                    st = full.stat()
+                except OSError:
+                    continue
+                sig = _file_signature(full, rel_path.parts, st)
+                current_paths.add(rel_posix)
+                if known_sigs.get(rel_posix) == sig:
+                    continue
+                if _is_append_stream_path(rel_path.parts):
+                    if (
+                        streamed := _read_append_chunks(
+                            full, rel_posix, st.st_size, streamed_offsets
+                        )
+                    ) is not None:
+                        if streamed[0] is not None:
+                            updates[rel_posix] = streamed[0]
+                        appends.extend(streamed[1])
+                        known_sigs[rel_posix] = sig
+                    continue
+                pre_wal = _sqlite_wal_sig(full) if fname == "lineage.sqlite3" else ()
+                data = _read_syncable_bytes(full, rel_path.parts, st.st_size)
+                if data is None:
+                    continue
+                if fname == "lineage.sqlite3" and _sqlite_wal_sig(full) == pre_wal:
+                    with suppress(OSError):
+                        sig = _file_signature(full, rel_path.parts, full.stat())
+                known_sigs[rel_posix] = sig
+                updates[rel_posix] = _encode_blob(data)
+
+    for vposix, hbytes in history_blobs.items():
+        hsig = (len(hbytes), zlib.crc32(hbytes))
+        current_paths.add(vposix)
+        if known_sigs.get(vposix) != hsig:
+            known_sigs[vposix] = hsig
+            updates[vposix] = _encode_blob(hbytes)
+
+    for vposix, rpath in rollouts.items():
+        try:
+            rst = rpath.stat()
+        except OSError:
+            continue
+        rsig = (rst.st_mtime_ns, rst.st_size)
+        current_paths.add(vposix)
+        if (
+            known_sigs.get(vposix) != rsig
+            and (streamed := _read_append_chunks(rpath, vposix, rst.st_size, streamed_offsets))
+            is not None
+        ):
+            if streamed[0] is not None:
+                updates[vposix] = streamed[0]
+            appends.extend(streamed[1])
+            known_sigs[vposix] = rsig
+
+    if host_res_bytes is not None:
+        hsig = (len(host_res_bytes), zlib.crc32(host_res_bytes))
+        encoded_hr: str | None = None
+        for _, vprefix in scan_targets:
+            vposix = f"{vprefix}{REMOTE_HOST_RESOURCES_RELATIVE_PATH}"
+            current_paths.add(vposix)
+            if known_sigs.get(vposix) != hsig:
+                if encoded_hr is None:
+                    encoded_hr = _encode_blob(host_res_bytes)
+                known_sigs[vposix] = hsig
+                updates[vposix] = encoded_hr
+
+    removed = sorted(set(known_sigs) - current_paths)
+    for k in removed:
+        known_sigs.pop(k, None)
+        streamed_offsets.pop(k, None)
+    return updates, appends, removed
+
+
+def _iter_workflow_roots(scan_targets: Sequence[tuple[Path, str]]) -> list[tuple[Path, str]]:
+    roots: list[tuple[Path, str]] = []
+    for base, vprefix in scan_targets:
+        roots.append((base, vprefix))
+        sub_dir = base / "subworkflows"
+        if sub_dir.is_dir():
+            with suppress(OSError):
+                roots.extend(
+                    (c, f"{vprefix}subworkflows/{c.name}/")
+                    for c in sorted(sub_dir.iterdir())
+                    if c.is_dir()
+                )
+    return roots
+
+
+def _collect_codex_virtual_entries(
+    scan_targets: Sequence[tuple[Path, str]],
+    codex_cache: dict[str, tuple[Path | None, float]],
+) -> tuple[dict[str, Path], dict[str, bytes]]:
+    owned_homes, owners, idx_members, idx_subs = _read_codex_index()
+    default_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    now = time.monotonic()
+    rollouts: dict[str, Path] = {}
+    histories: dict[str, bytes] = {}
+
+    for wf_root, prefix in _iter_workflow_roots(scan_targets):
+        codex_dir = wf_root / "runtime" / "harnesses" / "codex"
+        wf_keys = {str(wf_root), str(wf_root.resolve())}
+        owns_native = not _is_relocated_remote_dir(
+            wf_root, _read_json(wf_root / "runtime" / "workflow.json")
+        )
+        mem_threads: dict[str, list[str]] = {}
+        sub_threads: dict[str, list[str]] = {}
+        owned_idx: set[str] = set()
+        active_ids: set[str] = set()
+        all_ids: list[str] = []
+
+        def _lines(p: Path) -> Iterator[str]:
+            with suppress(OSError):
+                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if (s := ln.strip()) and "/" not in s and "\\" not in s:
+                        yield s
+
+        if codex_dir.is_dir():
+            for pat, bucket_map in (
+                ("*.history-ids", mem_threads),
+                ("*.subagent-ids", sub_threads),
+            ):
+                with suppress(OSError):
+                    for fp in sorted(codex_dir.glob(pat)):
+                        if (stem := fp.name.split(".", 1)[0]).startswith("member-"):
+                            b = bucket_map.setdefault(stem, [])
+                            for tid in _lines(fp):
+                                if tid not in b:
+                                    b.append(tid)
+                                if tid not in all_ids:
+                                    all_ids.append(tid)
+            with suppress(OSError):
+                for fp in sorted(codex_dir.glob("*.id")):
+                    for tid in _lines(fp):
+                        active_ids.add(tid)
+                        if tid not in all_ids:
+                            all_ids.append(tid)
+
+        for src_map, bucket_map in ((idx_members, mem_threads), (idx_subs, sub_threads)):
+            for (iwf, mname), tids in src_map.items():
+                if iwf in wf_keys and mname.startswith("member-"):
+                    b = bucket_map.setdefault(mname.split(".", 1)[0], [])
+                    for tid in tids:
+                        owned_idx.add(tid)
+                        if tid not in b:
+                            b.append(tid)
+
+        if not codex_dir.is_dir() and not mem_threads and not sub_threads:
+            continue
+        rel_codex = f"{prefix}runtime/harnesses/codex"
+        for suffix, bucket_map in ((".history-ids", mem_threads), (".subagent-ids", sub_threads)):
+            for stem, tids in sorted(bucket_map.items()):
+                if tids:
+                    histories[f"{rel_codex}/{stem}{suffix}"] = ("\n".join(tids) + "\n").encode(
+                        "utf-8"
+                    )
+                    for tid in tids:
+                        if tid not in all_ids:
+                            all_ids.append(tid)
+
+        for tid in all_ids:
+            foreign = any(o not in wf_keys for o in owners.get(tid, ()))
+            owned_home = next(
+                (owned_homes[(wk, tid)] for wk in wf_keys if (wk, tid) in owned_homes), None
+            )
+            can_native = (
+                owns_native
+                and not foreign
+                and (owned_home is not None or tid in owned_idx or tid in active_ids)
+            )
+            ckey = f"{rel_codex}:{tid}"
+            rfile: Path | None = None
+            if (cached := codex_cache.get(ckey)) is not None:
+                cpath, checked_at = cached
+                if cpath is not None and cpath.is_file():
+                    is_snap = codex_dir.is_dir() and _path_inside(cpath, codex_dir)
+                    if not (
+                        is_snap
+                        and can_native
+                        and (
+                            tid in active_ids
+                            or now - checked_at >= CODEX_MISSING_ROLLOUT_RECHECK_SECONDS
+                        )
+                    ):
+                        rfile = cpath
+                elif now - checked_at < CODEX_MISSING_ROLLOUT_RECHECK_SECONDS:
+                    continue
+            if rfile is None:
+                homes: list[Path] = []
+                if owned_home is not None and owns_native and not foreign:
+                    homes.append(owned_home)
+                if (
+                    owns_native
+                    and not foreign
+                    and (tid in owned_idx or tid in active_ids)
+                    and default_home not in homes
+                ):
+                    homes.append(default_home)
+                if codex_dir.is_dir() and codex_dir not in homes:
+                    homes.append(codex_dir)
+                rfile = _locate_codex_rollout(tid, homes)
+                codex_cache[ckey] = (rfile, now)
+            if rfile is not None:
+                rollouts[f"{rel_codex}/sessions/{rfile.name}"] = rfile
+    return rollouts, histories
+
+
+def _collect_external_agy_and_claude_entries(
+    scan_targets: Sequence[tuple[Path, str]],
+) -> dict[str, Path]:
+    state_dir = _user_state_dir()
+    agy_brains = [
+        p
+        for p in (
+            Path.home() / ".gemini" / "antigravity-cli" / "brain",
+            Path.home() / ".gemini" / "antigravity" / "brain",
+        )
+        if p.is_dir()
+    ]
+    if (ap := state_dir / "account_profiles" / "antigravity" / "profiles").is_dir():
         with suppress(OSError):
-            venv_bin = root_dir / ".venv" / bin_subdir
-            venv_python = venv_bin / python_name
-            if venv_python.is_file() and (venv_bin / cli_name).is_file():
-                return str(venv_python)
-    return discover_remote_forersi_python()
+            for pd in sorted(ap.iterdir()):
+                for sub in (
+                    pd / "brain",
+                    pd / ".gemini" / "antigravity-cli" / "brain",
+                    pd / ".gemini" / "antigravity" / "brain",
+                ):
+                    if sub.is_dir() and sub not in agy_brains:
+                        agy_brains.append(sub)
+
+    claude_roots: list[Path] = []
+    cl_acct = state_dir / "account_profiles" / "claude"
+    active_cid = str(_read_json(cl_acct / "active.json").get("profile_id") or "").strip()
+    if (
+        active_cid
+        and active_cid not in ("default", "none")
+        and (p := cl_acct / "profiles" / active_cid).is_dir()
+    ):
+        claude_roots.append(p)
+    if (
+        (env_cl := os.environ.get("CLAUDE_CONFIG_DIR", "").strip())
+        and not _is_foreign_os(env_cl)
+        and (p := _expand_user_path(env_cl)).is_dir()
+    ):
+        claude_roots.append(p)
+    if (def_cl := Path.home() / ".claude").is_dir():
+        claude_roots.append(def_cl)
+    if (cp := cl_acct / "profiles").is_dir():
+        with suppress(OSError):
+            claude_roots.extend(d for d in sorted(cp.iterdir()) if d.is_dir())
+    claude_roots = list(dict.fromkeys(claude_roots))
+
+    entries: dict[str, Path] = {}
+    for wf_root, prefix in _iter_workflow_roots(scan_targets):
+        if _is_relocated_remote_dir(wf_root, _read_json(wf_root / "runtime" / "workflow.json")):
+            continue
+        agy_dir = wf_root / "runtime" / "harnesses" / "agy"
+        if agy_dir.is_dir() and agy_brains:
+            seen_pairs: set[tuple[str, str]] = set()
+            for pat in ("member-*.history-ids", "member-*.id"):
+                with suppress(OSError):
+                    for mf in sorted(agy_dir.glob(pat)):
+                        if not (stem := mf.name.split(".", 1)[0]).startswith("member-"):
+                            continue
+                        for line in mf.read_text(encoding="utf-8", errors="replace").splitlines():
+                            cid = line.strip()
+                            if (
+                                cid
+                                and "/" not in cid
+                                and "\\" not in cid
+                                and (stem, cid) not in seen_pairs
+                            ):
+                                seen_pairs.add((stem, cid))
+                                owned = (
+                                    agy_dir
+                                    / "conversations"
+                                    / stem
+                                    / cid
+                                    / ".system_generated"
+                                    / "logs"
+                                    / "transcript.jsonl"
+                                )
+                                best_key = (
+                                    (owned.stat().st_size, owned.stat().st_mtime_ns)
+                                    if owned.is_file()
+                                    else (-1, -1)
+                                )
+                                best_path: Path | None = None
+                                for br in agy_brains:
+                                    ext = (
+                                        br / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                                    )
+                                    if not ext.is_file():
+                                        continue
+                                    with suppress(OSError):
+                                        if owned.is_file() and os.path.samefile(ext, owned):
+                                            continue
+                                        st = ext.stat()
+                                        if (st.st_size, st.st_mtime_ns) > best_key:
+                                            best_key, best_path = (st.st_size, st.st_mtime_ns), ext
+                                if best_path is not None:
+                                    entries[
+                                        f"{prefix}runtime/harnesses/agy/conversations/{stem}/{cid}/.system_generated/logs/transcript.jsonl"
+                                    ] = best_path
+
+        cl_dir = wf_root / "runtime" / "harnesses" / "claude"
+        if cl_dir.is_dir():
+            bindings: list[tuple[str, dict[str, object]]] = []
+            with suppress(OSError):
+                for hf in sorted(cl_dir.glob("member-*.history-sessions")):
+                    if (stem := hf.name.split(".", 1)[0]).startswith("member-"):
+                        for ln in hf.read_text(encoding="utf-8", errors="replace").splitlines():
+                            with suppress(ValueError):
+                                if isinstance(p := json.loads(ln), dict):
+                                    bindings.append((stem, p))
+                for sf in sorted(cl_dir.glob("member-*.session")):
+                    if (stem := sf.name.split(".", 1)[0]).startswith("member-") and (
+                        p := _read_json(sf)
+                    ):
+                        bindings.append((stem, p))
+            for stem, parsed in bindings:
+                cid = str(parsed.get("id") or "").strip()
+                if not cid or "/" in cid or "\\" in cid:
+                    continue
+                raw_prev = parsed.get("previous_transcript_links")
+                links = [str(parsed.get("transcript_link") or "").strip()] + [
+                    str(x).strip()
+                    for x in (raw_prev if isinstance(raw_prev, list) else ())
+                    if isinstance(x, str) and x.strip()
+                ]
+                cands = [
+                    _expand_user_path(s)
+                    for s in dict.fromkeys(links)
+                    if s and not _is_foreign_os(s)
+                ]
+                if not (cands and cands[0].is_file()):
+                    raw_prof = str(parsed.get("native_profile") or "").strip()
+                    profs = (
+                        [_expand_user_path(raw_prof)]
+                        if raw_prof and not _is_foreign_os(raw_prof)
+                        else []
+                    ) + claude_roots
+                    for pd in dict.fromkeys(profs):
+                        if (pr := pd / "projects").is_dir():
+                            with suppress(OSError):
+                                cands.extend(sorted(pr.glob(f"*/{cid}.jsonl")))
+                owned_cl = cl_dir / "projects" / "agents" / stem / f"{cid}.jsonl"
+                best_k = (
+                    (owned_cl.stat().st_size, owned_cl.stat().st_mtime_ns)
+                    if owned_cl.is_file()
+                    else (-1, -1)
+                )
+                best_cl: Path | None = None
+                for c in dict.fromkeys(cands):
+                    with suppress(OSError):
+                        if c.is_symlink() and not _path_inside(c.resolve(), wf_root):
+                            continue
+                        if not c.is_file() or (
+                            owned_cl.is_file() and os.path.samefile(c, owned_cl)
+                        ):
+                            continue
+                        st = c.stat()
+                        if (not c.is_symlink() and st.st_nlink > 1) or (
+                            st.st_size,
+                            st.st_mtime_ns,
+                        ) <= best_k:
+                            continue
+                        best_k, best_cl = (st.st_size, st.st_mtime_ns), c
+                if best_cl is not None:
+                    entries[
+                        f"{prefix}runtime/harnesses/claude/projects/agents/{stem}/{cid}.jsonl"
+                    ] = best_cl
+    return entries
 
 
-def emit_delta_frames(
+# ------------------------------------------------------------------
+# Low-level framing, SQLite backup, process liveness, and path helpers
+# ------------------------------------------------------------------
+
+
+def _serialize_host_resources(session_dir: Path) -> bytes:
+    return (
+        json.dumps(sample_host_resources(session_dir), separators=(",", ":"), sort_keys=True) + "\n"
+    ).encode("utf-8")
+
+
+def _encode_blob(raw: bytes) -> str:
+    return base64.b64encode(zlib.compress(raw, level=3)).decode("ascii")
+
+
+def _emit_frame(payload: Mapping[str, object]) -> None:
+    line = (
+        REMOTE_PROTOCOL_PREFIX + json.dumps(dict(payload), separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+
+
+def _emit_delta_frames(
     updates: Mapping[str, str],
     appends: Sequence[tuple[str, str]],
     removed: Sequence[str],
     *,
     initial: bool,
 ) -> None:
-    """Split `updates`, `appends`, and `removed` into bounded `delta` frames tagged with `batch_complete`."""
     removed_list = list(removed)
     if not updates and not appends:
-        emit_protocol_frame(
+        _emit_frame(
             {
                 "type": "delta",
                 "initial": initial,
@@ -453,2172 +1034,667 @@ def emit_delta_frames(
             }
         )
         return
-
-    packed_batches: list[tuple[dict[str, str], list[list[str]]]] = []
-    current_updates: dict[str, str] = {}
-    current_appends: list[list[str]] = []
-    current_encoded_bytes = 0
-    all_entries: list[tuple[bool, str, str]] = [
+    batches: list[tuple[dict[str, str], list[list[str]]]] = []
+    cur_u: dict[str, str] = {}
+    cur_a: list[list[str]] = []
+    cur_b = 0
+    for is_app, k, v in (
         *((False, k, v) for k, v in updates.items()),
         *((True, k, v) for k, v in appends),
-    ]
-    for is_append, relative_posix, encoded_blob in all_entries:
-        entry_bytes = len(relative_posix) + len(encoded_blob) + 12
-        if (
-            current_updates or current_appends
-        ) and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
-            packed_batches.append((current_updates, current_appends))
-            current_updates = {}
-            current_appends = []
-            current_encoded_bytes = 0
-        if is_append:
-            current_appends.append([relative_posix, encoded_blob])
+    ):
+        sz = len(k) + len(v) + 12
+        if (cur_u or cur_a) and cur_b + sz > MAX_DELTA_FRAME_ENCODED_BYTES:
+            batches.append((cur_u, cur_a))
+            cur_u, cur_a, cur_b = {}, [], 0
+        if is_app:
+            cur_a.append([k, v])
         else:
-            current_updates[relative_posix] = encoded_blob
-        current_encoded_bytes += entry_bytes
-    if current_updates or current_appends:
-        packed_batches.append((current_updates, current_appends))
-
-    total_batches = len(packed_batches)
-    for batch_index, (batch_updates, batch_appends) in enumerate(packed_batches):
+            cur_u[k] = v
+        cur_b += sz
+    if cur_u or cur_a:
+        batches.append((cur_u, cur_a))
+    for i, (bu, ba) in enumerate(batches):
         frame: dict[str, object] = {
             "type": "delta",
             "initial": initial,
-            "batch_complete": batch_index == total_batches - 1,
-            "updates": batch_updates,
-            "removed": removed_list if batch_index == 0 else [],
+            "batch_complete": i == len(batches) - 1,
+            "updates": bu,
+            "removed": removed_list if i == 0 else [],
         }
-        if batch_appends:
-            frame["appends"] = batch_appends
-        emit_protocol_frame(frame)
+        if ba:
+            frame["appends"] = ba
+        _emit_frame(frame)
 
 
-def drain_pending_commands(
-    command_queue: queue.Queue[bytes | None],
-    *,
-    timeout: float,
-) -> list[bytes | None]:
-    """Block up to `timeout` seconds for one command line, then drain any queued follow-ups."""
+def _drain_commands(q: queue.Queue[bytes | None], *, timeout: float) -> list[bytes | None]:
     batch: list[bytes | None] = []
     try:
-        batch.append(command_queue.get(timeout=timeout))
+        batch.append(q.get(timeout=timeout))
         while True:
-            try:
-                batch.append(command_queue.get_nowait())
-            except queue.Empty:
-                break
+            batch.append(q.get_nowait())
     except queue.Empty:
         pass
     return batch
 
 
-def collect_session_delta(
-    session_directory: Path,
-    known_signatures: dict[str, tuple[int, ...]],
-    streamed_offsets: dict[str, tuple[int, int, int, int, int]],
-    codex_rollout_cache: dict[str, tuple[Path | None, float]],
-    host_resources_bytes: bytes | None = None,
-) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
-    """Scan `session_directory`, managed inner sessions, and Codex rollouts into compressed deltas."""
-    updates: dict[str, str] = {}
-    appends: list[tuple[str, str]] = []
-    current_paths: set[str] = set()
-    managed_inners = discover_remote_managed_inner_directories(session_directory)
-    scan_targets: list[tuple[Path, str]] = [
-        (session_directory, ""),
-        *(
-            (inner_dir, f"{INNER_MIRROR_PREFIX}{inner_name}/")
-            for inner_name, inner_dir in managed_inners
-        ),
-    ]
-    rollout_files, history_payloads = collect_codex_virtual_entries(
-        scan_targets, codex_rollout_cache
-    )
-    rollout_files.update(collect_external_agy_and_claude_entries(scan_targets))
-
-    for root_dir, virtual_prefix in scan_targets:
-        for walk_root, directory_names, file_names in os.walk(root_dir):
-            walk_path = Path(walk_root)
-            relative_root = walk_path.relative_to(root_dir)
-            if walk_path.name == "workflow_archive":
-                directory_names[:] = []
-            elif walk_path.name == ".system_generated":
-                directory_names[:] = ["logs"] if "logs" in directory_names else []
-            elif relative_root.parts[-2:] == (".system_generated", "logs"):
-                directory_names[:] = []
-            else:
-                directory_names[:] = [
-                    name for name in sorted(directory_names) if is_syncable_directory_name(name)
-                ]
-            for file_name in sorted(file_names):
-                relative_path = (
-                    (relative_root / file_name) if relative_root.parts else Path(file_name)
-                )
-                if not should_sync_relative_path(relative_path.parts):
-                    continue
-                local_posix = relative_path.as_posix()
-                relative_posix = f"{virtual_prefix}{local_posix}"
-                if relative_posix in rollout_files:
-                    continue
-                full_path = walk_path / file_name
-                try:
-                    file_stat = full_path.stat()
-                except OSError:
-                    continue
-                signature = build_file_signature(full_path, relative_path.parts, file_stat)
-                current_paths.add(relative_posix)
-                if known_signatures.get(relative_posix) == signature:
-                    continue
-                if is_append_stream_path(relative_path.parts):
-                    streamed = read_append_stream_chunks(
-                        full_path, relative_posix, file_stat.st_size, streamed_offsets
-                    )
-                    if streamed is None:
-                        continue
-                    base_blob, extra_chunks = streamed
-                    if base_blob is not None:
-                        updates[relative_posix] = base_blob
-                    appends.extend(extra_chunks)
-                    known_signatures[relative_posix] = signature
-                    continue
-                pre_wal_signature = (
-                    read_sqlite_wal_signature(full_path) if file_name == "lineage.sqlite3" else ()
-                )
-                payload_bytes = read_syncable_file_bytes(
-                    full_path, relative_path.parts, file_stat.st_size
-                )
-                if payload_bytes is None:
-                    continue
-                if (
-                    file_name == "lineage.sqlite3"
-                    and read_sqlite_wal_signature(full_path) == pre_wal_signature
-                ):
-                    with suppress(OSError):
-                        signature = build_file_signature(
-                            full_path, relative_path.parts, full_path.stat()
-                        )
-                known_signatures[relative_posix] = signature
-                updates[relative_posix] = encode_compressed_blob(payload_bytes)
-
-    for virtual_history_posix, history_bytes in history_payloads.items():
-        history_signature = (len(history_bytes), zlib.crc32(history_bytes))
-        current_paths.add(virtual_history_posix)
-        if known_signatures.get(virtual_history_posix) == history_signature:
-            continue
-        known_signatures[virtual_history_posix] = history_signature
-        updates[virtual_history_posix] = encode_compressed_blob(history_bytes)
-
-    for virtual_posix, rollout_path in rollout_files.items():
-        try:
-            rollout_stat = rollout_path.stat()
-        except OSError:
-            continue
-        rollout_signature = (rollout_stat.st_mtime_ns, rollout_stat.st_size)
-        current_paths.add(virtual_posix)
-        if known_signatures.get(virtual_posix) == rollout_signature:
-            continue
-        streamed_rollout = read_append_stream_chunks(
-            rollout_path, virtual_posix, rollout_stat.st_size, streamed_offsets
-        )
-        if streamed_rollout is None:
-            continue
-        base_blob, extra_chunks = streamed_rollout
-        if base_blob is not None:
-            updates[virtual_posix] = base_blob
-        appends.extend(extra_chunks)
-        known_signatures[virtual_posix] = rollout_signature
-
-    if host_resources_bytes is not None:
-        host_signature = (len(host_resources_bytes), zlib.crc32(host_resources_bytes))
-        encoded_host_resources: str | None = None
-        for _, virtual_prefix in scan_targets:
-            virtual_host_posix = f"{virtual_prefix}{REMOTE_HOST_RESOURCES_RELATIVE_PATH}"
-            current_paths.add(virtual_host_posix)
-            if known_signatures.get(virtual_host_posix) != host_signature:
-                if encoded_host_resources is None:
-                    encoded_host_resources = encode_compressed_blob(host_resources_bytes)
-                known_signatures[virtual_host_posix] = host_signature
-                updates[virtual_host_posix] = encoded_host_resources
-
-    removed_paths = sorted(set(known_signatures) - current_paths)
-    for removed_key in removed_paths:
-        known_signatures.pop(removed_key, None)
-        streamed_offsets.pop(removed_key, None)
-    return updates, appends, removed_paths
-
-
-def encode_compressed_blob(raw_bytes: bytes) -> str:
-    """Compress `raw_bytes` with zlib level 3 and return an ASCII Base64 string."""
-    return base64.b64encode(zlib.compress(raw_bytes, level=3)).decode("ascii")
-
-
-def is_append_stream_path(relative_parts: Sequence[str]) -> bool:
-    """Return `True` for append-only `.jsonl` transcripts and ledgers across root, inner, and sidecars."""
-    tail = tuple(relative_parts)
+def _is_append_stream_path(parts: Sequence[str]) -> bool:
+    tail = tuple(parts)
     if len(tail) >= 2 and tail[0] == "@inner":
         tail = tail[2:]
     if len(tail) >= 2 and tail[0] == "subworkflows":
         tail = tail[2:]
     if len(tail) < 2 or tail[0] != "runtime" or not tail[-1].endswith(".jsonl"):
         return False
-    if len(tail) == 2:
-        return tail[1] == "activity.jsonl"
-    if len(tail) == 3 and tail[1] == "turn_senders":
-        return True
-    return len(tail) >= 4 and tail[1] == "harnesses"
+    return (
+        (len(tail) == 2 and tail[1] == "activity.jsonl")
+        or (len(tail) == 3 and tail[1] == "turn_senders")
+        or (len(tail) >= 4 and tail[1] == "harnesses")
+    )
 
 
-def read_append_stream_chunks(
+def _read_append_chunks(
     full_path: Path,
-    relative_posix: str,
+    rel_posix: str,
     file_size: int,
-    streamed_offsets: dict[str, tuple[int, int, int, int, int]],
+    offsets: dict[str, tuple[int, int, int, int, int]],
 ) -> tuple[str | None, list[tuple[str, str]]] | None:
-    """Read incremental or chunked-initial compressed slices for an append-only `.jsonl` stream."""
     try:
-        with full_path.open("rb") as handle:
-            prev = streamed_offsets.get(relative_posix)
-            if prev is not None:
-                prev_offset, prev_hcrc, prev_hlen, prev_tcrc, prev_tlen = prev
-                head_bytes = handle.read(min(256, max(0, file_size)))
-                head_ok = file_size >= prev_offset and (
-                    prev_hlen == 0
-                    or (
-                        len(head_bytes) >= prev_hlen
-                        and zlib.crc32(head_bytes[:prev_hlen]) == prev_hcrc
-                    )
+        with full_path.open("rb") as fh:
+            if (prev := offsets.get(rel_posix)) is not None:
+                poff, phcrc, phlen, ptcrc, ptlen = prev
+                head = fh.read(min(256, max(0, file_size)))
+                head_ok = file_size >= poff and (
+                    phlen == 0 or (len(head) >= phlen and zlib.crc32(head[:phlen]) == phcrc)
                 )
-                seam_bytes = b""
+                seam = b""
                 seam_ok = head_ok
-                if head_ok and prev_tlen > 0:
-                    handle.seek(prev_offset - prev_tlen)
-                    seam_bytes = handle.read(prev_tlen)
-                    seam_ok = len(seam_bytes) == prev_tlen and zlib.crc32(seam_bytes) == prev_tcrc
+                if head_ok and ptlen > 0:
+                    fh.seek(poff - ptlen)
+                    seam = fh.read(ptlen)
+                    seam_ok = len(seam) == ptlen and zlib.crc32(seam) == ptcrc
                 if seam_ok:
-                    if file_size == prev_offset:
+                    if file_size == poff:
                         return (None, [])
-                    handle.seek(prev_offset)
-                    extra_chunks: list[tuple[str, str]] = []
-                    rolling_tail = seam_bytes
-                    added = 0
-                    while True:
-                        chunk = handle.read(APPEND_STREAM_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        extra_chunks.append((relative_posix, encode_compressed_blob(chunk)))
+                    fh.seek(poff)
+                    extra: list[tuple[str, str]] = []
+                    tail, added = seam, 0
+                    while chunk := fh.read(APPEND_STREAM_CHUNK_BYTES):
+                        extra.append((rel_posix, _encode_blob(chunk)))
                         added += len(chunk)
-                        rolling_tail = (
-                            chunk[-256:] if len(chunk) >= 256 else (rolling_tail + chunk)[-256:]
-                        )
-                    if added == 0:
+                        tail = chunk[-256:] if len(chunk) >= 256 else (tail + chunk)[-256:]
+                    if not added:
                         return (None, [])
-                    new_offset = prev_offset + added
-                    if prev_hlen == 0:
-                        handle.seek(0)
-                        new_head = handle.read(min(256, new_offset))
-                        eff_hcrc = zlib.crc32(new_head)
-                        eff_hlen = len(new_head)
-                    else:
-                        eff_hcrc = prev_hcrc
-                        eff_hlen = prev_hlen
-                    streamed_offsets[relative_posix] = (
-                        new_offset,
-                        eff_hcrc,
-                        eff_hlen,
-                        zlib.crc32(rolling_tail),
-                        len(rolling_tail),
-                    )
-                    return (None, extra_chunks)
-
-            handle.seek(0)
-            first_chunk = handle.read(APPEND_STREAM_CHUNK_BYTES)
-            head_slice = first_chunk[:256]
-            rolling_tail = first_chunk[-256:]
-            base_blob = encode_compressed_blob(first_chunk)
-            total_read = len(first_chunk)
-            extra_chunks = []
-            while True:
-                chunk = handle.read(APPEND_STREAM_CHUNK_BYTES)
-                if not chunk:
-                    break
-                extra_chunks.append((relative_posix, encode_compressed_blob(chunk)))
-                total_read += len(chunk)
-                rolling_tail = chunk[-256:] if len(chunk) >= 256 else (rolling_tail + chunk)[-256:]
-            streamed_offsets[relative_posix] = (
-                total_read,
-                zlib.crc32(head_slice),
-                len(head_slice),
-                zlib.crc32(rolling_tail),
-                len(rolling_tail),
+                    new_off = poff + added
+                    if phlen == 0:
+                        fh.seek(0)
+                        nh = fh.read(min(256, new_off))
+                        phcrc, phlen = zlib.crc32(nh), len(nh)
+                    offsets[rel_posix] = (new_off, phcrc, phlen, zlib.crc32(tail), len(tail))
+                    return (None, extra)
+            fh.seek(0)
+            first = fh.read(APPEND_STREAM_CHUNK_BYTES)
+            head_s, tail, total = first[:256], first[-256:], len(first)
+            extra = []
+            while chunk := fh.read(APPEND_STREAM_CHUNK_BYTES):
+                extra.append((rel_posix, _encode_blob(chunk)))
+                total += len(chunk)
+                tail = chunk[-256:] if len(chunk) >= 256 else (tail + chunk)[-256:]
+            offsets[rel_posix] = (
+                total,
+                zlib.crc32(head_s),
+                len(head_s),
+                zlib.crc32(tail),
+                len(tail),
             )
-            return (base_blob, extra_chunks)
+            return (_encode_blob(first), extra)
     except OSError:
         return None
 
 
-def discover_remote_managed_inner_directories(session_directory: Path) -> list[tuple[str, Path]]:
-    """Return up to 2 recent managed inner `(session_name, directory)` pairs for outer RSI sessions."""
-    ckpt = _read_json(session_directory / "runtime" / "workflow" / "checkpoint.json")
-    if not ckpt:
-        return []
-    refs: list[str] = []
+def _discover_managed_inners(session_dir: Path) -> list[tuple[str, Path]]:
+    ckpt = _read_json(session_dir / "runtime" / "workflow" / "checkpoint.json")
     raw_managed = ckpt.get("managed_inner_sessions")
-    if isinstance(raw_managed, list):
-        for item in raw_managed:
-            if isinstance(item, str) and item.strip():
-                refs.append(item.strip())
-    active_ref = ckpt.get("active_inner_session")
-    if isinstance(active_ref, str) and active_ref.strip() and active_ref.strip() not in refs:
-        refs.append(active_ref.strip())
-    if not refs:
-        return []
-
-    output_root = session_directory.parent
-    sub_root = session_directory / "subworkflows"
+    refs: list[str] = [
+        x.strip()
+        for x in (raw_managed if isinstance(raw_managed, list) else ())
+        if isinstance(x, str) and x.strip()
+    ]
+    if (
+        isinstance(act := ckpt.get("active_inner_session"), str)
+        and act.strip()
+        and act.strip() not in refs
+    ):
+        refs.append(act.strip())
+    out_root, sub_root = session_dir.parent, session_dir / "subworkflows"
     found: list[tuple[str, Path]] = []
     seen_dirs: set[Path] = set()
     seen_names: set[str] = set()
-    for raw_ref in refs:
-        leaf = raw_ref.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-        cand = Path(raw_ref).expanduser()
-        candidates = (cand, output_root / leaf) if cand.is_absolute() else (output_root / leaf,)
-        for cpath in candidates:
+    for raw in refs:
+        leaf = raw.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        cand = _expand_user_path(raw)
+        for p in (cand, out_root / leaf) if cand.is_absolute() else (out_root / leaf,):
             with suppress(OSError):
-                resolved = cpath.resolve()
+                r = p.resolve()
                 if (
-                    resolved != session_directory.resolve()
-                    and not remote_path_is_inside(resolved, sub_root)
-                    and resolved not in seen_dirs
-                    and resolved.name
-                    and resolved.name not in seen_names
-                    and resolved.is_dir()
+                    r != session_dir.resolve()
+                    and not _path_inside(r, sub_root)
+                    and r not in seen_dirs
+                    and r.name
+                    and r.name not in seen_names
+                    and r.is_dir()
                     and (
-                        (resolved / "runtime" / "workflow.json").is_file()
-                        or (resolved / "explorations" / "lineage.sqlite3").is_file()
+                        (r / "runtime" / "workflow.json").is_file()
+                        or (r / "explorations" / "lineage.sqlite3").is_file()
                     )
                 ):
-                    seen_dirs.add(resolved)
-                    seen_names.add(resolved.name)
-                    found.append((resolved.name, resolved))
+                    seen_dirs.add(r)
+                    seen_names.add(r.name)
+                    found.append((r.name, r))
                     break
     return found[-2:]
 
 
-def sample_host_resources(target_path: Path) -> dict[str, object]:
-    """Sample zero-subprocess host OS, CPU, RAM, GPU, load, and disk headroom using stdlib only."""
-    sys_name = platform.system()
-    os_label = "macOS" if sys_name == "Darwin" else (sys_name or "Host")
-    arch = platform.machine() or ""
-    os_arch = f"{os_label} {arch}".strip()
-    cpu_cores = max(1, os.cpu_count() or 1)
-
-    load_1m: float | None = None
-    getloadavg_fn = getattr(os, "getloadavg", None)
-    if callable(getloadavg_fn):
-        with suppress(OSError):
-            load_tuple = getloadavg_fn()
-            if isinstance(load_tuple, tuple) and load_tuple:
-                load_1m = round(float(load_tuple[0]), 1)
-
-    ram_total_raw, ram_avail_raw = _detect_ram_gib()
-    ram_total_gib = round(ram_total_raw, 1) if ram_total_raw is not None else None
-    ram_available_gib = round(ram_avail_raw, 1) if ram_avail_raw is not None else None
-    gpu_summary = _detect_host_gpus()
-
-    disk_free_gib = 0.0
-    disk_total_gib = 0.0
-    disk_used_pct = 0.0
-    probe = target_path if target_path.exists() else Path.cwd()
-    with suppress(OSError):
-        usage = shutil.disk_usage(probe)
-        gib = float(1024**3)
-        disk_free_gib = round(usage.free / gib, 1)
-        disk_total_gib = round(usage.total / gib, 1)
-        if usage.total > 0:
-            disk_used_pct = round((usage.used / usage.total) * 100.0, 1)
-
-    return {
-        "os_arch": os_arch,
-        "cpu_cores": cpu_cores,
-        "load_1m": load_1m,
-        "ram_total_gib": ram_total_gib,
-        "ram_available_gib": ram_available_gib,
-        "gpu_summary": gpu_summary,
-        "disk_free_gib": disk_free_gib,
-        "disk_total_gib": disk_total_gib,
-        "disk_used_pct": disk_used_pct,
-    }
+def _resolve_target_workflow_dir(session_dir: Path, raw_sub: object) -> Path | None:
+    if raw_sub is None or raw_sub == "":
+        return session_dir
+    if not isinstance(raw_sub, str) or not (scope := raw_sub.strip().strip("/")):
+        return session_dir if raw_sub == "" else None
+    base = session_dir
+    if scope.startswith(INNER_MIRROR_PREFIX):
+        iname, _, tail = scope[len(INNER_MIRROR_PREFIX) :].partition("/")
+        if (idir := dict(_discover_managed_inners(session_dir)).get(iname)) is None:
+            return None
+        if not tail:
+            return idir
+        base, scope = idir, tail.removeprefix("subworkflows/")
+    sname = scope.removeprefix("subworkflows/")
+    if not sname or sname in (".", "..") or "/" in sname or "\\" in sname:
+        return None
+    cand = (base / "subworkflows" / sname).resolve()
+    return cand if cand.parent == (base / "subworkflows").resolve() and cand.is_dir() else None
 
 
-def _serialize_host_resources(session_directory: Path) -> bytes:
-    """Serialize `sample_host_resources(session_directory)` to deterministic JSON bytes."""
-    payload = sample_host_resources(session_directory)
-    return (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
-
-
-def _detect_ram_gib() -> tuple[float | None, float | None]:
-    """Detect `(total_gib, available_gib)` physical RAM without spawning subprocesses."""
-    gib = float(1024**3)
-    kib_per_gib = float(1024**2)
-    total_gib: float | None = None
-    avail_gib: float | None = None
-
-    meminfo = Path("/proc/meminfo")
-    if meminfo.is_file():
-        with suppress(OSError, ValueError):
-            for raw_line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if raw_line.startswith("MemTotal:"):
-                    parts = raw_line.split()
-                    if len(parts) >= 2 and int(parts[1]) > 0:
-                        total_gib = int(parts[1]) / kib_per_gib
-                elif raw_line.startswith("MemAvailable:"):
-                    parts = raw_line.split()
-                    if len(parts) >= 2 and int(parts[1]) >= 0:
-                        avail_gib = int(parts[1]) / kib_per_gib
-                if total_gib is not None and avail_gib is not None:
-                    return (total_gib, avail_gib)
-
-    sysconf_fn = getattr(os, "sysconf", None)
-    page_size = 0
-    if callable(sysconf_fn):
-        with suppress(OSError, ValueError, KeyError):
-            page_size = int(sysconf_fn("SC_PAGE_SIZE"))
-            phys_pages = int(sysconf_fn("SC_PHYS_PAGES"))
-            if total_gib is None and page_size > 0 and phys_pages > 0:
-                total_gib = (page_size * phys_pages) / gib
-
-    if (
-        sys.platform == "darwin"
-        and avail_gib is None
-        and page_size > 0
-        and _DARWIN_LIBC is not None
-    ):
-        with suppress(OSError, AttributeError, ValueError, TypeError):
-            host_port = int(_DARWIN_LIBC.mach_host_self())
-            if host_port:
-                try:
-                    vm_stat = _DarwinVmStatistics64()
-                    word_count = ctypes.c_uint32(
-                        ctypes.sizeof(_DarwinVmStatistics64) // ctypes.sizeof(ctypes.c_uint32)
-                    )
-                    if (
-                        _DARWIN_LIBC.host_statistics64(
-                            host_port,
-                            _DARWIN_HOST_VM_INFO64,
-                            ctypes.byref(vm_stat),
-                            ctypes.byref(word_count),
-                        )
-                        == 0
-                    ):
-                        reclaimable = max(
-                            0,
-                            int(vm_stat.free_count)
-                            + int(vm_stat.inactive_count)
-                            + int(vm_stat.purgeable_count),
-                        )
-                        if reclaimable > 0:
-                            cand_avail = (reclaimable * page_size) / gib
-                            avail_gib = (
-                                min(total_gib, cand_avail) if total_gib is not None else cand_avail
-                            )
-                finally:
-                    if _DARWIN_TASK_SELF:
-                        _DARWIN_LIBC.mach_port_deallocate(_DARWIN_TASK_SELF, host_port)
-
-    if sys.platform == "win32":
-        with suppress(OSError, AttributeError, ValueError, TypeError):
-
-            class MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            mem_stat = MemoryStatusEx()
-            mem_stat.dwLength = ctypes.sizeof(MemoryStatusEx)
-            windll = getattr(ctypes, "windll", None)
-            if (
-                windll is not None
-                and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_stat))
-                and mem_stat.ullTotalPhys > 0
-            ):
-                total_gib = float(mem_stat.ullTotalPhys) / gib
-                avail_gib = float(mem_stat.ullAvailPhys) / gib
-    return (total_gib, avail_gib)
-
-
-def _detect_host_gpus() -> str:
-    """Detect installed NVIDIA or AMD Instinct GPUs from `/proc` or `/sys` without subprocesses."""
-    models: list[str] = []
-    nvidia_dir = Path("/proc/driver/nvidia/gpus")
-    if nvidia_dir.is_dir():
-        with suppress(OSError):
-            for entry in sorted(nvidia_dir.iterdir()):
-                info_file = entry / "information"
-                if not info_file.is_file():
-                    continue
-                for raw_line in info_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if raw_line.startswith("Model:"):
-                        model = " ".join(raw_line.partition(":")[2].split())
-                        if model:
-                            models.append(model)
-                        break
-    if not models:
-        kfd_nodes = Path("/sys/class/kfd/kfd/topology/nodes")
-        if kfd_nodes.is_dir():
-            with suppress(OSError):
-                for node_dir in sorted(kfd_nodes.iterdir()):
-                    props_file = node_dir / "properties"
-                    if not props_file.is_file():
-                        continue
-                    simd_count = 0
-                    mkt_name = ""
-                    for raw_line in props_file.read_text(
-                        encoding="utf-8", errors="ignore"
-                    ).splitlines():
-                        parts = raw_line.split(None, 1)
-                        if len(parts) != 2:
-                            continue
-                        if parts[0] == "simd_count":
-                            with suppress(ValueError):
-                                simd_count = int(parts[1].strip())
-                        elif parts[0] == "marketing_name":
-                            mkt_name = " ".join(parts[1].split())
-                    if simd_count > 0:
-                        models.append(mkt_name or "AMD GPU")
-    if not models:
-        return ""
-    counts: dict[str, int] = {}
-    for name in models:
-        counts[name] = counts.get(name, 0) + 1
-    return ", ".join(f"{cnt}× {name}" for name, cnt in counts.items())
-
-
-def collect_codex_virtual_entries(
-    scan_targets: Sequence[tuple[Path, str]],
-    codex_rollout_cache: dict[str, tuple[Path | None, float]],
-) -> tuple[dict[str, Path], dict[str, bytes]]:
-    """Collect external Codex rollout JSONL paths and `.history-ids`/`.subagent-ids` virtual blobs."""
-    workflow_roots: list[tuple[Path, str]] = []
-    for base_root, virtual_prefix in scan_targets:
-        workflow_roots.append((base_root, virtual_prefix))
-        subworkflows_directory = base_root / "subworkflows"
-        if subworkflows_directory.is_dir():
-            with suppress(OSError):
-                for child_directory in sorted(subworkflows_directory.iterdir()):
-                    if child_directory.is_dir():
-                        workflow_roots.append(
-                            (
-                                child_directory,
-                                f"{virtual_prefix}subworkflows/{child_directory.name}/",
-                            )
-                        )
-
-    (
-        owned_homes,
-        thread_owners,
-        indexed_workflow_members,
-        indexed_workflow_subagents,
-    ) = read_remote_codex_index()
-    default_codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    now_monotonic = time.monotonic()
-    rollout_entries: dict[str, Path] = {}
-    history_entries: dict[str, bytes] = {}
-
-    for workflow_root, root_prefix in workflow_roots:
-        codex_directory = workflow_root / "runtime" / "harnesses" / "codex"
-        workflow_keys = {str(workflow_root), str(workflow_root.resolve())}
-        owns_native_storage = not is_remote_relocated_session_directory(
-            workflow_root,
-            _read_json(workflow_root / "runtime" / "workflow.json") or {},
-        )
-        matched_member_threads: dict[str, list[str]] = {}
-        matched_subagent_threads: dict[str, list[str]] = {}
-        owned_indexed_threads: set[str] = set()
-        active_id_file_threads: set[str] = set()
-        discovered_thread_ids: list[str] = []
-
-        def iter_file_thread_ids(file_path: Path) -> Iterator[str]:
-            with suppress(OSError):
-                for raw_line in file_path.read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines():
-                    candidate_id = raw_line.strip()
-                    if candidate_id and "/" not in candidate_id and "\\" not in candidate_id:
-                        yield candidate_id
-
-        if codex_directory.is_dir():
-            for pattern, target_threads in (
-                ("*.history-ids", matched_member_threads),
-                ("*.subagent-ids", matched_subagent_threads),
-            ):
-                files: list[Path] = []
-                with suppress(OSError):
-                    files = sorted(codex_directory.glob(pattern))
-                for record_path in files:
-                    stem = record_path.name.split(".", 1)[0]
-                    if not stem.startswith("member-"):
-                        continue
-                    bucket = target_threads.setdefault(stem, [])
-                    for thread_id in iter_file_thread_ids(record_path):
-                        if thread_id not in bucket:
-                            bucket.append(thread_id)
-                        if thread_id not in discovered_thread_ids:
-                            discovered_thread_ids.append(thread_id)
-            id_files: list[Path] = []
-            with suppress(OSError):
-                id_files = sorted(codex_directory.glob("*.id"))
-            for id_file in id_files:
-                for thread_id in iter_file_thread_ids(id_file):
-                    active_id_file_threads.add(thread_id)
-                    if thread_id not in discovered_thread_ids:
-                        discovered_thread_ids.append(thread_id)
-
-        for indexed_source, target_threads in (
-            (indexed_workflow_members, matched_member_threads),
-            (indexed_workflow_subagents, matched_subagent_threads),
-        ):
-            for (indexed_workflow, member_name), thread_list in indexed_source.items():
-                if indexed_workflow in workflow_keys and member_name.startswith("member-"):
-                    stem = member_name.split(".", 1)[0]
-                    bucket = target_threads.setdefault(stem, [])
-                    for item_id in thread_list:
-                        owned_indexed_threads.add(item_id)
-                        if item_id not in bucket:
-                            bucket.append(item_id)
-
-        if (
-            not codex_directory.is_dir()
-            and not matched_member_threads
-            and not matched_subagent_threads
-        ):
-            continue
-
-        relative_codex_posix = f"{root_prefix}runtime/harnesses/codex"
-
-        for suffix, target_threads in (
-            (".history-ids", matched_member_threads),
-            (".subagent-ids", matched_subagent_threads),
-        ):
-            for stem, thread_list in sorted(target_threads.items()):
-                if thread_list:
-                    history_entries[f"{relative_codex_posix}/{stem}{suffix}"] = (
-                        "\n".join(thread_list) + "\n"
-                    ).encode("utf-8")
-                    for item_id in thread_list:
-                        if item_id not in discovered_thread_ids:
-                            discovered_thread_ids.append(item_id)
-
-        for thread_id in discovered_thread_ids:
-            if "/" in thread_id or "\\" in thread_id:
-                continue
-            is_foreign_thread = any(
-                owner not in workflow_keys for owner in thread_owners.get(thread_id, ())
-            )
-            owned_home = next(
-                (
-                    owned_homes[(workflow_key, thread_id)]
-                    for workflow_key in workflow_keys
-                    if (workflow_key, thread_id) in owned_homes
-                ),
-                None,
-            )
-            can_probe_native = (
-                owns_native_storage
-                and not is_foreign_thread
-                and (
-                    owned_home is not None
-                    or thread_id in owned_indexed_threads
-                    or thread_id in active_id_file_threads
-                )
-            )
-            cache_key = f"{relative_codex_posix}:{thread_id}"
-            cached_entry = codex_rollout_cache.get(cache_key)
-            rollout_file: Path | None = None
-            if cached_entry is not None:
-                cached_path, checked_at = cached_entry
-                if cached_path is not None and cached_path.is_file():
-                    cached_is_local_snapshot = codex_directory.is_dir() and remote_path_is_inside(
-                        cached_path, codex_directory
-                    )
-                    if not (
-                        cached_is_local_snapshot
-                        and can_probe_native
-                        and (
-                            thread_id in active_id_file_threads
-                            or now_monotonic - checked_at >= CODEX_MISSING_ROLLOUT_RECHECK_SECONDS
-                        )
-                    ):
-                        rollout_file = cached_path
-                elif now_monotonic - checked_at < CODEX_MISSING_ROLLOUT_RECHECK_SECONDS:
-                    continue
-            if rollout_file is None:
-                search_homes: list[Path] = []
-                if owned_home is not None and owns_native_storage and not is_foreign_thread:
-                    search_homes.append(owned_home)
-                if (
-                    owns_native_storage
-                    and not is_foreign_thread
-                    and (thread_id in owned_indexed_threads or thread_id in active_id_file_threads)
-                    and default_codex_home not in search_homes
-                ):
-                    search_homes.append(default_codex_home)
-                if codex_directory.is_dir() and codex_directory not in search_homes:
-                    search_homes.append(codex_directory)
-                rollout_file = locate_remote_codex_rollout(thread_id, search_homes)
-                codex_rollout_cache[cache_key] = (rollout_file, now_monotonic)
-            if rollout_file is not None:
-                virtual_posix = f"{relative_codex_posix}/sessions/{rollout_file.name}"
-                rollout_entries[virtual_posix] = rollout_file
-    return rollout_entries, history_entries
-
-
-def collect_external_agy_and_claude_entries(
-    scan_targets: Sequence[tuple[Path, str]],
-) -> dict[str, Path]:
-    """Stream external unmirrored or newer `agy` and `claude` member JSONLs on live/faulted runs."""
-    workflow_roots: list[tuple[Path, str]] = []
-    for base_root, virtual_prefix in scan_targets:
-        workflow_roots.append((base_root, virtual_prefix))
-        subworkflows_directory = base_root / "subworkflows"
-        if subworkflows_directory.is_dir():
-            with suppress(OSError):
-                for child_directory in sorted(subworkflows_directory.iterdir()):
-                    if child_directory.is_dir():
-                        workflow_roots.append(
-                            (
-                                child_directory,
-                                f"{virtual_prefix}subworkflows/{child_directory.name}/",
-                            )
-                        )
-
-    agy_brain_roots: list[Path] = []
-    for gemini_store in ("antigravity-cli", "antigravity"):
-        cand_brain = Path.home() / ".gemini" / gemini_store / "brain"
-        if cand_brain.is_dir():
-            agy_brain_roots.append(cand_brain)
-    agy_profiles_root = (
-        remote_user_state_directory() / "account_profiles" / "antigravity" / "profiles"
+def _is_syncable_dir(name: str) -> bool:
+    return name not in _EXCLUDED_DIRS and not (
+        name.startswith(".") and name not in _ALLOWED_DOT_DIRS
     )
-    if agy_profiles_root.is_dir():
-        with suppress(OSError):
-            for prof_dir in sorted(agy_profiles_root.iterdir()):
-                for sub_brain in (
-                    prof_dir / "brain",
-                    prof_dir / ".gemini" / "antigravity-cli" / "brain",
-                    prof_dir / ".gemini" / "antigravity" / "brain",
-                ):
-                    if sub_brain.is_dir() and sub_brain not in agy_brain_roots:
-                        agy_brain_roots.append(sub_brain)
 
-    claude_profile_roots: list[Path] = []
-    claude_account_root = remote_user_state_directory() / "account_profiles" / "claude"
-    active_claude_id = str(
-        _read_json(claude_account_root / "active.json").get("profile_id") or ""
-    ).strip()
-    if active_claude_id and active_claude_id not in ("default", "none"):
-        cand_active_claude = claude_account_root / "profiles" / active_claude_id
-        if cand_active_claude.is_dir():
-            claude_profile_roots.append(cand_active_claude)
-    env_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    if env_claude_dir and not _is_foreign_os_path(env_claude_dir):
-        cand_env_claude = Path(env_claude_dir).expanduser()
-        if cand_env_claude.is_dir() and cand_env_claude not in claude_profile_roots:
-            claude_profile_roots.append(cand_env_claude)
-    default_claude_dir = Path.home() / ".claude"
-    if default_claude_dir.is_dir() and default_claude_dir not in claude_profile_roots:
-        claude_profile_roots.append(default_claude_dir)
-    claude_profiles_root = claude_account_root / "profiles"
-    if claude_profiles_root.is_dir():
-        with suppress(OSError):
-            for prof_dir in sorted(claude_profiles_root.iterdir()):
-                if prof_dir.is_dir() and prof_dir not in claude_profile_roots:
-                    claude_profile_roots.append(prof_dir)
 
-    external_entries: dict[str, Path] = {}
-    for workflow_root, root_prefix in workflow_roots:
-        if is_remote_relocated_session_directory(
-            workflow_root,
-            _read_json(workflow_root / "runtime" / "workflow.json") or {},
-        ):
-            continue
+def _should_sync_path(parts: Sequence[str]) -> bool:
+    if not parts or any(not _is_syncable_dir(p) for p in parts[:-1]):
+        return False
+    fname = parts[-1]
+    if "workflow_archive" in parts[:-1]:
+        return parts[-2] == "workflow_archive" and fname == "history.jsonl"
+    if ".system_generated" in parts:
+        idx = parts.index(".system_generated")
+        return tuple(parts[idx:]) == (".system_generated", "logs", "transcript.jsonl")
+    if (
+        len(parts) >= 4
+        and parts[-3:-1] == ("harnesses", "codex")
+        and fname.endswith((".history-ids", ".subagent-ids"))
+    ):
+        return False
+    return not (
+        fname in _EXCLUDED_FILES
+        or (fname.startswith("workflow.") and fname.endswith(".log") and fname != "workflow.log")
+        or fname.startswith(".")
+        or fname.endswith(_EXCLUDED_SUFFIXES)
+    )
 
-        agy_dir = workflow_root / "runtime" / "harnesses" / "agy"
-        if agy_dir.is_dir() and agy_brain_roots:
-            agy_pairs: list[tuple[str, str]] = []
-            seen_agy_pairs: set[tuple[str, str]] = set()
-            for pattern in ("member-*.history-ids", "member-*.id"):
-                files: list[Path] = []
-                with suppress(OSError):
-                    files = sorted(agy_dir.glob(pattern))
-                for meta_file in files:
-                    stem = meta_file.name.split(".", 1)[0]
-                    if not stem.startswith("member-"):
-                        continue
-                    with suppress(OSError):
-                        for raw_line in meta_file.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).splitlines():
-                            conv_id = raw_line.strip()
-                            if (
-                                conv_id
-                                and "/" not in conv_id
-                                and "\\" not in conv_id
-                                and (stem, conv_id) not in seen_agy_pairs
-                            ):
-                                seen_agy_pairs.add((stem, conv_id))
-                                agy_pairs.append((stem, conv_id))
-            for stem, conv_id in agy_pairs:
-                owned_transcript = (
-                    agy_dir
-                    / "conversations"
-                    / stem
-                    / conv_id
-                    / ".system_generated"
-                    / "logs"
-                    / "transcript.jsonl"
-                )
-                best_path: Path | None = None
-                best_key = (-1, -1)
-                if owned_transcript.is_file():
-                    with suppress(OSError):
-                        st = owned_transcript.stat()
-                        best_key = (st.st_size, st.st_mtime_ns)
-                for brain_root in agy_brain_roots:
-                    ext_transcript = (
-                        brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
-                    )
-                    if not ext_transcript.is_file():
-                        continue
-                    with suppress(OSError):
-                        if owned_transcript.is_file() and os.path.samefile(
-                            ext_transcript, owned_transcript
-                        ):
-                            continue
-                        ext_st = ext_transcript.stat()
-                        cand_key = (ext_st.st_size, ext_st.st_mtime_ns)
-                        if cand_key > best_key:
-                            best_key = cand_key
-                            best_path = ext_transcript
-                if best_path is not None:
-                    virtual_posix = (
-                        f"{root_prefix}runtime/harnesses/agy/conversations/{stem}/{conv_id}"
-                        "/.system_generated/logs/transcript.jsonl"
-                    )
-                    external_entries[virtual_posix] = best_path
 
-        claude_dir = workflow_root / "runtime" / "harnesses" / "claude"
-        if claude_dir.is_dir():
-            claude_bindings: list[tuple[str, dict[str, object]]] = []
+def _is_workflow_record_parts(parts: Sequence[str]) -> bool:
+    return tuple(parts) == ("runtime", "workflow.json") or (
+        len(parts) == 4
+        and parts[0] == "subworkflows"
+        and tuple(parts[2:]) == ("runtime", "workflow.json")
+    )
+
+
+def _sqlite_wal_sig(db_path: Path) -> tuple[int, int] | tuple[()]:
+    with suppress(OSError):
+        st = Path(f"{db_path}-wal").stat()
+        return (st.st_mtime_ns, st.st_size)
+    return ()
+
+
+def _file_signature(full: Path, parts: Sequence[str], st: os.stat_result) -> tuple[int, ...]:
+    sig = [st.st_mtime_ns, st.st_size]
+    if full.name == "lineage.sqlite3":
+        for suf in ("-wal", "-shm"):
             with suppress(OSError):
-                for history_file in sorted(claude_dir.glob("member-*.history-sessions")):
-                    stem = history_file.name.split(".", 1)[0]
-                    if not stem.startswith("member-"):
-                        continue
-                    with suppress(OSError):
-                        for raw_line in history_file.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).splitlines():
-                            stripped = raw_line.strip()
-                            if not stripped:
-                                continue
-                            with suppress(ValueError):
-                                parsed_hist = json.loads(stripped)
-                                if isinstance(parsed_hist, dict):
-                                    claude_bindings.append((stem, parsed_hist))
-                for session_file in sorted(claude_dir.glob("member-*.session")):
-                    stem = session_file.name.split(".", 1)[0]
-                    if not stem.startswith("member-"):
-                        continue
-                    parsed_sess = _read_json(session_file)
-                    if parsed_sess:
-                        claude_bindings.append((stem, parsed_sess))
-
-            for stem, parsed in claude_bindings:
-                conv_id = str(parsed.get("id") or "").strip()
-                if not conv_id or "/" in conv_id or "\\" in conv_id:
-                    continue
-                raw_link = str(parsed.get("transcript_link") or "").strip()
-                raw_previous = parsed.get("previous_transcript_links")
-                all_links = [
-                    raw_link,
-                    *(
-                        str(item).strip()
-                        for item in (raw_previous if isinstance(raw_previous, list) else ())
-                        if isinstance(item, str) and str(item).strip()
-                    ),
-                ]
-                candidate_paths: list[Path] = []
-                bound_link_present = False
-                for idx, link_str in enumerate(all_links):
-                    if not link_str or _is_foreign_os_path(link_str):
-                        continue
-                    link_cand = Path(link_str).expanduser()
-                    if link_cand not in candidate_paths:
-                        candidate_paths.append(link_cand)
-                    if idx == 0:
-                        with suppress(OSError):
-                            bound_link_present = link_cand.is_file()
-
-                if not bound_link_present:
-                    raw_profile = str(parsed.get("native_profile") or "").strip()
-                    search_profiles: list[Path] = []
-                    if raw_profile and not _is_foreign_os_path(raw_profile):
-                        search_profiles.append(Path(raw_profile).expanduser())
-                    for fb_prof in claude_profile_roots:
-                        if fb_prof not in search_profiles:
-                            search_profiles.append(fb_prof)
-                    for prof_dir in search_profiles:
-                        projects_root = prof_dir / "projects"
-                        if not projects_root.is_dir():
-                            continue
-                        with suppress(OSError):
-                            for cand in sorted(projects_root.glob(f"*/{conv_id}.jsonl")):
-                                if cand not in candidate_paths:
-                                    candidate_paths.append(cand)
-
-                owned_claude = claude_dir / "projects" / "agents" / stem / f"{conv_id}.jsonl"
-                best_claude: Path | None = None
-                best_claude_key = (-1, -1)
-                if owned_claude.is_file():
-                    with suppress(OSError):
-                        own_st = owned_claude.stat()
-                        best_claude_key = (own_st.st_size, own_st.st_mtime_ns)
-                for cand in candidate_paths:
-                    with suppress(OSError):
-                        if cand.is_symlink():
-                            resolved_target = cand.resolve()
-                            if not remote_path_is_inside(resolved_target, workflow_root):
-                                continue
-                        if not cand.is_file():
-                            continue
-                        if owned_claude.is_file() and os.path.samefile(cand, owned_claude):
-                            continue
-                        ext_st = cand.stat()
-                        if not cand.is_symlink() and ext_st.st_nlink > 1:
-                            continue
-                        cand_key = (ext_st.st_size, ext_st.st_mtime_ns)
-                        if cand_key > best_claude_key:
-                            best_claude_key = cand_key
-                            best_claude = cand
-                if best_claude is not None:
-                    virtual_posix = (
-                        f"{root_prefix}runtime/harnesses/claude/projects/agents/{stem}"
-                        f"/{conv_id}.jsonl"
-                    )
-                    external_entries[virtual_posix] = best_claude
-    return external_entries
+                ws = Path(f"{full}{suf}").stat()
+                sig.extend([ws.st_mtime_ns, ws.st_size])
+    elif _is_workflow_record_parts(parts):
+        _, eff_state, standby = _reconcile_record(
+            _read_json(full), session_directory=full.parent.parent
+        )
+        sig.extend([_STATE_CODES.get(eff_state, 0), 1 if standby else 0])
+    return tuple(sig)
 
 
-def read_remote_codex_index() -> tuple[
+def _read_syncable_bytes(full: Path, parts: Sequence[str], size: int) -> bytes | None:
+    try:
+        if full.name == "lineage.sqlite3":
+            return _snapshot_sqlite_bytes(full)
+        if _is_workflow_record_parts(parts):
+            raw = _read_json(full)
+            if not raw:
+                return full.read_bytes() if size <= MAX_SYNCED_FILE_BYTES else None
+            sdir = full.parent.parent
+            rec, _, _ = _reconcile_record(raw, session_directory=sdir)
+            rec["remote_session_directory"] = str(sdir)
+            rec["remote_python_executable"] = resolve_workflow_record_python(
+                rec, session_directory=sdir
+            )
+            return (json.dumps(rec, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        if (
+            len(parts) >= 2
+            and tuple(parts[-2:]) == ("runtime", "workflow.log")
+            and size > WORKFLOW_LOG_TAIL_BYTE_CAP
+        ):
+            with full.open("rb") as fh:
+                fh.seek(max(0, size - WORKFLOW_LOG_TAIL_BYTE_CAP))
+                chunk = fh.read()
+            nl = chunk.find(b"\n")
+            return chunk[nl + 1 :] if nl != -1 else chunk
+        return full.read_bytes() if size <= MAX_SYNCED_FILE_BYTES else None
+    except (OSError, sqlite3.Error, UnicodeError, ValueError):
+        return None
+
+
+def _read_codex_index() -> tuple[
     dict[tuple[str, str], Path],
     dict[str, set[str]],
     dict[tuple[str, str], list[str]],
     dict[tuple[str, str], list[str]],
 ]:
-    """Read `(workflow, thread_id) -> codex_home`, thread owners, parent member threads, and subagent threads."""
-    session_index_file = remote_user_state_directory() / "sessions.sqlite3"
-    if not session_index_file.is_file():
+    idx_file = _user_state_dir() / "sessions.sqlite3"
+    if not idx_file.is_file():
         return {}, {}, {}, {}
-    owned_homes: dict[tuple[str, str], Path] = {}
-    thread_owners: dict[str, set[str]] = {}
-    workflow_members: dict[tuple[str, str], list[str]] = {}
-    workflow_subagents: dict[tuple[str, str], list[str]] = {}
+    owned: dict[tuple[str, str], Path] = {}
+    owners: dict[str, set[str]] = {}
+    members: dict[tuple[str, str], list[str]] = {}
+    subs: dict[tuple[str, str], list[str]] = {}
     with (
         suppress(OSError, sqlite3.Error, ValueError),
-        closing(
-            sqlite3.connect(read_only_sqlite_uri(session_index_file), uri=True, timeout=5.0)
-        ) as connection,
+        closing(sqlite3.connect(_ro_sqlite_uri(idx_file), uri=True, timeout=5.0)) as conn,
     ):
-        for table_name, target_map in (
-            ("codex_thread_history", workflow_members),
-            ("codex_threads", workflow_members),
-            ("codex_subagent_threads", workflow_subagents),
+        for tbl, target in (
+            ("codex_thread_history", members),
+            ("codex_threads", members),
+            ("codex_subagent_threads", subs),
         ):
             with (
                 suppress(sqlite3.Error),
                 closing(
-                    connection.execute(
-                        f"SELECT workflow, member, thread_id, codex_home FROM {table_name} ORDER BY rowid ASC"
+                    conn.execute(
+                        f"SELECT workflow, member, thread_id, codex_home FROM {tbl} ORDER BY rowid ASC"
                     )
-                ) as cursor,
+                ) as cur,
             ):
-                for workflow_path, member_name, thread_id, codex_home in cursor.fetchall():
-                    clean_workflow = str(workflow_path or "")
-                    clean_id = str(thread_id or "")
-                    resolved_owner: str | None = None
-                    if clean_workflow and clean_id:
-                        canonical_owner = clean_workflow
-                        with suppress(OSError):
-                            resolved_owner = str(Path(clean_workflow).resolve())
-                            canonical_owner = resolved_owner
-                            if codex_home:
-                                owned_homes[(resolved_owner, clean_id)] = Path(str(codex_home))
-                        thread_owners.setdefault(clean_id, set()).add(canonical_owner)
-                        if codex_home:
-                            owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
-                    if clean_workflow and member_name and clean_id:
-                        workflow_keys = (
-                            (clean_workflow, resolved_owner)
-                            if resolved_owner and resolved_owner != clean_workflow
-                            else (clean_workflow,)
-                        )
-                        for workflow_key in workflow_keys:
-                            bucket = target_map.setdefault((workflow_key, str(member_name)), [])
-                            if clean_id not in bucket:
-                                bucket.append(clean_id)
-    return owned_homes, thread_owners, workflow_members, workflow_subagents
+                for wf, mem, tid, home in cur.fetchall():
+                    cwf, cid = str(wf or ""), str(tid or "")
+                    if not (cwf and cid):
+                        continue
+                    rwf: str | None = None
+                    with suppress(OSError):
+                        rwf = str(Path(cwf).resolve())
+                        if home:
+                            owned[(rwf, cid)] = Path(str(home))
+                    owners.setdefault(cid, set()).add(rwf or cwf)
+                    if home:
+                        owned[(cwf, cid)] = Path(str(home))
+                    if mem:
+                        for wk in (cwf, rwf) if rwf and rwf != cwf else (cwf,):
+                            b = target.setdefault((wk, str(mem)), [])
+                            if cid not in b:
+                                b.append(cid)
+    return owned, owners, members, subs
 
 
-def locate_remote_codex_rollout(thread_id: str, search_homes: Sequence[Path]) -> Path | None:
-    """Locate the newest uncompressed `rollout-*-<thread_id>*.jsonl` file across `search_homes`.
-
-    On equal `(mtime_ns, file_size)` (for example right after per-turn `shutil.copy2` mirrors a
-    live `CODEX_HOME` rollout into `runtime/harnesses/codex/sessions/`), earlier `search_homes`
-    (live external `owned_home` / `default_codex_home`) take precedence over the local snapshot.
-    """
-    pattern = f"rollout-*-{thread_id}*.jsonl"
-    candidates: list[tuple[int, Path]] = []
-    for home_index, home_directory in enumerate(search_homes):
-        sessions_root = home_directory / "sessions"
-        if sessions_root.is_dir():
-            with suppress(OSError):
-                candidates.extend(
-                    (home_index, match) for match in sessions_root.rglob(pattern) if match.is_file()
-                )
-        archived_root = home_directory / "archived_sessions"
-        if archived_root.is_dir():
-            with suppress(OSError):
-                candidates.extend(
-                    (home_index, match) for match in archived_root.glob(pattern) if match.is_file()
-                )
-    if not candidates:
-        return None
-
-    def candidate_sort_key(entry: tuple[int, Path]) -> tuple[int, int, int]:
-        home_index, candidate_path = entry
-        with suppress(OSError):
-            candidate_stat = candidate_path.stat()
-            return (candidate_stat.st_mtime_ns, candidate_stat.st_size, -home_index)
-        return (0, 0, -home_index)
-
-    candidates.sort(key=candidate_sort_key)
-    return candidates[-1][1]
-
-
-def is_syncable_directory_name(directory_name: str) -> bool:
-    """Allow normal session subdirectories plus Antigravity's `.system_generated` transcript tree."""
-    if directory_name in EXCLUDED_DIRECTORY_NAMES:
-        return False
-    return not (directory_name.startswith(".") and directory_name not in ALLOWED_DOT_DIRECTORIES)
-
-
-def read_sqlite_wal_signature(database_path: Path) -> tuple[int, int] | tuple[()]:
-    """Return `(st_mtime_ns, st_size)` of `lineage.sqlite3-wal` when present."""
-    with suppress(OSError):
-        wal_stat = Path(f"{database_path}-wal").stat()
-        return (wal_stat.st_mtime_ns, wal_stat.st_size)
-    return ()
-
-
-def is_workflow_record_relative_parts(relative_parts: Sequence[str]) -> bool:
-    """Return `True` for root `runtime/workflow.json` and `subworkflows/*/runtime/workflow.json`."""
-    return tuple(relative_parts) == ("runtime", "workflow.json") or (
-        len(relative_parts) == 4
-        and relative_parts[0] == "subworkflows"
-        and tuple(relative_parts[2:]) == ("runtime", "workflow.json")
-    )
-
-
-def build_file_signature(
-    full_path: Path,
-    relative_parts: Sequence[str],
-    file_stat: os.stat_result,
-) -> tuple[int, ...]:
-    """Build a modification/size signature including SQLite WAL/SHM and remote PID liveness."""
-    parts = [file_stat.st_mtime_ns, file_stat.st_size]
-    if full_path.name == "lineage.sqlite3":
-        for wal_suffix in ("-wal", "-shm"):
-            with suppress(OSError):
-                wal_stat = Path(f"{full_path}{wal_suffix}").stat()
-                parts.extend([wal_stat.st_mtime_ns, wal_stat.st_size])
-    elif is_workflow_record_relative_parts(relative_parts):
-        _, effective_state, standby_live = reconcile_remote_workflow_record(
-            _read_json(full_path),
-            session_directory=full_path.parent.parent,
-        )
-        parts.extend(
-            [
-                WORKFLOW_STATE_SIGNATURE_CODES.get(effective_state, 0),
-                1 if standby_live else 0,
-            ]
-        )
-    return tuple(parts)
-
-
-def read_syncable_file_bytes(
-    full_path: Path,
-    relative_parts: Sequence[str],
-    file_size: int,
-) -> bytes | None:
-    """Read consistent SQLite backup bytes, reconciled workflow JSON, or bounded metadata files."""
-    try:
-        if full_path.name == "lineage.sqlite3":
-            return snapshot_sqlite_database_bytes(full_path)
-        if is_workflow_record_relative_parts(relative_parts):
-            raw_record = _read_json(full_path)
-            if not raw_record:
-                return full_path.read_bytes() if file_size <= MAX_SYNCED_FILE_BYTES else None
-            target_session_dir = full_path.parent.parent
-            reconciled_record, _, _ = reconcile_remote_workflow_record(
-                raw_record,
-                session_directory=target_session_dir,
-            )
-            reconciled_record["remote_session_directory"] = str(target_session_dir)
-            reconciled_record["remote_python_executable"] = resolve_workflow_record_python(
-                reconciled_record,
-                session_directory=target_session_dir,
-            )
-            return (json.dumps(reconciled_record, indent=2, ensure_ascii=False) + "\n").encode(
-                "utf-8"
-            )
-        if (
-            len(relative_parts) >= 2
-            and tuple(relative_parts[-2:]) == ("runtime", "workflow.log")
-            and file_size > WORKFLOW_LOG_TAIL_BYTE_CAP
-        ):
-            with full_path.open("rb") as handle:
-                handle.seek(max(0, file_size - WORKFLOW_LOG_TAIL_BYTE_CAP))
-                tail_chunk = handle.read()
-            newline_offset = tail_chunk.find(b"\n")
-            return tail_chunk[newline_offset + 1 :] if newline_offset != -1 else tail_chunk
-        if file_size <= MAX_SYNCED_FILE_BYTES:
-            return full_path.read_bytes()
-    except (OSError, sqlite3.Error, UnicodeError, ValueError):
-        return None
-    return None
-
-
-def should_sync_relative_path(relative_parts: Sequence[str]) -> bool:
-    """Exclude heavy checkouts/artifacts/caches and transient locks while allowing session metadata."""
-    if not relative_parts:
-        return False
-    if any(not is_syncable_directory_name(part) for part in relative_parts[:-1]):
-        return False
-    file_name = relative_parts[-1]
-    if "workflow_archive" in relative_parts[:-1]:
-        return relative_parts[-2] == "workflow_archive" and file_name == "history.jsonl"
-    if ".system_generated" in relative_parts:
-        marker_index = relative_parts.index(".system_generated")
-        return tuple(relative_parts[marker_index:]) == (
-            ".system_generated",
-            "logs",
-            "transcript.jsonl",
-        )
-    if (
-        len(relative_parts) >= 4
-        and relative_parts[-3:-1] == ("harnesses", "codex")
-        and file_name.endswith((".history-ids", ".subagent-ids"))
-    ):
-        return False
-    return not (
-        file_name in EXCLUDED_FILE_NAMES
-        or (
-            file_name.startswith("workflow.")
-            and file_name.endswith(".log")
-            and file_name != "workflow.log"
-        )
-        or file_name.startswith(".")
-        or file_name.endswith(EXCLUDED_SUFFIXES)
-    )
-
-
-def handle_remote_control_command(
-    command_message: Mapping[str, object],
-    session_directory: Path,
-    session_name: str,
-) -> None:
-    """Apply stop/resume requests, task revisions, `stop.json` clears, or workflow preferences atomically."""
-    command_kind = str(command_message.get("cmd") or "")
-    target_workflow_dir = resolve_target_workflow_directory(
-        session_directory, command_message.get("subworkflow")
-    )
-    if target_workflow_dir is None:
-        return
-    target_session_name = (
-        session_name if target_workflow_dir == session_directory else target_workflow_dir.name
-    )
-    record_file = target_workflow_dir / "runtime" / "workflow.json"
-
-    if command_kind == "stop_request":
-        stop_mode = "finish" if command_message.get("mode") == "finish" else "pause"
-        raw_record = _read_json(record_file)
-        _, effective_state, standby_live = reconcile_remote_workflow_record(
-            raw_record,
-            session_directory=target_workflow_dir,
-        )
-        if stop_mode == "finish" and effective_state != "running" and not standby_live:
-            remote_python = resolve_workflow_record_python(
-                raw_record,
-                session_directory=target_workflow_dir,
-            )
-            try:
-                finalized = subprocess.run(
-                    [
-                        remote_python,
-                        "-m",
-                        "forersi.workflow_runtimes.handoffs.quota_recovery",
-                        "--finalize-paused-stop",
-                        str(target_workflow_dir),
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=15.0,
-                    check=False,
-                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-                )
-                finalized_ok = finalized.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                finalized_ok = False
-            if not finalized_ok:
-                write_atomic_remote_bytes(
-                    target_workflow_dir / "runtime" / ".stop-request", b"finish\n"
-                )
-                with suppress(OSError, subprocess.SubprocessError):
-                    subprocess.Popen(
-                        build_remote_forersi_cli_command(
-                            "stop",
-                            session_name=target_session_name,
-                            session_directory=target_workflow_dir,
-                            record=raw_record,
-                        ),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=(os.name != "nt"),
-                        creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-                    )
-        else:
-            write_atomic_remote_bytes(
-                target_workflow_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode()
-            )
-    elif command_kind == "resume_request":
-        raw_record = _read_json(record_file)
-        _, _, standby_live = reconcile_remote_workflow_record(
-            raw_record,
-            session_directory=target_workflow_dir,
-        )
-        if standby_live:
-            write_atomic_remote_bytes(
-                target_workflow_dir / "runtime" / ".resume-request", b"resume\n"
-            )
-        else:
-            with suppress(OSError, subprocess.SubprocessError):
-                subprocess.Popen(
-                    build_remote_forersi_cli_command(
-                        "resume",
-                        "--detach",
-                        session_name=target_session_name,
-                        session_directory=target_workflow_dir,
-                        record=raw_record,
-                    ),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=(os.name != "nt"),
-                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-                )
-    elif command_kind == "push_task_revision":
-        file_name = str(command_message.get("filename") or "")
-        if (
-            file_name.startswith("revision_")
-            and file_name.endswith(".json")
-            and "/" not in file_name
-            and "\\" not in file_name
-        ):
-            destination = target_workflow_dir / "runtime" / "task" / file_name
-            if not destination.exists():
-                decoded_bytes = base64.b64decode(str(command_message.get("content_b64") or ""))
-                write_atomic_remote_bytes(destination, decoded_bytes)
-    elif command_kind == "clear_task_stop":
-        stop_file = target_workflow_dir / "runtime" / "task" / "stop.json"
-        expected_cause = command_message.get("cause")
-        expected_revision = command_message.get("revision_number")
-        has_cause = isinstance(expected_cause, str) and bool(expected_cause)
-        has_revision = isinstance(expected_revision, int) and not isinstance(
-            expected_revision, bool
-        )
-        should_clear = True
-        if (has_cause or has_revision) and stop_file.is_file():
-            current_stop = _read_json(stop_file)
-            if (has_cause and current_stop.get("cause") != expected_cause) or (
-                has_revision and current_stop.get("revision_number") != expected_revision
-            ):
-                should_clear = False
-        if should_clear:
-            with suppress(OSError):
-                stop_file.unlink(missing_ok=True)
-    elif command_kind == "update_workflow_preferences" and record_file.is_file():
-        apply_remote_workflow_preferences(
-            session_name=target_session_name,
-            session_directory=target_workflow_dir,
-            record_file=record_file,
-            command_message=command_message,
-        )
-    elif command_kind == "account_control":
-        payload_b64 = str(command_message.get("payload_b64") or "").strip()
-        if payload_b64:
-            raw_record = _read_json(record_file)
-            remote_python = resolve_workflow_record_python(
-                raw_record,
-                session_directory=target_workflow_dir,
-            )
-            with suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    [
-                        remote_python,
-                        "-m",
-                        "forersi.agent_runtimes.session_profiles",
-                        "--apply-account-control",
-                        str(target_workflow_dir),
-                        payload_b64,
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=30.0,
-                    check=False,
-                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-                )
-
-
-def refresh_remote_account_pools_snapshot(
-    session_directory: Path,
-    *,
-    background: bool = False,
-) -> None:
-    """Invoke `forersi.agent_runtimes.session_profiles --snapshot-remote-accounts` on the remote host."""
-    record_file = session_directory / "runtime" / "workflow.json"
-    raw_record = _read_json(record_file)
-    remote_python = resolve_workflow_record_python(
-        raw_record,
-        session_directory=session_directory,
-    )
-    argv = [
-        remote_python,
-        "-m",
-        "forersi.agent_runtimes.session_profiles",
-        "--snapshot-remote-accounts",
-        str(session_directory),
-    ]
-    with suppress(OSError, subprocess.SubprocessError):
-        if background:
-            subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-            )
-        else:
-            subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=5.0,
-                check=False,
-                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-            )
-
-
-def resolve_target_workflow_directory(
-    session_directory: Path, raw_subworkflow: object
-) -> Path | None:
-    """Resolve root `session_directory`, `subworkflows/<name>`, or `@inner/<name>[/subworkflows/<child>]`."""
-    if raw_subworkflow is None or raw_subworkflow == "":
-        return session_directory
-    if not isinstance(raw_subworkflow, str):
-        return None
-    scope = raw_subworkflow.strip().strip("/")
-    if not scope:
-        return session_directory
-    base_dir = session_directory
-    if scope.startswith(INNER_MIRROR_PREFIX):
-        rest = scope[len(INNER_MIRROR_PREFIX) :]
-        inner_name, _, tail = rest.partition("/")
-        managed_map = dict(discover_remote_managed_inner_directories(session_directory))
-        inner_dir = managed_map.get(inner_name)
-        if inner_dir is None:
-            return None
-        if not tail:
-            return inner_dir
-        base_dir = inner_dir
-        scope = tail.removeprefix("subworkflows/")
-    subworkflow_name = scope.removeprefix("subworkflows/")
-    if (
-        not subworkflow_name
-        or subworkflow_name in (".", "..")
-        or "/" in subworkflow_name
-        or "\\" in subworkflow_name
-    ):
-        return None
-    candidate = (base_dir / "subworkflows" / subworkflow_name).resolve()
-    subworkflows_root = (base_dir / "subworkflows").resolve()
-    if candidate.parent != subworkflows_root or not candidate.is_dir():
-        return None
-    return candidate
-
-
-def apply_remote_workflow_preferences(
-    *,
-    session_name: str,
-    session_directory: Path,
-    record_file: Path,
-    command_message: Mapping[str, object],
-) -> None:
-    """Persist `auto_resume_on_quota_reset` and migrated `harness`/`entry_model` preserving `mtime`."""
-    auto_resume = command_message.get("auto_resume_on_quota_reset")
-    raw_harness = command_message.get("harness")
-    has_entry_model = "entry_model" in command_message
-    raw_entry_model = command_message.get("entry_model")
-
-    prior_stat = None
-    with suppress(OSError):
-        prior_stat = record_file.stat()
-    parsed_record = _read_json(record_file)
-    _, effective_state, _ = reconcile_remote_workflow_record(
-        parsed_record,
-        session_directory=record_file.parent.parent,
-    )
-    auto_resume_changed = False
-    changed = False
-    if parsed_record:
-        if isinstance(auto_resume, bool) and (
-            parsed_record.get("auto_resume_on_quota_reset") != auto_resume
-            or not parsed_record.get("auto_resume_configured")
-        ):
-            parsed_record["auto_resume_on_quota_reset"] = auto_resume
-            parsed_record["auto_resume_configured"] = True
-            auto_resume_changed = True
-            changed = True
-        if (
-            isinstance(raw_harness, str)
-            and raw_harness
-            and parsed_record.get("harness") != raw_harness
-        ):
-            parsed_record["harness"] = raw_harness
-            changed = True
-        if (
-            has_entry_model
-            and (raw_entry_model is None or isinstance(raw_entry_model, str))
-            and parsed_record.get("entry_model") != raw_entry_model
-        ):
-            parsed_record["entry_model"] = raw_entry_model
-            changed = True
-        if changed:
-            encoded_record = (
-                json.dumps(parsed_record, indent=2, ensure_ascii=False) + "\n"
-            ).encode("utf-8")
-            write_atomic_remote_bytes(record_file, encoded_record)
-            if prior_stat is not None and effective_state != "running":
+def _locate_codex_rollout(thread_id: str, homes: Sequence[Path]) -> Path | None:
+    pat = f"rollout-*-{thread_id}*.jsonl"
+    cands: list[tuple[int, Path]] = []
+    for idx, home in enumerate(homes):
+        for sub, glob_fn in ((home / "sessions", "rglob"), (home / "archived_sessions", "glob")):
+            if sub.is_dir():
                 with suppress(OSError):
-                    os.utime(record_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
+                    cands.extend((idx, m) for m in getattr(sub, glob_fn)(pat) if m.is_file())
+    if not cands:
+        return None
 
-    should_sync_quota_watcher = (
-        isinstance(auto_resume, bool)
-        and session_directory.parent.name != "subworkflows"
-        and (
-            auto_resume_changed
-            or (auto_resume and effective_state != "running")
-            or (
-                not auto_resume
-                and any(
-                    (session_directory / "runtime" / lock_name).is_file()
-                    for lock_name in (".host-guardian.json", ".quota-auto-resume.json")
-                )
-            )
-        )
-    )
-    if should_sync_quota_watcher:
-        remote_python = resolve_workflow_record_python(
-            parsed_record,
-            session_directory=session_directory,
-        )
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                [
-                    remote_python,
-                    "-m",
-                    "forersi.workflow_runtimes.handoffs.quota_recovery",
-                    "--set-auto-resume",
-                    session_name,
-                    str(session_directory),
-                    "1" if auto_resume else "0",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15.0,
-                check=False,
-                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-            )
+    def _key(entry: tuple[int, Path]) -> tuple[int, int, int]:
+        with suppress(OSError):
+            st = entry[1].stat()
+            return (st.st_mtime_ns, st.st_size, -entry[0])
+        return (0, 0, -entry[0])
+
+    return max(cands, key=_key)[1]
 
 
-def is_remote_relocated_session_directory(
-    session_directory: Path,
-    raw_record: Mapping[str, object],
-) -> bool:
-    """Return whether `session_directory` on the remote host is an unrebased copy or relocated folder."""
-    resolved = session_directory.resolve()
-    is_subworkflow = resolved.parent.name == "subworkflows"
-    root_session = resolved.parent.parent if is_subworkflow else resolved
-    current_hostname = (
-        os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
-    )
-    probe_roots = (resolved, root_session) if is_subworkflow else (resolved,)
+def _is_relocated_remote_dir(session_dir: Path, raw_record: Mapping[str, object]) -> bool:
+    resolved = session_dir.resolve()
+    is_sub = resolved.parent.name == "subworkflows"
+    root = resolved.parent.parent if is_sub else resolved
+    host = os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
     has_root_marker = False
-    for root in probe_roots:
-        marker_data = _read_json(root / "runtime" / ".host-location.json")
-        if marker_data and isinstance(marker_data.get("host_location"), str):
-            if root == root_session:
+    for probe in (resolved, root) if is_sub else (resolved,):
+        if (m := _read_json(probe / "runtime" / ".host-location.json")) and isinstance(
+            m.get("host_location"), str
+        ):
+            if probe == root:
                 has_root_marker = True
-            if marker_data["host_location"] != f"{current_hostname}:{root}":
+            if m["host_location"] != f"{host}:{probe}":
                 return True
-    root_record = (
-        _read_json(root_session / "runtime" / "workflow.json") or {}
-        if is_subworkflow
-        else raw_record
-    )
-    saved_name = root_record.get("session_name")
-    if isinstance(saved_name, str) and saved_name and saved_name != root_session.name:
+    root_rec = _read_json(root / "runtime" / "workflow.json") if is_sub else raw_record
+    if isinstance(sname := root_rec.get("session_name"), str) and sname and sname != root.name:
         return True
     if has_root_marker:
         return False
-    if detect_remote_unmarked_relocation(root_session, root_record):
-        return True
-    if is_subworkflow:
-        return detect_remote_unmarked_relocation(resolved, raw_record)
-    return False
-
-
-def detect_remote_unmarked_relocation(
-    session_root: Path,
-    record: Mapping[str, object],
-) -> bool:
-    """Infer cross-directory or cross-host relocation on the remote host when `.host-location.json` is absent."""
-    runtime_dir = session_root / "runtime"
-    subworkflows_payload = _read_json(runtime_dir / "subworkflows.json")
-    raw_subworkflows = (
-        subworkflows_payload.get("subworkflows") if isinstance(subworkflows_payload, dict) else None
-    )
-    if isinstance(raw_subworkflows, list):
-        for entry in raw_subworkflows:
-            if not isinstance(entry, dict):
-                continue
-            raw_subworkflow_dir = str(entry.get("directory") or "").strip()
-            if raw_subworkflow_dir and not remote_path_is_inside(
-                Path(raw_subworkflow_dir).expanduser(), session_root
-            ):
-                return True
-
-    database_path = session_root / "explorations" / "lineage.sqlite3"
-    if database_path.is_file():
-        rows: list[tuple[object, object]] = []
-        with (
-            suppress(OSError, sqlite3.Error, ValueError),
-            closing(
-                sqlite3.connect(read_only_sqlite_uri(database_path), uri=True, timeout=5.0)
-            ) as connection,
-            closing(
-                connection.execute(
-                    "SELECT exploration_id, code_workspace_path FROM explorations "
-                    "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
-                )
-            ) as cursor,
+    for p_root, p_rec in (
+        ((root, root_rec), (resolved, raw_record)) if is_sub else ((root, root_rec),)
+    ):
+        if (
+            isinstance(wd := p_rec.get("working_directory"), str)
+            and wd.strip()
+            and not _expand_user_path(wd).is_dir()
         ):
-            rows = cursor.fetchall()
-        for exploration_id, raw_workspace_path in rows:
-            workspace_path_text = str(raw_workspace_path).strip()
-            if not workspace_path_text:
-                continue
-            normalized_workspace = workspace_path_text.replace("\\", "/").rstrip("/")
-            if "/workspaces/" in normalized_workspace:
-                workspace_leaf = normalized_workspace.rsplit("/workspaces/", 1)[1]
+            return True
+        if (
+            isinstance(t := p_rec.get("task"), str)
+            and t.strip()
+            and not _expand_user_path(t).is_file()
+        ):
+            return True
+        if isinstance(
+            subs := _read_json(p_root / "runtime" / "subworkflows.json").get("subworkflows"), list
+        ):
+            for e in subs:
                 if (
-                    workspace_leaf
-                    and "/" not in workspace_leaf
-                    and not remote_path_is_inside(
-                        Path(workspace_path_text).expanduser(), session_root
-                    )
-                    and (
-                        str(exploration_id) != "0"
-                        or not Path(workspace_path_text).expanduser().exists()
-                        or (session_root / "workspaces" / workspace_leaf).exists()
-                    )
+                    isinstance(e, dict)
+                    and (sd := str(e.get("directory") or "").strip())
+                    and not _path_inside(_expand_user_path(sd), p_root)
                 ):
                     return True
-            elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
-                return True
-
-    harnesses_dir = runtime_dir / "harnesses"
-    claude_dir = harnesses_dir / "claude"
-    if claude_dir.is_dir():
-        claude_marker = "/runtime/harnesses/claude/"
-        with suppress(OSError):
-            for session_file in claude_dir.glob("member-*.session"):
-                parsed_session = _read_json(session_file)
-                if not isinstance(parsed_session, dict):
-                    continue
-                raw_link = str(parsed_session.get("transcript_link") or "").strip()
-                if not raw_link:
-                    continue
-                if _is_foreign_os_path(raw_link):
-                    return True
-                link_path = Path(raw_link).expanduser()
-                if link_path.is_symlink():
-                    resolved_target = link_path.resolve()
-                    normalized_target = str(resolved_target).replace("\\", "/")
-                    if claude_marker in normalized_target and not remote_path_is_inside(
-                        resolved_target, session_root
-                    ):
-                        return True
-                elif link_path.is_file():
-                    conversation_id = str(parsed_session.get("id") or "").strip()
-                    raw_member_stem = session_file.name.split(".scope-", 1)[0]
-                    member_stem = (
-                        raw_member_stem[: -len(".session")]
-                        if raw_member_stem.endswith(".session")
-                        else raw_member_stem
-                    )
-                    expected_owned = (
-                        claude_dir
-                        / "projects"
-                        / "agents"
-                        / member_stem
-                        / f"{conversation_id}.jsonl"
-                    )
-                    if (
-                        conversation_id
-                        and expected_owned.is_file()
-                        and link_path.stat().st_nlink > 1
-                        and not os.path.samefile(link_path, expected_owned)
-                    ):
-                        return True
-
-    agy_dir = harnesses_dir / "agy"
-    if agy_dir.is_dir():
-        agy_marker = "/runtime/harnesses/agy/"
-        expected_agy_prefix = str(agy_dir.resolve()).replace("\\", "/")
-        with suppress(OSError):
-            for settings_file in agy_dir.glob("member-*.settings.json"):
-                with suppress(OSError, UnicodeError):
-                    raw_settings = settings_file.read_text(encoding="utf-8", errors="ignore")
-                    normalized_settings = raw_settings.replace("\\\\", "/").replace("\\", "/")
-                    if (
-                        agy_marker in normalized_settings
-                        and expected_agy_prefix not in normalized_settings
-                    ):
-                        return True
-
-    active_payload = _read_json(runtime_dir / "active_workflow.json")
-    if isinstance(active_payload, dict):
-        effective_key = (
-            "workflow_dir" if active_payload.get("status") == "active" else "fallback_dir"
-        )
-        for dir_key in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
-            active_dir = str(active_payload.get(dir_key) or "").strip()
-            if active_dir and (
-                (dir_key == effective_key and not Path(active_dir).expanduser().is_dir())
-                or (
-                    remote_path_has_session_internal_marker(active_dir, session_root)
-                    and not remote_path_is_inside(Path(active_dir).expanduser(), session_root)
-                )
-            ):
-                return True
-
-    working_dir = record.get("working_directory")
-    if (
-        isinstance(working_dir, str)
-        and working_dir.strip()
-        and not Path(working_dir).expanduser().is_dir()
-    ):
-        return True
-
-    cache_dir = record.get("cache_dir")
-    if (
-        isinstance(cache_dir, str)
-        and cache_dir.strip()
-        and not remote_is_usable_cache_dir(cache_dir)
-    ):
-        return True
-
-    saved_task = record.get("task")
-    if isinstance(saved_task, str) and saved_task.strip():
-        task_candidate = Path(saved_task).expanduser()
-        if not task_candidate.is_file():
-            return True
-        if remote_path_has_session_internal_marker(
-            saved_task, session_root
-        ) and not remote_path_is_inside(task_candidate, session_root):
-            return True
-
-    saved_spec = str(record.get("workflow_spec") or "").strip()
-    if saved_spec:
-        spec_path_text = strip_remote_workflow_spec_class_suffix(saved_spec)
-        if remote_path_has_session_internal_marker(
-            spec_path_text, session_root
-        ) and not remote_path_is_inside(Path(spec_path_text).expanduser(), session_root):
-            return True
-        looks_like_local_spec = (
-            "/" in spec_path_text
-            or "\\" in spec_path_text
-            or spec_path_text.endswith(".py")
-            or (
-                len(spec_path_text) >= 2
-                and spec_path_text[0].isalpha()
-                and spec_path_text[1] == ":"
-            )
-        )
-        if looks_like_local_spec and not Path(spec_path_text).expanduser().exists():
-            return True
     return False
 
 
-def remote_path_is_inside(candidate: Path, root: Path) -> bool:
-    """Return whether `candidate` resolves within `root` without crashing on invalid foreign paths."""
-    try:
-        candidate.resolve().relative_to(root.resolve())
-        return True
-    except (OSError, ValueError):
-        return False
-
-
-def _is_foreign_os_path(raw_path: str) -> bool:
-    """Return whether `raw_path` uses another OS family's path syntax."""
-    if os.name != "nt":
-        return "\\" in raw_path or (
-            len(raw_path) >= 2 and raw_path[0].isalpha() and raw_path[1] == ":"
-        )
-    return raw_path.startswith("/") and not raw_path.startswith("//")
-
-
-def remote_path_has_session_internal_marker(raw_path: str, session_root: Path) -> bool:
-    """Return whether `raw_path` targets a ForeRSI-internal runtime subtree matching `rebase_session_internal_path`."""
-    cleaned = raw_path.strip()
-    if not cleaned or "\n" in cleaned or "\r" in cleaned:
-        return False
-    normalized = cleaned.replace("\\", "/")
-    is_absolute_path = normalized.startswith("/") or (
-        len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":"
-    )
-    if not is_absolute_path:
-        return False
-    if session_root.parent.name != "subworkflows" and "/subworkflows/" in normalized:
-        return bool(normalized.rsplit("/subworkflows/", 1)[1])
-    for marker in (
-        "/runtime/harnesses/",
-        "/runtime/workflow_archive/",
-        "/runtime/task/",
-        "/runtime/skills/",
-        "/runtime/knowledge/",
-    ):
-        if marker in normalized and normalized.rsplit(marker, 1)[1]:
-            return True
-    for portable_dir in (
-        "portable_active_workflow",
-        "portable_workflow",
-        "skills",
-        "knowledge",
-    ):
-        exact_marker = f"/runtime/{portable_dir}"
-        if normalized.endswith(exact_marker) or f"{exact_marker}/" in normalized:
-            return True
-    return False
-
-
-def remote_is_usable_cache_dir(raw_cache: str) -> bool:
-    """Return whether `raw_cache` is a native-OS path whose nearest existing ancestor is writable."""
-    cleaned = raw_cache.strip()
-    if not cleaned or _is_foreign_os_path(cleaned):
-        return False
-    candidate = Path(cleaned).expanduser()
-    if not candidate.is_absolute():
-        return False
-    probe = candidate
-    while not probe.exists():
-        if probe.parent == probe:
-            return False
-        probe = probe.parent
-    return probe.is_dir() and os.access(probe, os.W_OK)
-
-
-def strip_remote_workflow_spec_class_suffix(workflow_spec: str) -> str:
-    """Strip a trailing `:ClassName` suffix while preserving Windows drive-letter colons."""
-    cleaned = workflow_spec.strip()
-    if not cleaned or ":" not in cleaned:
-        return cleaned
-    prefix, _, suffix = cleaned.rpartition(":")
-    if (
-        prefix
-        and suffix
-        and "/" not in suffix
-        and "\\" not in suffix
-        and not (
-            len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":" and len(prefix) == 1
-        )
-    ):
-        return prefix
-    return cleaned
-
-
-def reconcile_remote_workflow_record(
-    raw_record: Mapping[str, object],
-    *,
-    session_directory: Path | None = None,
+def _reconcile_record(
+    raw: Mapping[str, object], *, session_directory: Path | None
 ) -> tuple[dict[str, object], str, bool]:
-    """Reconcile `state` and `standby_live` against actual remote host PIDs and directory ownership."""
-    reconciled = dict(raw_record)
-    raw_state = str(reconciled.get("state") or "")
-    relocated = session_directory is not None and is_remote_relocated_session_directory(
-        session_directory, reconciled
-    )
-    if relocated:
-        if session_directory is not None and session_directory.parent.name != "subworkflows":
-            reconciled["session_name"] = session_directory.name
-        effective_state = "stopped" if raw_state == "running" else raw_state
-        standby_live = False
+    rec = dict(raw)
+    raw_state = str(rec.get("state") or "")
+    if session_directory is not None and _is_relocated_remote_dir(session_directory, rec):
+        if session_directory.parent.name != "subworkflows":
+            rec["session_name"] = session_directory.name
+        eff_state, standby = ("stopped" if raw_state == "running" else raw_state), False
     else:
-        host_alive = is_remote_process_alive(
-            reconciled.get("pid"), reconciled.get("process_created_at")
-        )
-        effective_state = (
-            "interrupted" if (raw_state == "running" and not host_alive) else raw_state
-        )
-        standby_live = is_remote_process_alive(
-            reconciled.get("standby_pid"), reconciled.get("standby_created_at")
-        )
+        alive = _is_process_alive(rec.get("pid"), rec.get("process_created_at"))
+        eff_state = "interrupted" if (raw_state == "running" and not alive) else raw_state
+        standby = _is_process_alive(rec.get("standby_pid"), rec.get("standby_created_at"))
     if raw_state:
-        reconciled["state"] = effective_state
-    reconciled["remote_standby_live"] = standby_live
-    return reconciled, effective_state, standby_live
+        rec["state"] = eff_state
+    rec["remote_standby_live"] = standby
+    return rec, eff_state, standby
 
 
-def is_remote_process_alive(pid_value: object, created_at_value: object = None) -> bool:
-    """Return whether `pid_value` is a live non-zombie process on this remote machine."""
-    if not isinstance(pid_value, int) or isinstance(pid_value, bool) or pid_value <= 0:
+def _expand_user_path(path: Path | str) -> Path:
+    """Expand leading `~` or `~/` only; never expand `~user` or prose like `~50` (#68)."""
+    raw = os.fspath(path)
+    if raw == "~" or raw.startswith("~/") or (os.name == "nt" and raw.startswith("~\\")):
+        return Path(raw).expanduser()
+    return path if isinstance(path, Path) else Path(raw)
+
+
+def _is_process_alive(pid: object, created_at: object = None) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
-    expected_created_at: float | None = None
-    if (
-        isinstance(created_at_value, (int, float))
-        and not isinstance(created_at_value, bool)
-        and math.isfinite(float(created_at_value))
-        and float(created_at_value) > 0.0
-    ):
-        expected_created_at = float(created_at_value)
-
+    exp_ct = (
+        float(created_at)
+        if (
+            isinstance(created_at, (int, float))
+            and not isinstance(created_at, bool)
+            and math.isfinite(float(created_at))
+            and float(created_at) > 0.0
+        )
+        else None
+    )
     if os.name == "nt":
-        if WINDOWS_KERNEL32 is None:
+        if _WINDOWS_KERNEL32 is None:
             return False
-        handle = WINDOWS_KERNEL32.OpenProcess(0x1000, False, pid_value)
+        handle = _WINDOWS_KERNEL32.OpenProcess(0x1000, False, pid)
         if not handle:
             return bool(ctypes.get_last_error() == 5)
         try:
-            exit_code = ctypes.c_ulong(0)
-            if not WINDOWS_KERNEL32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return False
-            return bool(exit_code.value == 259)
+            code = ctypes.c_ulong(0)
+            return bool(
+                _WINDOWS_KERNEL32.GetExitCodeProcess(handle, ctypes.byref(code))
+                and code.value == 259
+            )
         finally:
-            WINDOWS_KERNEL32.CloseHandle(handle)
-
+            _WINDOWS_KERNEL32.CloseHandle(handle)
     try:
-        os.kill(pid_value, 0)
-    except ProcessLookupError:
-        return False
+        os.kill(pid, 0)
     except PermissionError:
         pass
     except OSError:
         return False
-
-    proc_stat_path = Path(f"/proc/{pid_value}/stat")
-    if proc_stat_path.is_file():
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
         with suppress(OSError, ValueError):
-            stat_text = proc_stat_path.read_text(encoding="utf-8", errors="replace")
-            close_paren = stat_text.rfind(")")
-            if close_paren != -1:
-                fields = stat_text[close_paren + 2 :].split()
+            txt = proc_stat.read_text(encoding="utf-8", errors="replace")
+            if (rp := txt.rfind(")")) != -1:
+                fields = txt[rp + 2 :].split()
                 if fields and fields[0] == "Z":
                     return False
-                if expected_created_at is not None and len(fields) > 19:
-                    boot_epoch = read_linux_boot_time_seconds()
-                    clock_ticks = int(os.sysconf("SC_CLK_TCK"))
-                    if boot_epoch is not None and clock_ticks > 0:
-                        process_start = boot_epoch + (int(fields[19]) / float(clock_ticks))
-                        if abs(process_start - expected_created_at) > 5.0:
-                            return False
+                if (
+                    exp_ct is not None
+                    and len(fields) > 19
+                    and (btime := _linux_boot_time()) is not None
+                ):
+                    clk = int(os.sysconf("SC_CLK_TCK"))
+                    if clk > 0 and abs((btime + int(fields[19]) / float(clk)) - exp_ct) > 5.0:
+                        return False
     return True
 
 
-def read_linux_boot_time_seconds() -> float | None:
-    """Parse `btime` epoch seconds from `/proc/stat` on Linux hosts."""
-    proc_global_stat = Path("/proc/stat")
-    if not proc_global_stat.is_file():
-        return None
-    with suppress(OSError, ValueError):
-        for raw_line in proc_global_stat.read_text(encoding="utf-8", errors="replace").splitlines():
-            if raw_line.startswith("btime "):
-                tokens = raw_line.split()
-                if len(tokens) >= 2:
-                    return float(tokens[1])
+def _linux_boot_time() -> float | None:
+    p = Path("/proc/stat")
+    if p.is_file():
+        with suppress(OSError, ValueError):
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("btime "):
+                    return float(line.split()[1])
     return None
 
 
-def list_remote_sessions_table(explicit_output_dir: str | None) -> list[list[str]]:
-    """Collect `[session_name, workflow_name, workflow_state, remote_status]` rows on this host."""
-    bindings = read_remote_session_bindings()
-    search_roots = [
-        Path(explicit_output_dir).expanduser() if explicit_output_dir else Path("./outputs")
-    ]
-    for bound_directory in bindings.values():
-        if bound_directory not in search_roots:
-            search_roots.append(bound_directory)
-
+def _list_remote_sessions_table(explicit_out: str | None) -> list[list[str]]:
+    bindings = _read_session_bindings()
+    roots = list(
+        dict.fromkeys(
+            [
+                _expand_user_path(explicit_out) if explicit_out else Path("./outputs"),
+                *bindings.values(),
+            ]
+        )
+    )
     workflows: dict[str, tuple[str, str, str]] = {}
-    for root_directory in search_roots:
-        if not root_directory.is_dir():
+    for root in roots:
+        if not root.is_dir():
             continue
         try:
-            child_entries = sorted(root_directory.iterdir())
+            child_entries = sorted(root.iterdir())
         except OSError:
             continue
-        for child_directory in child_entries:
-            if not child_directory.is_dir():
+        for child in child_entries:
+            if not child.is_dir():
                 continue
-            record_data = _read_json(child_directory / "runtime" / "workflow.json")
-            if not record_data:
+            if not (rec := _read_json(child / "runtime" / "workflow.json")):
                 continue
-            name = child_directory.name
-            if name not in workflows or bindings.get(name) == root_directory:
-                _, reconciled_state, standby_live = reconcile_remote_workflow_record(
-                    record_data,
-                    session_directory=child_directory,
+            if child.name not in workflows or bindings.get(child.name) == root:
+                _, state, standby = _reconcile_record(rec, session_directory=child)
+                wf_state = state or "—"
+                rstatus = (
+                    "standby" if standby else ("running" if wf_state == "running" else "stopped")
                 )
-                workflow_state = reconciled_state or "—"
-                remote_status = (
-                    "standby"
-                    if standby_live
-                    else ("running" if workflow_state == "running" else "stopped")
-                )
-                workflows[name] = (
-                    str(record_data.get("workflow_name") or "—"),
-                    workflow_state,
-                    remote_status,
-                )
+                workflows[child.name] = (str(rec.get("workflow_name") or "—"), wf_state, rstatus)
+    return [[n, *workflows.get(n, ("—", "—", "—"))] for n in sorted(set(bindings) | set(workflows))]
 
-    return [
-        [name, *workflows.get(name, ("—", "—", "—"))]
-        for name in sorted(set(bindings) | set(workflows))
+
+def _resolve_remote_session_directory(session_name: str, explicit_out: str | None) -> Path:
+    bindings = _read_session_bindings()
+    cands = [
+        *([_expand_user_path(explicit_out)] if explicit_out else []),
+        *([bindings[session_name]] if session_name in bindings else []),
+        Path("./outputs"),
     ]
-
-
-def resolve_remote_session_directory(session_name: str, explicit_output_dir: str | None) -> Path:
-    """Locate `<output_dir>/<session_name>` from explicit flag, `sessions.sqlite3`, or `./outputs`."""
-    bindings = read_remote_session_bindings()
-    candidates: list[Path] = []
-    if explicit_output_dir:
-        candidates.append(Path(explicit_output_dir).expanduser())
-    if session_name in bindings:
-        candidates.append(bindings[session_name])
-    candidates.append(Path("./outputs"))
-    for base_directory in candidates:
-        candidate_directory = base_directory / session_name
-        if (candidate_directory / "runtime" / "workflow.json").is_file():
-            return candidate_directory.resolve()
-    fallback = (
-        Path(explicit_output_dir).expanduser()
-        if explicit_output_dir
+    for base in cands:
+        if ((d := base / session_name) / "runtime" / "workflow.json").is_file():
+            return d.resolve()
+    fb = (
+        _expand_user_path(explicit_out)
+        if explicit_out
         else bindings.get(session_name, Path("./outputs"))
     )
-    return (fallback / session_name).resolve()
+    return (fb / session_name).resolve()
 
 
-def remote_user_state_directory() -> Path:
-    """Resolve the ForeRSI user state directory across Linux, macOS, and Windows."""
-    xdg_state = os.environ.get("XDG_STATE_HOME")
-    if xdg_state:
-        return Path(xdg_state) / "forersi"
+def _user_state_dir() -> Path:
+    if xdg := os.environ.get("XDG_STATE_HOME"):
+        return Path(xdg) / "forersi"
     if os.name == "nt":
-        local_appdata = os.environ.get("LOCALAPPDATA")
-        if local_appdata:
-            return Path(local_appdata) / "forersi"
-        user_profile = os.environ.get("USERPROFILE")
-        if user_profile:
-            return Path(user_profile) / "AppData" / "Local" / "forersi"
+        for env in ("LOCALAPPDATA", "USERPROFILE"):
+            if val := os.environ.get(env):
+                return (
+                    (Path(val) / "forersi")
+                    if env == "LOCALAPPDATA"
+                    else (Path(val) / "AppData" / "Local" / "forersi")
+                )
         return Path.home() / "AppData" / "Local" / "forersi"
     return Path.home() / ".local" / "state" / "forersi"
 
 
-def read_only_sqlite_uri(database_path: Path) -> str:
-    """Build a cross-platform percent-encoded `file:///...?mode=ro` SQLite URI."""
-    return f"{database_path.resolve().as_uri()}?mode=ro"
+def _ro_sqlite_uri(path: Path) -> str:
+    return f"{path.resolve().as_uri()}?mode=ro"
 
 
-def read_remote_session_bindings() -> dict[str, Path]:
-    """Read `session_name -> output_dir` mappings from the remote `sessions.sqlite3` index."""
-    session_index_file = remote_user_state_directory() / "sessions.sqlite3"
-    if not session_index_file.is_file():
+def _read_session_bindings() -> dict[str, Path]:
+    idx = _user_state_dir() / "sessions.sqlite3"
+    if not idx.is_file():
         return {}
-    bindings: dict[str, Path] = {}
+    out: dict[str, Path] = {}
     with (
         suppress(OSError, sqlite3.Error, ValueError),
-        closing(
-            sqlite3.connect(read_only_sqlite_uri(session_index_file), uri=True, timeout=5.0)
-        ) as connection,
-        closing(connection.execute("SELECT session_name, output_dir FROM sessions")) as cursor,
+        closing(sqlite3.connect(_ro_sqlite_uri(idx), uri=True, timeout=5.0)) as conn,
     ):
-        for name, directory in cursor.fetchall():
-            bindings[str(name)] = Path(str(directory))
-    return bindings
+        for name, directory in conn.execute(
+            "SELECT session_name, output_dir FROM sessions"
+        ).fetchall():
+            out[str(name)] = Path(str(directory))
+    return out
 
 
-def remote_uv_forersi_bin_dirs() -> list[Path]:
-    """Return candidate `uv/tools/forersi/<bin|Scripts>` directories on this remote host."""
-    tool_bin_subdir = "Scripts" if os.name == "nt" else "bin"
-    directories: list[Path] = []
-    if uv_tool_dir := os.environ.get("UV_TOOL_DIR"):
-        directories.append(Path(uv_tool_dir) / "forersi" / tool_bin_subdir)
+def _uv_bin_dirs() -> list[Path]:
+    sub = "Scripts" if os.name == "nt" else "bin"
+    dirs = [Path(u) / "forersi" / sub] if (u := os.environ.get("UV_TOOL_DIR")) else []
     if os.name == "nt":
-        if appdata := os.environ.get("APPDATA"):
-            directories.append(Path(appdata) / "uv" / "tools" / "forersi" / "Scripts")
-        directories.append(
-            Path.home() / "AppData" / "Roaming" / "uv" / "tools" / "forersi" / "Scripts"
-        )
+        if ap := os.environ.get("APPDATA"):
+            dirs.append(Path(ap) / "uv" / "tools" / "forersi" / "Scripts")
+        dirs.append(Path.home() / "AppData" / "Roaming" / "uv" / "tools" / "forersi" / "Scripts")
     else:
-        if xdg_data_home := os.environ.get("XDG_DATA_HOME"):
-            directories.append(Path(xdg_data_home) / "uv" / "tools" / "forersi" / "bin")
-        directories.append(Path.home() / ".local" / "share" / "uv" / "tools" / "forersi" / "bin")
-    return directories
+        if xdg := os.environ.get("XDG_DATA_HOME"):
+            dirs.append(Path(xdg) / "uv" / "tools" / "forersi" / "bin")
+        dirs.append(Path.home() / ".local" / "share" / "uv" / "tools" / "forersi" / "bin")
+    return dirs
 
 
-def discover_remote_forersi_executable() -> Path | None:
-    """Return the installed `forersi` CLI executable path on the remote host when present."""
-    executable_name = "forersi.exe" if os.name == "nt" else "forersi"
-    candidates: list[Path] = []
-    if which_path := shutil.which("forersi"):
-        candidates.append(Path(which_path))
-    if uv_tool_bin_dir := os.environ.get("UV_TOOL_BIN_DIR"):
-        candidates.append(Path(uv_tool_bin_dir) / executable_name)
-    if xdg_bin_home := os.environ.get("XDG_BIN_HOME"):
-        candidates.append(Path(xdg_bin_home) / executable_name)
-    candidates.append(Path.home() / ".local" / "bin" / executable_name)
-    candidates.extend(bin_dir / executable_name for bin_dir in remote_uv_forersi_bin_dirs())
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+def _discover_forersi_executable() -> Path | None:
+    exe = "forersi.exe" if os.name == "nt" else "forersi"
+    cands: list[Path] = [
+        *([Path(w)] if (w := shutil.which("forersi")) else []),
+        *(Path(v) / exe for k in ("UV_TOOL_BIN_DIR", "XDG_BIN_HOME") if (v := os.environ.get(k))),
+        Path.home() / ".local" / "bin" / exe,
+        *(d / exe for d in _uv_bin_dirs()),
+    ]
+    return next((c for c in cands if c.is_file()), None)
 
 
-def discover_remote_forersi_python() -> str:
-    """Resolve and cache the Python interpreter backing the remote `forersi` installation."""
-    global CACHED_REMOTE_FORERSI_PYTHON
-    if CACHED_REMOTE_FORERSI_PYTHON is not None:
-        return CACHED_REMOTE_FORERSI_PYTHON
-
-    resolved = discover_remote_forersi_python_uncached()
-    CACHED_REMOTE_FORERSI_PYTHON = resolved
+def _discover_forersi_python() -> str:
+    global _CACHED_FORERSI_PYTHON
+    if _CACHED_FORERSI_PYTHON is not None:
+        return _CACHED_FORERSI_PYTHON
+    cli = _discover_forersi_executable()
+    py_name = "python.exe" if os.name == "nt" else "python"
+    resolved = sys.executable
+    if os.name == "nt":
+        cands = (
+            [cli.with_name(py_name), cli.parent.parent / "Scripts" / py_name] if cli else []
+        ) + [d / py_name for d in _uv_bin_dirs()]
+        resolved = next((str(c) for c in cands if c.is_file()), sys.executable)
+    else:
+        if cli is not None:
+            with suppress(OSError), cli.open("rb") as fh:
+                hdr = fh.read(1024)
+            if (interp := _parse_shebang_python(hdr)) and Path(interp).is_file():
+                resolved = interp
+            else:
+                resolved = next(
+                    (
+                        str(cli.with_name(n))
+                        for n in ("python", "python3")
+                        if cli.with_name(n).is_file()
+                    ),
+                    sys.executable,
+                )
+        if resolved == sys.executable:
+            resolved = next(
+                (str(d / py_name) for d in _uv_bin_dirs() if (d / py_name).is_file()),
+                sys.executable,
+            )
+    _CACHED_FORERSI_PYTHON = resolved
     return resolved
 
 
-def discover_remote_forersi_python_uncached() -> str:
-    """Locate the Python interpreter for remote `forersi` across `uv` tool dirs and `$PATH`."""
-    cli_path = discover_remote_forersi_executable()
-    python_name = "python.exe" if os.name == "nt" else "python"
-    if os.name == "nt":
-        windows_candidates: list[Path] = []
-        if cli_path is not None:
-            windows_candidates.append(cli_path.with_name(python_name))
-            windows_candidates.append(cli_path.parent.parent / "Scripts" / python_name)
-        windows_candidates.extend(bin_dir / python_name for bin_dir in remote_uv_forersi_bin_dirs())
-        for candidate in windows_candidates:
-            if candidate.is_file():
-                return str(candidate)
-        return sys.executable
-
-    if cli_path is not None:
-        with suppress(OSError):
-            with cli_path.open("rb") as handle:
-                header_bytes = handle.read(1024)
-            interpreter = extract_shebang_python_interpreter(header_bytes)
-            if interpreter is not None and Path(interpreter).is_file():
-                return interpreter
-        for sibling_name in ("python", "python3"):
-            sibling_python = cli_path.with_name(sibling_name)
-            if sibling_python.is_file():
-                return str(sibling_python)
-    for bin_dir in remote_uv_forersi_bin_dirs():
-        candidate = bin_dir / python_name
-        if candidate.is_file():
-            return str(candidate)
-    return sys.executable
-
-
-def extract_shebang_python_interpreter(header_bytes: bytes) -> str | None:
-    """Extract a Python executable path from a POSIX `#!` line or `#!/bin/sh` `exec` trampoline."""
-    if not header_bytes.startswith(b"#!"):
+def _parse_shebang_python(header: bytes) -> str | None:
+    if not header.startswith(b"#!"):
         return None
-    lines = header_bytes.decode("utf-8", errors="replace").splitlines()
+    lines = header.decode("utf-8", errors="replace").splitlines()
     if not lines:
         return None
-    shebang_line = lines[0][2:].strip()
     try:
-        shebang_tokens = shlex.split(shebang_line)
+        tokens = shlex.split(lines[0][2:].strip())
     except ValueError:
-        shebang_tokens = shebang_line.split()
-    if not shebang_tokens:
+        tokens = lines[0][2:].strip().split()
+    if not tokens:
         return None
-
-    candidate: str | None = None
-    first_name = Path(shebang_tokens[0]).name.lower()
-    if first_name == "env":
-        for token in shebang_tokens[1:]:
-            if not token.startswith("-") and "=" not in token:
-                candidate = token
-                break
-    elif first_name in ("sh", "dash", "bash"):
-        for raw_line in lines[1:6]:
-            stripped = raw_line.strip()
-            if "exec" not in stripped:
-                continue
-            try:
-                exec_tokens = shlex.split(stripped)
-            except ValueError:
-                continue
-            if len(exec_tokens) >= 2 and exec_tokens[0] == "exec":
-                candidate = exec_tokens[1]
-                break
+    cand: str | None = None
+    first = Path(tokens[0]).name.lower()
+    if first == "env":
+        cand = next((t for t in tokens[1:] if not t.startswith("-") and "=" not in t), None)
+    elif first in ("sh", "dash", "bash"):
+        for ln in lines[1:6]:
+            if "exec" in ln:
+                with suppress(ValueError):
+                    et = shlex.split(ln.strip())
+                    if len(et) >= 2 and et[0] == "exec":
+                        cand = et[1]
+                        break
     else:
-        candidate = shebang_tokens[0]
-
-    if candidate and "python" in Path(candidate).name.lower():
-        return candidate
-    return None
+        cand = tokens[0]
+    return cand if (cand and "python" in Path(cand).name.lower()) else None
 
 
-def build_remote_forersi_cli_command(
-    *subcommand_tokens: str,
+def _build_cli_cmd(
+    *subcmd: str,
     session_name: str,
     session_directory: Path,
     record: Mapping[str, object] | None = None,
 ) -> list[str]:
-    """Construct a remote `forersi <subcommand> --session ... --output-dir ...` argv vector."""
-    cli_path = discover_remote_forersi_executable()
+    cli = _discover_forersi_executable()
     launcher = (
-        [str(cli_path)]
-        if cli_path is not None
+        [str(cli)]
+        if cli is not None
         else [
             resolve_workflow_record_python(record or {}, session_directory=session_directory),
             "-m",
@@ -2627,7 +1703,7 @@ def build_remote_forersi_cli_command(
     )
     return [
         *launcher,
-        *subcommand_tokens,
+        *subcmd,
         "--session",
         session_name,
         "--output-dir",
@@ -2635,28 +1711,39 @@ def build_remote_forersi_cli_command(
     ]
 
 
-def snapshot_sqlite_database_bytes(database_path: Path) -> bytes:
-    """Copy a live WAL-mode SQLite database into a consistent single-file byte snapshot."""
-    with tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False) as temp_handle:
-        temp_database_path = Path(temp_handle.name)
+def _snapshot_sqlite_bytes(db_path: Path) -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False) as tf:
+        tmp = Path(tf.name)
     try:
         with (
-            closing(
-                sqlite3.connect(read_only_sqlite_uri(database_path), uri=True, timeout=10.0)
-            ) as source_connection,
-            closing(sqlite3.connect(temp_database_path)) as destination_connection,
+            closing(sqlite3.connect(_ro_sqlite_uri(db_path), uri=True, timeout=10.0)) as src,
+            closing(sqlite3.connect(tmp)) as dst,
         ):
-            source_connection.backup(destination_connection)
-        return temp_database_path.read_bytes()
+            src.backup(dst)
+        return tmp.read_bytes()
     finally:
         with suppress(OSError):
-            temp_database_path.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
 
 
-def _read_json(json_path: Path) -> dict[str, object]:
-    """Read `json_path` as a JSON object dictionary, returning `{}` on missing or malformed data."""
+def _path_inside(cand: Path, root: Path) -> bool:
     try:
-        parsed = json.loads(json_path.read_text(encoding="utf-8"))
+        cand.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_foreign_os(raw: str) -> bool:
+    if os.name != "nt":
+        return "\\" in raw or (len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":")
+    return raw.startswith("/") and not raw.startswith("//")
+
+
+def _read_json(path: Path) -> dict[str, object]:
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
     except (
         FileNotFoundError,
         IsADirectoryError,
@@ -2666,55 +1753,36 @@ def _read_json(json_path: Path) -> dict[str, object]:
         json.JSONDecodeError,
     ):
         return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
-def write_atomic_remote_bytes(destination: Path, data: bytes) -> None:
-    """Write `data` to `destination` via a private sibling staging file and atomic `os.replace`."""
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging_path: Path | None = None
+def _write_atomic_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            prefix=f".{destination.name}.",
-            suffix=".tmp",
-            dir=str(destination.parent),
-            delete=False,
-        ) as temporary:
-            staging_path = Path(temporary.name)
-            temporary.write(data)
-        for retry_delay in (*WINDOWS_REPLACE_RETRY_DELAYS_SECONDS, None):
+            prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent), delete=False
+        ) as fh:
+            tmp = Path(fh.name)
+            fh.write(data)
+        for delay in (*_WINDOWS_REPLACE_DELAYS, None):
             try:
-                os.replace(staging_path, destination)
+                os.replace(tmp, dest)
                 break
-            except OSError as error:
+            except OSError as err:
                 if (
                     os.name != "nt"
-                    or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
-                    or retry_delay is None
+                    or getattr(err, "winerror", None) not in _WINDOWS_REPLACE_WINERRORS
+                    or delay is None
                 ):
                     raise
-                try:
-                    is_type_mismatch = stat.S_ISDIR(staging_path.stat().st_mode) != stat.S_ISDIR(
-                        destination.stat().st_mode
-                    )
-                except OSError:
-                    is_type_mismatch = False
-                if is_type_mismatch:
-                    raise
-                time.sleep(retry_delay)
+                with suppress(OSError):
+                    if stat.S_ISDIR(tmp.stat().st_mode) != stat.S_ISDIR(dest.stat().st_mode):
+                        raise
+                time.sleep(delay)
     finally:
-        if staging_path is not None:
+        if tmp is not None:
             with suppress(OSError):
-                staging_path.unlink(missing_ok=True)
-
-
-def emit_protocol_frame(payload: Mapping[str, object]) -> None:
-    """Write one UTF-8 `FORERSI_SYNC:` JSON frame line to stdout regardless of remote locale."""
-    encoded_line = (
-        REMOTE_PROTOCOL_PREFIX + json.dumps(dict(payload), separators=(",", ":")) + "\n"
-    ).encode("utf-8")
-    sys.stdout.buffer.write(encoded_line)
-    sys.stdout.buffer.flush()
+                tmp.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

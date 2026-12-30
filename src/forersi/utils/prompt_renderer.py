@@ -27,6 +27,7 @@ from jinja2.loaders import split_template_path
 from loguru import logger
 from pydantic import BaseModel
 
+from forersi.utils.paths import expand_user_path
 from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     scan_workflow_file_name,
@@ -85,7 +86,7 @@ class _TemplateSnapshotStore:
 
     def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
         """Return the cached snapshot for `directory`, capturing it from disk on first access."""
-        resolved = directory.expanduser().resolve()
+        resolved = expand_user_path(directory).resolve()
         with self._lock:
             cached = self._snapshots.get(resolved)
             if cached is not None:
@@ -128,7 +129,7 @@ class _TemplateSnapshotStore:
 
     def has_snapshot(self, directory: Path) -> bool:
         """Return `True` when `directory` already has an active in-memory template snapshot."""
-        resolved = directory.expanduser().resolve()
+        resolved = expand_user_path(directory).resolve()
         with self._lock:
             return resolved in self._snapshots
 
@@ -147,16 +148,14 @@ class _TemplateSnapshotStore:
                 if evicted > 0:
                     self._generation += 1
                 return evicted
-            targets = [Path(p).expanduser().resolve() for p in paths]
+            targets = [expand_user_path(p).resolve() for p in paths]
             if not targets:
                 return 0
             to_drop = [
                 root
                 for root in self._snapshots
                 if any(
-                    root == target
-                    or root.is_relative_to(target)
-                    or target.is_relative_to(root)
+                    root == target or root.is_relative_to(target) or target.is_relative_to(root)
                     for target in targets
                 )
             ]
@@ -173,6 +172,7 @@ _TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
 def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
     """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
     return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
+
 
 WAKE_REASON_LABELS: Mapping[str, str] = {
     "cold_start_bootstrap": "initial session startup",
@@ -224,7 +224,7 @@ class _SnapshotFileSystemLoader(BaseLoader):
     """Jinja2 loader serving all templates exclusively from `_TEMPLATE_SNAPSHOT_STORE`."""
 
     def __init__(self, search_paths: Sequence[Path]) -> None:
-        self.searchpath = tuple(path.expanduser().resolve() for path in search_paths)
+        self.searchpath = tuple(expand_user_path(path).resolve() for path in search_paths)
 
     def get_source(self, environment: Environment, template: str):
         _ = environment
@@ -253,9 +253,10 @@ class _SnapshotFileSystemLoader(BaseLoader):
 def build_prompt_environment(search_dirs: Sequence[str | Path]) -> Environment:
     """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
     paths = [
-        Path(directory).expanduser().resolve()
+        expand_user_path(directory).resolve()
         for directory in search_dirs
-        if Path(directory).is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(Path(directory))
+        if expand_user_path(directory).is_dir()
+        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(expand_user_path(directory))
     ]
     prefixed: dict[str, BaseLoader] = {}
     for path in paths:
@@ -513,9 +514,7 @@ def format_single_wake_reason(raw_reason: str) -> str:
         if head == "low_host_disk_space":
             return f"host free disk space dropped below the safe waterline ({detail})"
         if head == "checker_turn_timeout":
-            return (
-                f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
-            )
+            return f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
     if cleaned.startswith("<") and cleaned.endswith(">"):

@@ -20,6 +20,7 @@ from typing import Any, BinaryIO
 __all__ = [
     "append_unique_lines",
     "exclusive_file_lock",
+    "expand_user_path",
     "is_foreign_os_path",
     "is_link_or_junction",
     "link_directory",
@@ -45,6 +46,14 @@ WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 
 
+def expand_user_path(path: Path | str) -> Path:
+    """Expand leading `~` or `~/` (`~\\` on Windows) only; never expand `~user` or prose like `~50` (#68)."""
+    raw = os.fspath(path)
+    if raw == "~" or raw.startswith("~/") or (os.name == "nt" and raw.startswith("~\\")):
+        return Path(raw).expanduser()
+    return path if isinstance(path, Path) else Path(raw)
+
+
 def resolve_project_path(path: Path) -> Path:
     """Resolve relative `path` against the enclosing `.git` root, or `Path.cwd()` outside Git.
 
@@ -52,7 +61,7 @@ def resolve_project_path(path: Path) -> Path:
     and local workflow module paths so commands invoked from repository subdirectories address the
     same project root. Absolute paths (after `~` expansion) are returned unchanged.
     """
-    path = path.expanduser()
+    path = expand_user_path(path)
     if path.is_absolute():
         return path
     startup_dir = Path.cwd()
@@ -71,7 +80,7 @@ def prune_covered_directories(directories: Sequence[Path]) -> tuple[Path, ...]:
     """Deduplicate resolved directories and drop entries already covered by an ancestor in `directories`."""
     unique: list[Path] = []
     for directory in directories:
-        resolved = Path(directory).expanduser().resolve()
+        resolved = expand_user_path(directory).resolve()
         if resolved not in unique:
             unique.append(resolved)
     kept: list[Path] = []

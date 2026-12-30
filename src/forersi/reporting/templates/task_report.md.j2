@@ -31,6 +31,14 @@
 
 - {{ '最新独立巡查：' if is_zh else 'Latest independent review: ' }}{{ report_link(('巡查报告 #' if is_zh else 'Watchdog #') ~ latest_watchdog.number, latest_watchdog.url) }}
 {%- endif %}
+{%- if review_snapshot | default([]) %}
+
+## {{ '复盘小结' if is_zh else 'Review snapshot' }}
+
+{% for bullet in review_snapshot -%}
+- {{ bullet }}
+{% endfor -%}
+{%- endif %}
 {%- if metric_progress or scoped_ladder_progress | default([]) %}
 
 ## {{ '核心指标进展' if is_zh else 'Metric progress' }}
@@ -184,10 +192,14 @@
 
 {{ ('基线对照由 #' ~ markdown_cell(group.baseline_source) ~ ' 测得。') if is_zh else ('Baseline control measured in #' ~ markdown_cell(group.baseline_source) ~ '.') }}
 {% endif %}
+{% if group.milestones_url %}
 
 ![{{ ('采纳里程碑' if is_zh else 'Adopted milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_svg_url | default(group.milestones_url) }})
+{% endif -%}
+{% if group.search_url %}
 
 ![{{ ('搜索历史' if is_zh else 'Search history') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_svg_url | default(group.search_url) }})
+{% endif -%}
 {% if group.milestones_time_url and group.search_step_url %}
 
 <details>

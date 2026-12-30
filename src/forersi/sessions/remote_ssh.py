@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""CLI `--ssh` command dispatch and local `TuiRunner` workspace orchestration over `RemoteSessionMirror`.
-
-Routes `forersi [--ssh HOST]`, `forersi list --ssh HOST`, `forersi resume [--detach] --ssh HOST`,
-and `forersi stop --ssh HOST`, opening a 100% local `TuiRunner` + `WorkProgressApp` workspace backed
-by `RemoteSessionMirror` and unbinding temporary mirror records cleanly on exit.
-"""
+"""CLI `--ssh` command dispatch and local `TuiRunner` workspace orchestration over `RemoteSessionMirror`."""
 
 from __future__ import annotations
 
@@ -28,51 +23,26 @@ from forersi.sessions.remote_mirror import (
     run_oneshot_remote_query,
 )
 from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
-from forersi.ui.tui.tui_runner import (
-    TuiRunner,
-    nested_forersi_blocked,
-)
+from forersi.ui.tui.tui_runner import TuiRunner, nested_forersi_blocked
 from forersi.utils.terminal import run_terminal
 
-__all__ = [
-    "dispatch_remote_ssh_command",
-]
+__all__ = ["dispatch_remote_ssh_command"]
 
 
 async def dispatch_remote_ssh_command(config: Config, arguments: Sequence[str]) -> None:
-    """Route `forersi [list|stop|resume] --ssh <host>` CLI commands.
-
-    Routing flow:
-        extract explicit `--output-dir` string
-            +-- action == "list"                  --> _list_remote_ssh_sessions --> END
-            +-- action == "stop"                  --> _control_remote_ssh_session("stop") --> END
-            +-- action == "resume" & detach       --> _control_remote_ssh_session("resume") --> END
-            +-- interactive view / resume         --> TTY & nested guard --> GPU handoff --> _view_remote_ssh_session
-    """
+    """Route `forersi [list|stop|resume] --ssh <host>` CLI commands."""
     assert config.ssh is not None
     session_name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
-    explicit_remote_out = _extract_explicit_remote_output_dir(arguments)
+    explicit_out = _extract_explicit_remote_output_dir(arguments)
 
     if config.session_action == "list":
         setup_logging(config.logging)
-        await _list_remote_ssh_sessions(config.ssh, explicit_output_dir=explicit_remote_out)
+        await _list_remote_ssh_sessions(config.ssh, explicit_output_dir=explicit_out)
         return
-    if config.session_action == "stop":
+    if config.session_action == "stop" or (config.session_action == "resume" and config.detach):
         setup_logging(config.logging)
         await _control_remote_ssh_session(
-            config.ssh,
-            session_name,
-            action="stop",
-            explicit_output_dir=explicit_remote_out,
-        )
-        return
-    if config.session_action == "resume" and config.detach:
-        setup_logging(config.logging)
-        await _control_remote_ssh_session(
-            config.ssh,
-            session_name,
-            action="resume",
-            explicit_output_dir=explicit_remote_out,
+            config.ssh, session_name, action=config.session_action, explicit_output_dir=explicit_out
         )
         return
 
@@ -90,51 +60,28 @@ async def dispatch_remote_ssh_command(config: Config, arguments: Sequence[str]) 
 
     setup_logging(config.logging)
     await _view_remote_ssh_session(
-        config,
-        explicit_output_dir=explicit_remote_out,
-        resume_remote=(config.session_action == "resume"),
+        config, explicit_output_dir=explicit_out, resume_remote=(config.session_action == "resume")
     )
 
 
 async def _view_remote_ssh_session(
-    config: Config,
-    *,
-    explicit_output_dir: str | None,
-    resume_remote: bool = False,
+    config: Config, *, explicit_output_dir: str | None, resume_remote: bool
 ) -> None:
-    """Stream remote session deltas over SSH and open a 100% local `TuiRunner` workspace.
-
-    Execution flow:
-        print initial SSH sync status --> RemoteSessionMirror.start()
-            --> bind temporary mirror in `sessions.sqlite3` & start local `TuiRunner` + `WorkProgressApp`
-            --> run background `mirror.run_sync_loop()` (initial & incremental member pane hydration + deltas)
-                alongside foreground `terminal.run()`
-            --> on local exit: close SSH stream, stop mirror terminal, unbind index & prune old caches
-    """
     assert config.ssh is not None
     remote_name = config.session or Config.DEFAULT_SESSION_NAME
-    mirror = RemoteSessionMirror(
-        config.ssh,
-        remote_name,
-        remote_output_dir=explicit_output_dir,
-    )
+    mirror = RemoteSessionMirror(config.ssh, remote_name, remote_output_dir=explicit_output_dir)
     terminal = TuiRunner(mirror.local_session_name)
     sync_task: asyncio.Task[None] | None = None
     storage_bound = False
     try:
         with session_startup(mirror.local_session_name):
-            print(
-                f"Syncing {remote_name} from {config.ssh}...",
-                file=sys.stderr,
-                flush=True,
-            )
+            print(f"Syncing {remote_name} from {config.ssh}...", file=sys.stderr, flush=True)
             await mirror.start(resume_remote=resume_remote)
             await reset_stopped_terminal_session(mirror.local_session_name)
             bind_session_storage(mirror.local_session_name, mirror.mirror_output_dir)
             storage_bound = True
             await terminal.start_server(saved=True)
-            workspace_id = await terminal.prepare()
-            mirror.mounted_workspace_id = workspace_id
+            mirror.mounted_workspace_id = await terminal.prepare()
             mirror.entry_archive_path = terminal.progress_archive
         sync_task = asyncio.create_task(mirror.run_sync_loop())
         await terminal.run(progress=True, live=False)
@@ -161,58 +108,39 @@ async def _view_remote_ssh_session(
                 )
 
 
-async def _list_remote_ssh_sessions(
-    ssh_target: str,
-    *,
-    explicit_output_dir: str | None,
-) -> None:
-    """List workflow sessions on `ssh_target` over a one-shot SSH query."""
+async def _list_remote_ssh_sessions(ssh_target: str, *, explicit_output_dir: str | None) -> None:
     frame = await run_oneshot_remote_query(
         ssh_target, {"mode": "list", "output_dir": explicit_output_dir}
     )
     if frame.get("type") != "list":
         raise RuntimeError(f"Unexpected remote list response from {ssh_target}.")
-    raw_rows = frame.get("rows")
     table: list[tuple[str, str, str, str]] = [
         ("SESSION", "WORKFLOW", "WORKFLOW_STATE", "REMOTE_STATUS")
     ]
-    if isinstance(raw_rows, list):
+    if isinstance(raw_rows := frame.get("rows"), list):
         for item in raw_rows:
             if isinstance(item, list) and len(item) == 4:
                 table.append((str(item[0]), str(item[1]), str(item[2]), str(item[3])))
-    widths = [max(len(value) for value in column) for column in zip(*table, strict=True)]
+    widths = [max(len(v) for v in col) for col in zip(*table, strict=True)]
     for row in table:
-        print(
-            "  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)).rstrip()
-        )
+        print("  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)).rstrip())
 
 
 async def _control_remote_ssh_session(
-    ssh_target: str,
-    session_name: str,
-    *,
-    action: str,
-    explicit_output_dir: str | None,
+    ssh_target: str, session_name: str, *, action: str, explicit_output_dir: str | None
 ) -> None:
-    """Execute `stop` or detached `resume` on `ssh_target` over SSH."""
     mode = "stop" if action == "stop" else "resume_detach"
     frame = await run_oneshot_remote_query(
-        ssh_target,
-        {"mode": mode, "session": session_name, "output_dir": explicit_output_dir},
+        ssh_target, {"mode": mode, "session": session_name, "output_dir": explicit_output_dir}
     )
     if frame.get("type") != "control_result":
         raise RuntimeError(f"Unexpected remote {action} response from {ssh_target}.")
-    raw_returncode = frame.get("returncode")
-    returncode = (
-        raw_returncode
-        if isinstance(raw_returncode, int) and not isinstance(raw_returncode, bool)
-        else 0
-    )
+    raw_rc = frame.get("returncode")
+    rc = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else 0
     stdout_text = str(frame.get("stdout") or "").strip()
     stderr_text = str(frame.get("stderr") or "").strip()
-    if returncode != 0:
-        detail = stderr_text or stdout_text or f"remote {action} exited with status {returncode}"
-        raise RuntimeError(detail)
+    if rc != 0:
+        raise RuntimeError(stderr_text or stdout_text or f"remote {action} exited with status {rc}")
     if stdout_text:
         print(stdout_text)
     elif action == "stop":
@@ -222,23 +150,14 @@ async def _control_remote_ssh_session(
 
 
 def _extract_explicit_remote_output_dir(arguments: Sequence[str]) -> str | None:
-    """Return the raw `--output-dir` string passed on the CLI before local `Path` resolution, if any."""
-    index = 0
-    limit = len(arguments)
-    found: str | None = None
-    while index < limit:
-        token = arguments[index]
-        if token == "--":
-            break
-        option, has_equals, inline_value = token.partition("=")
-        if option.replace("_", "-") == "--output-dir":
-            if has_equals and inline_value:
-                found = inline_value
-                index += 1
-                continue
-            if not has_equals and index + 1 < limit:
-                found = arguments[index + 1]
-                index += 2
-                continue
-        index += 1
+    idx, limit, found = 0, len(arguments), None
+    while idx < limit and arguments[idx] != "--":
+        opt, has_eq, val = arguments[idx].partition("=")
+        if opt.replace("_", "-") == "--output-dir":
+            if has_eq and val:
+                found = val
+            elif not has_eq and idx + 1 < limit:
+                found = arguments[idx + 1]
+                idx += 1
+        idx += 1
     return found

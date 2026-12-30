@@ -680,12 +680,12 @@ def sync_external_lineage_bundles(
     return failed_dirs, cache_dirty
 
 
-def snapshot_portable_git_lineage(session_root: Path) -> None:
+def snapshot_portable_git_lineage(session_root: Path) -> bool:
     """Refresh Git snapshot refs and `<session>/runtime/git_lineage/lineage.bundle` for portability."""
     resolved_session = session_root.resolve()
     database_path = resolved_session / "explorations" / "lineage.sqlite3"
     if not database_path.is_file():
-        return
+        return True
 
     from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 
@@ -699,13 +699,13 @@ def snapshot_portable_git_lineage(session_root: Path) -> None:
                 resolved_session,
                 error,
             )
-            return
+            return False
         if not items:
-            return
-        with suppress(OSError, ValueError):
+            return True
+        try:
             existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
             if not any(item_id != BASELINE_ID for item_id in git_common_by_id):
-                return
+                return True
             items_by_id = {
                 item.exploration_id: item for item in items if item.exploration_id is not None
             }
@@ -742,14 +742,23 @@ def snapshot_portable_git_lineage(session_root: Path) -> None:
                         cache["primary_common_dir"] = str(primary_local)
                         snap_dirty = True
                     bundle_commons = {primary_local}
-            _, bundle_dirty = sync_external_lineage_bundles(
+            failed_bundles, bundle_dirty = sync_external_lineage_bundles(
                 resolved_session,
                 external_common_dirs=bundle_commons,
                 session_namespace=session_ns,
                 cache=cache,
             )
-            if snap_dirty or bundle_dirty:
+            cache_ok = (
                 save_snapshot_cache(resolved_session, cache)
+                if (snap_dirty or bundle_dirty)
+                else True
+            )
+            return cache_ok and not failed_bundles
+        except (OSError, ValueError) as error:
+            logger.warning(
+                "Portable Git lineage snapshot failed for {}: {}", resolved_session, error
+            )
+            return False
 
 
 def hydrate_relocated_git_lineage_refs(
@@ -1132,15 +1141,19 @@ def load_snapshot_cache(session_root: Path) -> dict[str, Any]:
     return default_snapshot_cache()
 
 
-def save_snapshot_cache(session_root: Path, cache: Mapping[str, Any]) -> None:
-    """Atomically write `<session>/runtime/git_lineage/snapshot-cache.json`."""
+def save_snapshot_cache(session_root: Path, cache: Mapping[str, Any]) -> bool:
+    """Atomically write `<session>/runtime/git_lineage/snapshot-cache.json`, returning `False` on `OSError`."""
     lineage_dir = session_lineage_directory(session_root)
-    with suppress(OSError):
+    try:
         lineage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(
             lineage_dir / SNAPSHOT_CACHE_FILENAME,
             json.dumps(dict(cache), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         )
+        return True
+    except OSError as error:
+        logger.warning("Failed writing snapshot cache under {}: {}", lineage_dir, error)
+        return False
 
 
 # ------------------------------------------------------------------

@@ -212,7 +212,7 @@ def test_session_stores_and_git_lineage_lifecycle(
     assert pool.ancestor_ids(id3) == {id0, id1, id2}
     assert pool.get(id3).node_duration_seconds(500.0) == 120
 
-    snapshot_portable_git_lineage(session_dir)
+    assert snapshot_portable_git_lineage(session_dir) is True
     assert (session_dir / "runtime" / "git_lineage" / "lineage.bundle").is_file()
 
     # In-flight child `id3` (`status="exploring"`) keeps parent checkout `ws1` pinned until settled.

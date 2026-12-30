@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Local SSH delta mirror, stdio framing transport, and bounded mirror cache management.
-
-Owns `RemoteSessionMirror`, streaming zlib-compressed session metadata and WAL-safe SQLite backups
-from `remote_responder.py` over a single persistent `ssh -T` stdio pipe into
-`<user-state-dir>/remote_sessions/`, forwarding local pause/resume/budget/quota controls back to the
-remote server, and pruning aged or excess mirror directories.
-"""
+"""Local SSH delta mirror, stdio framing transport, lazy LRU member panes, and bounded mirror cache."""
 
 from __future__ import annotations
 
@@ -24,7 +18,7 @@ import subprocess
 import tempfile
 import time
 import zlib
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping
 from contextlib import closing, suppress
 from pathlib import Path
@@ -47,13 +41,15 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 )
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
-from forersi.sessions.location import (
-    discover_managed_inner_session_dirs,
-    session_logical_name,
-)
+from forersi.sessions.host import MAX_HYDRATED_MEMBER_PANES
+from forersi.sessions.location import discover_managed_inner_session_dirs, session_logical_name
 from forersi.sessions.manager import unbind_session_storage
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.sessions.remote_responder import INNER_MIRROR_PREFIX, REMOTE_PROTOCOL_PREFIX
+from forersi.sessions.remote_responder import (
+    HEARTBEAT_INTERVAL_SECONDS,
+    INNER_MIRROR_PREFIX,
+    REMOTE_PROTOCOL_PREFIX,
+)
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import (
@@ -71,20 +67,24 @@ from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS",
     "RemoteSessionMirror",
+    "local_mirror_identity",
     "prune_stale_remote_mirrors",
     "read_next_protocol_frame",
     "remote_python_shell_command",
     "run_oneshot_remote_query",
 ]
 
-HOST_SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
-REMOTE_RESPONDER_FILE = Path(__file__).with_name("remote_responder.py")
+_HOST_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_REMOTE_RESPONDER_FILE = Path(__file__).with_name("remote_responder.py")
+_HOST_RESOURCES_FILE = Path(__file__).resolve().parents[1] / "utils" / "host_resources.py"
 MAX_CACHED_REMOTE_MIRRORS = 16
 REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
 MAX_PROTOCOL_FRAME_BYTES = 134_217_728
 REMOTE_HANDSHAKE_TIMEOUT_SECONDS = 60.0
-REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS = 60.0
+# Responder emits keepalives every 15s; 45s read timeout detects silently dropped TCP pipes (#64).
+REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS = HEARTBEAT_INTERVAL_SECONDS * 3.0
 REMOTE_STDIN_DRAIN_TIMEOUT_SECONDS = 15.0
 REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS = 1.0
 _REMOTE_PYTHON_TOO_OLD_EXIT_CODE = 97
@@ -96,6 +96,7 @@ _REMOTE_PYTHON_MISSING_MARKERS: tuple[str, ...] = (
     ": not found",
     "syntaxerror",
 )
+# Preserve local viewer markers AND pending user controls (.resume-request/.stop-request) across reconnects (#64).
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         ".account-control.jsonl",
@@ -105,6 +106,8 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
         ".client-ssh-error",
         ".charts-overlay.json",
         ".host-location.json",
+        ".resume-request",
+        ".stop-request",
     }
 )
 
@@ -123,14 +126,14 @@ class RemoteSessionMirror:
 
     Lifecycle flow:
         start(resume_remote)
-            --> spawn `ssh -T <target> python3 -u -c <remote_responder.py>`
+            --> spawn `ssh -T <target> python3 -u -c <bootstrap>` piping bundled responder
             --> await initial `delta` batch (`batch_complete=True`) --> materialize mirror & SQLite
-            --> purge unlisted stale files & rebase (`rebase_relocated_session_directory`)
         run_sync_loop()
-            +-- read incoming `delta` batches --> atomic local updates & transcript pane refreshes
-            +-- poll `.stop-request` / `.resume-request` / `revision_<N>.json` / `stop.json` / quota pref --> send
-        close()
-            --> send `quit` & terminate SSH subprocess cleanly
+            +-- read incoming `delta` / `keepalive` with 45s timeout (#64)
+            +-- forward local task revisions, `stop.json` clears, preferences, and stop/resume requests
+            +-- on drop: surface `.client-ssh-error`, reconnect preserving `.resume-request` (#64)
+        synchronize_member_panes()
+            +-- 100% lazy retired panes: hydrate strictly on focus with bounded LRU eviction (#109)
     """
 
     def __init__(
@@ -140,7 +143,6 @@ class RemoteSessionMirror:
         *,
         remote_output_dir: str | None,
     ) -> None:
-        """Initialize mirror paths for `(ssh_target, remote_session_name)` without connecting yet."""
         self.ssh_target = ssh_target
         self.remote_session_name = remote_session_name
         self.remote_output_dir = remote_output_dir
@@ -154,6 +156,7 @@ class RemoteSessionMirror:
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
+        self._hydrated_pane_lru: OrderedDict[tuple[str, str], None] = OrderedDict()
         self.pending_initial_paths: set[str] | None = None
         self.pending_batch_updates: dict[str, str] = {}
         self.pending_batch_appends: list[tuple[str, str]] = []
@@ -178,14 +181,14 @@ class RemoteSessionMirror:
         }
         last_error: Exception | None = None
         first_frame: dict[str, object] | None = None
-        candidates = remote_python_candidates()
-        for candidate_index, python_executable in enumerate(candidates):
-            command = [
-                *build_ssh_invocation(self.ssh_target),
-                remote_python_shell_command(payload, python_executable=python_executable),
+        candidates = _remote_python_candidates()
+        for candidate_index, py_exe in enumerate(candidates):
+            cmd = [
+                *_build_ssh_invocation(self.ssh_target),
+                remote_python_shell_command(payload, python_executable=py_exe),
             ]
             self.process = await asyncio.create_subprocess_exec(
-                *command,
+                *cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -194,7 +197,7 @@ class RemoteSessionMirror:
                 assert self.process.stdin is not None
                 await _write_stdin_with_timeout(
                     self.process.stdin,
-                    encode_remote_responder_stdin_line(),
+                    _encode_remote_responder_stdin_line(),
                     timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
                     context=f"sending SSH handshake to {self.ssh_target}",
                     ignore_broken_pipe=True,
@@ -218,13 +221,14 @@ class RemoteSessionMirror:
         if first_frame is None:
             raise last_error or RuntimeError(f"SSH connection to {self.ssh_target} failed.")
         try:
-            if first_frame.get("type") == "error":
-                raise RuntimeError(str(first_frame.get("message") or "Remote SSH sync failed."))
-            if first_frame.get("type") != "delta":
-                raise RuntimeError(f"Unexpected remote sync handshake from {self.ssh_target}.")
-
             current_frame = first_frame
             while True:
+                if current_frame.get("type") == "error":
+                    raise RuntimeError(
+                        str(current_frame.get("message") or "Remote SSH sync failed.")
+                    )
+                if current_frame.get("type") != "delta":
+                    raise RuntimeError(f"Unexpected remote sync handshake from {self.ssh_target}.")
                 await asyncio.to_thread(self.apply_delta_frame, current_frame, initial=True)
                 if bool(current_frame.get("batch_complete", True)):
                     break
@@ -234,12 +238,6 @@ class RemoteSessionMirror:
                     ssh_target=self.ssh_target,
                     timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
                 )
-                if current_frame.get("type") == "error":
-                    raise RuntimeError(
-                        str(current_frame.get("message") or "Remote SSH sync failed.")
-                    )
-                if current_frame.get("type") != "delta":
-                    raise RuntimeError(f"Unexpected remote sync handshake from {self.ssh_target}.")
         except BaseException:
             await self._reset_failed_handshake()
             raise
@@ -252,10 +250,9 @@ class RemoteSessionMirror:
         return record is not None and str(record.get("state")) == WorkflowState.RUNNING.value
 
     def resolve_mirror_entry(self, relative_string: str) -> tuple[Path, str, str, str, Path] | None:
-        """Map `relative_string` (or `@inner/<name>/<rel>`) to `(root_dir, local_name, remote_name, rel, target)`."""
+        """Map `relative_string` (or `@inner/<name>/<rel>`) to `(root_dir, local, remote, rel, target)`."""
         if relative_string.startswith(INNER_MIRROR_PREFIX):
-            rest = relative_string[len(INNER_MIRROR_PREFIX) :]
-            parts = rest.split("/", 1)
+            parts = relative_string[len(INNER_MIRROR_PREFIX) :].split("/", 1)
             if len(parts) != 2 or not parts[0] or parts[0] in (".", ".."):
                 return None
             inner_remote, inner_rel = parts
@@ -263,13 +260,13 @@ class RemoteSessionMirror:
             inner_root = (self.mirror_output_dir / inner_local).resolve()
             if not inner_root.is_relative_to(self.mirror_output_dir.resolve()):
                 return None
-            target = resolve_safe_mirror_path(inner_root, inner_rel)
+            target = _resolve_safe_mirror_path(inner_root, inner_rel)
             return (
                 (inner_root, inner_local, inner_remote, inner_rel, target)
                 if target is not None
                 else None
             )
-        target = resolve_safe_mirror_path(self.mirror_directory, relative_string)
+        target = _resolve_safe_mirror_path(self.mirror_directory, relative_string)
         return (
             (
                 self.mirror_directory,
@@ -284,9 +281,6 @@ class RemoteSessionMirror:
 
     def apply_delta_frame(self, frame: Mapping[str, object], *, initial: bool = False) -> set[str]:
         """Stage `delta` frames in memory and materialize + rebase atomically on `batch_complete=True`."""
-        raw_updates = frame.get("updates")
-        raw_appends = frame.get("appends")
-        raw_removed = frame.get("removed")
         batch_complete = bool(frame.get("batch_complete", True))
         if initial and self.pending_initial_paths is None:
             self.pending_initial_paths = set()
@@ -294,32 +288,30 @@ class RemoteSessionMirror:
             self.pending_batch_appends.clear()
             self.pending_batch_removed.clear()
 
-        if isinstance(raw_removed, list):
+        if isinstance(raw_removed := frame.get("removed"), list):
             for entry in raw_removed:
-                relative_string = str(entry)
-                self.pending_batch_removed.add(relative_string)
-                self.pending_batch_updates.pop(relative_string, None)
+                rel = str(entry)
+                self.pending_batch_removed.add(rel)
+                self.pending_batch_updates.pop(rel, None)
                 if self.pending_batch_appends:
                     self.pending_batch_appends = [
-                        pair for pair in self.pending_batch_appends if pair[0] != relative_string
+                        p for p in self.pending_batch_appends if p[0] != rel
                     ]
 
-        if isinstance(raw_updates, Mapping):
-            for relative_posix, encoded_blob in raw_updates.items():
-                relative_string = str(relative_posix)
+        if isinstance(raw_updates := frame.get("updates"), Mapping):
+            for rel_key, blob in raw_updates.items():
+                rel = str(rel_key)
                 if self.pending_initial_paths is not None:
-                    self.pending_initial_paths.add(relative_string)
-                if isinstance(encoded_blob, str):
-                    self.pending_batch_updates[relative_string] = encoded_blob
-                    self.pending_batch_removed.discard(relative_string)
+                    self.pending_initial_paths.add(rel)
+                if isinstance(blob, str):
+                    self.pending_batch_updates[rel] = blob
+                    self.pending_batch_removed.discard(rel)
                     if self.pending_batch_appends:
                         self.pending_batch_appends = [
-                            pair
-                            for pair in self.pending_batch_appends
-                            if pair[0] != relative_string
+                            p for p in self.pending_batch_appends if p[0] != rel
                         ]
 
-        if isinstance(raw_appends, list):
+        if isinstance(raw_appends := frame.get("appends"), list):
             for pair in raw_appends:
                 if (
                     isinstance(pair, list | tuple)
@@ -353,111 +345,97 @@ class RemoteSessionMirror:
 
         changed_paths: set[str] = set()
         touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
-        for relative_string in staged_removed:
-            self.synced_task_files.pop(relative_string, None)
-            resolved = self.resolve_mirror_entry(relative_string)
-            if resolved is not None and resolved[4].is_file():
+        for rel in staged_removed:
+            self.synced_task_files.pop(rel, None)
+            if (resolved := self.resolve_mirror_entry(rel)) is not None and resolved[4].is_file():
                 with suppress(OSError):
                     resolved[4].unlink(missing_ok=True)
-                changed_paths.add(relative_string)
+                changed_paths.add(rel)
 
-        for relative_string, encoded_blob in staged_updates.items():
-            resolved = self.resolve_mirror_entry(relative_string)
-            if resolved is None:
+        for rel, blob in staged_updates.items():
+            if (resolved := self.resolve_mirror_entry(rel)) is None:
                 continue
             root_dir, local_name, remote_name, local_rel, target = resolved
             root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             touched_roots.add(root_dir)
-            raw_bytes = zlib.decompress(base64.b64decode(encoded_blob))
+            raw_bytes = zlib.decompress(base64.b64decode(blob))
             if target.name == "lineage.sqlite3":
-                apply_sqlite_snapshot(target, raw_bytes)
-            elif is_mirrored_workflow_record_path(local_rel):
-                raw_bytes = rewrite_mirrored_workflow_record(
-                    raw_bytes,
-                    local_session_name=local_name,
-                    ssh_target=self.ssh_target,
-                    remote_session_name=remote_name,
-                    is_root=(local_rel == "runtime/workflow.json"),
+                _apply_sqlite_snapshot(target, raw_bytes)
+            elif _is_mirrored_workflow_record_path(local_rel):
+                write_private_bytes(
+                    target,
+                    _rewrite_mirrored_workflow_record(
+                        raw_bytes,
+                        local_session_name=local_name,
+                        ssh_target=self.ssh_target,
+                        remote_session_name=remote_name,
+                        is_root=(local_rel == "runtime/workflow.json"),
+                    ),
                 )
-                write_private_bytes(target, raw_bytes)
             else:
-                task_filename = _mirrored_task_filename(local_rel)
-                if task_filename is not None:
-                    self.synced_task_files[relative_string] = (
+                if (task_fname := _mirrored_task_filename(local_rel)) is not None:
+                    self.synced_task_files[rel] = (
                         _parse_task_stop_summary(raw_bytes)
-                        if task_filename == TASK_STOP_FILENAME
+                        if task_fname == TASK_STOP_FILENAME
                         else None
                     )
                 write_private_bytes(target, raw_bytes)
-            changed_paths.add(relative_string)
+            changed_paths.add(rel)
 
-        for relative_string, encoded_blob in staged_appends:
-            resolved = self.resolve_mirror_entry(relative_string)
-            if resolved is None:
+        for rel, blob in staged_appends:
+            if (resolved := self.resolve_mirror_entry(rel)) is None:
                 continue
             root_dir, _, _, _, target = resolved
-            raw_bytes = zlib.decompress(base64.b64decode(encoded_blob))
+            raw_bytes = zlib.decompress(base64.b64decode(blob))
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with suppress(OSError), target.open("ab") as handle:
                 handle.write(raw_bytes)
             touched_roots.add(root_dir)
-            changed_paths.add(relative_string)
+            changed_paths.add(rel)
 
         if completed_initial and initial_paths is not None:
-            outer_initial: set[str] = set()
-            inner_initial: dict[str, set[str]] = defaultdict(set)
-            for path_str in initial_paths:
-                if path_str.startswith(INNER_MIRROR_PREFIX):
-                    rest = path_str[len(INNER_MIRROR_PREFIX) :]
-                    inner_name, sep, inner_rel = rest.partition("/")
-                    if sep and inner_name and inner_rel:
-                        inner_initial[inner_name].add(inner_rel)
+            outer_init: set[str] = set()
+            inner_init: dict[str, set[str]] = defaultdict(set)
+            for pstr in initial_paths:
+                if pstr.startswith(INNER_MIRROR_PREFIX):
+                    iname, sep, irel = pstr[len(INNER_MIRROR_PREFIX) :].partition("/")
+                    if sep and iname and irel:
+                        inner_init[iname].add(irel)
                 else:
-                    outer_initial.add(path_str)
-            purge_unlisted_mirror_files(self.mirror_directory, outer_initial)
+                    outer_init.add(pstr)
+            _purge_unlisted_mirror_files(self.mirror_directory, outer_init)
             known_inners = {
                 session_logical_name(d): d
                 for d in discover_managed_inner_session_dirs(self.mirror_directory)
             }
-            for inner_name in set(inner_initial) | set(known_inners):
-                resolved_inner = self.resolve_mirror_entry(
-                    f"{INNER_MIRROR_PREFIX}{inner_name}/runtime/workflow.json"
+            for iname in set(inner_init) | set(known_inners):
+                res_in = self.resolve_mirror_entry(
+                    f"{INNER_MIRROR_PREFIX}{iname}/runtime/workflow.json"
                 )
-                inner_root = known_inners.get(inner_name) or (
-                    resolved_inner[0] if resolved_inner is not None else None
-                )
-                if inner_root is not None and inner_root.is_dir():
-                    purge_unlisted_mirror_files(inner_root, inner_initial.get(inner_name, set()))
+                in_root = known_inners.get(iname) or (res_in[0] if res_in is not None else None)
+                if in_root is not None and in_root.is_dir():
+                    _purge_unlisted_mirror_files(in_root, inner_init.get(iname, set()))
 
-        needs_rebase = completed_initial or any(
-            path.endswith(
-                (
-                    "workflow.json",
-                    "active_workflow.json",
-                    "subworkflows.json",
-                    "lineage.sqlite3",
-                )
+        if completed_initial or any(
+            p.endswith(
+                ("workflow.json", "active_workflow.json", "subworkflows.json", "lineage.sqlite3")
             )
-            for path in changed_paths
-        )
-        if needs_rebase:
+            for p in changed_paths
+        ):
             for root_dir in sorted(touched_roots):
                 if root_dir.is_dir():
                     rebase_relocated_session_directory(
-                        root_dir,
-                        output_dir=self.mirror_output_dir,
-                        force=True,
+                        root_dir, output_dir=self.mirror_output_dir, force=True
                     )
-        for subworkflow_name, target_root in iter_mirror_workflow_roots(self.mirror_directory):
-            prefix = workflow_scope_prefix(subworkflow_name)
+
+        for scope, target_root in _iter_mirror_workflow_roots(self.mirror_directory):
+            prefix = _workflow_scope_prefix(scope)
             if (
                 completed_initial
                 or f"{prefix}runtime/workflow.json" in changed_paths
-                or any(path.startswith(f"{prefix}runtime/task/revision_") for path in changed_paths)
+                or any(p.startswith(f"{prefix}runtime/task/revision_") for p in changed_paths)
             ):
-                self.synced_preferences[subworkflow_name] = read_local_workflow_preferences(
-                    target_root
-                )
+                self.synced_preferences[scope] = _read_local_workflow_preferences(target_root)
         return changed_paths
 
     async def send_command(self, payload: Mapping[str, object]) -> None:
@@ -478,68 +456,55 @@ class RemoteSessionMirror:
         )
 
     async def forward_local_controls(self) -> None:
-        """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume requests.
-
-        Called by `run_sync_loop` whenever no multi-frame `delta` batch is mid-flight. Across root,
-        `subworkflows/*`, and `@inner/*` scopes, Pass 1 sends new `revision_<N>.json` files,
-        fingerprinted `clear_task_stop` commands for locally removed `stop.json` files, and updated
-        workflow preferences before Pass 2 consumes `.stop-request` and `.resume-request` markers.
-        """
+        """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume."""
         if self.batch_in_progress:
             return
-        workflow_roots = iter_mirror_workflow_roots(self.mirror_directory)
-        for subworkflow_name, target_root in workflow_roots:
-            prefix = workflow_scope_prefix(subworkflow_name)
-            task_directory = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
-            if task_directory.is_dir():
-                for candidate in sorted(task_directory.glob("revision_*.json")):
-                    relative_key = f"{prefix}{candidate.relative_to(target_root).as_posix()}"
-                    if relative_key in self.synced_task_files:
+        workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
+        for scope, target_root in workflow_roots:
+            prefix = _workflow_scope_prefix(scope)
+            task_dir = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
+            if task_dir.is_dir():
+                for cand in sorted(task_dir.glob("revision_*.json")):
+                    rel_key = f"{prefix}{cand.relative_to(target_root).as_posix()}"
+                    if rel_key in self.synced_task_files:
                         continue
                     with suppress(OSError):
-                        content_b64 = base64.b64encode(candidate.read_bytes()).decode("ascii")
-                        self.synced_task_files[relative_key] = None
+                        content_b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
+                        self.synced_task_files[rel_key] = None
                         await self.send_command(
                             {
                                 "cmd": "push_task_revision",
-                                "subworkflow": subworkflow_name,
-                                "filename": candidate.name,
+                                "subworkflow": scope,
+                                "filename": cand.name,
                                 "content_b64": content_b64,
                             }
                         )
             stop_key = (
                 f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
             )
-            if (
-                stop_key in self.synced_task_files
-                and not (task_directory / TASK_STOP_FILENAME).is_file()
-            ):
+            if stop_key in self.synced_task_files and not (task_dir / TASK_STOP_FILENAME).is_file():
                 stop_summary = self.synced_task_files.pop(stop_key)
-                clear_command: dict[str, object] = {
-                    "cmd": "clear_task_stop",
-                    "subworkflow": subworkflow_name,
-                }
+                clear_cmd: dict[str, object] = {"cmd": "clear_task_stop", "subworkflow": scope}
                 if stop_summary is not None:
-                    clear_command["cause"] = stop_summary[0]
-                    clear_command["revision_number"] = stop_summary[1]
-                await self.send_command(clear_command)
+                    clear_cmd["cause"], clear_cmd["revision_number"] = stop_summary
+                await self.send_command(clear_cmd)
 
-            current_preferences = read_local_workflow_preferences(target_root)
-            previous_preferences = self.synced_preferences.get(subworkflow_name)
-            if previous_preferences is not None and current_preferences != previous_preferences:
-                self.synced_preferences[subworkflow_name] = current_preferences
-                auto_resume, harness_name, entry_model = current_preferences
-                preference_command: dict[str, object] = {
+            cur_prefs = _read_local_workflow_preferences(target_root)
+            prev_prefs = self.synced_preferences.get(scope)
+            if prev_prefs is not None and cur_prefs != prev_prefs:
+                self.synced_preferences[scope] = cur_prefs
+                auto_res, harness, model = cur_prefs
+                pref_cmd: dict[str, object] = {
                     "cmd": "update_workflow_preferences",
-                    "subworkflow": subworkflow_name,
-                    "harness": harness_name,
-                    "entry_model": entry_model,
+                    "subworkflow": scope,
+                    "harness": harness,
+                    "entry_model": model,
                 }
-                if auto_resume is not None:
-                    preference_command["auto_resume_on_quota_reset"] = auto_resume
-                await self.send_command(preference_command)
+                if auto_res is not None:
+                    pref_cmd["auto_resume_on_quota_reset"] = auto_res
+                await self.send_command(pref_cmd)
 
-        for subworkflow_name, target_root in workflow_roots:
+        for scope, target_root in workflow_roots:
             stop_file = WorkflowRunner.stop_request_path(target_root)
             if stop_file.is_file():
                 try:
@@ -550,59 +515,45 @@ class RemoteSessionMirror:
                 await self.send_command(
                     {
                         "cmd": "stop_request",
-                        "subworkflow": subworkflow_name,
+                        "subworkflow": scope,
                         "mode": "finish" if mode == "finish" else "pause",
                     }
                 )
-
             resume_file = WorkflowRunner.resume_request_path(target_root)
             if resume_file.is_file():
                 resume_file.unlink(missing_ok=True)
-                await self.send_command(
-                    {
-                        "cmd": "resume_request",
-                        "subworkflow": subworkflow_name,
-                    }
-                )
-
-            account_outbox = (
+                await self.send_command({"cmd": "resume_request", "subworkflow": scope})
+            acct_outbox = (
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
             )
-            if account_outbox.is_file():
-                try:
-                    raw_lines = account_outbox.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines()
-                except OSError:
-                    raw_lines = []
-                account_outbox.unlink(missing_ok=True)
-                for raw_line in raw_lines:
-                    cleaned = raw_line.strip()
-                    if not cleaned:
-                        continue
-                    payload_b64 = base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
-                    await self.send_command(
-                        {
-                            "cmd": "account_control",
-                            "subworkflow": subworkflow_name,
-                            "payload_b64": payload_b64,
-                        }
-                    )
+            if acct_outbox.is_file():
+                with suppress(OSError):
+                    lines = acct_outbox.read_text(encoding="utf-8", errors="replace").splitlines()
+                    acct_outbox.unlink(missing_ok=True)
+                    for raw_line in lines:
+                        if cleaned := raw_line.strip():
+                            await self.send_command(
+                                {
+                                    "cmd": "account_control",
+                                    "subworkflow": scope,
+                                    "payload_b64": base64.b64encode(cleaned.encode("utf-8")).decode(
+                                        "ascii"
+                                    ),
+                                }
+                            )
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
         """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
         if self.mounted_workspace_id is None:
             return
         if (
-            "runtime/workflow.json" not in changed_paths
-            and "runtime/agent_states.json" not in changed_paths
-            and not any(
-                path.startswith(("runtime/harnesses/", "runtime/turn_senders/"))
-                for path in changed_paths
+            "runtime/workflow.json" in changed_paths
+            or "runtime/agent_states.json" in changed_paths
+            or any(
+                p.startswith(("runtime/harnesses/", "runtime/turn_senders/")) for p in changed_paths
             )
         ):
-            return
-        self.schedule_member_pane_sync()
+            self.schedule_member_pane_sync()
 
     def schedule_member_pane_sync(self) -> None:
         """Coalesce background member pane hydration so large rosters never block TUI startup."""
@@ -610,25 +561,23 @@ class RemoteSessionMirror:
             return
         self.pane_sync_pending = True
         if self.pane_sync_task is None or self.pane_sync_task.done():
-            self.pane_sync_task = asyncio.create_task(self.drain_member_pane_sync())
+            self.pane_sync_task = asyncio.create_task(self._drain_member_pane_sync())
         if self.pane_focus_task is None or self.pane_focus_task.done():
-            self.pane_focus_task = asyncio.create_task(self.watch_member_pane_focus())
+            self.pane_focus_task = asyncio.create_task(self._watch_member_pane_focus())
 
-    async def watch_member_pane_focus(self) -> None:
-        """Promote or suspend `global/coordinator` when its sidebar row gains or loses focus."""
+    async def _watch_member_pane_focus(self) -> None:
         from forersi.ui.tui.coordinator_attach import query_outer_pane_views
 
         prior_viewed: frozenset[str] | None = None
         while self.mounted_workspace_id is not None and self.process is not None:
             try:
                 if can_subscribe_terminal_events(self.local_session_name):
-                    async for envelope in subscribe_terminal_events(
-                        self.local_session_name,
-                        PANE_FOCUS_SUBSCRIPTIONS,
+                    async for env in subscribe_terminal_events(
+                        self.local_session_name, PANE_FOCUS_SUBSCRIPTIONS
                     ):
                         if self.mounted_workspace_id is None or self.process is None:
                             return
-                        if envelope.get("event") in PANE_FOCUS_EVENTS:
+                        if env.get("event") in PANE_FOCUS_EVENTS:
                             self.schedule_member_pane_sync()
                 else:
                     await asyncio.sleep(0.6)
@@ -638,17 +587,12 @@ class RemoteSessionMirror:
                         self.schedule_member_pane_sync()
             except asyncio.CancelledError:
                 raise
-            except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError) as error:
-                logger.debug(
-                    "SSH mirror focus listener disconnected ({}): {}",
-                    self.local_session_name,
-                    error,
-                )
+            except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+                pass
             if self.mounted_workspace_id is not None and self.process is not None:
                 await asyncio.sleep(0.5)
 
-    async def drain_member_pane_sync(self) -> None:
-        """Run serialized `synchronize_member_panes()` passes until no further refreshes are queued."""
+    async def _drain_member_pane_sync(self) -> None:
         while self.pane_sync_pending:
             self.pane_sync_pending = False
             try:
@@ -657,13 +601,11 @@ class RemoteSessionMirror:
                 raise
             except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError) as error:
                 logger.debug(
-                    "Background SSH mirror pane hydration failed ({}): {}",
-                    self.ssh_target,
-                    error,
+                    "Background SSH mirror pane hydration failed ({}): {}", self.ssh_target, error
                 )
 
     async def synchronize_member_panes(self) -> None:
-        """Mount on-focus SSH `coordinator_attach` (when viewed) and zero-PTY transcript panes."""
+        """Mount lightweight stubs at startup and lazily hydrate focused panes with bounded LRU (#109)."""
         from forersi.ui.tui.coordinator_attach import (
             build_coordinator_attach_command,
             query_outer_pane_views,
@@ -671,171 +613,184 @@ class RemoteSessionMirror:
 
         if self.mounted_workspace_id is None:
             return
-        viewed_pane_ids, panes_by_key = await query_outer_pane_views(self.local_session_name)
+        viewed_ids, panes_by_key = await query_outer_pane_views(self.local_session_name)
         record = WorkflowRunner.read_workflow_session(self.mirror_directory) or {}
-        workflow_state = str(record.get("state") or WorkflowState.STOPPED.value)
-        session_live = workflow_state == WorkflowState.RUNNING.value
+        wf_state = str(record.get("state") or WorkflowState.STOPPED.value)
+        session_live = wf_state == WorkflowState.RUNNING.value
         language = read_ui_language(ui_language_path())
 
-        def _load_mirror_roster() -> tuple[
-            set[tuple[str, str]],
-            list[tuple[str, str, str, str, str, int]],
+        def _load_roster() -> tuple[
+            set[tuple[str, str]], list[tuple[str, str, str, str, str, int]]
         ]:
             pairs = discover_saved_members(self.mirror_directory)
-            resolved_roster = resolve_external_session_member_roster(
+            return pairs, resolve_external_session_member_roster(
                 self.mirror_directory,
-                workflow_state=workflow_state,
+                workflow_state=wf_state,
                 session_live=session_live,
                 saved_pairs=pairs,
             )
-            return (pairs, resolved_roster)
 
-        saved_pairs, roster = await asyncio.to_thread(_load_mirror_roster)
-        seat_steps_by_key: dict[tuple[str, str, int], int] = defaultdict(int)
-        for wg_item, ag_item, _, _, _, tc_item in roster:
-            pref, s_num, _ = parse_member_seat_and_generation(ag_item)
-            if s_num > 0 and tc_item > 0:
-                seat_steps_by_key[wg_item, pref, s_num] += int(tc_item)
-        console_environment: dict[str, str] = {
-            "TERM": os.environ.get("TERM") or "xterm-256color",
-        }
+        saved_pairs, roster = await asyncio.to_thread(_load_roster)
+        seat_steps: dict[tuple[str, str, int], int] = defaultdict(int)
+        for wg_i, ag_i, _, _, _, tc_i in roster:
+            pref, snum, _ = parse_member_seat_and_generation(ag_i)
+            if snum > 0 and tc_i > 0:
+                seat_steps[wg_i, pref, snum] += int(tc_i)
+
+        console_env = {"TERM": os.environ.get("TERM") or "xterm-256color"}
         if self.entry_archive_path is not None:
-            console_environment["PYTHONPATH"] = str(self.entry_archive_path)
-        working_directory = self.mirror_directory
-        active_pane_keys: set[str] = set()
+            console_env["PYTHONPATH"] = str(self.entry_archive_path)
 
-        for (
-            workgroup_name,
-            agent_name,
-            member_state,
-            model_badge,
-            _transcript_path,
-            tool_calls,
-        ) in roster:
-            pane_key = member_pane_key(workgroup_name, agent_name)
-            existing_pane = panes_by_key.get(pane_key)
-            existing_pane_id = existing_pane[0] if existing_pane is not None else ""
-            existing_dormant = existing_pane[2] if existing_pane is not None else True
-            is_live_coordinator = (
-                session_live and workgroup_name == "global" and agent_name == "coordinator"
-            )
+        active_keys: set[str] = set()
+        viewed_pairs: set[tuple[str, str]] = set()
+        roster_by_pair: dict[tuple[str, str], tuple[str, str, str, dict[str, str], bool]] = {}
+
+        for wg, ag, mstate, badge, _tpath, tool_calls in roster:
+            pane_key = member_pane_key(wg, ag)
+            existing = panes_by_key.get(pane_key)
+            existing_pid = existing[0] if existing else ""
+            existing_dormant = existing[2] if existing else True
+            is_live_coord = session_live and wg == "global" and ag == "coordinator"
             if (
-                (workgroup_name, agent_name) not in saved_pairs
-                and existing_pane is None
-                and not is_live_coordinator
-                and member_state == "retired"
+                (wg, ag) not in saved_pairs
+                and existing is None
+                and not is_live_coord
+                and mstate == "retired"
             ):
                 continue
-            active_pane_keys.add(pane_key)
-            is_pane_viewed = bool(existing_pane_id and existing_pane_id in viewed_pane_ids)
-            attach_live_now = bool(is_live_coordinator and is_pane_viewed)
-            hydrate_full_dormant = (not session_live) or is_pane_viewed
-            transcript_signature: object = None
-            if hydrate_full_dormant and not attach_live_now:
-                transcript_signature = await asyncio.to_thread(
+            active_keys.add(pane_key)
+            is_viewed = bool(existing_pid and existing_pid in viewed_ids)
+            if is_viewed:
+                viewed_pairs.add((wg, ag))
+            attach_live = bool(is_live_coord and is_viewed)
+            # Strict 100% lazy hydration: ONLY hydrate full transcript when the pane is actually viewed (#109).
+            hydrate_full = is_viewed and not attach_live
+            t_sig: object = (
+                await asyncio.to_thread(
                     member_transcript_signature,
                     self.mirror_directory,
-                    workgroup_name,
-                    agent_name,
+                    wg,
+                    ag,
                     is_zh=(language == "zh"),
                 )
-            pref, s_num, _ = parse_member_seat_and_generation(agent_name)
-            seat_steps = (
-                seat_steps_by_key.get((workgroup_name, pref, s_num), max(0, int(tool_calls)))
-                if s_num > 0
+                if hydrate_full
+                else None
+            )
+            pref, snum, _ = parse_member_seat_and_generation(ag)
+            s_steps = (
+                seat_steps.get((wg, pref, snum), max(0, int(tool_calls)))
+                if snum > 0
                 else max(0, int(tool_calls))
             )
-            member_signature = (
+            m_sig = (
                 session_live,
-                is_live_coordinator,
-                attach_live_now,
-                hydrate_full_dormant,
-                member_state,
-                model_badge,
+                is_live_coord,
+                attach_live,
+                hydrate_full,
+                mstate,
+                badge,
                 tool_calls,
-                seat_steps,
+                s_steps,
                 language,
-                transcript_signature,
+                t_sig,
             )
-            server_matches_mode = existing_pane is not None and (
-                existing_dormant == (not attach_live_now)
-            )
-            if (
-                server_matches_mode
-                and self.member_pane_signatures.get((workgroup_name, agent_name))
-                == member_signature
-            ):
-                continue
-            pane_tokens = {
-                "forersi_group": workgroup_name,
-                "forersi_group_order": workgroup_order(workgroup_name),
-                "forersi_member": agent_name,
-                AGENT_STATE_METADATA_KEY: member_state,
+            tokens = {
+                "forersi_group": wg,
+                "forersi_group_order": workgroup_order(wg),
+                "forersi_member": ag,
+                AGENT_STATE_METADATA_KEY: mstate,
                 AGENT_TOOL_CALLS_METADATA_KEY: str(max(0, int(tool_calls))),
-                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(max(0, int(seat_steps))),
+                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(max(0, int(s_steps))),
             }
+            roster_by_pair[wg, ag] = (pane_key, badge, mstate, tokens, is_live_coord)
+            server_matches = existing is not None and (existing_dormant == (not attach_live))
+            if server_matches and self.member_pane_signatures.get((wg, ag)) == m_sig:
+                if hydrate_full:
+                    self._hydrated_pane_lru[wg, ag] = None
+                    self._hydrated_pane_lru.move_to_end((wg, ag))
+                continue
             try:
-                if attach_live_now:
+                if attach_live:
                     await ensure_terminal_pane(
                         self.local_session_name,
                         key=pane_key,
-                        working_directory=working_directory,
+                        working_directory=self.mirror_directory,
                         workspace_id=self.mounted_workspace_id,
-                        label=f"{workgroup_name}/{agent_name}",
+                        label=f"{wg}/{ag}",
                         command=build_coordinator_attach_command(
-                            self.mirror_directory,
-                            fallback_session_name=self.remote_session_name,
+                            self.mirror_directory, fallback_session_name=self.remote_session_name
                         ),
-                        environment=console_environment,
-                        tokens=pane_tokens,
+                        environment=console_env,
+                        tokens=tokens,
                         dormant=False,
                     )
-                    self.member_pane_signatures[workgroup_name, agent_name] = member_signature
+                    self.member_pane_signatures[wg, ag] = m_sig
                     continue
-
                 await sync_dormant_member_pane(
                     self.local_session_name,
                     pane_key=pane_key,
-                    working_directory=working_directory,
+                    working_directory=self.mirror_directory,
                     workspace_id=self.mounted_workspace_id,
-                    label=f"{workgroup_name}/{agent_name}",
-                    tokens=pane_tokens,
+                    label=f"{wg}/{ag}",
+                    tokens=tokens,
                     session_directory=self.mirror_directory,
-                    workgroup_name=workgroup_name,
-                    agent_name=agent_name,
-                    model_label=model_badge,
-                    live_headless=session_live
-                    and (member_state == "running" or is_live_coordinator),
-                    hydrate_full=hydrate_full_dormant,
-                    existing_pane_id=existing_pane_id,
-                    existing_terminal_id=existing_pane[1] if existing_pane else None,
-                    existing_dormant_ready=server_matches_mode and existing_pane is not None,
+                    workgroup_name=wg,
+                    agent_name=ag,
+                    model_label=badge,
+                    live_headless=session_live and (mstate == "running" or is_live_coord),
+                    hydrate_full=hydrate_full,
+                    existing_pane_id=existing_pid,
+                    existing_terminal_id=existing[1] if existing else None,
+                    existing_dormant_ready=server_matches and existing is not None,
+                    keep_existing_text=(wg, ag) in self._hydrated_pane_lru,
                 )
-                self.member_pane_signatures[workgroup_name, agent_name] = member_signature
+                self.member_pane_signatures[wg, ag] = m_sig
+                if hydrate_full:
+                    self._hydrated_pane_lru[wg, ag] = None
+                    self._hydrated_pane_lru.move_to_end((wg, ag))
             except (OSError, subprocess.CalledProcessError) as error:
-                logger.debug(
-                    "Skipping SSH mirror pane mount for {}/{}: {}",
-                    workgroup_name,
-                    agent_name,
-                    error,
-                )
+                logger.debug("Skipping SSH mirror pane mount for {}/{}: {}", wg, ag, error)
 
-        for managed_key, (_, terminal_id, is_dormant) in panes_by_key.items():
-            if not is_dormant or managed_key in active_pane_keys:
+        # Evict oldest unviewed hydrated panes back to lightweight stubs to bound memory (#109).
+        while len(self._hydrated_pane_lru) > MAX_HYDRATED_MEMBER_PANES:
+            evict_pair = next((p for p in self._hydrated_pane_lru if p not in viewed_pairs), None)
+            if evict_pair is None:
+                break
+            self._hydrated_pane_lru.pop(evict_pair, None)
+            if (info := roster_by_pair.get(evict_pair)) is not None:
+                ev_key, ev_badge, ev_state, ev_tokens, ev_coord = info
+                with suppress(OSError, subprocess.CalledProcessError):
+                    await sync_dormant_member_pane(
+                        self.local_session_name,
+                        pane_key=ev_key,
+                        working_directory=self.mirror_directory,
+                        workspace_id=self.mounted_workspace_id,
+                        label=f"{evict_pair[0]}/{evict_pair[1]}",
+                        tokens=ev_tokens,
+                        session_directory=self.mirror_directory,
+                        workgroup_name=evict_pair[0],
+                        agent_name=evict_pair[1],
+                        model_label=ev_badge,
+                        live_headless=session_live and (ev_state == "running" or ev_coord),
+                        hydrate_full=False,
+                    )
+                    self.member_pane_signatures.pop(evict_pair, None)
+
+        for managed_key, (_, tid, is_dormant) in panes_by_key.items():
+            if not is_dormant or managed_key in active_keys:
                 continue
             parsed_pair = parse_member_pane_key(managed_key)
             if parsed_pair is None or parsed_pair in saved_pairs:
                 continue
             self.member_pane_signatures.pop(parsed_pair, None)
+            self._hydrated_pane_lru.pop(parsed_pair, None)
             with suppress(OSError, subprocess.CalledProcessError):
                 await remove_terminal_pane(
-                    self.local_session_name,
-                    key=managed_key,
-                    terminal_id=terminal_id,
+                    self.local_session_name, key=managed_key, terminal_id=tid
                 )
 
     async def run_sync_loop(self) -> None:
-        """Pump incoming SSH delta frames and local controls, surfacing and retrying unexpected drops."""
+        """Pump incoming SSH delta frames with keepalive timeout and preserve `.resume-request` on reconnect (#64)."""
         if self.process is None:
             return
         self.schedule_member_pane_sync()
@@ -873,7 +828,7 @@ class RemoteSessionMirror:
                     f"SSH stream to {self.ssh_target} closed unexpectedly"
                     + (f" (exit status {exit_code})" if exit_code is not None else "")
                 )
-            except (EOFError, RuntimeError, OSError, ValueError) as error:
+            except (EOFError, TimeoutError, RuntimeError, OSError, ValueError) as error:
                 if self._closing:
                     break
                 logger.debug("Remote SSH sync stream closed ({}): {}", self.ssh_target, error)
@@ -890,8 +845,8 @@ class RemoteSessionMirror:
             resume_marker = WorkflowRunner.resume_request_path(self.mirror_directory)
             waited = 0.0
             while not self._closing and waited < backoff_seconds:
+                # Break backoff immediately when user clicks Resume, WITHOUT swallowing `.resume-request` (#64).
                 if resume_marker.is_file():
-                    resume_marker.unlink(missing_ok=True)
                     break
                 await asyncio.sleep(0.25)
                 waited += 0.25
@@ -899,16 +854,16 @@ class RemoteSessionMirror:
                 break
             try:
                 await self.start(resume_remote=False)
+                await self.forward_local_controls()
                 self.schedule_member_pane_sync()
                 backoff_seconds = 1.5
-            except (EOFError, RuntimeError, OSError, ValueError) as reconnect_err:
+            except (EOFError, TimeoutError, RuntimeError, OSError, ValueError) as reconnect_err:
                 if self._closing:
                     break
                 self._record_ssh_disconnect_notice(str(reconnect_err))
                 backoff_seconds = min(15.0, backoff_seconds * 1.8)
 
     def _record_ssh_disconnect_notice(self, error_text: str) -> None:
-        """Persist a local transient `.client-ssh-error` marker without mutating mirrored `workflow.json`."""
         payload = json.dumps(
             {
                 "ssh_target": self.ssh_target,
@@ -922,7 +877,6 @@ class RemoteSessionMirror:
             write_private_bytes(self._ssh_error_marker, (payload + "\n").encode("utf-8"))
 
     async def _reset_failed_handshake(self) -> None:
-        """Clear pending batch buffers and terminate an active SSH process without marking `_closing`."""
         self.pending_initial_paths = None
         self.pending_batch_updates.clear()
         self.pending_batch_appends.clear()
@@ -931,20 +885,20 @@ class RemoteSessionMirror:
         await self.cancel_member_pane_sync()
         if self.process is None:
             return
-        active_process, self.process = self.process, None
-        if active_process.returncode is None:
+        proc, self.process = self.process, None
+        if proc.returncode is None:
             with suppress(OSError, RuntimeError):
-                if active_process.stdin is not None:
-                    active_process.stdin.write(b'{"cmd":"quit"}\n')
+                if proc.stdin is not None:
+                    proc.stdin.write(b'{"cmd":"quit"}\n')
                     await asyncio.wait_for(
-                        active_process.stdin.drain(),
+                        proc.stdin.drain(),
                         timeout=REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS,
                     )
-                    active_process.stdin.close()
+                    proc.stdin.close()
             try:
-                await asyncio.wait_for(active_process.wait(), timeout=1.0)
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
             except TimeoutError:
-                await terminate_subprocess_cleanly(active_process)
+                await _terminate_subprocess_cleanly(proc)
 
     async def cancel_member_pane_sync(self) -> None:
         """Cancel any in-flight background member pane hydration or focus listener tasks cleanly."""
@@ -977,33 +931,29 @@ def prune_stale_remote_mirrors(
         return
     resolved_keep = keep_directory.resolve() if keep_directory is not None else None
     candidates: list[tuple[float, Path]] = []
-    for host_directory in mirrors_root.iterdir():
-        if not host_directory.is_dir():
+    for host_dir in mirrors_root.iterdir():
+        if not host_dir.is_dir():
             continue
-        for session_directory in host_directory.iterdir():
-            if session_directory.is_dir():
+        for sess_dir in host_dir.iterdir():
+            if sess_dir.is_dir():
                 with suppress(OSError):
-                    resolved = session_directory.resolve()
-                    candidates.append((resolved.stat().st_mtime, resolved))
-
+                    r = sess_dir.resolve()
+                    candidates.append((r.stat().st_mtime, r))
     candidates.sort(key=lambda pair: pair[0], reverse=True)
-    cutoff_epoch = time.time() - max_age_seconds
-    for index, (mtime, directory) in enumerate(candidates):
-        if directory != resolved_keep and (index >= max_mirrors or mtime < cutoff_epoch):
+    cutoff = time.time() - max_age_seconds
+    for idx, (mtime, directory) in enumerate(candidates):
+        if directory != resolved_keep and (idx >= max_mirrors or mtime < cutoff):
             unbind_session_storage(directory.name, directory.parent)
             remove_directory_tree(directory, ignore_errors=True)
-            parent = directory.parent
             with suppress(OSError):
-                if parent.is_dir() and not any(parent.iterdir()):
-                    shutil.rmtree(parent, ignore_errors=True)
+                if directory.parent.is_dir() and not any(directory.parent.iterdir()):
+                    shutil.rmtree(directory.parent, ignore_errors=True)
 
 
 def remote_python_shell_command(
-    payload: Mapping[str, object],
-    *,
-    python_executable: str = "python3",
+    payload: Mapping[str, object], *, python_executable: str = "python3"
 ) -> str:
-    """Build a compact `<250`-char SSH command reading compressed `remote_responder.py` from stdin."""
+    """Build a compact `<250`-char SSH command reading compressed responder bootstrap from stdin."""
     config_b64 = base64.b64encode(
         json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
@@ -1013,45 +963,37 @@ def remote_python_shell_command(
         "exec(compile(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),"
         "'remote_responder.py','exec'),{'__name__':'__main__'})"
     )
-    quoted_python = (
+    quoted = (
         f'"{python_executable}"'
-        if (
-            any(char.isspace() for char in python_executable)
-            and not python_executable.startswith('"')
-        )
+        if any(c.isspace() for c in python_executable) and not python_executable.startswith('"')
         else python_executable
     )
-    return f'{quoted_python} -u -c "{bootstrap}" {config_b64}'
+    return f'{quoted} -u -c "{bootstrap}" {config_b64}'
 
 
 async def run_oneshot_remote_query(
     ssh_target: str, payload: Mapping[str, object]
 ) -> dict[str, object]:
-    """Run one non-streaming remote SSH query and return its parsed `FORERSI_SYNC:` JSON frame.
-
-    Query flow:
-        spawn `ssh -T <ssh_target>` (`python3` -> `python` fallback) & pipe compressed responder line
-          --> read first `FORERSI_SYNC:` frame --> await process exit --> raise on `error` frame
-    """
+    """Run one non-streaming remote SSH query and return its parsed `FORERSI_SYNC:` JSON frame."""
     last_error: Exception | None = None
     frame: dict[str, object] | None = None
-    responder_line = encode_remote_responder_stdin_line()
-    candidates = remote_python_candidates()
-    for candidate_index, python_executable in enumerate(candidates):
-        command = [
-            *build_ssh_invocation(ssh_target),
-            remote_python_shell_command(payload, python_executable=python_executable),
+    responder_line = _encode_remote_responder_stdin_line()
+    candidates = _remote_python_candidates()
+    for candidate_index, py_exe in enumerate(candidates):
+        cmd = [
+            *_build_ssh_invocation(ssh_target),
+            remote_python_shell_command(payload, python_executable=py_exe),
         ]
-        process = await asyncio.create_subprocess_exec(
-            *command,
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            assert process.stdin is not None
+            assert proc.stdin is not None
             await _write_stdin_with_timeout(
-                process.stdin,
+                proc.stdin,
                 responder_line,
                 timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
                 context=f"sending remote query to {ssh_target}",
@@ -1059,9 +1001,7 @@ async def run_oneshot_remote_query(
                 ignore_broken_pipe=True,
             )
             frame = await read_next_protocol_frame(
-                process,
-                ssh_target=ssh_target,
-                timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+                proc, ssh_target=ssh_target, timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS
             )
             break
         except _RemoteStreamClosedError as error:
@@ -1070,11 +1010,11 @@ async def run_oneshot_remote_query(
                 raise
         finally:
             try:
-                await asyncio.wait_for(process.wait(), timeout=2.0)
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except TimeoutError:
-                await terminate_subprocess_cleanly(process)
+                await _terminate_subprocess_cleanly(proc)
             except BaseException:
-                await terminate_subprocess_cleanly(process)
+                await _terminate_subprocess_cleanly(proc)
                 raise
     if frame is None:
         raise last_error or RuntimeError(f"Remote query to {ssh_target} failed.")
@@ -1112,11 +1052,11 @@ async def read_next_protocol_frame(
         if not raw_line or not raw_line.endswith(b"\n"):
             stderr_text = ""
             if process.stderr is not None:
-                with suppress(OSError):
+                with suppress(OSError, TimeoutError):
                     stderr_bytes = await asyncio.wait_for(process.stderr.read(), timeout=1.0)
                     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
             if process.returncode is None:
-                with suppress(OSError):
+                with suppress(OSError, TimeoutError):
                     await asyncio.wait_for(process.wait(), timeout=1.0)
             detail = f": {stderr_text}" if stderr_text else ""
             raise _RemoteStreamClosedError(
@@ -1124,15 +1064,30 @@ async def read_next_protocol_frame(
                 returncode=process.returncode,
                 stderr=stderr_text,
             )
-        prefix_offset = raw_line.find(prefix_bytes)
-        if prefix_offset == -1:
+        offset = raw_line.find(prefix_bytes)
+        if offset == -1:
             continue
-        json_slice = (
-            raw_line[prefix_offset + len(prefix_bytes) :].decode("utf-8", errors="replace").strip()
+        parsed = json.loads(
+            raw_line[offset + len(prefix_bytes) :].decode("utf-8", errors="replace").strip()
         )
-        parsed = json.loads(json_slice)
         if isinstance(parsed, dict):
             return parsed
+
+
+def local_mirror_identity(ssh_target: str, remote_session_name: str) -> tuple[str, Path]:
+    """Derive a collision-free `(local_session_name, mirror_output_dir)` pair for an SSH session."""
+    clean_host = _HOST_SLUG_RE.sub("-", ssh_target.strip()).strip("-") or "remote"
+    digest = hashlib.sha256(ssh_target.encode("utf-8")).hexdigest()[:6]
+    host_slug = f"{clean_host[:24]}-{digest}"
+    return (
+        f"ssh-{host_slug}-{remote_session_name}",
+        user_state_dir() / "remote_sessions" / host_slug,
+    )
+
+
+# ------------------------------------------------------------------
+# Internal SSH transport, stdin bundling, and mirror-file helpers
+# ------------------------------------------------------------------
 
 
 def _should_fallback_remote_python(error: _RemoteStreamClosedError) -> bool:
@@ -1173,8 +1128,7 @@ async def _write_stdin_with_timeout(
                 stdin.close()
 
 
-async def terminate_subprocess_cleanly(process: asyncio.subprocess.Process) -> None:
-    """Escalate `terminate()` -> `kill()` so a lingering SSH subprocess never leaks."""
+async def _terminate_subprocess_cleanly(process: asyncio.subprocess.Process) -> None:
     if process.returncode is not None:
         return
     with suppress(ProcessLookupError, OSError):
@@ -1188,183 +1142,176 @@ async def terminate_subprocess_cleanly(process: asyncio.subprocess.Process) -> N
             await process.wait()
 
 
-def local_mirror_identity(ssh_target: str, remote_session_name: str) -> tuple[str, Path]:
-    """Derive a collision-free `(local_session_name, mirror_output_dir)` pair for an SSH session."""
-    clean_host = HOST_SLUG_PATTERN.sub("-", ssh_target.strip()).strip("-") or "remote"
-    digest = hashlib.sha256(ssh_target.encode("utf-8")).hexdigest()[:6]
-    host_slug = f"{clean_host[:24]}-{digest}"
-    return (
-        f"ssh-{host_slug}-{remote_session_name}",
-        user_state_dir() / "remote_sessions" / host_slug,
-    )
-
-
-def build_ssh_invocation(ssh_target: str) -> list[str]:
-    """Build the OpenSSH command prefix (or `FORERSI_SSH_COMMAND` test transport override)."""
+def _build_ssh_invocation(ssh_target: str) -> list[str]:
     if override := os.environ.get("FORERSI_SSH_COMMAND", "").strip():
         parts = [
-            token.strip('"') if os.name == "nt" else token
-            for token in shlex.split(override, posix=(os.name != "nt"))
+            t.strip('"') if os.name == "nt" else t
+            for t in shlex.split(override, posix=(os.name != "nt"))
         ]
         return [*parts, ssh_target]
     return ["ssh", "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", ssh_target]
 
 
-def remote_python_candidates() -> tuple[str, ...]:
-    """Return remote Python executable names to try across POSIX (`python3`) and Windows (`python`)."""
+def _remote_python_candidates() -> tuple[str, ...]:
     if configured := os.environ.get("FORERSI_SSH_PYTHON", "").strip():
         return (configured,)
     return ("python3", "python")
 
 
-def encode_remote_responder_stdin_line() -> bytes:
-    """Compress `remote_responder.py` as a single newline-terminated Base64 stdin bootstrap line."""
-    return base64.b64encode(zlib.compress(REMOTE_RESPONDER_FILE.read_bytes(), level=6)) + b"\n"
+def _encode_remote_responder_stdin_line() -> bytes:
+    """Bundle single-source `utils/host_resources.py` + `remote_responder.py` into one compressed line."""
+    host_res_src = _HOST_RESOURCES_FILE.read_text(encoding="utf-8")
+    responder_src = _REMOTE_RESPONDER_FILE.read_text(encoding="utf-8")
+    # Inject `forersi.utils.host_resources` into `sys.modules` so remote hosts without `forersi`
+    # installed share the exact single-source zero-subprocess host telemetry implementation.
+    bundled = (
+        "import sys, types\n"
+        "_hr_mod = types.ModuleType('forersi.utils.host_resources')\n"
+        f"exec({host_res_src!r}, _hr_mod.__dict__)\n"
+        "for _pkg in ('forersi', 'forersi.utils'):\n"
+        "    sys.modules.setdefault(_pkg, types.ModuleType(_pkg))\n"
+        "sys.modules['forersi.utils.host_resources'] = _hr_mod\n"
+        "sys.modules['forersi.utils'].host_resources = _hr_mod\n"
+        f"exec(compile({responder_src!r}, 'remote_responder.py', 'exec'), {{'__name__': '__main__'}})\n"
+    )
+    return base64.b64encode(zlib.compress(bundled.encode("utf-8"), level=6)) + b"\n"
 
 
-def read_local_workflow_preferences(
+def _read_local_workflow_preferences(
     workflow_directory: Path,
 ) -> tuple[bool | None, str | None, str | None]:
-    """Read `(auto_resume_preference, harness, entry_model)` for `workflow_directory`."""
     auto_resume = quota_auto_resume_preference(workflow_directory)
-    harness_name: str | None = None
-    entry_model: str | None = None
-    record_file = (
+    harness = entry_model = None
+    rec_file = (
         workflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
     )
     with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        if record_file.is_file():
-            raw_record = json.loads(record_file.read_text(encoding="utf-8"))
-            if isinstance(raw_record, dict):
-                raw_harness = raw_record.get("harness")
-                if isinstance(raw_harness, str) and raw_harness:
-                    harness_name = raw_harness
-                raw_entry_model = raw_record.get("entry_model")
-                if isinstance(raw_entry_model, str) and raw_entry_model:
-                    entry_model = raw_entry_model
-    return (auto_resume, harness_name, entry_model)
+        if rec_file.is_file() and isinstance(
+            raw := json.loads(rec_file.read_text(encoding="utf-8")), dict
+        ):
+            harness = (
+                raw["harness"] if isinstance(raw.get("harness"), str) and raw["harness"] else None
+            )
+            entry_model = (
+                raw["entry_model"]
+                if isinstance(raw.get("entry_model"), str) and raw["entry_model"]
+                else None
+            )
+    return (auto_resume, harness, entry_model)
 
 
-def workflow_scope_prefix(scope: str) -> str:
-    """Return mirrored delta key prefix for root (`''`), `subworkflows/<name>/`, or `@inner/<name>/`."""
+def _workflow_scope_prefix(scope: str) -> str:
     if not scope:
         return ""
     return f"{scope}/" if scope.startswith(INNER_MIRROR_PREFIX) else f"subworkflows/{scope}/"
 
 
-def iter_mirror_workflow_roots(mirror_directory: Path) -> list[tuple[str, Path]]:
-    """Return root, `subworkflows/*`, and mirrored `@inner/*` workflow roots for control routing."""
+def _iter_mirror_workflow_roots(mirror_directory: Path) -> list[tuple[str, Path]]:
     roots: list[tuple[str, Path]] = [("", mirror_directory)]
-    subworkflows_root = mirror_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-    if subworkflows_root.is_dir():
+    sub_root = mirror_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    if sub_root.is_dir():
         with suppress(OSError):
-            for child in sorted(subworkflows_root.iterdir()):
-                if child.is_dir():
-                    roots.append((child.name, child))
+            roots.extend((c.name, c) for c in sorted(sub_root.iterdir()) if c.is_dir())
     for inner_root in discover_managed_inner_session_dirs(mirror_directory):
-        inner_scope = f"{INNER_MIRROR_PREFIX}{session_logical_name(inner_root)}"
-        roots.append((inner_scope, inner_root))
-        inner_sub_root = inner_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        if inner_sub_root.is_dir():
+        scope = f"{INNER_MIRROR_PREFIX}{session_logical_name(inner_root)}"
+        roots.append((scope, inner_root))
+        inner_sub = inner_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if inner_sub.is_dir():
             with suppress(OSError):
-                for child in sorted(inner_sub_root.iterdir()):
-                    if child.is_dir():
-                        roots.append((f"{inner_scope}/subworkflows/{child.name}", child))
+                roots.extend(
+                    (f"{scope}/subworkflows/{c.name}", c)
+                    for c in sorted(inner_sub.iterdir())
+                    if c.is_dir()
+                )
     return roots
 
 
 def _mirrored_task_filename(relative_posix: str) -> str | None:
-    """Return the tracked `runtime/task/` filename (`revision_<N>.json` or `stop.json`), or `None`."""
     parts = Path(relative_posix).parts
     if len(parts) == 3 and parts[:2] == (WorkflowConfig.RUNTIME_DIR_NAME, TASK_DIR_NAME):
-        file_name = parts[2]
+        fname = parts[2]
     elif (
         len(parts) == 5
         and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        and parts[2:4] == (WorkflowConfig.RUNTIME_DIR_NAME, TASK_DIR_NAME)
+        and parts[2:4]
+        == (
+            WorkflowConfig.RUNTIME_DIR_NAME,
+            TASK_DIR_NAME,
+        )
     ):
-        file_name = parts[4]
+        fname = parts[4]
     else:
         return None
-    if file_name == TASK_STOP_FILENAME or (
-        file_name.startswith("revision_") and file_name.endswith(".json")
-    ):
-        return file_name
-    return None
-
-
-def _parse_task_stop_summary(raw_bytes: bytes) -> tuple[str, int] | None:
-    """Extract `(cause, revision_number)` from raw `runtime/task/stop.json` bytes when valid."""
-    with suppress(UnicodeError, json.JSONDecodeError):
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-        if isinstance(parsed, dict):
-            cause = parsed.get("cause")
-            revision_number = parsed.get("revision_number")
-            if (
-                isinstance(cause, str)
-                and cause
-                and isinstance(revision_number, int)
-                and not isinstance(revision_number, bool)
-            ):
-                return (cause, revision_number)
-    return None
-
-
-def is_local_viewer_transient_path(relative_parts: tuple[str, ...]) -> bool:
-    """Return `True` for local viewer runtime markers across root and `subworkflows/*`."""
-    if len(relative_parts) == 2 and relative_parts[0] == "runtime":
-        return relative_parts[1] in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
     return (
-        len(relative_parts) == 4
-        and relative_parts[0] == "subworkflows"
-        and relative_parts[2] == "runtime"
-        and relative_parts[3] in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
+        fname
+        if fname == TASK_STOP_FILENAME
+        or (fname.startswith("revision_") and fname.endswith(".json"))
+        else None
     )
 
 
-def purge_unlisted_mirror_files(mirror_directory: Path, expected_relative_paths: set[str]) -> None:
-    """Delete stale cached mirror files absent from an `initial=True` remote snapshot."""
+def _parse_task_stop_summary(raw_bytes: bytes) -> tuple[str, int] | None:
+    with suppress(UnicodeError, json.JSONDecodeError):
+        if isinstance(parsed := json.loads(raw_bytes.decode("utf-8")), dict):
+            cause, rev = parsed.get("cause"), parsed.get("revision_number")
+            if (
+                isinstance(cause, str)
+                and cause
+                and isinstance(rev, int)
+                and not isinstance(rev, bool)
+            ):
+                return (cause, rev)
+    return None
+
+
+def _is_local_viewer_transient_path(parts: tuple[str, ...]) -> bool:
+    if len(parts) == 2 and parts[0] == "runtime":
+        return parts[1] in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
+    return (
+        len(parts) == 4
+        and parts[0] == "subworkflows"
+        and parts[2] == "runtime"
+        and parts[3] in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
+    )
+
+
+def _purge_unlisted_mirror_files(mirror_directory: Path, expected_paths: set[str]) -> None:
     if not mirror_directory.is_dir():
         return
-    keep_sqlite_companions = {
-        f"{path}{suffix}"
-        for path in expected_relative_paths
-        if path.endswith("/lineage.sqlite3") or path == "explorations/lineage.sqlite3"
-        for suffix in ("-wal", "-shm")
+    keep_wal = {
+        f"{p}{s}"
+        for p in expected_paths
+        if p.endswith("/lineage.sqlite3") or p == "explorations/lineage.sqlite3"
+        for s in ("-wal", "-shm")
     }
     for walk_root, _, file_names in os.walk(mirror_directory, topdown=False):
         root_path = Path(walk_root)
-        relative_root = root_path.relative_to(mirror_directory)
-        if len(relative_root.parts) >= 2 and relative_root.parts[:2] == ("runtime", ".chart_cache"):
+        rel_root = root_path.relative_to(mirror_directory)
+        if len(rel_root.parts) >= 2 and rel_root.parts[:2] == ("runtime", ".chart_cache"):
             continue
-        for file_name in file_names:
-            relative_path = (relative_root / file_name) if relative_root.parts else Path(file_name)
-            if is_local_viewer_transient_path(relative_path.parts):
+        for fname in file_names:
+            rel_path = (rel_root / fname) if rel_root.parts else Path(fname)
+            if _is_local_viewer_transient_path(rel_path.parts):
                 continue
-            relative_posix = relative_path.as_posix()
-            if (
-                relative_posix not in expected_relative_paths
-                and relative_posix not in keep_sqlite_companions
-            ):
+            rel_posix = rel_path.as_posix()
+            if rel_posix not in expected_paths and rel_posix not in keep_wal:
                 with suppress(OSError):
-                    (root_path / file_name).unlink(missing_ok=True)
+                    (root_path / fname).unlink(missing_ok=True)
         if root_path != mirror_directory:
             with suppress(OSError):
                 if not any(root_path.iterdir()):
                     root_path.rmdir()
 
 
-def resolve_safe_mirror_path(mirror_directory: Path, relative_posix: str) -> Path | None:
-    """Validate `relative_posix` stays strictly inside `mirror_directory` without traversal."""
-    relative_path = Path(relative_posix)
-    if not relative_posix or relative_path.is_absolute() or ".." in relative_path.parts:
+def _resolve_safe_mirror_path(mirror_directory: Path, relative_posix: str) -> Path | None:
+    rel = Path(relative_posix)
+    if not relative_posix or rel.is_absolute() or ".." in rel.parts:
         return None
-    candidate = (mirror_directory / relative_path).resolve()
-    return candidate if candidate.is_relative_to(mirror_directory) else None
+    cand = (mirror_directory / rel).resolve()
+    return cand if cand.is_relative_to(mirror_directory) else None
 
 
-def apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
-    """Update `destination` SQLite DB in place via SQLite online backup (safe on open Windows handles)."""
+def _apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         prefix=".lineage-sync-", suffix=".sqlite3", dir=str(destination.parent), delete=False
@@ -1376,46 +1323,44 @@ def apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
             replace_path(temp_path, destination)
             return
         with (
-            closing(sqlite3.connect(temp_path, timeout=10.0)) as source_connection,
-            closing(sqlite3.connect(destination, timeout=15.0)) as target_connection,
+            closing(sqlite3.connect(temp_path, timeout=10.0)) as src,
+            closing(sqlite3.connect(destination, timeout=15.0)) as dst,
         ):
-            source_connection.backup(target_connection)
+            src.backup(dst)
     finally:
         with suppress(OSError):
             temp_path.unlink(missing_ok=True)
 
 
-def is_mirrored_workflow_record_path(relative_posix: str) -> bool:
-    """Return `True` for root `runtime/workflow.json` and nested `subworkflows/*/runtime/workflow.json`."""
+def _is_mirrored_workflow_record_path(relative_posix: str) -> bool:
     parts = Path(relative_posix).parts
     return parts == ("runtime", "workflow.json") or (
         len(parts) == 4 and parts[0] == "subworkflows" and parts[2:] == ("runtime", "workflow.json")
     )
 
 
-def rewrite_mirrored_workflow_record(
+def _rewrite_mirrored_workflow_record(
     raw_bytes: bytes,
     *,
     local_session_name: str,
     ssh_target: str,
     remote_session_name: str,
-    is_root: bool = True,
+    is_root: bool,
 ) -> bytes:
-    """Strip foreign host PIDs and bind `remote_ssh_target` + `standby_live` for local TUI routing."""
     try:
         payload = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError):
         return raw_bytes
     if not isinstance(payload, dict):
         return raw_bytes
-    for process_key in (
+    for key in (
         "pid",
         "process_created_at",
         "standby_pid",
         "standby_created_at",
         "python_executable",
     ):
-        payload.pop(process_key, None)
+        payload.pop(key, None)
     payload["remote_ssh_target"] = ssh_target
     if is_root:
         payload["session_name"] = local_session_name
@@ -1423,8 +1368,7 @@ def rewrite_mirrored_workflow_record(
     elif isinstance(payload.get("session_name"), str) and payload["session_name"]:
         payload.setdefault("remote_session_name", payload["session_name"])
     remote_standby = bool(payload.pop("remote_standby_live", False))
-    state = str(payload.get("state") or "")
-    payload["standby_live"] = remote_standby or state in (
+    payload["standby_live"] = remote_standby or str(payload.get("state") or "") in (
         "stopped",
         "completed",
         "failed",

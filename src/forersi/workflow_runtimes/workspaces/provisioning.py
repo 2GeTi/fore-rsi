@@ -706,7 +706,7 @@ def list_non_ignored_workspace_files(
             for excluded in resolved_excluded
         )
 
-    def is_skipped_rel_path(rel_posix: str) -> bool:
+    def is_skipped_rel_path(rel_posix: str, *, apply_skipped_dirs: bool = True) -> bool:
         if not rel_posix:
             return True
         if lower_suffixes and rel_posix.lower().endswith(lower_suffixes):
@@ -714,37 +714,48 @@ def list_non_ignored_workspace_files(
         parts = rel_posix.split("/")
         return any(
             part in ("", ".", "..", ".git")
-            or part in skipped_set
-            or (skip_egg_info and part.lower().endswith(".egg-info"))
+            or (apply_skipped_dirs and part in skipped_set)
+            or (apply_skipped_dirs and skip_egg_info and part.lower().endswith(".egg-info"))
             for part in parts
         )
 
     if use_git_ls_files and (resolved_root / ".git").exists():
         with suppress(OSError, subprocess.SubprocessError):
-            listed = run_git(
+            # Split `--cached` vs `--others` so Git-tracked source files inside `build/`, `dist/`,
+            # or `target/` are NEVER skipped during snapshots or retired-workspace archival (#35).
+            tracked_proc = run_git(
                 resolved_root,
-                ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                ["ls-files", "--cached", "-z"],
                 timeout=15,
                 binary=True,
             )
-            if listed.returncode == 0:
+            others_proc = run_git(
+                resolved_root,
+                ["ls-files", "--others", "--exclude-standard", "-z"],
+                timeout=15,
+                binary=True,
+            )
+            if tracked_proc.returncode == 0 and others_proc.returncode == 0:
                 git_paths: list[str] = []
                 seen_paths: set[str] = set()
-                for raw_entry in listed.stdout.split(b"\x00"):
-                    if not raw_entry:
-                        continue
-                    rel_posix = raw_entry.decode("utf-8", errors="surrogateescape").replace(
-                        "\\", "/"
-                    )
-                    if rel_posix in seen_paths or is_skipped_rel_path(rel_posix):
-                        continue
-                    candidate = resolved_root / rel_posix
-                    if candidate.is_symlink() or not candidate.is_file():
-                        continue
-                    if is_excluded_path(candidate):
-                        continue
-                    seen_paths.add(rel_posix)
-                    git_paths.append(rel_posix)
+                for proc, apply_skipped_dirs in ((tracked_proc, False), (others_proc, True)):
+                    for raw_entry in proc.stdout.split(b"\x00"):
+                        if not raw_entry:
+                            continue
+                        rel_posix = raw_entry.decode("utf-8", errors="surrogateescape").replace(
+                            "\\", "/"
+                        )
+                        if rel_posix in seen_paths or is_skipped_rel_path(
+                            rel_posix, apply_skipped_dirs=apply_skipped_dirs
+                        ):
+                            continue
+                        candidate = resolved_root / rel_posix
+                        if candidate.is_symlink() or not candidate.is_file():
+                            continue
+                        if is_excluded_path(candidate):
+                            continue
+                        seen_paths.add(rel_posix)
+                        git_paths.append(rel_posix)
                 git_paths.sort()
                 return git_paths[:max_files] if max_files is not None else git_paths
 
