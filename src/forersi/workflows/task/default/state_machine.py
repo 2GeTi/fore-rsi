@@ -340,6 +340,11 @@ def collect_peer_slot_activities(
             if peer.agent is not None
             else (peer.saved_agent_name or f"explorer-{peer.slot_index + 1}")
         )
+        focus_snippet = (
+            " ".join(peer.feedback.split())[:140]
+            if (peer.feedback and peer.state in (ExplorerStep.STUDY, ExplorerStep.REFLECT))
+            else ""
+        )
         if (active_it := by_id.get(peer.active_item_id or "")) is not None:
             if active_it.status not in ACTIVE_EXPLORATION_STATUSES:
                 continue
@@ -348,12 +353,17 @@ def collect_peer_slot_activities(
                 ", ".join(f"#{pid}" for pid in dict.fromkeys(active_it.parent_exploration_ids))
                 or "root"
             )
+            focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
             activities.append(
                 f"`explorers/{label}` on `#{peer.active_item_id}` ({active_it.name}{fam}, "
-                f"parents: {parents}, step `{peer.state}`)"
+                f"parents: {parents}, step `{peer.state}`{focus_part})"
             )
         elif peer.state == ExplorerStep.STUDY and (peer.agent or peer.saved_agent_name):
-            activities.append(f"`explorers/{label}` in `study`")
+            hint = f": {focus_snippet}" if focus_snippet else ""
+            activities.append(f"`explorers/{label}` in `study`{hint}")
+        elif peer.state == ExplorerStep.REFLECT and (peer.agent or peer.saved_agent_name):
+            hint = f": {focus_snippet}" if focus_snippet else ""
+            activities.append(f"`explorers/{label}` in `reflect`{hint}")
         elif (
             peer.state == ExplorerStep.SELECT_DIRECTION
             and (peer.agent or peer.suggested_direction)

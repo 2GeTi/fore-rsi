@@ -366,6 +366,7 @@ def build_agy_headless_command(
 
 HEADLESS_IDLE_STALL_TIMEOUT_SECONDS = 900.0
 HEADLESS_TOOL_STALL_TIMEOUT_SECONDS = 1_800.0
+HEADLESS_BACKGROUND_STALL_TIMEOUT_SECONDS = 3_600.0
 HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS = 15.0
 HEADLESS_AUTH_TIMEOUT_SECONDS = 120.0
 HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS = 3.0
@@ -493,8 +494,18 @@ async def consume_agy_headless_stdout(
             chunk = await asyncio.wait_for(stdout.read(16384), timeout=30.0)
         except TimeoutError:
             now = time.monotonic()
+            latest_activity = max(last_stdout_mono, runtime.last_stream_activity_at)
+            if runtime.headless_awaiting_background:
+                bg_silent = now - latest_activity
+                if bg_silent >= HEADLESS_BACKGROUND_STALL_TIMEOUT_SECONDS:
+                    raise TimeoutError(
+                        f"Antigravity headless turn stalled waiting on background task/timer "
+                        f"for {bg_silent:.0f}s."
+                    ) from None
+                last_activity_mono = now
+                continue
             if runtime.headless_in_flight_steps or runtime.native_active_subagents() > 0:
-                tool_silent = now - last_stdout_mono
+                tool_silent = now - latest_activity
                 if tool_silent >= HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
                     raise TimeoutError(
                         f"Antigravity headless turn stalled with silent in-flight tool/subagent "
@@ -502,7 +513,7 @@ async def consume_agy_headless_stdout(
                     ) from None
                 last_activity_mono = now
                 continue
-            idle_elapsed = now - last_activity_mono
+            idle_elapsed = now - max(last_activity_mono, runtime.last_stream_activity_at)
             if idle_elapsed >= HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
                 raise TimeoutError(
                     f"Antigravity headless turn stalled with no stream or tool activity for {idle_elapsed:.0f}s."
