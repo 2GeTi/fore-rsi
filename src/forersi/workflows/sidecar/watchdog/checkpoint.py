@@ -80,7 +80,6 @@ class InvalidatedNodeBackup(BaseModel):
     evidence: str
     inspected_paths: list[str] = Field(default_factory=list)
     prior_status: str
-    prior_adopted_conditions: list[str] = Field(default_factory=list)
     prior_measurements: list[dict[str, Any]] = Field(default_factory=list)
     prior_experiment_results: list[dict[str, Any]] = Field(default_factory=list)
     prior_experiment_result: str | None = None

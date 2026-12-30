@@ -264,7 +264,7 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
         for it in items
         if it.status == "mature"
         and it.exploration_id not in (None, BASELINE_ID)
-        and it.adopted_conditions
+        and any(m.status == "valid" and m.value is not None for m in it.measurements)
     ]
     pareto: set[str] = set()
     for uid in adopting:
@@ -305,7 +305,7 @@ def summarize_item_code_footprint(item: ExplorationItem) -> tuple[int, str, int]
     assert item.code_workspace_path is not None
     static_fp = (
         (item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint)
-        if item.status in ("mature", "retired")
+        if item.status in ("mature", "reference", "retired")
         else None
     )
     fp = collect_workspace_code_footprint(
@@ -343,7 +343,7 @@ def render_frontier_lineage_graph(
         for it in ordered
         if it.exploration_id is not None
         and (
-            it.status == "mature"
+            it.status in ("mature", "reference")
             or it.status in ACTIVE_EXPLORATION_STATUSES
             or (it.status == "retired" and it.exploration_id in special_retired)
         )
@@ -385,12 +385,18 @@ def render_frontier_lineage_graph(
         backbone = kept
 
     folded_m: Counter[str] = Counter()
+    folded_ref: Counter[str] = Counter()
     folded_ret: Counter[str] = Counter()
     folded_rej: Counter[str] = Counter()
     for it in ordered:
         if it.exploration_id is None or it.exploration_id in backbone:
             continue
-        bucket = {"mature": folded_m, "retired": folded_ret, "rejected": folded_rej}.get(it.status)
+        bucket = {
+            "mature": folded_m,
+            "reference": folded_ref,
+            "retired": folded_ret,
+            "rejected": folded_rej,
+        }.get(it.status)
         if bucket is not None:
             for pid in dict.fromkeys(it.parent_exploration_ids):
                 bucket[pid] += 1
@@ -444,16 +450,10 @@ def render_frontier_lineage_graph(
             tags.append("mature")
             if nid in pareto_ids:
                 tags.append("Pareto")
-            if node.adopted_conditions:
-                tags.append(
-                    f"已采纳: {', '.join(node.adopted_conditions)}"
-                    if is_zh
-                    else f"adopted: {', '.join(node.adopted_conditions)}"
-                )
-            elif is_foundation_milestone(node):
+            if is_foundation_milestone(node):
                 tags.append("里程碑" if is_zh else "milestone")
-            elif is_stepping_stone_mature(node):
-                tags.append("垫脚石" if is_zh else "stepping-stone")
+        elif node.status == "reference":
+            tags.append("参考" if is_zh else "reference")
         elif node.status in ACTIVE_EXPLORATION_STATUSES:
             tags.append(node.status)
             if owner := (node.explorer_name or node.workgroup_name):
@@ -483,7 +483,11 @@ def render_frontier_lineage_graph(
                 else f"merging in {', '.join(merging_a[nid][:4])}"
             )
         folded = format_folded_leaf_counts(
-            folded_m.get(nid, 0), folded_ret.get(nid, 0), folded_rej.get(nid, 0), is_zh=is_zh
+            folded_m.get(nid, 0),
+            folded_ret.get(nid, 0),
+            folded_rej.get(nid, 0),
+            reference_count=folded_ref.get(nid, 0),
+            is_zh=is_zh,
         )
         return (
             f"#{nid} {compact_report_cell(node.name, max_chars=48)}{origin} [{', '.join(tags)}]"
@@ -546,6 +550,7 @@ def render_frontier_lineage_graph(
                         sum(folded_m.get(c, 0) for c in cids),
                         sum(folded_ret.get(c, 0) for c in cids),
                         sum(folded_rej.get(c, 0) for c in cids),
+                        reference_count=sum(folded_ref.get(c, 0) for c in cids),
                         is_zh=is_zh,
                     )
                     ext = f", {extra}" if extra else ""
@@ -627,19 +632,17 @@ def format_mature_brief_metrics(
 
 
 def is_stepping_stone_mature(item: ExplorationItem) -> bool:
-    """Return True when a non-baseline `mature` node promotes with `adopted_conditions=[]`."""
+    """Return True when a non-baseline `mature` node has no valid quantitative measurements."""
     return (
         item.status == "mature"
         and item.exploration_id not in (None, BASELINE_ID)
-        and not item.adopted_conditions
+        and not any(m.status == "valid" and m.value is not None for m in item.measurements)
     )
 
 
 def is_foundation_milestone(item: ExplorationItem) -> bool:
     """Return True when a non-baseline `mature` node banks a non-metric foundation milestone."""
-    return is_stepping_stone_mature(item) and not any(
-        m.status == "valid" for m in item.measurements
-    )
+    return is_stepping_stone_mature(item)
 
 
 def node_equivalence_tier(
@@ -652,7 +655,7 @@ def node_equivalence_tier(
     oriented = sm.oriented if sm else {}
     gains = [g for g, _ in sm.gains] if sm else []
     tier = (
-        int(eid in metrics.pareto_ids or bool(item.adopted_conditions)),
+        int(eid in metrics.pareto_ids or bool(oriented)),
         int(is_stepping_stone_mature(item)),
         int((bool(gains) and min(gains) >= -0.5) or not gains),
         len(oriented),
@@ -690,13 +693,19 @@ def are_nodes_within_metric_equivalence(
 
 
 def format_folded_leaf_counts(
-    mature_count: int, retired_count: int, rejected_count: int, *, is_zh: bool
+    mature_count: int,
+    retired_count: int,
+    rejected_count: int,
+    *,
+    reference_count: int = 0,
+    is_zh: bool,
 ) -> str:
     """Format compact folded non-backbone leaf counts attached to a parent graph line."""
     parts = [
         (f"+{n} {zh}" if is_zh else f"+{n} {en}")
         for n, zh, en in (
             (mature_count, "成熟叶", "mature"),
+            (reference_count, "参考", "reference"),
             (retired_count, "淘汰", "retired"),
             (rejected_count, "驳回", "rejected"),
         )

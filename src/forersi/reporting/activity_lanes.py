@@ -49,7 +49,7 @@ from forersi.workflow_runtimes.monitoring.activity_log import (
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.types import RoleActivityKind
 
-type NodeLifecycleOutcome = Literal["mature", "retired", "rejected", "active"]
+type NodeLifecycleOutcome = Literal["mature", "reference", "retired", "rejected", "active"]
 
 __all__ = [
     "ActivityLane",
@@ -458,7 +458,7 @@ def _extract_lanes(
         if (eid := it.exploration_id) is None:
             continue
         out: NodeLifecycleOutcome = (
-            it.status if it.status in ("mature", "rejected", "retired") else "active"
+            it.status if it.status in ("mature", "reference", "rejected", "retired") else "active"
         )
         outcomes[eid] = out
         t_start = (

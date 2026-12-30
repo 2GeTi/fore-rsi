@@ -84,7 +84,7 @@ __all__ = [
 ]
 
 type _Fam = Literal["knowledge", "checker", "watchdog"]
-type _Verdict = Literal["adopted", "stepping_stone", "rejected", "reviewing", "knowledge_verified"]
+type _Verdict = Literal["mature", "reference", "rejected", "reviewing", "knowledge_verified"]
 type _Pool = tuple[
     tuple[ExplorationItem, ...],
     dict[str, ExplorationItem],
@@ -100,7 +100,8 @@ _WD_REFL = re.compile(
 )
 _WD_ROUT = re.compile(r"incremental\s+circuit-breaker|routine\s+wakeup|增量熔断|常规增量", re.I)
 _CHK_H2 = re.compile(
-    r"^##\s+Node\s+`?#([A-Za-z0-9][A-Za-z0-9._-]*)`?\s+\((APPROVED|REJECTED[^)]*)\)", re.I
+    r"^##\s+Node\s+`?#([A-Za-z0-9][A-Za-z0-9._-]*)`?\s+\((APPROVED|MATURE|REFERENCE|ACCEPT|RETIRE|REVISE|REJECTED[^)]*)\)",
+    re.I,
 )
 _REL_MD = re.compile(
     r"(?:\[[^\[\]\n]+\]\(|`)((?:\.\./|\./)?[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)?\.md)(?:\)|`)"
@@ -244,7 +245,6 @@ class CheckerVerdictNode:
     checker_agent: str = ""
     checker_model: str = ""
     review_seconds: float | None = None
-    adopted_conditions: tuple[str, ...] = ()
     knowledge_card_count: int = 0
     knowledge_script_count: int = 0
 
@@ -283,7 +283,7 @@ class CompanionSidecarBundle:
 @dataclass(frozen=True, slots=True)
 class _VerdictRow:
     exploration_id: str
-    approved: bool
+    outcome: Literal["mature", "reference", "rejected"]
     reason: str
     checker_agent: str
     review_number: int
@@ -319,7 +319,6 @@ class SidecarViewProjection:
                 n.checker_agent,
                 n.checker_model,
                 None if n.review_seconds is None else round(n.review_seconds),
-                n.adopted_conditions,
                 n.knowledge_card_count,
                 n.knowledge_script_count,
             )
@@ -392,7 +391,7 @@ def read_companion_sidecar_bundle(
     for it in items:
         if (
             it.checker_name
-            and it.status in ("mature", "rejected", "retired")
+            and it.status in ("mature", "reference", "rejected", "retired")
             and (b := split_member_reference(it.checker_name)[1])
         ):
             crevs[b] += 1
@@ -477,7 +476,7 @@ def read_companion_sidecar_bundle(
                 for it in items
                 if it.exploration_id
                 and it.exploration_id != BASELINE_ID
-                and it.status in ("mature", "retired", "rejected")
+                and it.status in ("mature", "reference", "retired", "rejected")
             )
             deliv["knowledge"] = cn
             if settled:
@@ -621,7 +620,7 @@ class SidecarGraphPollCache:
             for it in items
             if it.exploration_id
             and it.exploration_id != BASELINE_ID
-            and it.status in ("mature", "retired", "rejected")
+            and it.status in ("mature", "reference", "retired", "rejected")
         ]
         raw_seen = _strict_int(ckpt.get("last_seen_settled_count"))
         proc = (
@@ -684,7 +683,7 @@ class SidecarGraphPollCache:
                 if (ln or rn)
                 else translate("Multi-source literature & code survey", lang)
             )
-            act = "detail_tab:shared-tab" if (sdir / "shared").is_dir() else ""
+            act = "detail_tab:shared-tab" if (sdir / "runtime" / "messages").is_dir() else ""
 
         kd = resolve_session_knowledge_directory(sdir, ckpt)
         kt = f"{kd.parent.name}/knowledge" if kd.name == KNOWLEDGE_DIR_NAME else kd.name
@@ -779,7 +778,7 @@ class SidecarGraphPollCache:
                 or (
                     att
                     and (
-                        it.status in ("pending_confirmation", "mature", "rejected")
+                        it.status in ("pending_confirmation", "mature", "reference", "rejected")
                         or bool(it.checker_name)
                         or eid in durs
                     )
@@ -800,7 +799,7 @@ class SidecarGraphPollCache:
                         q.extend(ai.parent_exploration_ids)
             return tuple(out)
 
-        vnodes, cnt, pend = [], {"adopted": 0, "stepping_stone": 0, "rejected": 0}, []
+        vnodes, cnt, pend = [], {"mature": 0, "reference": 0, "rejected": 0}, []
         for it in revs:
             eid = it.exploration_id
             assert eid is not None
@@ -808,8 +807,13 @@ class SidecarGraphPollCache:
             if lc or (att and it.status == "pending_confirmation"):
                 v: _Verdict = "reviewing"
                 pend.append(eid)
-            elif (not att and sv and sv.approved) or (att and it.status == "mature"):
-                v = "adopted" if (eid == BASELINE_ID or it.adopted_conditions) else "stepping_stone"
+            elif (not att and sv and sv.outcome == "mature") or (att and it.status == "mature"):
+                v = "mature"
+                cnt[v] += 1
+            elif (not att and sv and sv.outcome == "reference") or (
+                att and it.status == "reference"
+            ):
+                v = "reference"
                 cnt[v] += 1
             else:
                 v = "rejected"
@@ -848,14 +852,13 @@ class SidecarGraphPollCache:
                     checker_agent=c_ag,
                     checker_model=c_mdl,
                     review_seconds=de[2] if de else None,
-                    adopted_conditions=tuple(it.adopted_conditions),
                 )
             )
         for rp, cag, rn, rt in unm:
             vnodes.append(
                 CheckerVerdictNode(
                     f"chk-rep:{rp.name}",
-                    "adopted",
+                    "mature",
                     (),
                     rt,
                     report_path=rp,
@@ -887,14 +890,14 @@ class SidecarGraphPollCache:
                 )
             )
 
-        ad, st_n, rj = cnt["adopted"], cnt["stepping_stone"], cnt["rejected"]
-        settled = ad + st_n + rj
+        mat_n, ref_n, rj = cnt["mature"], cnt["reference"], cnt["rejected"]
+        settled = mat_n + ref_n + rj
         if pend:
             pt = ", ".join(f"#{p}" for p in pend[:3])
             q_st = _bi(zh, f"在审 {pt}  已裁决 {settled}", f"In review {pt}  {settled} settled")
         elif settled or att:
-            q_st = _bi(zh, f"已通过 {ad}  垫脚石 {st_n}", f"{ad} adopted  {st_n} step") + (
-                _bi(zh, f"  未通过 {rj}", f"  {rj} rejected") if rj else ""
+            q_st = _bi(zh, f"成熟 {mat_n}  参考 {ref_n}", f"{mat_n} mature  {ref_n} ref") + (
+                _bi(zh, f"  未采纳 {rj}", f"  {rj} retired") if rj else ""
             )
         else:
             q_st = _bi(
@@ -1149,7 +1152,7 @@ class SidecarGraphPollCache:
                 ((m.group(1) or "checker-1") if m else "checker-1"),
                 (int(m.group(2)) if m else fb),
             )
-            title, vs, cid, ok, rsn = f"Verification #{rn}", [], None, False, ""
+            title, vs, cid, out_v, rsn = f"Verification #{rn}", [], None, "rejected", ""
             with suppress(OSError, UnicodeError):
                 for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
                     s = raw.strip()
@@ -1157,16 +1160,18 @@ class SidecarGraphPollCache:
                         title = s[2:].strip().replace("`", "")
                     elif hm := _CHK_H2.match(s):
                         if cid is not None:
-                            vs.append(_VerdictRow(cid, ok, rsn, cag, rn, path))
-                        cid, ok, rsn = (
-                            hm.group(1).strip(),
-                            hm.group(2).strip().upper().startswith("APPROVED"),
-                            "",
+                            vs.append(_VerdictRow(cid, out_v, rsn, cag, rn, path))
+                        tag_u = hm.group(2).strip().upper()
+                        out_v = (
+                            "mature"
+                            if tag_u.startswith(("APPROVED", "MATURE", "ACCEPT"))
+                            else ("reference" if tag_u.startswith("REFERENCE") else "rejected")
                         )
-                    elif cid is not None and s.startswith("- Verdict reason:"):
-                        rsn = s.removeprefix("- Verdict reason:").strip()
+                        cid, rsn = hm.group(1).strip(), ""
+                    elif cid is not None and s.startswith(("- Verdict reason:", "- Firsthand basis:")):
+                        rsn = s.split(":", 1)[1].strip()
                 if cid is not None:
-                    vs.append(_VerdictRow(cid, ok, rsn, cag, rn, path))
+                    vs.append(_VerdictRow(cid, out_v, rsn, cag, rn, path))
             return cag, rn, tuple(vs), title
 
         return _cached(self._chk_c, path, path, _load)
@@ -1450,7 +1455,7 @@ def build_own_sidecar_delivery_bundle(
     if projection.family == "checker":
         by_c: dict[str, int] = defaultdict(int)
         for n in projection.checker_nodes:
-            if n.checker_agent and n.verdict in ("adopted", "stepping_stone", "rejected"):
+            if n.checker_agent and n.verdict in ("mature", "reference", "rejected"):
                 by_c[n.checker_agent] += 1
         for ag, cnt in _checker_durs(session_directory)[1].items():
             by_c[ag] = max(by_c[ag], cnt)

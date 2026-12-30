@@ -843,15 +843,12 @@ def format_human_inner_context(value: object) -> str:
     lines: list[str] = []
     s_dir = val.get("session_directory")
     db_path = val.get("database_path")
-    sh_dir = val.get("shared_directory")
     disk_gib = val.get("disk_free_gib")
     loc_bits: list[str] = []
     if s_dir:
         loc_bits.append(f"session root `{s_dir}`")
     if db_path:
         loc_bits.append(f"lineage DB `{db_path}`")
-    if sh_dir:
-        loc_bits.append(f"shared docs `{sh_dir}`")
     if disk_gib is not None:
         loc_bits.append(f"{disk_gib} GiB free disk")
     if loc_bits:

@@ -144,7 +144,6 @@ class NodeSnapshot:
     parent_ids: tuple[str, ...]
     metrics: tuple[tuple[str, float | None, str], ...]
     code_workspace_path: str = ""
-    adopted_conditions: tuple[str, ...] = ()
     checker_name: str = ""
     branch_stop_reason: str = ""
 
@@ -373,7 +372,6 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
                 parent_ids=tuple(it.parent_exploration_ids),
                 metrics=metrics_tuple,
                 code_workspace_path=it.code_workspace_path or "",
-                adopted_conditions=tuple(it.adopted_conditions),
                 checker_name=str(it.checker_name or "").strip(),
                 branch_stop_reason=str(it.branch_stop_reason or "").strip(),
             )

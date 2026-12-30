@@ -161,12 +161,6 @@ class ReferenceSession:
         candidate = self.directory / "knowledge"
         return candidate if candidate.is_dir() else None
 
-    @property
-    def shared_dir(self) -> Path | None:
-        """Return `<directory>/shared` when present, else `None`."""
-        candidate = self.directory / "shared"
-        return candidate if candidate.is_dir() else None
-
 
 @dataclass(frozen=True)
 class SharedCache:
@@ -327,7 +321,6 @@ class BaseWorkflow(ABC):
         )
         self.shared_cache = SharedCache(self.cache_directory)
         self.shared_docs = SharedDocs(self.session_directory)
-        self.shared_directory = self.shared_docs.directory.resolve()
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
         self.session_skills_root: Path = session_skills_root(self.session_directory)
         self.session_skills: tuple[SnapshottedSkill, ...] = ()

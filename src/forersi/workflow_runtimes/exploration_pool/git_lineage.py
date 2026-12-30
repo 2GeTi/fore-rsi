@@ -498,7 +498,7 @@ def snapshot_git_lineage_nodes(
         if (
             item_id is None
             or item.cleanup_pending
-            or item.status not in ("mature", "retired", "rejected")
+            or item.status not in ("mature", "reference", "retired", "rejected")
             or item_id not in durable_git_common_by_id
             or item_id not in existing_checkout_by_id
         ):

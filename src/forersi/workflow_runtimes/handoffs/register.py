@@ -22,7 +22,6 @@ from forersi.utils.prompt_renderer import format_human_kv, format_human_list
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, task_state
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
-    SHARED_DIR_NAME,
     extract_operator_intent_headings,
     resolve_session_brief_path,
     split_operator_intent_document,
@@ -197,15 +196,11 @@ def read_operator_intent_snapshot(session_dir: Path) -> tuple[Path, str, int, st
 
 
 def read_active_operator_intent_lines(
-    shared_dir: Path, *, raw_text: str | None = None
+    session_directory: Path, *, raw_text: str | None = None
 ) -> list[str]:
     """Return non-empty lines of `operator_intent.md` verbatim without lossy filtering."""
     if raw_text is None:
-        intent_path = (
-            shared_dir / OPERATOR_INTENT_FILENAME
-            if (shared_dir / OPERATOR_INTENT_FILENAME).is_file()
-            else resolve_session_brief_path(shared_dir, OPERATOR_INTENT_FILENAME)
-        )
+        intent_path = resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME)
         if intent_path.is_file():
             with suppress(OSError, UnicodeDecodeError):
                 raw_text = intent_path.read_text(encoding="utf-8", errors="replace")
@@ -430,10 +425,7 @@ def _resolve_target_session(session_directory: Path, target_session_directory: P
     if (
         resolved.parent.name == "subworkflows"
         and not resolve_session_brief_path(resolved, OPERATOR_INTENT_FILENAME).is_file()
-        and (
-            resolve_session_brief_path(resolved.parents[1], OPERATOR_INTENT_FILENAME).is_file()
-            or (resolved.parents[1] / SHARED_DIR_NAME).is_dir()
-        )
+        and resolve_session_brief_path(resolved.parents[1], OPERATOR_INTENT_FILENAME).is_file()
     ):
         return resolved.parents[1]
     return resolved

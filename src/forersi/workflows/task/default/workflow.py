@@ -109,6 +109,7 @@ from forersi.workflow_runtimes.workspaces.reclamation import (
     reclaim_retired_workspaces,
 )
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
+from forersi.workflows.sidecar.checker.checker import CheckerOutcome
 from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
@@ -127,7 +128,7 @@ from .experimenter_driver import (
     clear_eval_cleanup_marker,
 )
 from .explorer_driver import ExplorerPoolDriver
-from .state_machine import CheckIntent, ExperimenterStep, ExplorerSlot, ExplorerStep
+from .state_machine import ExperimenterStep, ExplorerSlot, ExplorerStep
 from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
 
 __all__ = [
@@ -206,13 +207,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.checker_sidecar = AttachedCheckerSidecar(
             self,
             parent_prompts_getter=self.active_prompts_dirs,
-            validate_conclusion_fn=lambda item, adopted, publish, summary: (
+            validate_conclusion_fn=lambda item, outcome, summary: (
                 self.validate_conclusion_submission(
                     item,
-                    action="accept" if publish else "retire",
+                    outcome=outcome,
                     analysis_summary=summary,
-                    adopted_conditions=adopted,
-                    publish=publish,
                 )
             ),
         )
@@ -782,27 +781,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         item: ExplorationItem,
         *,
         is_base: bool,
-        is_finish: bool,
         stop_confirmation: Any,
         reason: str,
-        adopted: list[str],
     ) -> None:
         """Route approved `mature` candidates to Coordinator closeout, `TaskStop`, or stage review."""
         cond = stop_confirmation.stop_condition if stop_confirmation else None
         ev = stop_confirmation.reason if stop_confirmation else reason
-        is_closeout = bool(stop_confirmation is not None or (is_finish and not is_base))
+        is_closeout = stop_confirmation is not None
         if is_closeout and self.is_resident_coordinator_enabled() and self.coordinator is not None:
             cp = self.checkpoint
             cp.pending_closeout_candidate_id, cp.pending_stop_condition = eid, cond
-            cp.pending_stop_evidence, cp.pending_closeout_is_finish = ev, bool(is_finish)
+            cp.pending_stop_evidence = ev
             self.save_checkpoint()
-            clause = f"confirmed `{cond}`" if cond else "proposed `finish` closeout"
+            clause = f"confirmed `{cond}`" if cond else "confirmed whole-task closeout"
             self.emit_coordinator_event(
                 kind="closeout_request",
                 source="blind-checker",
                 candidate_id=eid,
                 coalesce_key="active_closeout",
-                summary=f"Blind Checker approved `#{eid}` (`{item.name}`) and {clause}: {ev}",
+                summary=f"Blind Checker promoted `#{eid}` (`{item.name}`) to `mature` and {clause}: {ev}",
             )
         elif is_closeout:
             await self.knowledge_live_sidecar.flush_tail_before_closeout()
@@ -819,7 +816,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             msg = (
                 f"Baseline `#0` (`{item.name}`) settled as `mature`"
                 if is_base
-                else f"Candidate `#{eid}` (`{item.name}`) promoted to `mature` (adopted: {adopted})"
+                else f"Candidate `#{eid}` (`{item.name}`) promoted to `mature`"
             )
             self.emit_coordinator_event(
                 kind="checkpoint_review",
@@ -1128,18 +1125,26 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
         )
         primary_pairs: set[tuple[str, str]] = set()
-        adopted_conds: set[str] = set()
+        mature_conds: set[str] = set()
         for it in items:
-            if it.status in ("exploring", "queued_for_experiment", "experimenting", "mature"):
+            if it.status in (
+                "exploring",
+                "queued_for_experiment",
+                "experimenting",
+                "mature",
+                "reference",
+            ):
                 for tm in it.target_metrics:
                     primary_pairs.add((tm.condition, tm.metric))
             if it.status == "mature":
-                adopted_conds.update(it.adopted_conditions)
+                for m in it.measurements:
+                    if m.status == "valid" and m.value is not None:
+                        mature_conds.add(m.condition)
 
         baseline_idx, groups = group_measurements(items, include_stage_history=False)
         groups = comparable_groups(items, groups)
         ranked: list[tuple[tuple[int, int, int], dict[str, object]]] = []
-        adopted_seen: dict[str, int] = {}
+        mature_seen: dict[str, int] = {}
         for idx, (key, obs_list) in enumerate(groups.items()):
             valid_obs = [o for o in obs_list if o.measurement.value is not None]
             if not valid_obs:
@@ -1185,11 +1190,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     and gaps.vs_target.relative_vs_anchor_pct is not None
                     else None
                 )
-            is_adopted_lead = False
-            if condition in adopted_conds and adopted_seen.get(condition, 0) < 2:
-                adopted_seen[condition] = adopted_seen.get(condition, 0) + 1
-                is_adopted_lead = True
-            if gaps.matched_landmarks or (condition, metric) in primary_pairs or is_adopted_lead:
+            is_mature_lead = False
+            if condition in mature_conds and mature_seen.get(condition, 0) < 2:
+                mature_seen[condition] = mature_seen.get(condition, 0) + 1
+                is_mature_lead = True
+            if gaps.matched_landmarks or (condition, metric) in primary_pairs or is_mature_lead:
                 tier = 0
             elif base is not None:
                 tier = 1
@@ -1383,13 +1388,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         cid = self.checkpoint.pending_closeout_candidate_id
         cond = (self.checkpoint.pending_stop_condition or "").strip()
         ev = (self.checkpoint.pending_stop_evidence or "").strip()
-        is_finish = self.checkpoint.pending_closeout_is_finish
-        if cond and is_finish:
-            prefix = f"Candidate `#{cid}` whole-task `finish` + stop condition `{cond}`: "
-        elif cond:
+        if cond:
             prefix = f"Candidate `#{cid}` stop condition `{cond}`: "
-        elif is_finish:
-            prefix = f"Candidate `#{cid}` open-ended `finish` closeout: "
         else:
             prefix = f"Candidate `#{cid}` closeout verification: "
         return prefix + (ev or "Verify deliverables on disk against `operator_intent.md`.")
@@ -1425,14 +1425,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Execute `TaskStop` on `approved=True`, or resume slots on `False`."""
         cid = self.checkpoint.pending_closeout_candidate_id
         stop_cond = self.checkpoint.pending_stop_condition
-        is_finish = bool(self.checkpoint.pending_closeout_is_finish)
         prior_evidence = (self.checkpoint.pending_stop_evidence or "").strip()
 
         if approved:
             self.checkpoint.pending_closeout_candidate_id = None
             self.checkpoint.pending_stop_condition = None
             self.checkpoint.pending_stop_evidence = None
-            self.checkpoint.pending_closeout_is_finish = False
             await self.knowledge_live_sidecar.flush_tail_before_closeout()
             if self.task.recorded_stop is None:
                 rev = self.task.current_task
@@ -1441,15 +1439,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     if prior_evidence
                     else summary
                 )
-                default_reason = (
-                    "Coordinator verified final `finish` deliverable"
-                    if is_finish
-                    else "Coordinator verified final closeout"
-                )
                 self.task.record_stop(
                     TaskStop(
                         cause="condition",
-                        reason=stop_cond if stop_cond else default_reason,
+                        reason=stop_cond or "Coordinator verified final closeout",
                         revision_number=rev.revision_number if rev is not None else 1,
                         evidence=merged_evidence,
                     )
@@ -1460,7 +1453,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.checkpoint.pending_closeout_candidate_id = None
         self.checkpoint.pending_stop_condition = None
         self.checkpoint.pending_stop_evidence = None
-        self.checkpoint.pending_closeout_is_finish = False
         cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
         self.enqueue_coordinator_followup_directions(cleaned_dirs, source_summary=summary)
         record_operator_intent(
@@ -2284,89 +2276,83 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self,
         item: ExplorationItem,
         *,
-        action: CheckIntent | str,
+        outcome: CheckerOutcome | None = None,
         analysis_summary: str = "",
-        adopted_conditions: Sequence[str],
-        publish: bool,
         conclusion_markdown: str | None = None,
     ) -> None:
-        """Validate physical workspace and `'valid'`-measurement backing on conclusion or promotion submissions."""
+        """Validate workspace integrity and measurement fingerprint alignment for `mature` and measured `reference` settlements."""
         _ = analysis_summary, conclusion_markdown
-        clean_adopted = [c.strip() for c in adopted_conditions if c and c.strip()]
-        if (publish or action == "finish") and item.exploration_id != BASELINE_ID:
-            if item.drifted_during_measurement() or (
-                item.verified_workspace_fingerprint
-                and item.submitted_workspace_fingerprint
-                and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
-            ):
-                raise WorkflowValidationError(
-                    f"Cannot promote `#{item.exploration_id}` because its workspace fingerprint "
-                    f"drifted from the measured checkout "
-                    f"(`submitted={item.submitted_workspace_fingerprint}`, "
-                    f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
-                    "checkout first."
-                )
-            if (
-                self.has_team_experimenter()
-                and (
-                    item.prior_retry_evaluations
-                    or item.prior_stage_evaluations
-                    or item.experiment_result is not None
-                    or item.measurements
+        if outcome not in ("mature", "reference") or item.exploration_id == BASELINE_ID:
+            return
+        if item.drifted_during_measurement() or (
+            item.verified_workspace_fingerprint
+            and item.submitted_workspace_fingerprint
+            and item.verified_workspace_fingerprint != item.submitted_workspace_fingerprint
+        ):
+            raise WorkflowValidationError(
+                f"Cannot settle `#{item.exploration_id}` as `{outcome}` because its workspace "
+                "fingerprint drifted from the measured checkout "
+                f"(`submitted={item.submitted_workspace_fingerprint}`, "
+                f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
+                "checkout first."
+            )
+        if (
+            outcome == "mature"
+            and self.has_team_experimenter()
+            and (
+                item.prior_retry_evaluations
+                or item.prior_stage_evaluations
+                or item.experiment_result is not None
+                or item.measurements
+                or item.experiment_results
+            )
+            and not (
+                (
+                    item.measurements
                     or item.experiment_results
+                    or item.experiment_result == "succeeded"
                 )
-                and not (
-                    (
-                        item.measurements
-                        or item.experiment_results
-                        or item.experiment_result == "succeeded"
-                    )
-                    and (
-                        not item.code_workspace_path
-                        or item.verified_workspace_fingerprint is not None
-                    )
+                and (
+                    not item.code_workspace_path
+                    or item.verified_workspace_fingerprint is not None
                 )
-            ):
+            )
+        ):
+            raise WorkflowValidationError(
+                f"Cannot promote `#{item.exploration_id}` to `mature` without settled measurements "
+                "or objective experiment results matching its verified workspace fingerprint."
+            )
+        if item.code_workspace_path:
+            ws_dir = Path(item.code_workspace_path).expanduser()
+            if not ws_dir.is_dir():
                 raise WorkflowValidationError(
-                    f"Cannot promote `#{item.exploration_id}` without settled measurements "
-                    "or objective experiment results matching its verified workspace fingerprint."
+                    f"Cannot settle `#{item.exploration_id}` as `{outcome}` because its checkout "
+                    f"`{item.code_workspace_path}` is missing on disk."
                 )
-            if item.code_workspace_path:
-                ws_dir = Path(item.code_workspace_path).expanduser()
-                if not ws_dir.is_dir():
+            if item.verified_workspace_fingerprint or (
+                outcome == "mature" and item.submitted_workspace_fingerprint
+            ):
+                live_fp = compute_workspace_fingerprint(ws_dir.resolve())
+                if (
+                    item.verified_workspace_fingerprint
+                    and live_fp != item.verified_workspace_fingerprint
+                ):
                     raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` because its checkout "
-                        f"`{item.code_workspace_path}` is missing on disk."
+                        f"Cannot settle `#{item.exploration_id}` as `{outcome}` because live "
+                        f"checkout `{ws_dir}` (`{live_fp}`) was modified after measurement "
+                        f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
+                        "revert unmeasured edits first."
                     )
-                if item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint:
-                    live_fp = compute_workspace_fingerprint(ws_dir.resolve())
-                    if (
-                        item.verified_workspace_fingerprint
-                        and live_fp != item.verified_workspace_fingerprint
-                    ):
-                        raise WorkflowValidationError(
-                            f"Cannot promote `#{item.exploration_id}` because live checkout "
-                            f"`{ws_dir}` (`{live_fp}`) was modified after measurement "
-                            f"(`verified={item.verified_workspace_fingerprint}`). Re-evaluate or "
-                            "revert unmeasured edits first."
-                        )
-                    if (
-                        item.submitted_workspace_fingerprint
-                        and live_fp != item.submitted_workspace_fingerprint
-                    ):
-                        raise WorkflowValidationError(
-                            f"Cannot promote `#{item.exploration_id}` because live checkout "
-                            f"`{ws_dir}` (`{live_fp}`) was modified after submission "
-                            f"(`submitted={item.submitted_workspace_fingerprint}`). Re-submit and "
-                            "verify the current checkout first."
-                        )
-            if clean_adopted:
-                adoptable = set(item.adoptable_conditions)
-                unbacked = [cond for cond in clean_adopted if cond not in adoptable]
-                if unbacked:
+                if (
+                    outcome == "mature"
+                    and item.submitted_workspace_fingerprint
+                    and live_fp != item.submitted_workspace_fingerprint
+                ):
                     raise WorkflowValidationError(
-                        f"Cannot adopt condition(s) {unbacked!r} on `#{item.exploration_id}` without canonical global `'valid'` measurements (and zero failed rows) "
-                        f"(adoptable conditions: {sorted(adoptable)!r}); pass `adopted_conditions=[]` for stepping-stone promotions or run a valid evaluation first."
+                        f"Cannot promote `#{item.exploration_id}` to `mature` because live "
+                        f"checkout `{ws_dir}` (`{live_fp}`) was modified after submission "
+                        f"(`submitted={item.submitted_workspace_fingerprint}`). Re-submit and "
+                        "verify the current checkout first."
                     )
 
     def effective_sidebar_wait_target(

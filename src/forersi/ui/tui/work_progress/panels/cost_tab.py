@@ -307,6 +307,7 @@ def _build_efficiency_yield_rows(
         return []
 
     mature = [it for it in non_base if it.status == "mature"]
+    reference = sum(1 for it in non_base if it.status == "reference")
     rejected = sum(1 for it in non_base if it.status == "rejected")
     retired = sum(1 for it in non_base if it.status == "retired")
     blocked = sum(1 for it in non_base if it.cleanup_pending or bool(it.branch_stop_reason))
@@ -330,6 +331,7 @@ def _build_efficiency_yield_rows(
         gain_val, gain_style = ("0 成熟" if zh else "0 mature"), "dim"
     gain_tail = (
         f" ({len(mature)}/{len(non_base)} {'成熟' if zh else 'mature'}"
+        + (f", {reference} {'参考' if zh else 'ref'}" if reference else "")
         + (
             f", {format_usd(summary.total.cost_usd / len(mature))}/{'节点' if zh else 'gain'}"
             if (mature and summary.total.has_cost and summary.total.cost_usd > 0.0)

@@ -39,7 +39,7 @@ _REV_KINDS = frozenset({"reviewing", "verification"})
 _ACTIVE_TIMED = frozenset(
     {"exploring", "approved", "queued_for_experiment", "experimenting", "pending_confirmation"}
 )
-_TERMINAL = frozenset({"mature", "retired", "rejected", "blocked", None})
+_TERMINAL = frozenset({"mature", "reference", "retired", "rejected", "blocked", None})
 _PHASE_STYLES: dict[ActiveNodePhase, str] = {
     "exploring": f"bold {COLOR_BLUE}",
     "queued": f"bold {COLOR_AMBER}",

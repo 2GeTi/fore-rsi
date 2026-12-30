@@ -65,7 +65,6 @@ from .checkpoint import (
     is_canonical_evaluation_mode,
 )
 from .state_machine import (
-    CheckIntent,
     ExplorerSlot,
     ExplorerStep,
     PendingCheckSubmission,
@@ -857,10 +856,8 @@ class ExplorerAgent(BaseAgent):
     async def submit_for_check(
         self,
         exploration_id: str,
-        intent: CheckIntent,
         summary: str = "",
         *,
-        adopted_conditions: list[str] | None = None,
         causal_notes: str = "",
         probe_command: str | None = None,
         probe_summary: str | None = None,
@@ -869,18 +866,13 @@ class ExplorerAgent(BaseAgent):
         reusable_contributions: list[str] | None = None,
         orthogonal_parallel_tracks: int | None = None,
     ) -> dict[str, object]:
-        """Submit `exploration_id` to `BLIND_CHECK`; `summary` is an optional brief pointer while `Checker` writes the node's official progress recap and conclusion."""
+        """Submit `exploration_id` to `BLIND_CHECK`; blind `Checker` decides `mature`, `reference`, `retire`, or `revise`."""
         self.require_tool_submission("submit_for_check")
         slot = self.bound_slot
         assert slot is not None
         eid = exploration_id.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(eid)
         cleaned_summary = summary.strip()
-        clean_adopted = (
-            []
-            if intent == "retire"
-            else [c.strip() for c in (adopted_conditions or []) if c.strip()]
-        )
         clean_reusable = (
             tuple(" ".join(entry.split()) for entry in reusable_contributions if str(entry).strip())
             if reusable_contributions is not None
@@ -912,10 +904,7 @@ class ExplorerAgent(BaseAgent):
             await asyncio.to_thread(
                 self.workflow.validate_conclusion_submission,
                 preview_item,
-                action=intent,
                 analysis_summary=cleaned_summary,
-                adopted_conditions=clean_adopted,
-                publish=(intent != "retire"),
                 conclusion_markdown=record_markdown(preview_item),
             )
         except ValueError as error:
@@ -934,16 +923,13 @@ class ExplorerAgent(BaseAgent):
 
         slot.pending_check = PendingCheckSubmission(
             exploration_id=eid,
-            intent=intent,
             summary=cleaned_summary,
-            adopted_conditions=tuple(clean_adopted),
             reusable_contributions=clean_reusable,
         )
         slot.feedback = None
         self.step_next_state = ExplorerStep.BLIND_CHECK
         return {
             "exploration_id": eid,
-            "intent": intent,
             "next_step": str(ExplorerStep.BLIND_CHECK),
         }
 

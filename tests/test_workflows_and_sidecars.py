@@ -234,7 +234,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            card_file.write_text(KB_BODY, encoding='utf-8')\n"
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
         "            items = pool.list()\n"
-        "            target_item = next((it for it in reversed(items) if it.exploration_id == '1'), pool.get('0'))\n"
+        "            target_item = next((it for it in reversed(items) if it.status == 'mature' and it.exploration_id != '0'), pool.get('0'))\n"
         "            eval_json = pool.item_directory(str(target_item.exploration_id), target_item.name) / 'artifacts' / 'eval.json'\n"
         "            res = await client.call_tool('submit_knowledge_turn', {\n"
         "                'summary': 'Distilled verified c16 shared-memory tiled epilogue card.',\n"
@@ -246,22 +246,24 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert 'Session `' in prompt\n"
         "            assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
         "            assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
-        "            is_cand1 = '#### Candidate #1:' in prompt\n"
-        "            eid = '1' if is_cand1 else '0'\n"
+        "            cand_m = re.search(r'#### Candidate #(\\d+):', prompt)\n"
+        "            eid = cand_m.group(1) if cand_m else '0'\n"
+        "            outcome_map = {'0': 'mature', '1': 'reference', '2': 'retire', '3': 'mature'}\n"
+        "            chosen_outcome = outcome_map.get(eid, 'mature')\n"
         "            stop_conf = (\n"
         "                {\n"
         "                    'stop_condition': 'Confirmed c16 throughput >= 160 tok/s',\n"
         "                    'reason': 'Verified 168.0 tok/s >= 160.0 tok/s on raw artifacts/eval.json.',\n"
         "                }\n"
-        "                if is_cand1 else None\n"
+        "                if eid == '3' else None\n"
         "            )\n"
         "            res = await client.call_tool('submit_publication_check', {\n"
         "                'verdicts': [{\n"
         "                    'exploration_item_id': eid,\n"
         "                    'next_step': 'select_direction',\n"
-        "                    'outcome': 'accept',\n"
-        "                    'feedback': f'Candidate #{eid} verified cleanly.',\n"
-        "                    'reason': f'Candidate #{eid} verified cleanly.',\n"
+        "                    'outcome': chosen_outcome,\n"
+        "                    'feedback': f'Candidate #{eid} settled as {chosen_outcome}.',\n"
+        "                    'reason': f'Candidate #{eid} verified cleanly as {chosen_outcome}.',\n"
         "                }],\n"
         "                'stop_confirmation': stop_conf,\n"
         "            })\n"
@@ -342,11 +344,28 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'parent_exploration_ids': ['999'],\n"
         "                })\n"
         "                assert tool_err(bad_res) is True\n"
+        "                existing_ids = {it.exploration_id for it in pool.list()}\n"
+        "                if '1' not in existing_ids:\n"
+        "                    res = await client.call_tool('submit_exploration_item', {\n"
+        "                        'name': 'FastProfiler',\n"
+        "                        'description': 'Add lightweight profiler script for c16 epilogue bottleneck measurement.',\n"
+        "                        'parent_exploration_ids': ['0'],\n"
+        "                    })\n"
+        "                    assert not tool_err(res), res\n"
+        "                    return\n"
+        "                if '2' not in existing_ids:\n"
+        "                    res = await client.call_tool('submit_exploration_item', {\n"
+        "                        'name': 'DisprovedUnroll',\n"
+        "                        'description': 'Test naive register-heavy unroll expected to spill on c16.',\n"
+        "                        'parent_exploration_ids': ['0'],\n"
+        "                    })\n"
+        "                    assert not tool_err(res), res\n"
+        "                    return\n"
         "                res = await client.call_tool('submit_exploration_item', {\n"
         "                    'name': 'TiledKernel',\n"
         "                    'description': 'Shared-memory tiled fusion eliminating global HBM epilogue round-trips on c16.',\n"
         "                    'expected_outcome': 'Reach ~165 tok/s (+65% vs #0) on c16 within 5s eval.',\n"
-        "                    'parent_exploration_ids': ['0'],\n"
+        "                    'parent_exploration_ids': ['0', '1'],\n"
         "                    'mechanism_family': 'tiled-fusion',\n"
         "                    'probe_command': 'python -c \"import pathlib; print(len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()))\"',\n"
         "                    'probe_summary': 'Verified unfused epilogue executes 30 scalar lines on active c16 dispatch (42% HBM share).',\n"
@@ -370,19 +389,35 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    else:\n"
         "                        res = await client.call_tool('submit_for_check', {\n"
         "                            'exploration_id': '0',\n"
-        "                            'intent': 'accept',\n"
         "                            'summary': 'Baseline #0 measured at 100.0 tok/s.',\n"
         "                            'causal_notes': 'Calibrated unmodified #0 throughput floor at 100.0 tok/s.',\n"
-        "                            'adopted_conditions': ['c16'],\n"
         "                        })\n"
         "                        assert not tool_err(res), res\n"
         "                    return\n"
-        "                cand1 = pool.get('1')\n"
-        "                if not cand1.measurements:\n"
-        "                    ws1 = pathlib.Path(str(cand1.code_workspace_path))\n"
-        "                    (ws1 / 'kernel.py').write_text('tile = 64\\n' * 45, encoding='utf-8')\n"
-        "                    res = await client.call_tool('submit_experiment', {\n"
+        "                if 'Work on node `#1`' in prompt:\n"
+        "                    cand_ref = pool.get('1')\n"
+        "                    ws_ref = pathlib.Path(str(cand_ref.code_workspace_path))\n"
+        "                    (ws_ref / 'profiler.py').write_text('PROFILE = True\\n', encoding='utf-8')\n"
+        "                    res = await client.call_tool('submit_for_check', {\n"
         "                        'exploration_id': '1',\n"
+        "                        'summary': 'Reusable epilogue profiler script ready for reference.',\n"
+        "                        'reusable_contributions': ['profiler.py: epilogue profiler'],\n"
+        "                    })\n"
+        "                    assert not tool_err(res), res\n"
+        "                    return\n"
+        "                if 'Work on node `#2`' in prompt:\n"
+        "                    res = await client.call_tool('submit_for_check', {\n"
+        "                        'exploration_id': '2',\n"
+        "                        'summary': '0-diff disproof: register spill confirmed.',\n"
+        "                    })\n"
+        "                    assert not tool_err(res), res\n"
+        "                    return\n"
+        "                cand3 = pool.get('3')\n"
+        "                if not cand3.measurements:\n"
+        "                    ws3 = pathlib.Path(str(cand3.code_workspace_path))\n"
+        "                    (ws3 / 'kernel.py').write_text('tile = 64\\n' * 45, encoding='utf-8')\n"
+        "                    res = await client.call_tool('submit_experiment', {\n"
+        "                        'exploration_id': '3',\n"
         "                        'evaluation_mode': 'full',\n"
         "                        'probe_command': 'python -c \"import pathlib; assert len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()) == 45\"',\n"
         "                        'probe_summary': '64-element CTA tile passes c16 replay (+65% vs #0) and c1 edge-batch fp16 regression check.',\n"
@@ -402,11 +437,9 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                            break\n"
         "                        time.sleep(0.05)\n"
         "                    res = await client.call_tool('submit_for_check', {\n"
-        "                        'exploration_id': '1',\n"
-        "                        'intent': 'finish',\n"
+        "                        'exploration_id': '3',\n"
         "                        'summary': 'TiledKernel reached 168.0 tok/s (+68%) on c16.',\n"
         "                        'causal_notes': 'Measured 168.0 tok/s (+68%) matching 165.0 tok/s target; disproved knowledge/inference/naive-unroll.md above tile=64 due to register spill.',\n"
-        "                        'adopted_conditions': ['c16'],\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                return\n\n"
@@ -507,19 +540,25 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
         )
 
-        # 1. Verify end-to-end settled ExplorationPool (`#0` & `#1` mature), KB commit, and reports.
+        # 1. Verify end-to-end 3-tier settled ExplorationPool (`#0`/`#3` mature, `#1` reference, `#2` retired), KB commit, and reports.
         pool = ExplorationPool(sess_dir, read_only=True)
         base_item = pool.get("0")
-        win_item = pool.get("1")
+        ref_item = pool.get("1")
+        ret_item = pool.get("2")
+        win_item = pool.get("3")
         assert base_item.status == "mature"
+        assert ref_item.status == "reference"
+        assert ref_item.code_workspace_path and Path(ref_item.code_workspace_path).is_dir()
+        assert (Path(ref_item.code_workspace_path) / "profiler.py").is_file()
+        assert ret_item.status == "retired"
+        assert ret_item.code_workspace_path and not Path(ret_item.code_workspace_path).exists()
         assert win_item.status == "mature"
-        assert win_item.adopted_conditions == ["c16"]
         assert win_item.mechanism_family == "tiled-fusion"
         assert win_item.measurements[0].value == 168.0
         assert "c1 edge-batch fp16 regression check" in win_item.probe_summary
         assert "knowledge/inference/naive-unroll.md" in win_item.causal_notes
         assert not (sess_dir / "runtime" / "workflow" / "drafts").exists()
-        for checked_eid, checked_item in (("0", base_item), ("1", win_item)):
+        for checked_eid, checked_item in (("0", base_item), ("1", ref_item), ("3", win_item)):
             rec_path = pool.item_file(
                 checked_eid,
                 "record.md",
@@ -533,10 +572,10 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             assert "## Plan & Expectations" in rec_text
             assert "## Progress & Experiment Log" in rec_text
             assert "## Checker Official Conclusion & Expectation Reconciliation" in rec_text
-        win_record_text = pool.item_file("1", "record.md", name=win_item.name).read_text(
+        win_record_text = pool.item_file("3", "record.md", name=win_item.name).read_text(
             encoding="utf-8"
         )
-        assert "Candidate #1 verified cleanly." in win_record_text
+        assert "Candidate #3 verified cleanly as mature." in win_record_text
         assert "knowledge/inference/naive-unroll.md" in win_record_text
         assert {
             "operator_intent.md",
@@ -609,7 +648,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert "Key nodes:" in telemetry_hdr
 
         # 4. Verify parsimonious frontier ranking (`45L` outranks `420L` within `<= 1e-4` equivalence).
-        ws_bloated = sess_dir / "workspaces" / "2-bloated-tie"
+        ws_bloated = sess_dir / "workspaces" / "4-bloated-tie"
         ws_bloated.mkdir(parents=True, exist_ok=True)
         write_private_text(ws_bloated / "kernel.py", "tile = 64\n" * 420)
         rw_pool = ExplorationPool(sess_dir)
@@ -617,10 +656,9 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             ExplorationItem(
                 name="BloatedEquivalent",
                 description="420-line equivalent kernel within 1e-4 relative tolerance",
-                parent_exploration_ids=["1"],
+                parent_exploration_ids=["3"],
                 code_workspace_path=str(ws_bloated),
                 status="mature",
-                adopted_conditions=["c16"],
                 measurements=[
                     ExperimentMetricResult(
                         condition="c16",
@@ -636,11 +674,12 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             task_revision_number=1,
         )
         ranked = rank_mature_frontier_nodes(rw_pool.list())
-        assert [it.exploration_id for it in ranked] == ["1", bloated_id]
+        assert [it.exploration_id for it in ranked] == ["3", bloated_id]
         brief_text = write_exploration_map(
             rw_pool, goal="Maximize c16 kernel throughput"
         ).read_text(encoding="utf-8")
         assert "LOC: 45L" in brief_text and "LOC: 420L" in brief_text
+        assert "## Reference Nodes" in brief_text and "#1" in brief_text
 
 
 def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
@@ -702,7 +741,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             description="Starting baseline",
             code_workspace_path=str(ws0),
             status="mature",
-            adopted_conditions=["c16"],
             measurements=[base_metric],
         ),
         task_revision_number=1,
@@ -720,7 +758,7 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             status="queued_for_experiment",
             mechanism_family="fast-dispatch",
             external_refs=[f"https://arxiv.org/abs/2502.0000{i}" for i in range(1, 6)],
-            probe_command="python shared/eval_probe.py --quick",
+            probe_command="python eval_probe.py --quick",
             probe_summary="Verified fastpath cuts dispatch overhead by 31% in <2s. " * 6,
             experiment_spec="python eval_fast.py --condition c16 --verify-parity\n" * 8,
             target_metrics=[
@@ -767,7 +805,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             parent_exploration_ids=["0"],
             code_workspace_path=str(ws3),
             status="mature",
-            adopted_conditions=["c16"],
             measurements=[win_metric],
         ),
         task_revision_number=1,
@@ -794,15 +831,11 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     shutil.rmtree(ws3)
     prior_wf.shared_cache.prune_worktrees()
     write_private_text(
-        orig_prior_dir / "shared" / "target_profile.md",
-        "# Target Profile\n- Fast probe: `python shared/eval_probe.py --quick`\n",
+        orig_prior_dir / "target_profile.md",
+        "# Target Profile\n- Fast probe: `python eval_probe.py --quick`\n",
     )
-    write_private_text(orig_prior_dir / "shared" / "experiment_runbook.md", "# Runbook\n")
-    write_private_text(orig_prior_dir / "shared" / "eval_probe.py", "PROBE = True\n")
-    write_private_text(orig_prior_dir / "shared" / "one_off_scratch_dump.py", "SCRATCH = 1\n")
-    write_private_text(orig_prior_dir / "shared" / "explorers.md", "Old workgroup chat\n")
     write_private_text(
-        orig_prior_dir / "shared" / "messages" / "global.md",
+        orig_prior_dir / "runtime" / "messages" / "global.md",
         "Old team broadcast chatter\n",
     )
     (orig_prior_dir / "runtime").mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -836,7 +869,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     relocated_pool.update(
         leaf_id,
         status="mature",
-        adopted_conditions=["c16"],
         experiment_commands=["python eval_fast.py --condition c16"],
         measurements=[win_metric],
         analysis_summary="Fastpath reached 145.0 tok/s (+45%) on c16.",
@@ -844,18 +876,18 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             "Confirmed +45% c16 gain with c1 parity intact; disproved "
             "knowledge/inference/old-dispatch.md above c16."
         ),
-        reusable_contributions=["shared/eval_probe.py: fast dispatch probe"],
+        reusable_contributions=["eval_probe.py: fast dispatch probe"],
     )
     relocated_rec1_text = relocated_pool.item_file(
         leaf_id, "record.md", name="FrontierWin"
     ).read_text(encoding="utf-8")
-    assert "- Status: `mature` (adopted: `c16`)" in relocated_rec1_text
+    assert "- Status: `mature`" in relocated_rec1_text
     assert str((prior_dir / "workspaces" / "1-frontier").resolve()) in relocated_rec1_text
     assert "orig_host_outputs" not in relocated_rec1_text
     assert "145 tok/s" in relocated_rec1_text
     assert "python eval_fast.py --condition c16" in relocated_rec1_text
     assert "knowledge/inference/old-dispatch.md" in relocated_rec1_text
-    assert "shared/eval_probe.py: fast dispatch probe" in relocated_rec1_text
+    assert "eval_probe.py: fast dispatch probe" in relocated_rec1_text
     assert "### Follow-up context" in relocated_rec1_text
 
     # Copy `prior-s1` to a moved read-only reference directory (`0o555` / `0o444` on POSIX) so

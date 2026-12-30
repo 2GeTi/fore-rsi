@@ -666,7 +666,7 @@ class BaseAgent:
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Return workflow reference files this role may re-read after compaction or rotation.
 
-        Excludes `shared/operator_intent.md` only when full active task requirements are inlined
+        Excludes `operator_intent.md` only when full active task requirements are inlined
         into the prompt (or already delivered verbatim in the active conversation). Blind `Checker`
         roles always return `()` so derived briefs or author state cards never leak into fresh
         zero-poisoning verification passes.
@@ -705,7 +705,7 @@ class BaseAgent:
         return ()
 
     def resolve_operator_intent_session_dir(self) -> Path:
-        """Resolve the authoritative session directory owning `shared/operator_intent.md` for this role."""
+        """Resolve the authoritative session directory owning `operator_intent.md` for this role."""
         target_fn = getattr(self.base_workflow, "resolve_target_session_dir", None)
         if callable(target_fn):
             with suppress(OSError, ValueError, RuntimeError):

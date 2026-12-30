@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Scoped session message space (`global`, `workgroup`, `member`) under `<session>/shared/`."""
+"""Scoped session message space (`global`, `workgroup`, `member`) under `<session>/runtime/messages/`."""
 
 from __future__ import annotations
 
@@ -20,13 +20,11 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
     "NETWORK_REACHABILITY_ENV_VAR",
     "OPERATOR_INTENT_FILENAME",
     "PER_ITEM_WRAPPER_RE",
     "REFERENCE_LANDMARKS_FILENAME",
-    "SHARED_DIR_NAME",
     "TARGET_PROFILE_FILENAME",
     "UPSTREAM_GRADUATION_FILENAME",
     "UPSTREAM_ISSUES_FILENAME",
@@ -51,7 +49,6 @@ NETWORK_REACHABILITY_ENV_VAR = "FORERSI_NETWORK_REACHABILITY"
 _REACHABILITY_TTL_SECONDS = 120.0
 _CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
 
-SHARED_DIR_NAME = "shared"
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
 TARGET_PROFILE_FILENAME = "target_profile.md"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
@@ -65,19 +62,9 @@ def resolve_session_brief_path(
     *,
     for_write: bool = False,
 ) -> Path:
-    """Resolve a session-root living brief (`operator_intent.md`, `target_profile.md`, etc.).
-
-    Writes always target `<session>/<filename>`. Reads prefer `<session>/<filename>` and fall back
-    to legacy `<session>/shared/<filename>` only when the root file does not exist yet.
-    """
-    root = session_directory.expanduser().resolve()
-    canonical = root / filename
-    if for_write or canonical.is_file():
-        return canonical
-    legacy = root / SHARED_DIR_NAME / filename
-    if legacy.is_file():
-        return legacy
-    return canonical
+    """Resolve a session-root living brief (`operator_intent.md`, `target_profile.md`, etc.)."""
+    _ = for_write
+    return session_directory.expanduser().resolve() / filename
 
 
 _OPERATOR_INTENT_HEADING_RE = re.compile(r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S.*$")
@@ -87,21 +74,6 @@ _OPERATOR_INTENT_ENTRY_SPLIT_RE = re.compile(
 MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
 MAX_SHARED_PREVIEW_BYTES = 512 * 1024
-EPHEMERAL_SHARED_DIRS = frozenset(
-    {
-        "state",
-        "locks",
-        "runs",
-        "tmp",
-        "temp",
-        "logs",
-        "cache",
-        "artifacts",
-        "checkpoints",
-        "deliverable_archive",
-        "replays",
-    }
-)
 CODE_EXTENSIONS = frozenset(
     {
         ".py",
@@ -164,7 +136,7 @@ CODE_BOILERPLATE_PREFIXES = (
 
 @dataclass(frozen=True, slots=True)
 class SharedDocEntry:
-    """Metadata, visibility scope, and disk location for one readable file in `<session>/shared/`."""
+    """Metadata, visibility scope, and disk location for one readable channel in `<session>/runtime/messages/`."""
 
     key: str
     title: str
@@ -189,20 +161,17 @@ class SharedDocEntry:
 
 
 class SharedDocs:
-    """Manage `<session>/shared/` files and scoped team message boards (`global`, `workgroup`, `member`).
+    """Manage scoped team message boards (`global`, `workgroup`, `member`) under `<session>/runtime/messages/`.
 
-    Directory visibility layout under `<session>/shared/`:
-        - `shared/<file>` & `shared/<topic>/...`          --> `scope="global"`, `audience="global"`
-        - `shared/messages/global.md`                     --> `scope="global"`, `audience="global"`
-        - `shared/workgroups/<wg>/...`                    --> `scope="workgroup"`, `audience="<wg>"`
-        - `shared/messages/workgroups/<wg>.md`            --> `scope="workgroup"`, `audience="<wg>"`
-        - `shared/messages/direct/<wg>--<agent>.md`       --> `scope="member"`, `audience="<wg>/<agent>"`
+    Directory visibility layout under `<session>/runtime/messages/`:
+        - `runtime/messages/global.md`                     --> `scope="global"`, `audience="global"`
+        - `runtime/messages/workgroups/<wg>.md`            --> `scope="workgroup"`, `audience="<wg>"`
+        - `runtime/messages/direct/<wg>--<agent>.md`       --> `scope="member"`, `audience="<wg>/<agent>"`
     """
 
     def __init__(self, session_directory: Path) -> None:
-        """Bind `<session>/runtime/messages/` (and read-only legacy `<session>/shared/`) for `session_directory`."""
+        """Bind `<session>/runtime/messages/` for `session_directory`."""
         self.session_directory = session_directory.resolve()
-        self.directory = self.session_directory / SHARED_DIR_NAME
         self.messages_directory = self.session_directory / "runtime" / MESSAGES_DIR_NAME
         self._entry_cache: dict[tuple[Path, int, int, str, str], SharedDocEntry] = {}
 
@@ -252,15 +221,8 @@ class SharedDocs:
         viewer_member: str | None = None,
         include_messages: bool = True,
     ) -> list[SharedDocEntry]:
-        """List readable message channels (`runtime/messages/`) and legacy `shared/` docs filtered by scope."""
-        scan_roots: list[tuple[Path, Path, str]] = []
-        if include_messages and self.messages_directory.is_dir():
-            scan_roots.append(
-                (self.messages_directory, self.session_directory / "runtime", "runtime")
-            )
-        if self.directory.is_dir():
-            scan_roots.append((self.directory, self.directory, "shared"))
-        if not scan_roots:
+        """List readable message channels under `<session>/runtime/messages/` filtered by scope."""
+        if not include_messages or not self.messages_directory.is_dir():
             return []
         if len(self._entry_cache) > 2048:
             self._entry_cache.clear()
@@ -268,74 +230,68 @@ class SharedDocs:
         oversight_view = viewer_workgroup is None and viewer_member is None
         entries: list[SharedDocEntry] = []
         seen_rel_keys: set[str] = set()
-        for walk_root, rel_base, key_prefix in scan_roots:
-            for root_str, dirnames, filenames in os.walk(walk_root):
-                dirnames[:] = sorted(
-                    d
-                    for d in dirnames
-                    if not d.startswith(".")
-                    and d != "__pycache__"
-                    and d.lower() not in EPHEMERAL_SHARED_DIRS
-                )
-                root_path = Path(root_str)
-                for fname in sorted(filenames):
-                    if fname.startswith("."):
+        walk_root = self.messages_directory
+        rel_base = self.session_directory / "runtime"
+        key_prefix = "runtime"
+        for root_str, dirnames, filenames in os.walk(walk_root):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d != "__pycache__"
+            )
+            root_path = Path(root_str)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                path = root_path / fname
+                suffix = path.suffix.lower()
+                if suffix not in TEXT_EXTENSIONS or (
+                    suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(path.stem)
+                ):
+                    continue
+                try:
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(walk_root.resolve()):
                         continue
-                    path = root_path / fname
-                    suffix = path.suffix.lower()
-                    if suffix not in TEXT_EXTENSIONS or (
-                        suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(path.stem)
-                    ):
-                        continue
-                    try:
-                        resolved = path.resolve()
-                        if not resolved.is_relative_to(walk_root.resolve()):
-                            continue
-                        st = resolved.stat()
-                    except OSError:
-                        continue
-                    if st.st_size == 0:
-                        continue
-                    rel = resolved.relative_to(rel_base.resolve())
-                    rel_posix = rel.as_posix()
-                    if rel_posix in seen_rel_keys:
-                        continue
-                    scope, audience, is_msg, group = classify_shared_path(rel)
-                    is_md = suffix in (".md", ".markdown")
-                    if (
-                        (is_msg and not include_messages)
-                        or (
-                            not is_msg
-                            and not is_md
-                            and suffix not in CODE_EXTENSIONS
-                            and st.st_size > MAX_SHARED_PREVIEW_BYTES
-                        )
-                        or (
-                            not oversight_view
-                            and (
-                                (scope == "workgroup" and audience != viewer_workgroup)
-                                or (scope == "member" and audience != viewer_member)
-                            )
-                        )
-                    ):
-                        continue
-                    seen_rel_keys.add(rel_posix)
-                    scope_tag = "global" if scope == "global" else f"{scope}:{audience}"
-                    cache_key = (resolved, st.st_mtime_ns, st.st_size, scope_tag, group)
-                    cached_entry = self._entry_cache.get(cache_key)
-                    if cached_entry is None:
-                        cached_entry = build_shared_entry(
-                            key=f"{key_prefix}/{rel_posix}",
-                            group=group,
-                            badge=f"{scope_tag}  {key_prefix}/{rel_posix}  {format_byte_size(st.st_size)}",
-                            path=resolved,
-                            root=rel_base.resolve(),
-                            scope=scope,
-                            audience=audience,
-                            is_message_channel=is_msg,
-                        )
-                        self._entry_cache[cache_key] = cached_entry
-                    entries.append(cached_entry)
+                    st = resolved.stat()
+                except OSError:
+                    continue
+                if st.st_size == 0:
+                    continue
+                rel = resolved.relative_to(rel_base.resolve())
+                rel_posix = rel.as_posix()
+                if rel_posix in seen_rel_keys:
+                    continue
+                scope, audience, is_msg, group = classify_shared_path(rel)
+                is_md = suffix in (".md", ".markdown")
+                if (
+                    not is_msg
+                    and not is_md
+                    and suffix not in CODE_EXTENSIONS
+                    and st.st_size > MAX_SHARED_PREVIEW_BYTES
+                ) or (
+                    not oversight_view
+                    and (
+                        (scope == "workgroup" and audience != viewer_workgroup)
+                        or (scope == "member" and audience != viewer_member)
+                    )
+                ):
+                    continue
+                seen_rel_keys.add(rel_posix)
+                scope_tag = "global" if scope == "global" else f"{scope}:{audience}"
+                cache_key = (resolved, st.st_mtime_ns, st.st_size, scope_tag, group)
+                cached_entry = self._entry_cache.get(cache_key)
+                if cached_entry is None:
+                    cached_entry = build_shared_entry(
+                        key=f"{key_prefix}/{rel_posix}",
+                        group=group,
+                        badge=f"{scope_tag}  {key_prefix}/{rel_posix}  {format_byte_size(st.st_size)}",
+                        path=resolved,
+                        root=rel_base.resolve(),
+                        scope=scope,
+                        audience=audience,
+                        is_message_channel=is_msg,
+                    )
+                    self._entry_cache[cache_key] = cached_entry
+                entries.append(cached_entry)
 
         entries.sort(
             key=lambda e: (
@@ -356,7 +312,7 @@ class SharedDocs:
 def classify_shared_path(
     rel: Path,
 ) -> tuple[SharedVisibilityScope, str, bool, str]:
-    """Resolve `(scope, audience, is_message_channel, ui_group)` from a `shared/`-relative path."""
+    """Resolve `(scope, audience, is_message_channel, ui_group)` from a `runtime/`-relative path."""
     parts = rel.parts
     if len(parts) >= 2 and parts[0] == WORKGROUPS_SHARED_DIR_NAME:
         wg = parts[1]
@@ -567,14 +523,12 @@ _BOTTLENECK_SIGNAL_RE = re.compile(
 
 
 def extract_target_profile_top_bottleneck(
-    shared_directory: Path,
+    session_directory: Path,
     *,
     max_chars: int = 280,
 ) -> str:
     """Extract the highest-signal unclosed bottleneck share summary from `findings.json` or `target_profile.md`."""
-    session_root = (
-        shared_directory.parent if shared_directory.name == SHARED_DIR_NAME else shared_directory
-    )
+    session_root = session_directory.expanduser().resolve()
     findings_path = resolve_session_brief_path(session_root, "findings.json")
     if findings_path.is_file():
         with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):

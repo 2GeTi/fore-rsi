@@ -275,7 +275,7 @@ class LeadCheckerPoolWorkflow[
         ev = (self.checkpoint.pending_closeout_evidence or "").strip()
         cond = (self.checkpoint.pending_closeout_stop_condition or "").strip()
         prefix = f"Stop condition `{cond}`: " if cond else "Open-ended closeout confirmation: "
-        return prefix + (ev or "Verify deliverables on disk against `shared/operator_intent.md`.")
+        return prefix + (ev or "Verify deliverables on disk against `operator_intent.md`.")
 
     def enqueue_coordinator_followup_directions(
         self,
@@ -2268,7 +2268,7 @@ class LeadCheckerPoolWorkflow[
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
     ) -> None:
-        """Persist verbatim + interpreted/expanded intent to `shared/operator_intent.md` and wake lead."""
+        """Persist verbatim + interpreted/expanded intent to `operator_intent.md` and wake lead."""
         cleaned = note.strip()
         self.checkpoint.steering_revision += 1
         self.checkpoint.pending_cycle_state.clear()
@@ -2415,7 +2415,6 @@ class LeadCheckerPoolWorkflow[
             merged: dict[str, Any] = {
                 "session_directory": self.session_directory,
                 "workspaces_directory": self.workspaces_directory,
-                "shared_directory": self.shared_directory,
                 "shared_docs": eff_docs,
                 "shared_cache": self.shared_cache,
                 "knowledge_store": eff_kb,

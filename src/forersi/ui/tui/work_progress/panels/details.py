@@ -907,7 +907,7 @@ class ProgressDetails(Vertical):
         if entry.key in self.toggled_shared_keys:
             return entry.key in self.expanded_shared_keys
         return entry.key in self.expanded_shared_keys or (
-            entry.key in ("runtime/messages/global.md", "shared/messages/global.md")
+            entry.key == "runtime/messages/global.md"
             and entry.message_count > 0
         )
 

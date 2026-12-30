@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -57,9 +56,7 @@ class PendingCheckCheckpoint(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     exploration_id: str
-    intent: Literal["accept", "retire", "finish"] = "accept"
     summary: str = ""
-    adopted_conditions: list[str] = Field(default_factory=list)
     reusable_contributions: list[str] | None = None
 
 
@@ -93,7 +90,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_closeout_candidate_id: str | None = None
     pending_stop_condition: str | None = None
     pending_stop_evidence: str | None = None
-    pending_closeout_is_finish: bool = False
     coordinator_decision_log: list[str] = Field(default_factory=list)
     coordinator_open_watchpoints: list[str] = Field(default_factory=list)
 

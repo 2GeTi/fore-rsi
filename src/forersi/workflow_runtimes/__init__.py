@@ -86,7 +86,6 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.knowledge.shared_docs import (
         MESSAGES_DIR_NAME,
-        SHARED_DIR_NAME,
         WORKGROUPS_SHARED_DIR_NAME,
         SharedDocEntry,
         SharedDocs,
@@ -193,7 +192,6 @@ LAZY_EXPORTS = {
     "ReferenceSession": "forersi.workflow_runtimes.base_workflow:ReferenceSession",
     "ResolvedKnowledge": "forersi.workflow_runtimes.knowledge.resolver:ResolvedKnowledge",
     "ResultVisibilityRole": "forersi.workflow_runtimes.evaluation.report:ResultVisibilityRole",
-    "SHARED_DIR_NAME": "forersi.workflow_runtimes.knowledge.shared_docs:SHARED_DIR_NAME",
     "SessionMonitor": "forersi.workflow_runtimes.monitoring.session_snapshot:SessionMonitor",
     "SessionSnapshot": "forersi.workflow_runtimes.monitoring.session_snapshot:SessionSnapshot",
     "SessionUsageSummary": "forersi.agent_runtimes.usage.summary:SessionUsageSummary",
@@ -268,7 +266,6 @@ __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
     "MAX_TURN1_BRIEFING_BYTES",
     "MESSAGES_DIR_NAME",
-    "SHARED_DIR_NAME",
     "WORKGROUPS_SHARED_DIR_NAME",
     "WORKING_REGISTER_FILENAME",
     "AgentAllocation",

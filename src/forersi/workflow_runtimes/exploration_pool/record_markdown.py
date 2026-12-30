@@ -254,14 +254,10 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
     lead_desc = _clip_prose_bytes(item.description, max_bytes=max(160, round(620 * scale)))
 
     status = "blocked" if item.cleanup_pending else item.status
-    if status == "mature":
-        if item.adopted_conditions:
-            adopted_txt = ", ".join(f"`{c}`" for c in item.adopted_conditions)
-            status_clause = f"`mature` (adopted: {adopted_txt})"
-        elif item.exploration_id == BASELINE_ID:
-            status_clause = "`mature` (baseline anchor)"
-        else:
-            status_clause = "`mature` (`adopted_conditions=[]` stepping stone)"
+    if status == "mature" and item.exploration_id == BASELINE_ID:
+        status_clause = "`mature` (baseline anchor)"
+    elif status == "reference":
+        status_clause = "`reference` (preserved reference anchor)"
     else:
         status_clause = f"`{status}`"
 

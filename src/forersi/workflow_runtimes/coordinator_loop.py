@@ -120,7 +120,7 @@ def build_coordinator_state_graph(
         (
             StepSpec(
                 state=CoordinatorStep.PARSE_TASK,
-                purpose="Parse initial `--task` into `TaskSubmission`, `shared/operator_intent.md`, and role allocations.",
+                purpose="Parse initial `--task` into `TaskSubmission`, `operator_intent.md`, and role allocations.",
                 template="coordinator/parse_task.j2",
                 exit_tools=frozenset({"submit_task"}),
                 allowed_next=frozenset({CoordinatorStep.RESIDENT_WATCH}),
@@ -729,7 +729,6 @@ async def _dispatch_coordinator_event_turn(
         "step": step.value,
         "workflow_name": workflow.workflow_name,
         "session_directory": workflow.session_directory,
-        "shared_directory": workflow.shared_directory,
         "operator_intent_path": resolve_session_brief_path(
             workflow.session_directory, OPERATOR_INTENT_FILENAME
         ),

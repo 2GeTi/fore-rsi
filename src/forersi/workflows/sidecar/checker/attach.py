@@ -582,7 +582,9 @@ class AttachedCheckerSidecar:
         except OSError as error:
             logger.warning("Failed to append Checker review duration to {}: {}", log_path, error)
 
-        all_rubber_stampable = all(v.outcome in ("accept", "retire") for v in non_base)
+        all_rubber_stampable = all(
+            v.outcome in ("mature", "reference", "retire") for v in non_base
+        )
         if all_rubber_stampable and elapsed_seconds < FAST_DECISION_SECONDS_THRESHOLD:
             self.fast_decision_streak += 1
             if self.fast_decision_streak >= FAST_DECISION_DRIFT_STREAK:

@@ -165,7 +165,11 @@ def repair_relocated_git_workspaces(
             depth += 1
             cur = parent
         status_value, parent_dir = topology.get(candidate, ("", None))
-        return (depth, 0 if (parent_dir is None or status_value == "mature") else 1, candidate.name)
+        return (
+            depth,
+            0 if (parent_dir is None or status_value in ("mature", "reference")) else 1,
+            candidate.name,
+        )
 
     materialized_dirs: list[Path] = []
     for workspace_dir in sorted(dangling_workspaces, key=workspace_priority):
@@ -174,7 +178,7 @@ def repair_relocated_git_workspaces(
             workspace_dir,
             parent_workspace=parent_dir,
             commit_snapshot=(
-                status_value == "mature"
+                status_value in ("mature", "reference")
                 or parent_dir is None
                 or workspace_dir in referenced_parents
             ),

@@ -149,10 +149,6 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.append(Text(""))
 
     mc = ProseText()
-    if item.adopted_conditions:
-        _append_meta(
-            mc, tr("Adopted conditions"), ", ".join(item.adopted_conditions), "dim", COLOR_GREEN
-        )
     if item.reusable_contributions:
         _append_meta(mc, tr("Reusable contributions"), "; ".join(item.reusable_contributions))
     if item.branch_stop_reason and (cs := _branch_stop_reason(item)):

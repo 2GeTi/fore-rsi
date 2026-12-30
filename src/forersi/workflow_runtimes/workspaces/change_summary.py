@@ -1041,8 +1041,8 @@ def summarize_artifacts_inventory(artifacts_dir: Path) -> tuple[str, ...]:
 
 
 def _immutable_item_fp(item: ExplorationItem | None) -> str | None:
-    """Return a stable content fingerprint strictly for settled `mature` or `retired` nodes."""
-    if item is None or item.status not in ("mature", "retired"):
+    """Return a stable content fingerprint strictly for settled `mature`, `reference`, or `retired` nodes."""
+    if item is None or item.status not in ("mature", "reference", "retired"):
         return None
     fp = (item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint or "").strip()
     return fp or None

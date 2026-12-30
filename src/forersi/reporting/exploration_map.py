@@ -36,9 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import resolve_exploration_cadence_policy
 from forersi.workflow_runtimes.knowledge.shared_docs import (
-    PER_ITEM_WRAPPER_RE,
     TARGET_PROFILE_FILENAME,
-    SharedDocs,
     extract_target_profile_top_bottleneck,
     resolve_session_brief_path,
 )
@@ -72,7 +70,6 @@ from .frontier_lineage import (
     FrontierMetricSummary,
     format_mature_brief_metrics,
     is_foundation_milestone,
-    is_stepping_stone_mature,
     rank_mature_frontier_nodes,
     render_frontier_lineage_graph,
     summarize_frontier_metrics,
@@ -109,7 +106,6 @@ class MapBudgetProfile:
     active_desc_chars: int
     settled_note_chars: int
     include_synthesis: bool
-    include_shared: bool
     kb_limit: int
     goal_max_chars: int | None = None
 
@@ -127,14 +123,13 @@ _BUDGET_PROFILES: tuple[MapBudgetProfile, ...] = tuple(
             150,
             180,
             True,
-            True,
             MAX_MAP_KNOWLEDGE_ENTRIES,
             None,
         ),
-        (20, 24, 48, 130, 130, 12, 110, 130, True, True, 8, None),
-        (16, 16, 32, 95, 100, 8, 90, 95, True, False, 4, None),
-        (12, 10, 20, 70, 80, 6, 70, 70, False, False, 0, 500),
-        (8, 10, 12, 55, 65, 4, 55, 55, False, False, 0, 300),
+        (20, 24, 48, 130, 130, 12, 110, 130, True, 8, None),
+        (16, 16, 32, 95, 100, 8, 90, 95, True, 4, None),
+        (12, 10, 20, 70, 80, 6, 70, 70, False, 0, 500),
+        (8, 10, 12, 55, 65, 4, 55, 55, False, 0, 300),
     )
 )
 
@@ -182,9 +177,10 @@ def write_exploration_map(
     ancestors = compute_ancestors_map(resolved)
     metrics = summarize_frontier_metrics(resolved)
     mature = [it for it in resolved if it.status == "mature" and it.exploration_id is not None]
+    reference = [it for it in resolved if it.status == "reference" and it.exploration_id is not None]
     footprints = {
         it.exploration_id: summarize_item_code_footprint(it)
-        for it in mature
+        for it in (*mature, *reference)
         if it.exploration_id is not None
     }
     selected_mature = [
@@ -226,8 +222,7 @@ def write_exploration_map(
         pool=pool,
         is_zh=is_zh,
     )
-    mech_lines = _render_mechanism_lines(resolved, session_directory=directory, is_zh=is_zh)
-    shared_lines = _render_shared_lines(directory, is_zh=is_zh)
+    mech_lines = _render_mechanism_lines(resolved, is_zh=is_zh)
 
     rendered = ""
     for profile in _BUDGET_PROFILES:
@@ -273,6 +268,9 @@ def write_exploration_map(
                 selected_mature, pool, directory, metrics, footprints, profile, is_zh
             )
         )
+        lines.extend(
+            _render_reference_lines(reference, pool, directory, metrics, footprints, profile, is_zh)
+        )
         lines.extend(_render_active_lines(active, lookahead_ids, directory, profile, is_zh))
         lines.extend(
             _render_settled_lines(
@@ -282,18 +280,6 @@ def write_exploration_map(
         if profile.include_synthesis:
             lines.extend(synth_lines)
             lines.extend(mech_lines)
-        if shared_lines:
-            if profile.include_shared:
-                lines.extend(shared_lines)
-            else:
-                lines.extend(
-                    [
-                        "（共享工具与脚手架索引详见 `shared/`。）"
-                        if is_zh
-                        else "(Shared infrastructure index omitted; inspect `shared/` directly.)",
-                        "",
-                    ]
-                )
         lines.extend(_render_knowledge_lines(kb, directory, is_zh, profile.kb_limit))
         rendered = "\n".join(lines).rstrip() + "\n"
         if len(rendered.encode("utf-8")) <= MAX_EXPLORATION_MAP_BYTES:
@@ -330,7 +316,7 @@ def _render_causal_table(
         for it in reversed(ordered):
             if len(keep) >= limit:
                 break
-            if it.exploration_id not in keep and it.status == "mature":
+            if it.exploration_id not in keep and it.status in ("mature", "reference"):
                 keep.add(it.exploration_id)
         for it in reversed(ordered):
             if len(keep) >= limit:
@@ -363,7 +349,7 @@ def _render_causal_table(
             or (it.branch_stop_reason if it.checker_name else None)
             or (
                 ("Checker 已批准入树" if is_zh else "Checker approved")
-                if it.status == "mature" and it.checker_name
+                if it.status in ("mature", "reference") and it.checker_name
                 else (
                     it.branch_stop_reason
                     or ("待 Checker 审核" if is_zh else "pending Checker review")
@@ -444,9 +430,9 @@ def _render_header(
         "",
         f"目标：{goal_txt}" if is_zh else f"Goal: {goal_txt}",
         (
-            f"探索池汇总：共 {total} 个节点（成熟 {counts['mature']}、在途 {active_count}、未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
+            f"探索池汇总：共 {total} 个节点（成熟 {counts['mature']}、参考 {counts['reference']}、在途 {active_count}、未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
             if is_zh
-            else f"Pool summary: {total} total ({counts['mature']} mature, {active_count} active, {counts['retired']} retired, {counts['rejected']} rejected)"
+            else f"Pool summary: {total} total ({counts['mature']} mature, {counts['reference']} reference, {active_count} active, {counts['retired']} retired, {counts['rejected']} rejected)"
         ),
         (
             "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>-<slug>/`、知识目录 `knowledge/`。"
@@ -626,16 +612,8 @@ def _render_mature_lines(
         badges: list[str] = []
         if eid in metrics.pareto_ids:
             badges.append("Pareto")
-        if item.adopted_conditions:
-            badges.append(
-                f"已采纳: {', '.join(item.adopted_conditions)}"
-                if is_zh
-                else f"adopted: {', '.join(item.adopted_conditions)}"
-            )
-        elif is_foundation_milestone(item):
+        if is_foundation_milestone(item):
             badges.append("里程碑" if is_zh else "milestone")
-        elif is_stepping_stone_mature(item):
-            badges.append("垫脚石: adopted=[]" if is_zh else "stepping-stone: adopted=[]")
         if eff := format_item_execution_efficiency(item, is_zh=is_zh):
             badges.append(eff)
         badge_s = f" [{' | '.join(badges)}]" if badges else ""
@@ -651,6 +629,42 @@ def _render_mature_lines(
         ws = _workspace_hint(pool, directory, item, footprints.get(eid))
         lines.append(
             f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}){badge_s}: {m_txt}; {desc}{reus} [record: `{rec}`{ws}]"
+        )
+    lines.append("")
+    return lines
+
+
+def _render_reference_lines(
+    reference_items: Sequence[ExplorationItem],
+    pool: ExplorationPool,
+    directory: Path,
+    metrics: FrontierMetricSummary,
+    footprints: dict[str, tuple[int, str, int] | None],
+    profile: MapBudgetProfile,
+    is_zh: bool,
+) -> list[str]:
+    if not reference_items:
+        return []
+    lines = [
+        f"## 参考节点（全量 {len(reference_items)} 个，保留代码与谱系）"
+        if is_zh
+        else f"## Reference Nodes ({len(reference_items)} total, preserved workspaces)",
+        "",
+    ]
+    for item in reversed(reference_items):
+        eid = item.exploration_id or ""
+        m_txt = compact_report_cell(
+            format_mature_brief_metrics(eid, item=item, metrics=metrics, is_zh=is_zh),
+            max_chars=profile.mature_metrics_chars,
+        )
+        desc = compact_report_cell(
+            item.checker_conclusion or item.description, max_chars=profile.mature_desc_chars
+        )
+        reus = _reusable_clause(item.reusable_contributions, profile.mature_desc_chars, is_zh)
+        rec = _rel_record(pool, directory, eid, item.name)
+        ws = _workspace_hint(pool, directory, item, footprints.get(eid))
+        lines.append(
+            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}): {m_txt}; {desc}{reus} [record: `{rec}`{ws}]"
         )
     lines.append("")
     return lines
@@ -838,7 +852,8 @@ def _render_synthesis_lines(
     scored = [
         it
         for it in mature_items
-        if it.exploration_id not in (None, BASELINE_ID) and it.adopted_conditions
+        if it.exploration_id not in (None, BASELINE_ID)
+        and any(m.status == "valid" and m.value is not None for m in it.measurements)
     ]
     lead_id = (
         scored[0].exploration_id
@@ -929,9 +944,7 @@ def _render_synthesis_lines(
     return out
 
 
-def _render_mechanism_lines(
-    items: Sequence[ExplorationItem], *, session_directory: Path, is_zh: bool
-) -> list[str]:
+def _render_mechanism_lines(items: Sequence[ExplorationItem], *, is_zh: bool) -> list[str]:
     buckets: dict[str, list[ExplorationItem]] = {}
     for it in items:
         if it.exploration_id != BASELINE_ID and it.status != "rejected" and it.mechanism_family:
@@ -943,7 +956,7 @@ def _render_mechanism_lines(
             it
             for it in reversed(items)
             if it.exploration_id != BASELINE_ID
-            and it.status in ("mature", "exploring", "queued_for_experiment")
+            and it.status in ("mature", "reference", "exploring", "queued_for_experiment")
             and is_populated_checkout_directory(it.code_workspace_path)
         ),
         base_item,
@@ -952,12 +965,11 @@ def _render_mechanism_lines(
     if lead and lead.code_workspace_path:
         sfp = (
             (lead.verified_workspace_fingerprint or lead.submitted_workspace_fingerprint)
-            if lead.status in ("mature", "retired")
+            if lead.status in ("mature", "reference", "retired")
             else None
         )
         fp = collect_workspace_code_footprint(
             Path(lead.code_workspace_path),
-            shared_directory=session_directory / "shared",
             baseline_total_lines=base_fp[0] if base_fp else None,
             workspace_fingerprint=sfp,
         )
@@ -1002,43 +1014,6 @@ def _render_mechanism_lines(
             f"- `{fam}`: 共 {len(flist)} 个节点（成熟: {mat}；在途: {act}；淘汰: {ret}）"
             if is_zh
             else f"- `{fam}`: {len(flist)} node(s) (mature: {mat}; active: {act}; retired: {ret})"
-        )
-    out.append("")
-    return out
-
-
-def _render_shared_lines(session_dir: Path, *, is_zh: bool) -> list[str]:
-    reusable = [
-        e
-        for e in SharedDocs(session_dir).list_entries(
-            viewer_workgroup="explorers", viewer_member=None, include_messages=False
-        )
-        if e.scope == "global"
-        and e.key
-        not in (
-            "shared/target_profile.md",
-            "shared/experiment_runbook.md",
-            "shared/reference_landmarks.json",
-        )
-        and not PER_ITEM_WRAPPER_RE.search(e.path.stem)
-    ]
-    if not reusable:
-        return []
-    shown = reusable[:MAX_MAP_KNOWLEDGE_ENTRIES]
-    out = ["## 共享基建与工具索引" if is_zh else "## Shared Infrastructure & Tooling", ""]
-    for e in shown:
-        raw = (e.summary or "").strip() or (
-            e.title.strip() if e.title.strip() != e.path.name else ""
-        )
-        out.append(
-            f"- `{e.key}`: {compact_report_cell(raw, max_chars=140)}" if raw else f"- `{e.key}`"
-        )
-    if len(reusable) > len(shown):
-        om = len(reusable) - len(shown)
-        out.append(
-            f"- （其余 {om} 项共享工具详见 `shared/`）"
-            if is_zh
-            else f"- ({om} more shared files in `shared/`)"
         )
     out.append("")
     return out

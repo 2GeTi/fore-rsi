@@ -63,7 +63,7 @@ __all__ = [
 ]
 
 _REPORT_RE = re.compile(r"^(.+)-review-\d+\.md$")
-_SETTLED = frozenset({"mature", "retired", "rejected"})
+_SETTLED = frozenset({"mature", "reference", "retired", "rejected"})
 _PASSIVE_STEPS = frozenset(
     {
         "await_experiment",
@@ -457,6 +457,7 @@ def build_agent_team_snapshot(
                 "experimenting",
                 "pending_confirmation",
                 "mature",
+                "reference",
                 "retired",
                 "rejected",
             ):

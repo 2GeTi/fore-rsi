@@ -149,6 +149,7 @@ STATUS_GLYPHS: dict[DisplayStatus, str] = {
     "queued_for_experiment": "◷",
     "experimenting": "●",
     "blocked": "!",
+    "reference": "◈",
     "retired": "○",
     "mature": "✓",
 }

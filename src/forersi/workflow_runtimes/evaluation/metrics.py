@@ -316,7 +316,7 @@ def group_measurements(
                     exploration_id,
                     index,
                     result,
-                    result.condition in item.adopted_conditions,
+                    item.status == "mature" and result.status == "valid",
                     item.parent_exploration_ids,
                     ancestors,
                     item.name,

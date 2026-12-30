@@ -82,7 +82,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "assert '--sandbox' in args, f'missing --sandbox in {args}'\n"
         "add_dirs = [pathlib.Path(args[i + 1]) for i, a in enumerate(args[:-1]) if a == '--add-dir']\n"
         "assert any((d / 'workflow.py').is_file() for d in add_dirs), f'missing real workflow dir in {add_dirs}'\n"
-        "assert any((d / 'shared' / 'run_eval.py').is_file() for d in add_dirs), f'missing real --reference dir in {add_dirs}'\n"
+        "assert any((d / 'target_profile.md').is_file() for d in add_dirs), f'missing real --reference dir in {add_dirs}'\n"
         "assert 'workflows/task/default/workflow.py' in prompt, 'missing real workflow.py path in prompt'\n"
         "assert 'readonly_mount' not in prompt and 'cross_sections' not in prompt\n"
         f"log_p = pathlib.Path({json.dumps(str(invocations_log))})\n"
@@ -311,9 +311,8 @@ async def test_workflow_check_cli_readonly_source_walkthrough(
                 {"session_name": "ref-quantum", "workflow_name": "task-default", "state": "stopped"}
             ),
         )
-        (ref_dir / "shared").mkdir(parents=True, exist_ok=True)
         write_private_text(
-            ref_dir / "shared" / "run_eval.py", "def eval_score() -> float:\n    return 0.9\n"
+            ref_dir / "target_profile.md", "# Target Profile\n- Reference eval anchor.\n"
         )
         seed_pool = ExplorationPool(ref_dir)
         seed_pool.add(
@@ -532,13 +531,12 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
 
         # 5. Verify non-compressed in-place `working_register.md` overwrite & `<2s` `verify_local.py --pulse`.
         forersi_root = Path(__file__).resolve().parents[1]
-        (sess_dir / "shared").mkdir(parents=True, exist_ok=True)
         detailed_intent = "\n".join(
             f"- Constraint {idx}: preserve exact cross-platform invariant without telegraphic truncation."
             for idx in range(1, 45)
         )
         write_private_text(
-            sess_dir / "shared" / "operator_intent.md",
+            sess_dir / "operator_intent.md",
             f"# Operator Charter\n{detailed_intent}\n",
         )
         first_prompt = append_working_register_reminder(
@@ -555,7 +553,7 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         assert "</system-reminder>" not in first_prompt
         assert "# Live Working Register" in first_prompt
         assert "Before you settle this step:" in first_prompt
-        assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in first_prompt
+        assert str((sess_dir / "operator_intent.md").resolve()) in first_prompt
         assert "Constraint 44:" not in first_prompt
 
         untouched_middle_prompt = append_working_register_reminder(
@@ -585,7 +583,7 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         disk_register = reg_file.read_text(encoding="utf-8").strip()
         assert "slice-old" not in disk_register
         assert "slice-2: verify pulse" in disk_register
-        assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in disk_register
+        assert str((sess_dir / "operator_intent.md").resolve()) in disk_register
         assert "Constraint 44:" not in disk_register
         assert "compactions=1" in second_prompt
 
@@ -610,5 +608,5 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         assert elapsed < 4.0
         assert "ForeRSI Fast Pulse" in completed.stdout
         assert "Changed files: 1" in completed.stdout
-        assert str((sess_dir / "shared" / "operator_intent.md").resolve()) in completed.stdout
+        assert str((sess_dir / "operator_intent.md").resolve()) in completed.stdout
         await wf.close_workflow()

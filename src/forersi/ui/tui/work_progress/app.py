@@ -1106,7 +1106,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     if it.exploration_id is not None
                     and not it.reused_from
                     and not it.branch_stop_reason
-                    and it.status not in ("mature", "retired", "rejected")
+                    and it.status not in ("mature", "reference", "retired", "rejected")
                     and item_matches_provisional_seat(
                         it, workgroup=sel.workgroup, agent=sel.agent, prefix=pre.lower(), seat=seat
                     )

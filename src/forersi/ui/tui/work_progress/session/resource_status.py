@@ -278,6 +278,8 @@ def build_inner_experiment_pulse(
         has_v = any(m.status == "valid" and m.value is not None for m in it.measurements)
         if st in ("mature", "experimenting", "queued_for_experiment"):
             cnt[st] += 1
+        elif st == "reference":
+            cnt["mature"] += 1
         elif st == "pending_confirmation" or (st == "exploring" and has_v):
             cnt["review"] += 1
         elif st in ("retired", "rejected"):
@@ -285,7 +287,11 @@ def build_inner_experiment_pulse(
         else:
             cnt["exploring"] += 1
         eid = it.exploration_id
-        if eid and eid != _rep.BASELINE_ID and it.status not in ("mature", "retired", "rejected"):
+        if (
+            eid
+            and eid != _rep.BASELINE_ID
+            and it.status not in ("mature", "reference", "retired", "rejected")
+        ):
             lse = inner_timing_ctx.active_leases_by_node.get(eid)
             prio = (
                 0

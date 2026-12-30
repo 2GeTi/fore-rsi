@@ -959,7 +959,7 @@ def build_resource_ledger(
             (float(nu.cost_usd), int(nu.turns), int(nu.total_tokens)) if nu else (0.0, 0, 0)
         )
         uscale = max(1, item.required_units)
-        settled = item.status in ("mature", "retired", "rejected")
+        settled = item.status in ("mature", "reference", "retired", "rejected")
         placed = bool(
             item.measurements
             or item.experiment_result is not None

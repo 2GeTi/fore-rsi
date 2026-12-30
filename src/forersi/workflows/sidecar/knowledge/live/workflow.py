@@ -72,7 +72,7 @@ def has_settled_baseline(items: Sequence[ExplorationItem]) -> bool:
     """Return `True` once `#0` baseline has produced measured results or settled."""
     for item in items:
         if (item.exploration_id or "").strip() == BASELINE_ID and (
-            item.status in ("mature", "retired") or bool(item.measurements)
+            item.status in ("mature", "reference", "retired") or bool(item.measurements)
         ):
             return True
     return False
@@ -86,7 +86,7 @@ def count_settled_nodes(items: Sequence[ExplorationItem]) -> int:
         if (eid := (item.exploration_id or "").strip())
         and eid != BASELINE_ID
         and item.reused_from is None
-        and item.status in ("mature", "retired")
+        and item.status in ("mature", "reference", "retired")
     )
 
 

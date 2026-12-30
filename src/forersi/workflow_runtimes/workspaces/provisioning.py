@@ -565,7 +565,7 @@ def settled_trunk_exploration_ids(
     *,
     leader_ids: Collection[str] | None = None,
 ) -> set[str]:
-    """Return baseline `#0`, `mature` nodes, preserved retired frontier leaders, and imported `--reference` code snapshots."""
+    """Return baseline `#0`, `mature` and `reference` nodes, preserved retired frontier leaders, and imported `--reference` code snapshots."""
     resolved_leaders = (
         set(leader_ids) if leader_ids is not None else frontier_leader_exploration_ids(pool)
     )
@@ -573,7 +573,7 @@ def settled_trunk_exploration_ids(
         exploration_id
         for exploration_id, existing_item in items_by_id.items()
         if exploration_id == BASELINE_ID
-        or existing_item.status == "mature"
+        or existing_item.status in ("mature", "reference")
         or (
             existing_item.status == "retired"
             and not existing_item.cleanup_pending

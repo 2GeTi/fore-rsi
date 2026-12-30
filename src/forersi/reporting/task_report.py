@@ -100,6 +100,7 @@ _ZH_STATUS = {
     "exploring": "探索中",
     "queued_for_experiment": "排队中",
     "experimenting": "实验中",
+    "reference": "参考",
     "retired": "未采纳",
     "mature": "已成熟",
 }
@@ -497,7 +498,7 @@ def _build_exploration_rows(
             or item.branch_stop_reason
             or (
                 ("Checker 已批准入树" if is_zh else "Checker approved")
-                if item.status == "mature" and item.checker_name
+                if item.status in ("mature", "reference") and item.checker_name
                 else ("待 Checker 审核" if is_zh else "pending Checker review")
             )
         )
@@ -522,7 +523,8 @@ def _build_exploration_rows(
                     _experiment_outcome(item, is_zh, paused), max_chars=200
                 ),
                 "analysis": compact_report_cell(raw_c, max_chars=220) if raw_c else None,
-                "adopted_conditions": item.adopted_conditions,
+                "is_mature": item.status == "mature",
+                "is_reference": item.status == "reference",
                 "is_baseline": eid == BASELINE_ID,
             }
         )
@@ -642,7 +644,7 @@ def _select_bounded_explorations(
         explorations,
         MAX_REPORT_EXPLORATIONS_ROWS,
         pinned,
-        lambda r: bool(r.get("adopted_conditions") or status_by_id.get(str(r["id"])) == "mature"),
+        lambda r: status_by_id.get(str(r["id"])) in ("mature", "reference"),
     )
 
 
@@ -670,7 +672,7 @@ def _build_condition_tables(
             rows,
             MAX_REPORT_CONDITION_ROWS,
             {str(r["id"]) for r in rows if r.get("is_baseline") or str(r["id"]) in leader_ids},
-            lambda r: bool(r.get("adopted_conditions")),
+            lambda r: bool(r.get("is_mature") or r.get("is_reference")),
         )
         chunks = [
             ordered[i : i + MAX_REPORT_METRIC_COLUMNS]
@@ -915,7 +917,7 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
         return "见下方测量表" if is_zh else "See measurements"
     if item.prior_stage_evaluations:
         return "见探索记录" if is_zh else "See exploration record"
-    if item.status in {"rejected", "retired", "mature"}:
+    if item.status in {"rejected", "retired", "reference", "mature"}:
         return "未测量" if is_zh else "Not measured"
     return ("待测量" if is_zh else "Not measured") + prev
 

@@ -64,8 +64,6 @@ _INJECTED_TURN1_OR_COMPACTION_PREFIXES = (
 _INJECTED_HANDOFF_END_MARKERS = (
     "Turn-1 mandatory reread (`operator_intent.md` + session reference files on disk):",
     "Re-read `operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
-    "Turn-1 mandatory reread (`shared/operator_intent.md` + session reference files on disk):",
-    "Re-read `shared/operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
     "Mandatory post-compaction re-anchor rule:",
     "Session reference files on disk (open as needed):",
 )
@@ -175,7 +173,6 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "name",
     "description",
     "parent_exploration_ids",
-    "adopted_conditions",
     "reusable_contributions",
     "mechanism_family",
     "external_refs",

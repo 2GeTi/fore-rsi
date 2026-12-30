@@ -336,7 +336,8 @@ def collect_primary_node_coordinates(
     settled: list[ExplorationItem] = [
         it
         for it in items
-        if (it.exploration_id or "").strip() == BASELINE_ID or it.status in ("mature", "retired")
+        if (it.exploration_id or "").strip() == BASELINE_ID
+        or it.status in ("mature", "reference", "retired")
     ]
     baseline = [it for it in settled if (it.exploration_id or "").strip() == BASELINE_ID]
     others = [it for it in settled if (it.exploration_id or "").strip() != BASELINE_ID]
@@ -1347,7 +1348,6 @@ class KnowledgeWorkflowBase[
                 else None
             ),
             "paired_overlay_dir": paired_overlay_dir,
-            "shared_directory": (target_session / "shared").resolve(),
             "shared_docs": self.target_shared_docs(),
             "target_profile_path": resolve_session_brief_path(
                 target_session, TARGET_PROFILE_FILENAME

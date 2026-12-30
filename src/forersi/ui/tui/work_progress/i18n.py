@@ -150,6 +150,7 @@ STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "queued_for_experiment": ("Queued for experiment", COLOR_AMBER),
     "experimenting": ("Experimenting", COLOR_SKY),
     "blocked": ("Blocked", COLOR_LAVENDER),
+    "reference": ("Reference", COLOR_SKY),
     "retired": ("Not adopted", "default"),
     "mature": ("Mature", COLOR_GREEN),
 }
@@ -370,11 +371,9 @@ def resolve_node_display_color(
     valids = [m for m in item.measurements if m.status == "valid" and m.value is not None]
     if not valids:
         return COLOR_GREEN
-    ad = set(item.adopted_conditions)
-    cands = [m for m in valids if not ad or m.condition in ad] or valids
     tiers = {
         classify_measurement_gain(item, m, baselines=baselines, items_by_id=items_by_id)
-        for m in cands
+        for m in valids
     }
     return (
         COLOR_GREEN
@@ -1639,6 +1638,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Experimenting": "实验中",
     "Blocked": "受阻",
     "Not adopted": "未采纳",
+    "Reference": "参考",
     "Mature": "已成熟",
     "ref": "快筛",
     "Accounts & budgets": "账号与预算",

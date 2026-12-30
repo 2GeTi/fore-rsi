@@ -591,7 +591,7 @@ class WorkflowRunner:
         """Validate `runtime/workflow.json`, harness name, and cross-workflow stores in `session_directory`.
 
         Called by `resolve_reference_sessions` (`--reference`, which reads session stores,
-        `workspaces/`, `shared/`, and `knowledge/` read-only without loading `checkpoint.json`)
+        `workspaces/`, and `knowledge/` read-only without loading `checkpoint.json`)
         and by `validate_saved_session_directory` ahead of workflow-specific checkpoint validation.
         """
         # Break import cycle with agent_runtimes and workflow_runtimes.base_workflow.

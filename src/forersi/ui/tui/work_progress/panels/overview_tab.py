@@ -105,6 +105,7 @@ _REDUNDANT_LEAD_RE = re.compile(
 )
 _STATUS_ORDER: tuple[DisplayStatus, ...] = (
     "mature",
+    "reference",
     "experimenting",
     "queued_for_experiment",
     "blocked",
@@ -1418,14 +1419,8 @@ def _item_summary(
     app, tr, eid = details.app, details.app.tr, item.exploration_id or ""
     muted = status in ("retired", "rejected")
     out = ProseText()
-    if item.adopted_conditions:
-        distinct = {c for c, *_ in app.comparable_groups}
-        lbl = (
-            tr("Adopted {conditions}").format(conditions=", ".join(item.adopted_conditions))
-            if (len(distinct) > 1 or len(item.adopted_conditions) > 1)
-            else ("已采纳" if app.language == "zh" else "Adopted")
-        )
-        out.append(lbl, style=f"bold {COLOR_GREEN}")
+    if status == "reference":
+        out.append(tr("Reference"), style=f"bold {COLOR_SKY}")
     pref = (
         (item.experiment_summary or item.analysis_summary or "")
         if status in ("experimenting", "queued_for_experiment")

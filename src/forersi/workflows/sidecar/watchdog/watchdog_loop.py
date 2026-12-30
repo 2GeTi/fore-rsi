@@ -629,7 +629,6 @@ async def _apply_watchdog_decision(
                         evidence=entry.evidence,
                         inspected_paths=list(decision.inspected_paths),
                         prior_status=item.status,
-                        prior_adopted_conditions=list(item.adopted_conditions),
                         prior_measurements=[m.model_dump(mode="json") for m in item.measurements],
                         prior_experiment_results=[
                             r.model_dump(mode="json") for r in item.experiment_results
@@ -1372,7 +1371,6 @@ def _restore_node_in_pool(pool: object, backup: InvalidatedNodeBackup) -> bool:
             restore_fn(
                 backup.node_id,
                 status=backup.prior_status,
-                adopted_conditions=backup.prior_adopted_conditions,
                 measurements=backup.prior_measurements,
                 experiment_results=backup.prior_experiment_results,
                 experiment_result=backup.prior_experiment_result,

@@ -282,10 +282,10 @@ def validate_and_select_parent_anchors(
         parent_items[pid] = parent_item
 
     if require_mature_anchor and not any(
-        pid == BASELINE_ID or parent_items[pid].status == "mature" for pid in parents
+        pid == BASELINE_ID or parent_items[pid].status in ("mature", "reference") for pid in parents
     ):
         raise ValueError(
-            "At least one parent in `parent_exploration_ids` must be `'0'` or have status `'mature'`."
+            "At least one parent in `parent_exploration_ids` must be `'0'` or have status `'mature'` or `'reference'`."
         )
 
     clean_primary = primary_parent_id.strip().lstrip("#") if primary_parent_id else ""
@@ -299,7 +299,10 @@ def validate_and_select_parent_anchors(
 
     chosen_primary = next(
         (pid for pid in parents if parent_items[pid].status == "mature"),
-        parents[0],
+        next(
+            (pid for pid in parents if parent_items[pid].status == "reference"),
+            parents[0],
+        ),
     )
     return parents, chosen_primary
 
@@ -339,7 +342,7 @@ def build_comparison_catalog(
         for idx, item in enumerate(items)
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
-        and item.status in ("mature", "retired")
+        and item.status in ("mature", "reference", "retired")
     ]
     mature_session_non_base_indices = [
         idx for idx in settled_session_non_base_indices if items[idx].status == "mature"
@@ -626,7 +629,7 @@ def count_trailing_local_self_retirements(items: Sequence[ExplorationItem]) -> i
         for index, item in enumerate(items)
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
-        and item.status in ("mature", "retired")
+        and item.status in ("mature", "reference", "retired")
     ]
     ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
@@ -664,7 +667,7 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
         for index, item in enumerate(items)
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
-        and item.status in ("mature", "retired")
+        and item.status in ("mature", "reference", "retired")
     ]
     ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
@@ -723,7 +726,7 @@ def _is_milestone_promotion_pool(
     landmarks: Sequence[ReferenceLandmark] = (),
     workflow_name: str = "",
 ) -> bool:
-    """Return `True` when `items` advances via blind-reviewed `mature` milestones rather than quantitative `adopted_conditions`."""
+    """Return `True` when `items` advances via blind-reviewed `mature` milestones rather than quantitative metrics."""
     clean_wf = workflow_name.strip().lower()
     if clean_wf in ("forersi-maintain", "rsi-default"):
         return True
@@ -737,8 +740,7 @@ def _is_milestone_promotion_pool(
     ):
         return True
     return not landmarks and not any(
-        it.measurements or it.prior_stage_evaluations or it.target_metrics or it.adopted_conditions
-        for it in items
+        it.measurements or it.prior_stage_evaluations or it.target_metrics for it in items
     )
 
 
@@ -777,14 +779,14 @@ def count_trailing_closed_door_candidates(
         for index, item in enumerate(items)
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
-        and item.status in ("mature", "retired")
+        and item.status in ("mature", "reference", "retired")
         and (is_milestone_pool or not is_unprobed_draft_retirement(item))
         and not _is_superseded_zero_hw_draft(item)
     ]
     ordered = sorted(candidates, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
     for _, item in reversed(ordered):
-        promoted = item.status == "mature" and (is_milestone_pool or bool(item.adopted_conditions))
+        promoted = item.status == "mature"
         if has_external_primary_grounding(item) or promoted:
             break
         streak += 1
@@ -1082,13 +1084,13 @@ def compute_settled_since_primary_advance(
 ) -> int:
     """Count settled session candidates since the frontier last crossed an active floor/target milestone (or promoted a milestone).
 
-    On quantitative evaluation pools (`task-*`), excludes `adopted_conditions=[]` stepping-stone
-    nodes, zero-hardware fast probe self-retirements (`has_experiment=False`) or queue dedupes
-    (`disposition="supersede"`), sub-floor micro-gains on any axis where a stronger reproducible
-    external floor (`oss_floor` / `official_reference`) remains unbeaten and unfalsified, and
-    sub-target or unanchored auxiliary micro-promotions while any unfalsified floor or
-    `leaderboard_target` milestone remains unbeaten. On milestone-promotion pools (`forersi-maintain`,
-    outer `rsi-default`, or qualitative zero-metric pools), each blind-reviewed `status == "mature"`
+    On quantitative evaluation pools (`task-*`), excludes `reference` nodes, zero-hardware fast probe
+    self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`),
+    sub-floor micro-gains on any axis where a stronger reproducible external floor
+    (`oss_floor` / `official_reference`) remains unbeaten and unfalsified, and sub-target or
+    unanchored auxiliary micro-promotions while any unfalsified floor or `leaderboard_target`
+    milestone remains unbeaten. On milestone-promotion pools (`forersi-maintain`, outer
+    `rsi-default`, or qualitative zero-metric pools), each blind-reviewed `status == "mature"`
     promotion resets stagnation to `0` while rejected/retired candidates increment the streak.
     """
     item_list = list(items)
@@ -1097,7 +1099,7 @@ def compute_settled_since_primary_advance(
         for index, item in enumerate(item_list)
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
-        and item.status in ("mature", "retired")
+        and item.status in ("mature", "reference", "retired")
     ]
     if not settled_session:
         return 0
@@ -1174,7 +1176,6 @@ def compute_settled_since_primary_advance(
             continue
         advanced = False
         if has_any_comparable_metrics:
-            adopted_set = set(candidate.adopted_conditions)
             improved_anchored_milestone = False
             improved_unanchored = False
             for measurement in candidate.measurements:
@@ -1194,11 +1195,11 @@ def compute_settled_since_primary_advance(
                 prior_best = running_best.get(metric_key)
                 if prior_best is None or oriented_value > prior_best + 1e-12:
                     if metric_key in milestones_by_key:
-                        if candidate.status == "mature" and measurement.condition in adopted_set:
+                        if candidate.status == "mature":
                             running_best[metric_key] = oriented_value
                     else:
                         running_best[metric_key] = oriented_value
-                    if candidate.status == "mature" and measurement.condition in adopted_set:
+                    if candidate.status == "mature":
                         floor_entry = strongest_floor_by_key.get(metric_key)
                         if floor_entry is not None:
                             floor_landmark, floor_oriented = floor_entry
@@ -1243,7 +1244,7 @@ def compute_settled_since_primary_advance(
                 )
                 if not has_unmet_active_milestone:
                     advanced = True
-        elif candidate.status == "mature" and candidate.adopted_conditions:
+        elif candidate.status == "mature":
             advanced = True
         stagnant = 0 if advanced else stagnant + 1
     return stagnant
@@ -1260,17 +1261,16 @@ _IMMUTABLE_WORKSPACE_FOOTPRINT_CACHE: OrderedDict[
 def collect_workspace_code_footprint(
     workspace_path: Path | None,
     *,
-    shared_directory: Path | None = None,
     baseline_total_lines: int | None = None,
     parent_total_lines: int | None = None,
     touched_relative_paths: Sequence[str] = (),
     workspace_fingerprint: str | None = None,
 ) -> dict[str, object]:
-    """Measure source file count, total lines, top largest files, touched-directory density, and `shared/` clutter.
+    """Measure source file count, total lines, top largest files, and touched-directory density.
 
-    Pass `workspace_fingerprint` strictly for immutable settled checkouts (`#0` or `mature`/`retired`
-    nodes with a verified or submitted fingerprint) to reuse cached workspace scans in O(1) while
-    scanning mutable checkouts and `shared_directory` live on disk.
+    Pass `workspace_fingerprint` strictly for immutable settled checkouts (`#0` or
+    `mature`/`reference`/`retired` nodes with a verified or submitted fingerprint) to reuse cached
+    workspace scans in O(1) while scanning mutable checkouts live on disk.
     """
 
     def scan_tree(
@@ -1344,11 +1344,6 @@ def collect_workspace_code_footprint(
                     while len(_IMMUTABLE_WORKSPACE_FOOTPRINT_CACHE) > _FOOTPRINT_CACHE_MAXSIZE:
                         _IMMUTABLE_WORKSPACE_FOOTPRINT_CACHE.popitem(last=False)
 
-    sh_files, sh_lines, sh_top, _ = (
-        scan_tree(shared_directory.expanduser().resolve())
-        if shared_directory is not None
-        else (0, 0, (), {})
-    )
     delta_vs_baseline = (
         ws_lines - baseline_total_lines
         if (baseline_total_lines is not None and workspace_path is not None and ws_files > 0)
@@ -1391,9 +1386,6 @@ def collect_workspace_code_footprint(
         "delta_vs_parent_lines": delta_vs_parent,
         "top_largest_files": list(ws_top),
         "touched_directories": touched_directories,
-        "shared_files": sh_files,
-        "shared_total_lines": sh_lines,
-        "shared_top_files": list(sh_top[:3]),
     }
 
 
@@ -1414,7 +1406,7 @@ class UnabsorbedAdoptableNodes:
 
 
 def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
-    """Resolve the leading condition-adopting `mature` trunk ID without importing `forersi.reporting`."""
+    """Resolve the leading measured `mature` trunk ID without importing `forersi.reporting`."""
     item_list = list(items)
     scored_mature = [
         (idx, it)
@@ -1422,7 +1414,7 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         if it.status == "mature"
         and it.exploration_id not in (None, BASELINE_ID)
         and not it.cleanup_pending
-        and bool(it.adopted_conditions)
+        and any(m.status == "valid" and m.value is not None for m in it.measurements)
     ]
     if not scored_mature:
         any_mature = [
@@ -1442,25 +1434,25 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
     baselines = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
     best_wins: dict[str, int] = {}
     for (_, _, _, direction), obs_rows in comp_groups.items():
-        adopted_valid = [
+        mature_valid = [
             obs
             for obs in obs_rows
             if obs.adopted
             and obs.measurement.status == "valid"
             and obs.measurement.value is not None
         ]
-        if not adopted_valid:
+        if not mature_valid:
             continue
         best_val = (
             max(
-                float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
+                float(o.measurement.value) for o in mature_valid if o.measurement.value is not None
             )
             if direction == "higher"
             else min(
-                float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
+                float(o.measurement.value) for o in mature_valid if o.measurement.value is not None
             )
         )
-        for obs in adopted_valid:
+        for obs in mature_valid:
             if (
                 obs.measurement.value is not None
                 and abs(float(obs.measurement.value) - best_val) <= 1e-12
@@ -1472,10 +1464,11 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
     ) -> tuple[int, int, float, tuple[int, float, int]]:
         idx, cand = pair
         cid = cand.exploration_id or ""
-        adopted_set = set(cand.adopted_conditions)
+        valid_conds: set[str] = set()
         gains: list[float] = []
         for m in cand.measurements:
-            if m.condition in adopted_set and m.status == "valid" and m.value is not None:
+            if m.status == "valid" and m.value is not None:
+                valid_conds.add(m.condition)
                 mk = (m.condition, m.metric, m.unit, m.direction)
                 g = improvement_percent(m, baselines.get(mk))
                 if g is not None:
@@ -1483,7 +1476,7 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         mean_gain = (sum(gains) / len(gains)) if gains else float("-inf")
         return (
             best_wins.get(cid, 0),
-            len(adopted_set),
+            len(valid_conds),
             mean_gain,
             item_settlement_order_key(idx, cand),
         )
@@ -1543,10 +1536,13 @@ def find_unabsorbed_adoptable_nodes(
         ):
             continue
         if cand.status == "mature":
-            if not cand.adopted_conditions:
+            if not any(m.status == "valid" and m.value is not None for m in cand.measurements):
                 stepping_stones.append(cand)
             else:
                 orthogonal_mature.append(cand)
+            continue
+        if cand.status == "reference":
+            stepping_stones.append(cand)
             continue
         if cand.status == "retired" and cand.reusable_contributions:
             stop_low = (cand.branch_stop_reason or "").lower()

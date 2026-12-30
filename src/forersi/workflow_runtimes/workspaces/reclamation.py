@@ -676,7 +676,7 @@ def reclaim_retired_workspaces(
                 item.exploration_id
                 for item in items
                 if item.exploration_id is not None
-                and item.status == "mature"
+                and item.status in ("mature", "reference")
                 and item.exploration_id not in reclaim_target_ids
             }
         )
@@ -773,7 +773,7 @@ def compute_reclaim_protection_sets(
     )
     for item in items:
         if (
-            item.status == "mature"
+            item.status in ("mature", "reference")
             and item.exploration_id in existing_checkout_by_id
             and item.exploration_id not in git_common_by_id
         ):
@@ -888,7 +888,7 @@ def has_pending_reclamation_or_snapshot_work(
         if (
             item_id is None
             or item.cleanup_pending
-            or item.status not in ("mature", "retired", "rejected")
+            or item.status not in ("mature", "reference", "retired", "rejected")
             or item_id not in git_common_by_id
             or item_id not in existing_checkout_by_id
         ):

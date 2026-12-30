@@ -806,7 +806,7 @@ class SessionReadModel:
             _sw.file_stat_signature(rt / "workflow" / "checkpoint.json"),
             _sw.file_stat_signature(rt / "agent_states.json"),
             _sw.file_stat_signature(ap),
-            _sw.file_stat_signature(tdir / "shared" / _tst.REFERENCE_LANDMARKS_FILENAME),
+            _sw.file_stat_signature(tdir / _tst.REFERENCE_LANDMARKS_FILENAME),
         )
         if self._pulse_cache and self._pulse_cache[0] == sig:
             return self._pulse_cache[1]

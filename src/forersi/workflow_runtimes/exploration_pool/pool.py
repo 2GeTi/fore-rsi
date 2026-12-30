@@ -235,7 +235,7 @@ class ExplorationPool:
             --> update(status="approved" | "rejected")
             --> update(status="exploring")
             --> update(status="queued_for_experiment") --> update(status="experimenting")
-            --> update(status="mature" | "retired")
+            --> update(status="mature" | "reference" | "retired")
 
     Every graph write executes inside `BEGIN IMMEDIATE` and pairs filesystem mutations
     (`record.md`, directory renames) with an `ExitStack` rollback log so SQLite
@@ -747,7 +747,6 @@ class ExplorationPool:
             "verified_workspace_fingerprint": None,
             "analysis_summary": None,
             "causal_notes": "",
-            "adopted_conditions": [],
         }
         if mode == "retry":
             # Only wipe measurements when retrying changed code; `mode="advance"` runs an additional
@@ -1005,8 +1004,7 @@ class ExplorationPool:
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> rewrite matching `"valid"`/`"reference"` rows to `status="failed", value=None`
-                --> strip invalidated conditions from `adopted_conditions` (retiring non-`#0` nodes when
-                    `retire=True` or when a `mature` node is left without valid metrics/adopted conditions)
+                --> retire non-`#0` nodes when `retire=True` or when a `mature` node is left without valid metrics
                 --> archive & clear unverified claims when zero `"valid"`/`"reference"` rows remain
                 --> rewrite `experiment_report*.json` & sync `record.md`
                 --> COMMIT --> fire `on_update`
@@ -1096,12 +1094,6 @@ class ExplorationPool:
             ):
                 return []
 
-            affected_set = set(affected_conditions)
-            remaining_adopted = (
-                []
-                if (all_usable_gone or not has_remaining_active_valid)
-                else [c for c in item.adopted_conditions if c not in affected_set]
-            )
             remaining_verified_fp = (
                 item.verified_workspace_fingerprint if has_remaining_active_usable else None
             )
@@ -1111,11 +1103,7 @@ class ExplorationPool:
                 if retire:
                     new_status = "retired"
                     new_stop_reason = clean_reason
-                elif (
-                    item.status == "mature"
-                    and not remaining_adopted
-                    and not has_remaining_active_valid
-                ):
+                elif item.status == "mature" and not has_remaining_active_valid:
                     new_status = "retired"
                     new_stop_reason = (
                         f"Demoted after all valid measurements were invalidated: {clean_reason}"
@@ -1162,7 +1150,6 @@ class ExplorationPool:
                     "prior_stage_evaluations": new_prior_evals,
                     "experiment_results": remaining_results,
                     "experiment_result": new_experiment_result,
-                    "adopted_conditions": remaining_adopted,
                     "verified_workspace_fingerprint": remaining_verified_fp,
                     "analysis_summary": new_analysis_summary,
                     "causal_notes": new_causal_notes,
@@ -1271,7 +1258,6 @@ class ExplorationPool:
         exploration_id: str,
         *,
         status: str,
-        adopted_conditions: Sequence[str],
         measurements: Sequence[Mapping[str, object]],
         experiment_results: Sequence[Mapping[str, object]] | None = None,
         experiment_result: str | None = None,
@@ -1280,7 +1266,7 @@ class ExplorationPool:
         verified_workspace_fingerprint: str | None = None,
         reason: str = "Restored prior node state after invalidation reversal.",
     ) -> bool:
-        """Atomically restore an invalidated node's status, adopted conditions, measurements, and metadata."""
+        """Atomically restore an invalidated node's status, measurements, and metadata."""
         clean_reason = " ".join(reason.split()).strip() or "Restored prior node state."
         restored_measurements = [ExperimentMetricResult.model_validate(m) for m in measurements]
         restored_results = (
@@ -1298,7 +1284,6 @@ class ExplorationPool:
                     **item.model_dump(),
                     "exploration_id": exploration_id,
                     "status": status,
-                    "adopted_conditions": list(adopted_conditions),
                     "measurements": restored_measurements,
                     "experiment_results": (
                         restored_results
@@ -1327,7 +1312,9 @@ class ExplorationPool:
                         if verified_workspace_fingerprint is not None
                         else item.verified_workspace_fingerprint
                     ),
-                    "branch_stop_reason": None if status == "mature" else item.branch_stop_reason,
+                    "branch_stop_reason": (
+                        None if status in ("mature", "reference") else item.branch_stop_reason
+                    ),
                 },
                 context={"from_storage": True},
             )
@@ -2018,7 +2005,7 @@ class ExplorationPool:
                         "WHERE active_work_seconds IS NULL "
                         "AND reused_from IS NULL "
                         "AND started_at_seconds IS NOT NULL "
-                        "AND status NOT IN ('mature', 'retired', 'rejected')",
+                        "AND status NOT IN ('mature', 'reference', 'retired', 'rejected')",
                         (now,),
                     )
             validate_exploration_schema(database)

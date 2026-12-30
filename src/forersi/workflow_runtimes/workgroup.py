@@ -21,7 +21,6 @@ from forersi.agent_runtimes.usage.store import (
     split_member_reference,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.knowledge.shared_docs import MESSAGES_DIR_NAME
 from forersi.workflow_runtimes.state_graph import (
     InboxMessage,
     coalesce_inbox_messages,
@@ -61,7 +60,7 @@ class Workgroup:
         saved_member_names: Sequence[str] = (),
         messages_directory: Path | None = None,
     ) -> None:
-        """Bind `workgroup_name`, optional saved resume member names, and `shared/messages/` root."""
+        """Bind `workgroup_name`, optional saved resume member names, and `runtime/messages/` root."""
         self.workgroup_name = workgroup_name
         self.saved_agent_names: dict[str, str] = dict(saved_agent_names or {})
         self.saved_member_names: list[str] = list(dict.fromkeys(saved_member_names))
@@ -626,16 +625,13 @@ class Workgroups(Mapping[str, Workgroup]):
         self.workgroups_by_name = {self.global_workgroup.workgroup_name: self.global_workgroup}
 
     def _resolve_messages_directory(self) -> Path | None:
-        """Return `<team_root>/runtime/messages` (falling back to legacy `shared/messages`) for 1-to-1 mail provenance."""
+        """Return `<team_root>/runtime/messages` for 1-to-1 mail provenance."""
         with suppress(Exception):
             root_wf = self.workflow.team_root_workflow()
             shared_docs = getattr(root_wf, "shared_docs", None)
             messages_dir = getattr(shared_docs, "messages_directory", None)
             if isinstance(messages_dir, Path):
                 return messages_dir
-            shared_dir = getattr(shared_docs, "directory", None)
-            if isinstance(shared_dir, Path):
-                return shared_dir / MESSAGES_DIR_NAME
         return None
 
     def __getitem__(self, workgroup_name: str) -> Workgroup:

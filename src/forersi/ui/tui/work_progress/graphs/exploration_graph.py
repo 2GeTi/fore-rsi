@@ -90,7 +90,6 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
-    COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
     DisplayStatus,
@@ -836,8 +835,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 live,
                 f"#{eid}" if eid else self.app.tr("Review"),
             )
-        elif n.verdict == "stepping_stone":
-            col, gl, sk, mut, wk, hl = COLOR_LIME, "✓", "Stepping stone", False, False, tag
+        elif n.verdict == "reference":
+            col, gl, sk, mut, wk, hl = COLOR_SKY, "◈", "Reference", False, False, tag
         elif n.verdict == "rejected":
             col, gl, sk, mut, wk, hl = COLOR_ROSE, "○", "Not passed", True, False, tag
         else:
@@ -845,7 +844,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             col, gl, sk, mut, wk, hl = (
                 ("default" if is_b else COLOR_GREEN),
                 "✓",
-                ("Baseline" if is_b else "Adopted"),
+                ("Baseline" if is_b else "Mature"),
                 False,
                 False,
                 tag,
@@ -900,16 +899,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             compact_author_badge(n.checker_agent, max_cells=7 if iw < 38 else 10),
         )
         pair = f"{aa} → {ca}" if (aa and ca) else (ca or aa)
-        nc = len(n.adopted_conditions)
         scopes = {
-            "adopted": (f"采纳 {nc} 工况" if nc else "独立审查通过")
-            if zh
-            else (f"{nc} cond adopted" if nc else "blind review approved"),
-            "stepping_stone": "正交机制垫脚石"
-            if zh
-            else ("stepping stone" if iw < 38 else "orthogonal stepping stone"),
+            "mature": "独立审查成熟" if zh else "verified mature",
+            "reference": "保留参考节点" if zh else "preserved reference",
             "reviewing": "独立审查中" if zh else "blind review active",
-            "rejected": "审查未通过" if zh else "verdict rejected",
+            "rejected": "未采纳" if zh else "not adopted",
         }
         sc = (
             ("基准真值锚点" if zh else "ground-truth anchor")

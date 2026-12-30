@@ -68,9 +68,8 @@ if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
 type CheckerNextStep = Literal["select_direction", "work", "study", "reflect"]
-type CheckerOutcome = Literal["accept", "retire", "revise"]
-type SubmissionIntent = Literal["promote", "retire", "finish"]
-type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
+type CheckerOutcome = Literal["mature", "reference", "retire", "revise"]
+type ConclusionValidator = Callable[[ExplorationItem, CheckerOutcome, str], None]
 
 __all__ = [
     "CHECKER_SOFT_WRAPUP_RATIO",
@@ -85,7 +84,6 @@ __all__ = [
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
-    "SubmissionIntent",
     "TaskStopConfirmation",
     "extract_inspected_file_clues",
     "load_prior_checker_verdicts",
@@ -106,23 +104,10 @@ class PublicationCandidateSpec:
     """Immutable inputs describing one candidate submitted for blind `Checker` review."""
 
     exploration_id: str
-    submission_intent: SubmissionIntent = "promote"
     is_baseline: bool = False
-    publish: bool = True
-    is_finish: bool = False
-    requested_adopted_conditions: tuple[str, ...] = ()
     author_claim_headline: str = ""
     verification_workspace: Path | None = None
     previous_checker_feedback: tuple[str, ...] = ()
-
-    @property
-    def effective_intent(self) -> SubmissionIntent:
-        """Resolve effective intent across `promote`, `retire`, and `finish`."""
-        if self.is_finish:
-            return "finish"
-        if not self.publish and self.submission_intent == "promote":
-            return "retire"
-        return self.submission_intent
 
 
 class PublicationVerdict(BaseModel):
@@ -133,17 +118,21 @@ class PublicationVerdict(BaseModel):
     exploration_item_id: RequiredText
     next_step: CheckerNextStep = Field(
         description=(
-            "Where the Explorer routes next: `'select_direction'` (cleanly accepted -> pick a new "
+            "Where the Explorer routes next: `'select_direction'` (settled cleanly -> pick a new "
             "branch), `'reflect'` (pause 1 lock-free turn to digest expectation misses, disproved "
-            "assumptions, or repeated pitfalls before acting next), `'work'` (revise code/fix bug "
-            "or push this branch instead of giving up), or `'study'` (deepen primary study first)."
+            "assumptions, or repeated pitfalls before acting next), `'work'` (revise code/fix bug, "
+            "strip failed code to salvage a verified asset, or push this branch instead of giving "
+            "up), or `'study'` (deepen primary study first)."
         ),
     )
     outcome: CheckerOutcome = Field(
         description=(
-            "Settlement outcome: `'accept'` (verified win, stepping stone, or baseline), "
-            "`'retire'` (confirmed genuine physical falsification/retirement), or `'revise'` "
-            "(send back to fix defects, overclaims, or rash surrender)."
+            "3-tier settlement or revision outcome: `'mature'` (verified trunk win, #0 baseline, "
+            "or trunk-ready speedup/foundation), `'reference'` (preserved settled reference anchor "
+            "with workspace intact: verified reusable kernel/verifier/profiler, clean orthogonal "
+            "sub-module win, or high-value profiling/disproof findings), `'retire'` (confirmed "
+            "failed/broken/dead-end branch whose workspace is reclaimed), or `'revise'` (send back "
+            "to fix defects, strip noisy patches around a salvageable asset, or push further)."
         ),
     )
     feedback: RequiredText = Field(
@@ -168,8 +157,8 @@ class PublicationVerdict(BaseModel):
 
     @property
     def approved(self) -> bool:
-        """Return `True` when this candidate was accepted into the tree."""
-        return self.outcome == "accept"
+        """Return `True` when this candidate settled into the tree (`mature` or `reference`)."""
+        return self.outcome in ("mature", "reference")
 
 
 class TaskStopConfirmation(BaseModel):
@@ -265,7 +254,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
 
 class CheckerAgent(BaseAgent):
-    """Fresh-context cross-family blind reviewer for promote, retire, and finish submissions."""
+    """Fresh-context cross-family blind reviewer settling candidates into `mature`, `reference`, `retire`, or `revise`."""
 
     role_name = "Checker"
     mounts_session_skills = False
@@ -504,15 +493,11 @@ class CheckerAgent(BaseAgent):
                 else (Path(item.code_workspace_path) if item.code_workspace_path else item_dir)
             )
             artifacts_dir = item_dir / "artifacts"
-            intent = spec.effective_intent
-            if spec.is_baseline:
-                intent_label = "baseline #0 reality calibration"
-            elif intent == "retire":
-                intent_label = "retire request (verify genuine falsification vs rash surrender)"
-            elif intent == "finish":
-                intent_label = "whole-task finish sign-off"
-            else:
-                intent_label = "tree promotion request"
+            review_kind_label = (
+                "baseline #0 reality calibration"
+                if spec.is_baseline
+                else "blind candidate settlement (decide mature / reference / retire / revise)"
+            )
 
             claim_file = _write_candidate_author_claim_file(
                 claims_dir,
@@ -560,8 +545,7 @@ class CheckerAgent(BaseAgent):
                 {
                     "exploration_id": spec.exploration_id,
                     "name": item.name,
-                    "submission_intent": intent,
-                    "intent_label": intent_label,
+                    "review_kind_label": review_kind_label,
                     "checkout_path": checkout,
                     "is_isolated_checkout": spec.verification_workspace is not None,
                     "parent_coordinates": diff_coords["parent_coordinates"],
@@ -648,7 +632,7 @@ class CheckerAgent(BaseAgent):
                     (
                         spec.exploration_id,
                         self.get_full_name(),
-                        spec.effective_intent,
+                        "baseline" if spec.is_baseline else "review",
                         node_name,
                     )
                 )
@@ -712,25 +696,29 @@ class CheckerAgent(BaseAgent):
         normalized_verdicts: list[PublicationVerdict] = []
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
-            if verdict.outcome == "accept" and verdict.next_step not in (
+            if spec.is_baseline and verdict.outcome in ("reference", "retire"):
+                raise ToolError(
+                    "Baseline #0 cannot settle as 'reference' or 'retire'; use outcome='mature' "
+                    "once verified or outcome='revise' to send it back."
+                )
+            if verdict.outcome in ("mature", "reference", "retire") and verdict.next_step not in (
                 "select_direction",
                 "reflect",
                 "study",
             ):
                 raise ToolError(
-                    f"Candidate #{cid} has outcome='accept'; route next_step to "
-                    "'select_direction', 'reflect', or 'study'."
+                    f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
+                    "'select_direction', 'reflect', or 'study' (use outcome='revise' to keep working on it)."
                 )
-            if verdict.outcome == "retire" and verdict.next_step == "work":
-                raise ToolError(
-                    f"Candidate #{cid} has outcome='retire'; route next_step to "
-                    "'reflect', 'study', or 'select_direction' (use outcome='revise' to keep working on it)."
-                )
-            if verdict.outcome == "revise" and verdict.next_step == "select_direction":
+            if verdict.outcome == "revise" and verdict.next_step not in (
+                "work",
+                "reflect",
+                "study",
+            ):
                 raise ToolError(
                     f"Candidate #{cid} has outcome='revise'; route next_step to 'work', 'reflect', or 'study'."
                 )
-            if verdict.outcome == "accept":
+            if verdict.outcome in ("mature", "reference"):
                 item = pool.get(cid, viewer="checker")
                 if not spec.is_baseline:
                     cand_dir = pool.item_directory(cid, item.name)
@@ -742,14 +730,13 @@ class CheckerAgent(BaseAgent):
                             )
                         except (OSError, ValueError) as rep_err:
                             raise ToolError(
-                                f"Cannot approve `#{cid}`: `{rep_file}` failed validation ({rep_err})."
+                                f"Cannot settle `#{cid}` as `{verdict.outcome}`: `{rep_file}` failed validation ({rep_err})."
                             ) from rep_err
                 if active_req.conclusion_validator is not None:
                     try:
                         active_req.conclusion_validator(
                             item,
-                            list(spec.requested_adopted_conditions),
-                            True,
+                            verdict.outcome,
                             verdict.reason,
                         )
                     except ValueError as error:
@@ -764,20 +751,11 @@ class CheckerAgent(BaseAgent):
         allowed_stops = (
             list(rev.task_submission.constraints.stop_conditions) if rev is not None else []
         )
-        has_accepted_finish = any(
-            v.outcome == "accept" and active_req.specs[v.exploration_item_id].is_finish
-            for v in normalized_verdicts
-        )
-        if has_accepted_finish and allowed_stops and check.stop_confirmation is None:
-            raise ToolError(
-                "This task declares explicit `stop_conditions` "
-                f"({allowed_stops!r}); accepting an `is_finish=True` closeout candidate requires "
-                "verifying and supplying `stop_confirmation` (or returning `outcome='revise'` if "
-                "no stop condition is met yet)."
-            )
         if check.stop_confirmation is not None:
-            if not any(v.outcome == "accept" for v in normalized_verdicts):
-                raise ToolError("Cannot confirm `stop_confirmation` without an accepted candidate.")
+            if not any(v.outcome == "mature" for v in normalized_verdicts):
+                raise ToolError(
+                    "Cannot confirm `stop_confirmation` without a `mature` candidate verdict."
+                )
             if allowed_stops and check.stop_confirmation.stop_condition not in allowed_stops:
                 raise ToolError(
                     f"`stop_confirmation.stop_condition` must match one of {allowed_stops!r}."
@@ -907,8 +885,6 @@ def _write_candidate_author_claim_file(
     ).resolve()
     sections = [
         f"# Untrusted Author Plan, Expectation & Claims to Reconcile: Candidate #{spec.exploration_id} ({item.name})",
-        "",
-        f"Submission intent: {spec.effective_intent}",
         "",
         "## Author Original Plan & Expectation",
         item.description.strip() or "(none supplied)",

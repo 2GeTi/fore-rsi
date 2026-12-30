@@ -281,11 +281,11 @@ For tasks with a blind holdout set, per-item raw logs live outside `<session>` u
 
 Pausing a session (including `--pause-after-cost`) leaves running background experiments and warm services untouched; only explicit stop or deletion runs optional per-seat `cleanup.sh` scripts. Adopting global `mature` conditions requires aligned canonical evaluation and cross-family blind review.
 
-Stepping-stone wins promote to `mature` with empty `adopted_conditions` without overwriting the top canonical benchmark node. This covers orthogonal sub-module gains verified on an older parent, verified bug or eval-fidelity fixes, reusable evaluation tooling, and clean higher-ceiling solver foundations.
+Stepping-stone assets, verified reusable kernels/tools, orthogonal sub-module wins on older parents, verified bug or eval-fidelity fixes, clean higher-ceiling prototypes, and high-value profiling/disproof findings settle as `reference` nodes with their workspaces and `git_lineage` preserved intact (never folded by default) without overwriting the top canonical `mature` frontier.
 
-Both `starting_anchors` and `explorations/exploration_map.md` surface unabsorbed stepping stones and reconstructible retired nodes until a new trunk merges them.
+Both `starting_anchors` and `explorations/exploration_map.md` surface unabsorbed `reference` nodes, orthogonal `mature` branches, and reconstructible retired nodes until a new trunk merges them.
 
-Base submission hooks check parent anchors, released hardware resources, non-empty `artifacts/` on valid measurements, and valid-backed adopted conditions before calling your overrides. Call `super()` first and raise `WorkflowValidationError` for same-turn retries; unexpected runtime exceptions roll back a live-switched workflow overlay to its previous verified snapshot in under 1 ms.
+Base submission hooks check parent anchors, released hardware resources, non-empty `artifacts/` on valid measurements, and workspace integrity before calling your overrides. Call `super()` first and raise `WorkflowValidationError` for same-turn retries; unexpected runtime exceptions roll back a live-switched workflow overlay to its previous verified snapshot in under 1 ms.
 
 ### Bundle skills and knowledge packages
 

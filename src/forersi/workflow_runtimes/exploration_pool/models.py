@@ -10,7 +10,6 @@ span interval algebra shared across `ExplorationPool` and runtime telemetry read
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -52,7 +51,6 @@ __all__ = [
     "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
-    "adoptable_conditions_for_measurements",
     "claim_uncovered_active_work_window",
     "exploration_item_directory",
     "format_item_execution_efficiency",
@@ -127,6 +125,7 @@ type ExplorationItemStatus = Literal[
     "exploring",
     "queued_for_experiment",
     "experimenting",
+    "reference",
     "retired",
     "mature",
 ]
@@ -144,6 +143,7 @@ ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
 SETTLED_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
     {
         "mature",
+        "reference",
         "retired",
         "rejected",
     }
@@ -259,7 +259,7 @@ class ExplorationSubmission(BaseModel):
             "Optional concise list of reusable assets left behind by this node (for any node, "
             "whether dedicated infrastructure or not, and whether promoted or retired), such as "
             "C/C++/CUDA/Rust rewrites, alternative algorithmic or mathematical formulations, "
-            "decoupled modules, data/feature/placement pipelines, shared/ probes or evaluation "
+            "decoupled modules, data/feature/placement pipelines, reusable probes or evaluation "
             "scripts, or verified sub-stage findings with their paths."
         ),
     )
@@ -347,7 +347,7 @@ class ExplorationItem(ExplorationSubmission):
     completed_at_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
-        description="Active session runtime in seconds when this node settled (`mature`, `retired`, `rejected`).",
+        description="Active session runtime in seconds when this node settled (`mature`, `reference`, `retired`, `rejected`).",
     )
     active_work_seconds: FiniteFloat | None = Field(
         default=None,
@@ -444,7 +444,6 @@ class ExplorationItem(ExplorationSubmission):
             "replaces Checker's official `checker_conclusion`)."
         ),
     )
-    adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     workgroup_name: SingleLineText | None = None
     explorer_name: SingleLineText | None = None
     explorer_model: SingleLineText | None = None
@@ -467,19 +466,6 @@ class ExplorationItem(ExplorationSubmission):
     def strip_causal_notes(cls, value: str) -> str:
         """Strip outer whitespace from post-run causal reconciliation and counter-evidence notes."""
         return value.strip()
-
-    @property
-    def adoptable_conditions(self) -> list[str]:
-        """Return canonical condition names backed by global `valid` metrics with zero failed rows.
-
-        Consumed by promotion review and reporting views so global condition-adopting `mature`
-        promotions require aligned canonical measurements, while pure-`reference` screens or
-        scoped sub-problem wins (`scope != 'global'`) promote with `adopted_conditions=[]` as
-        orthogonal stepping stones.
-        """
-        if not self.experiment_result:
-            return []
-        return adoptable_conditions_for_measurements(self.measurements)
 
     def results_for_viewer(
         self,
@@ -943,50 +929,6 @@ class SessionProgress:
     blocked_experiments: frozenset[str] = frozenset()
 
 
-def _is_valid_finite_number(value: object) -> bool:
-    """Return `True` when `value` is a non-boolean finite `int` or `float`."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
-
-
-def adoptable_conditions_for_measurements(
-    measurements: Sequence[ExperimentMetricResult],
-) -> list[str]:
-    """Return canonical conditions backed by global `valid` metrics with zero failed/invalid rows.
-
-    A condition is adoptable when it has at least one global-scoped (`scope` empty or `'global'`)
-    `status='valid'` measurement with a finite numeric value and zero disqualifying rows
-    (`status='failed'`, value-less/non-finite/boolean `'valid'`, non-finite/boolean `'reference'`,
-    or any status outside `('valid', 'reference')`) under the same condition. Co-located finite or
-    value-less `status='reference'` diagnostic rows (such as `runtime_seconds`) and scoped
-    breakdown rows neither grant global adoptability on their own nor disqualify a condition
-    already backed by global `valid` primary metrics.
-    """
-    has_canonical_valid: dict[str, bool] = {}
-    disqualified: set[str] = set()
-    for measurement in measurements:
-        condition = measurement.condition
-        has_canonical_valid.setdefault(condition, False)
-        status = measurement.status
-        if status == "valid":
-            if not _is_valid_finite_number(measurement.value):
-                disqualified.add(condition)
-                continue
-            if not measurement.scope or measurement.scope.strip().lower() == "global":
-                has_canonical_valid[condition] = True
-        elif status == "reference":
-            if measurement.value is not None and not _is_valid_finite_number(measurement.value):
-                disqualified.add(condition)
-        else:
-            disqualified.add(condition)
-    return [
-        condition
-        for condition, has_valid in has_canonical_valid.items()
-        if has_valid and condition not in disqualified
-    ]
 
 
 def exploration_item_directory(

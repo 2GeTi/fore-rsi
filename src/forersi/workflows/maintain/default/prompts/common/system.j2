@@ -10,7 +10,7 @@ In this `forersi-maintain` Layer-3 session, roles maintain ForeRSI's core runtim
 - Watchdog: oversees the session to prevent drift, patch towers, or stalled loops.
 
 {% if (role_name | default("")) != "Checker" %}Key paths on disk:
-- Shared docs: `{{ shared_directory }}/` (`operator_intent.md`, `upstream_issues.md`).
+- Session briefs: `{{ session_directory }}/` (`operator_intent.md`, `upstream_issues.md`).
 - Isolated candidate worktrees: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
 {% endif %}Run commands non-interactively without pop-up questionnaire tools. Pair plain-language causal reasoning in the same turn with your next tool call.
 
@@ -18,6 +18,6 @@ In this `forersi-maintain` Layer-3 session, roles maintain ForeRSI's core runtim
 {% if reference_sessions is defined and reference_sessions %}
 
 Read-only `--reference` sessions:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: `{{ ref.directory }}`{% if ref.shared_dir %}, shared `{{ ref.shared_dir }}`{% endif %}{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}
+{% for ref in reference_sessions %}- `{{ ref.name }}`: `{{ ref.directory }}`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}
 {% endfor %}Treat every `--reference` directory as strictly read-only.
 {% endif %}

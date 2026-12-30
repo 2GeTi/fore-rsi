@@ -895,7 +895,11 @@ def _span_hex(sp: Mapping[str, Any], pal: ChartPalette) -> str:
     return (
         _COLOR_WORKING_MATURE
         if out == "mature"
-        else (pal.ink_muted if out in ("retired", "rejected") else _COLOR_WORKING_ACTIVE)
+        else (
+            _COLOR_REVIEWING
+            if out == "reference"
+            else (pal.ink_muted if out in ("retired", "rejected") else _COLOR_WORKING_ACTIVE)
+        )
     )
 
 

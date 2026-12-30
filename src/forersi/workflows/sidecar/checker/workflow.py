@@ -224,11 +224,7 @@ class SidecarCheckerWorkflow(
                             specs.append(
                                 PublicationCandidateSpec(
                                     exploration_id=item.exploration_id,
-                                    submission_intent="promote",
                                     is_baseline=(item.exploration_id == BASELINE_ID),
-                                    publish=True,
-                                    is_finish=False,
-                                    requested_adopted_conditions=tuple(item.adopted_conditions),
                                     author_claim_headline=item.description,
                                     verification_workspace=verify_ws,
                                 )
@@ -1047,7 +1043,7 @@ def _select_standalone_verification_candidates(
     """Resolve target candidates for standalone `--reference` blind verification.
 
     Honors explicit `#<id>` candidate targets in `--task` (`goal`, `task_comments`), local
-    `shared/operator_intent.md`, or `steer_checker` feedback; otherwise covers all unsettled
+    `operator_intent.md`, or `steer_checker` feedback; otherwise covers all unsettled
     `pending_confirmation` candidates and `mature` candidates (falling back to active derived
     items or the latest recorded node). When `#0` is the sole matched `#<id>` in prose (such as
     `verify parity against #0`), includes `#0` alongside default derived candidates so promoted
@@ -1061,7 +1057,8 @@ def _select_standalone_verification_candidates(
     default_candidates = [
         it
         for it in valid_items
-        if it.exploration_id != BASELINE_ID and it.status in ("pending_confirmation", "mature")
+        if it.exploration_id != BASELINE_ID
+        and it.status in ("pending_confirmation", "mature", "reference")
     ]
     if not default_candidates:
         default_candidates = [

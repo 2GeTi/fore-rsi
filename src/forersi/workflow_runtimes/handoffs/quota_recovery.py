@@ -641,7 +641,7 @@ def hash_exploration_lineage_progress(lineage_database: Path) -> str | None:
             rows = connection.execute(
                 """
                 SELECT exploration_id, task_revision_number, status, evaluation_step,
-                       measurements, adopted_conditions, experiment_summary, branch_stop_reason
+                       measurements, experiment_summary, branch_stop_reason
                 FROM explorations
                 ORDER BY exploration_id
                 """

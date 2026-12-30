@@ -29,7 +29,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reacha
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces import reclamation as _reclaim
-from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec, SubmissionIntent
+from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec
 
 from .checkpoint import EXPLORERS_WORKGROUP_NAME, PendingCheckCheckpoint
 from .state_machine import (
@@ -327,7 +327,7 @@ class ExplorerPoolDriver:
     # Unique BLIND_CHECK exit gate (Checker decides SELECT_DIRECTION | WORK | STUDY)
 
     async def execute_blind_check_step(self, slot: ExplorerSlot, agent: ExplorerAgent) -> None:
-        """Run blind `Checker` review for accept or retire requests and route by Checker's verdict."""
+        """Run blind `Checker` review and settle into `mature`, `reference`, `retired`, or `exploring`."""
         wf, pending = self.workflow, slot.pending_check
         if pending is None or slot.active_item_id is None:
             slot.state = ExplorerStep.WORK if slot.active_item_id else ExplorerStep.SELECT_DIRECTION
@@ -335,22 +335,10 @@ class ExplorerPoolDriver:
         eid, pool = pending.exploration_id, wf.exploration_pool
         item = pool.get(eid)
         is_base = eid == BASELINE_ID
-        is_retire, is_finish = pending.intent == "retire", pending.intent == "finish"
-        submission_intent: SubmissionIntent = (
-            "finish" if is_finish else ("retire" if is_retire else "promote")
-        )
         spec = PublicationCandidateSpec(
             exploration_id=eid,
-            submission_intent=submission_intent,
             is_baseline=is_base,
-            publish=not is_retire,
-            is_finish=is_finish,
-            requested_adopted_conditions=() if is_retire else pending.adopted_conditions,
-            author_claim_headline=(
-                f"[Retire request] {pending.summary}".strip()
-                if is_retire
-                else pending.summary
-            ),
+            author_claim_headline=pending.summary,
         )
         try:
             check, c_name, c_model = await wf.checker_sidecar.review_publication(
@@ -377,7 +365,8 @@ class ExplorerPoolDriver:
         verdict = check.verdicts[0]
         raw_out, raw_next = verdict.outcome, verdict.next_step
         feedback = (verdict.feedback or verdict.reason).strip()
-        is_accept = raw_out == "accept"
+        is_mature = raw_out == "mature"
+        is_reference = not is_base and raw_out == "reference"
         is_ret = not is_base and raw_out == "retire"
         meta: dict[str, Any] = {
             "checker_name": c_name,
@@ -387,38 +376,35 @@ class ExplorerPoolDriver:
         if pending.reusable_contributions is not None:
             meta["reusable_contributions"] = list(pending.reusable_contributions)
 
-        if is_accept:
-            adoptable = set(item.adoptable_conditions)
-            adopted = [] if is_base else [c for c in pending.adopted_conditions if c in adoptable]
-            pool.update(eid, {**meta, "status": "mature", "adopted_conditions": adopted})
+        if is_mature:
+            pool.update(eid, {**meta, "status": "mature"})
             wf.checkpoint.baseline_settled = wf.checkpoint.baseline_settled or is_base
             await wf.handle_approved_candidate_closeout(
                 eid,
                 item,
                 is_base=is_base,
-                is_finish=is_finish,
                 stop_confirmation=check.stop_confirmation,
                 reason=verdict.reason,
-                adopted=adopted,
+            )
+        elif is_reference:
+            pool.update(eid, {**meta, "status": "reference"})
+        elif is_ret:
+            await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, item)
+            meta["status"] = "retired"
+            meta["branch_stop_reason"] = verdict.reason.strip()
+            pool.update(eid, meta)
+            await asyncio.to_thread(
+                _reclaim.reclaim_retired_workspaces,
+                pool,
+                wf.workspaces_directory,
+                protected_parent_ids=wf.live_protected_workspace_ids(),
+                shared_cache=wf.shared_cache,
             )
         else:
-            if is_ret:
-                await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, item)
-                meta["status"] = "retired"
-                meta["branch_stop_reason"] = verdict.reason.strip()
-                pool.update(eid, meta)
-                await asyncio.to_thread(
-                    _reclaim.reclaim_retired_workspaces,
-                    pool,
-                    wf.workspaces_directory,
-                    protected_parent_ids=wf.live_protected_workspace_ids(),
-                    shared_cache=wf.shared_cache,
-                )
-            else:
-                pool.update(eid, {**meta, "status": "exploring"})
-                slot.pending_check, slot.feedback = None, feedback
+            pool.update(eid, {**meta, "status": "exploring"})
+            slot.pending_check, slot.feedback = None, feedback
 
-        settled = is_accept or is_ret
+        settled = is_mature or is_reference or is_ret
         if settled:
             wf.notify_knowledge_curation_progress()
             slot.active_item_id, slot.pending_check = None, None
@@ -475,9 +461,7 @@ class ExplorerPoolDriver:
                 if saved_pending is not None:
                     restored_pending = PendingCheckSubmission(
                         exploration_id=eid,
-                        intent=saved_pending.intent,
                         summary=saved_pending.summary,
-                        adopted_conditions=tuple(saved_pending.adopted_conditions),
                         reusable_contributions=(
                             tuple(saved_pending.reusable_contributions)
                             if saved_pending.reusable_contributions is not None
@@ -520,9 +504,7 @@ class ExplorerPoolDriver:
                 continue
             out[pending.exploration_id] = PendingCheckCheckpoint(
                 exploration_id=pending.exploration_id,
-                intent=pending.intent,
                 summary=pending.summary,
-                adopted_conditions=list(pending.adopted_conditions),
                 reusable_contributions=(
                     list(pending.reusable_contributions)
                     if pending.reusable_contributions is not None

@@ -1445,7 +1445,7 @@ async def commit_coordinator_task_submission(
 
 
 def operator_intent_file_path(session_directory: Path) -> Path:
-    """Return `<session>/operator_intent.md` (with legacy `<session>/shared/operator_intent.md` read fallback)."""
+    """Return `<session>/operator_intent.md`."""
     return resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME)
 
 
@@ -1739,11 +1739,11 @@ def record_task_submission_intent(
     *,
     task_file: Path | None = None,
 ) -> None:
-    """Synthesize one active single-truth task charter in `shared/operator_intent.md`.
+    """Synthesize one active single-truth task charter in `operator_intent.md`.
 
     Replaces prior `Task requirements (revision #...)` / `Task revision #...` blocks in place so
     multi-wave revisions (`revision_1..N`, archived in `runtime/task/revision_*.json`) never stack
-    duplicate multi-version essays into `shared/operator_intent.md`, while retaining any verbatim
+    duplicate multi-version essays into `operator_intent.md`, while retaining any verbatim
     `--task` clauses not already covered in `goal` or `task_comments` for blind `Checker` audits.
     """
     submission = current.task_submission

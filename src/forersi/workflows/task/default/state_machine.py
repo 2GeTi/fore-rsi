@@ -23,7 +23,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
     "EXPLORER_STATE_GRAPH",
-    "CheckIntent",
     "ExperimenterStep",
     "ExplorerSlot",
     "ExplorerStep",
@@ -45,8 +44,6 @@ __all__ = [
     "collect_peer_slot_activities",
     "compute_desired_active_explorers",
 ]
-
-type CheckIntent = Literal["accept", "retire", "finish"]
 
 
 class ExplorerStep(StrEnum):
@@ -239,9 +236,7 @@ class PendingCheckSubmission:
     """In-memory submission payload passed from `WORK` into `BLIND_CHECK`."""
 
     exploration_id: str
-    intent: CheckIntent
-    summary: str
-    adopted_conditions: tuple[str, ...] = ()
+    summary: str = ""
     reusable_contributions: tuple[str, ...] | None = None
 
 

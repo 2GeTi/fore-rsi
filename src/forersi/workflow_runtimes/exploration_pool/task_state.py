@@ -4,7 +4,7 @@
 """Task budget, stop-latch, and session reference-landmark stores shared by runtimes and viewers.
 
 Owns lightweight JSON readers for `<session>/runtime/task/revision_<N>.json` and `stop.json`, plus
-the single-source reference landmark store `<session>/shared/reference_landmarks.json` that merges
+the single-source reference landmark store `<session>/reference_landmarks.json` that merges
 Coordinator-declared `reference_benchmarks` with primary-study calibrated external anchors.
 """
 
@@ -31,7 +31,6 @@ TASK_STOP_FILENAME = "stop.json"
 TASK_ELAPSED_FILENAME = "elapsed.json"
 TASK_CADENCE_REVISIONS_FILENAME = "cadence_revisions.json"
 KNOWLEDGE_CURATION_REQUESTS_FILENAME = "knowledge_curation_requests.json"
-SHARED_SUBDIR_NAME = "shared"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
 DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
@@ -286,13 +285,13 @@ def write_discovered_landmarks(
     *,
     no_external_benchmarks: bool | None = None,
 ) -> Path:
-    """Atomically update `<session>/shared/reference_landmarks.json` with calibrated primary-study anchors.
+    """Atomically update `<session>/reference_landmarks.json` with calibrated primary-study anchors.
 
     Called by primary-study completion handlers (`complete_primary_study`) and `Coordinator::submit_task`.
     Merges incoming `discovered` entries by `(condition, metric, label)` over any earlier calibrated
     landmarks in the same session, preserves prior blind-Checker falsification flags so workers cannot
     unilaterally clear `falsified_by_checker`, unions `superseded_labels`, and returns the persisted
-    `<session>/shared/reference_landmarks.json` path.
+    `<session>/reference_landmarks.json` path.
     """
     resolved_session = session_directory.expanduser().resolve()
     existing_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
@@ -371,7 +370,7 @@ def read_reference_landmarks(
 ) -> tuple[ReferenceLandmark, ...]:
     """Merge latest `TaskRevision` `reference_benchmarks` with `reference_landmarks.json`.
 
-    Entries in `reference_landmarks.json` (root or legacy `shared/reference_landmarks.json`)
+    Entries in `<session>/reference_landmarks.json`
     override matching `(condition, metric, label)` drafts from `runtime/task/revision_<N>.json`,
     and draft entries whose labels appear in `superseded_labels` are excluded.
     """
@@ -412,7 +411,7 @@ def parse_reference_landmarks(
 def read_discovered_landmarks_file(
     landmarks_path: Path,
 ) -> tuple[tuple[ReferenceLandmark, ...], frozenset[str]]:
-    """Read `(landmarks, superseded_labels)` from `shared/reference_landmarks.json` if present."""
+    """Read `(landmarks, superseded_labels)` from `reference_landmarks.json` if present."""
     landmarks, superseded, _ = read_discovered_landmarks_state(landmarks_path)
     return landmarks, superseded
 
@@ -420,7 +419,7 @@ def read_discovered_landmarks_file(
 def read_discovered_landmarks_state(
     landmarks_path: Path,
 ) -> tuple[tuple[ReferenceLandmark, ...], frozenset[str], bool]:
-    """Read `(landmarks, superseded_labels, no_external_benchmarks)` from `shared/reference_landmarks.json`."""
+    """Read `(landmarks, superseded_labels, no_external_benchmarks)` from `reference_landmarks.json`."""
     if not landmarks_path.is_file():
         return (), frozenset(), False
     try:

@@ -182,7 +182,6 @@ def seed_measured_pool(
             name="BaselineKernel",
             description="Unmodified baseline",
             status="mature",
-            adopted_conditions=["c16"],
             measured_at_seconds=10.0,
             evaluation_step=1,
             measurements=[
@@ -205,7 +204,6 @@ def seed_measured_pool(
             description="Streaming split-K GEMV fastpath",
             parent_exploration_ids=["0"],
             status="mature",
-            adopted_conditions=["c16"],
             measured_at_seconds=120.0,
             evaluation_step=2,
             explorer_name="explorer-1",
@@ -220,6 +218,19 @@ def seed_measured_pool(
                     evidence="artifacts/splitk.json",
                 )
             ],
+        ),
+        task_revision_number=1,
+    )
+    pool.add(
+        ExplorationItem(
+            name="FastVerifierTool",
+            description="Parity-verified fast local verifier preserved as reference node",
+            parent_exploration_ids=["0"],
+            status="reference",
+            measured_at_seconds=140.0,
+            explorer_name="explorer-1",
+            checker_name="checkers/checker-1",
+            checker_conclusion="Verified reusable fast verifier preserved as reference anchor.",
         ),
         task_revision_number=1,
     )

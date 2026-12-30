@@ -462,10 +462,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             return ()
         paths: list[Path] = []
         intent_path = operator_intent_file_path(self.session_directory)
-        shared_dir = intent_path.parent
-        if shared_dir.is_dir():
+        session_root = intent_path.parent
+        if session_root.is_dir():
             with suppress(OSError):
-                for doc in sorted(shared_dir.glob("*.md")):
+                for doc in sorted(session_root.glob("*.md")):
                     if (
                         doc.is_file()
                         and not doc.name.startswith(".")
@@ -846,9 +846,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Describe a persisted closeout audit request after `forersi resume`."""
         cid = self.pending_closeout_candidate_id()
         return (
-            f"Resumed closeout audit for candidate `#{cid}`; verify deliverables against `shared/operator_intent.md`."
+            f"Resumed closeout audit for candidate `#{cid}`; verify deliverables against `operator_intent.md`."
             if cid
-            else "Resumed session closeout audit; verify deliverables against `shared/operator_intent.md`."
+            else "Resumed session closeout audit; verify deliverables against `operator_intent.md`."
         )
 
     def build_coordinator_candidate_context(self, candidate_id: str | None) -> str:
@@ -1229,7 +1229,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         merged: dict[str, Any] = {
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
-            "shared_directory": self.shared_directory,
             "shared_docs": self.shared_docs,
             "shared_cache": self.shared_cache,
             "knowledge_store": self.knowledge_store,
@@ -2281,7 +2280,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                         self.exploration_pool.update(
                             eid,
                             status="retired",
-                            adopted_conditions=[],
                             branch_stop_reason=f"Demoted by Watchdog: {reason}",
                         )
                         demoted.append(eid)

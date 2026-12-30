@@ -114,13 +114,13 @@
 
 {% if explorations -%}
 {% if is_zh -%}
-| 节点 | 父节点 | 方案 | 状态 | 耗时 | 实验结果 | 结论 | 采纳工况 |
+| 节点 | 父节点 | 方案 | 状态 | 耗时 | 实验结果 | 结论 |
 {% else -%}
-| Node | Parents | Exploration | Status | Duration | Reported outcome | Conclusion | Adopted conditions |
+| Node | Parents | Exploration | Status | Duration | Reported outcome | Conclusion |
 {% endif -%}
-| --- | --- | --- | --- | ---: | --- | --- | --- |
+| --- | --- | --- | --- | ---: | --- | --- |
 {% for item in explorations -%}
-| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %}, {{ ('复用 ' if is_zh else 'reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %}, {{ '已停止' if is_zh else 'stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %}, {{ ('复用 ' if is_zh else 'reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %}, {{ '已停止' if is_zh else 'stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} |
 {% endfor -%}
 {%- if total_explorations_count is defined and total_explorations_count > (explorations | length) %}
 
