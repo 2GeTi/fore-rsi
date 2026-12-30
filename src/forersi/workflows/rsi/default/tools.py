@@ -684,6 +684,7 @@ class SupervisorAgent(BaseAgent):
                     self.workflow.exploration_pool,
                     parent_exploration_ids or [BASELINE_ID],
                     primary_parent_id=primary_parent_id,
+                    require_mature_anchor=True,
                 )
             sub = ExplorationSubmission(
                 name=name.strip(),

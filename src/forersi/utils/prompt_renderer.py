@@ -667,7 +667,7 @@ def format_human_catalog_summary(value: object) -> str:
             continue
         if isinstance(omitted_n := entry.get("omitted_diagnostic_series"), int) and omitted_n > 0:
             brief_path = str(
-                entry.get("frontier_brief_path") or "explorations/frontier_brief.md"
+                entry.get("exploration_map_path") or "explorations/exploration_map.md"
             ).strip()
             summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
             continue

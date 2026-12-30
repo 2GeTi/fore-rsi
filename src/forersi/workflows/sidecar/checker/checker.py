@@ -118,6 +118,22 @@ class PublicationVerdict(BaseModel):
 
     exploration_item_id: RequiredText
     approved: bool
+    outcome: Literal["accept", "retire", "revise"] | None = Field(
+        default=None,
+        description=(
+            "Optional explicit `BLIND_CHECK` outcome: `'accept'` (enter tree as `mature`), "
+            "`'retire'` (confirm retirement), or `'revise'` (return to `WORK`/`STUDY` with "
+            "actionable feedback). When omitted, inferred from `approved` and `publish`."
+        ),
+    )
+    next_step: Literal["select_direction", "work", "study"] | None = Field(
+        default=None,
+        description=(
+            "Optional next Explorer step: `'select_direction'` after accept/retire, `'work'` "
+            "to keep iterating in the same checkout, or `'study'` as a structural brake before "
+            "retrying or pivoting."
+        ),
+    )
     rejection_kind: RejectionKind = Field(
         default="none",
         description=(
@@ -555,10 +571,16 @@ class CheckerAgent(BaseAgent):
             if spec.is_baseline:
                 mode_bits.append("baseline #0 calibration")
             if spec.publish:
-                mode_bits.append("requesting milestone publication")
+                mode_bits.append("candidate acceptance / tree entry check")
+            else:
+                mode_bits.append(
+                    "retirement / falsification check (`approved=True` or `outcome='retire'` "
+                    "confirms retirement; `approved=False` or `outcome='revise'` blocks hasty "
+                    "abandonment and sends Explorer back to `WORK`/`STUDY`)"
+                )
             if spec.is_finish:
                 mode_bits.append("requesting whole-task finish sign-off")
-            mode_txt = ", ".join(mode_bits) if mode_bits else "standard candidate promotion check"
+            mode_txt = "; ".join(mode_bits)
             req_conds = format_human_list(
                 spec.requested_adopted_conditions,
                 empty="none (stepping-stone / infrastructure / external-floor parity candidate)",
@@ -852,9 +874,15 @@ class CheckerAgent(BaseAgent):
                     raise ToolError(
                         f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                     )
+            is_accept = verdict.outcome == "accept" or (
+                verdict.outcome is None and verdict.approved and spec.publish
+            )
+            is_retire_confirm = verdict.outcome == "retire" or (
+                verdict.outcome is None and verdict.approved and not spec.publish
+            )
             effective_kind: RejectionKind = (
                 "none"
-                if verdict.approved
+                if (is_accept or is_retire_confirm)
                 else (
                     "premise_or_bloat"
                     if (verdict.invalidate_measurements or verdict.rejection_kind == "none")
@@ -862,10 +890,10 @@ class CheckerAgent(BaseAgent):
                 )
             )
             adopted = [c.strip() for c in verdict.adopted_conditions if c.strip()]
-            if not verdict.approved or spec.is_baseline:
+            if not is_accept or spec.is_baseline:
                 adopted = []
             cand_item: ExplorationItem | None = None
-            if verdict.approved and not spec.is_baseline:
+            if is_accept and not spec.is_baseline:
                 cand_item = pool.get(cid, viewer="checker")
                 cand_dir = pool.item_directory(cid, cand_item.name)
                 rep_file = cand_dir / EXPERIMENT_REPORT_FILENAME
@@ -878,7 +906,7 @@ class CheckerAgent(BaseAgent):
                         raise ToolError(
                             f"Cannot approve `#{cid}`: `{rep_file}` failed validation ({rep_err})."
                         ) from rep_err
-            if verdict.approved and not spec.is_baseline and adopted:
+            if is_accept and not spec.is_baseline and adopted:
                 item = cand_item or pool.get(cid, viewer="checker")
                 adoptable = set(item.adoptable_conditions)
                 unbacked = [cond for cond in adopted if cond not in adoptable]
@@ -889,10 +917,10 @@ class CheckerAgent(BaseAgent):
                         f"(canonical adoptable conditions: {sorted(adoptable)!r}); pass "
                         "`adopted_conditions=[]` for non-scalar or stepping-stone wins."
                     )
-            if verdict.approved and active_req.conclusion_validator is not None:
+            if is_accept and active_req.conclusion_validator is not None:
                 item = cand_item or pool.get(cid, viewer="checker")
                 try:
-                    active_req.conclusion_validator(item, adopted, spec.publish, verdict.reason)
+                    active_req.conclusion_validator(item, adopted, True, verdict.reason)
                 except ValueError as error:
                     raise ToolError(str(error)) from error
             normalized_verdicts.append(
@@ -906,9 +934,17 @@ class CheckerAgent(BaseAgent):
             )
 
         if check.stop_confirmation is not None:
-            if not any(v.approved for v in normalized_verdicts):
+            if not any(
+                v.outcome == "accept"
+                or (
+                    v.outcome is None
+                    and v.approved
+                    and active_req.specs[v.exploration_item_id].publish
+                )
+                for v in normalized_verdicts
+            ):
                 raise ToolError(
-                    "Cannot confirm `stop_confirmation` when no candidate was approved."
+                    "Cannot confirm `stop_confirmation` when no candidate was approved for acceptance."
                 )
             rev = (
                 self.workflow.attached_parent.task.current_task

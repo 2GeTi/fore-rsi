@@ -336,7 +336,7 @@ class LeadCheckerPoolWorkflow[
             cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()]
             dir_text = "\n".join(f"- {d}" for d in cleaned_dirs) if cleaned_dirs else f"- {summary}"
             feedback_text = (
-                f"Hold off on closing out the session yet — {summary}\n"
+                f"Hold off on closing out the session yet: {summary}\n"
                 f"Please finish these items before closing out:\n{dir_text}"
             )
             existing = (self.checkpoint.pending_feedback or "").strip()
@@ -2414,7 +2414,7 @@ class LeadCheckerPoolWorkflow[
                 "shared_docs": eff_docs,
                 "shared_cache": self.shared_cache,
                 "knowledge_store": eff_kb,
-                "frontier_brief_path": self.frontier_brief_path,
+                "exploration_map_path": self.exploration_map_path,
                 "reference_sessions": self.reference_sessions,
                 **self.extra_prompt_context(),
             }

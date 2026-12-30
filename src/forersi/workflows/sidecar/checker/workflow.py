@@ -24,6 +24,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.agent_scheduler import AgentQuotaExhaustedError, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -363,7 +364,9 @@ class SidecarCheckerWorkflow(
             "eval_workers_directory": (
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
             ).resolve(),
-            "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
+            "exploration_map_path": (
+                target_root / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME
+            ).resolve(),
         }
 
     def preferred_peer_family(

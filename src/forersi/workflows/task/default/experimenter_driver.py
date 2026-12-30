@@ -351,7 +351,6 @@ class ExperimenterDriver:
         self._worker_wake_events: dict[int, asyncio.Event] = {}
         self.env_ready: bool = False
         self.study_in_progress: bool = False
-        self.reference_adoption_resolved: bool = False
         self.saved_agent_names: list[str] = []
         self._queue_epoch: int = 0
         self._checkin_timers: dict[str, _CheckinTimer] = {}
@@ -631,8 +630,6 @@ class ExperimenterDriver:
             extra_updates_fn=_merge_in_transaction,
         )
         self.remove_from_queue(cid)
-        if cid == BASELINE_ID:
-            self.workflow.record_baseline_measured_profile_digest()
         self.workflow.request_report_refresh()
         self.workflow.save_checkpoint()
         self.workflow.explorers.wake_all()
@@ -824,13 +821,6 @@ class ExperimenterDriver:
             if state == ExperimenterStep.STUDY_ENVIRONMENT:
                 if self.env_ready or self.study_in_progress:
                     state = ExperimenterStep.AWAIT_QUEUE
-                    continue
-                if (
-                    self.workflow.reference_sessions
-                    and not self.reference_adoption_resolved
-                    and not self.workflow.has_baseline_item()
-                ):
-                    await self._sleep_until_wake(worker_index, timeout=None)
                     continue
                 self.study_in_progress = True
                 try:

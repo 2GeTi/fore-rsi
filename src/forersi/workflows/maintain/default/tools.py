@@ -50,7 +50,6 @@ from .worktree import (
     discover_git_changed_paths,
     enforce_evolve_worktree_cleanliness,
     provision_candidate_git_worktree,
-    refresh_maintenance_codebase_hotspots,
     require_maintenance_candidate_item,
     resolve_git_repository_root,
     resolve_parent_worktree_path,
@@ -522,6 +521,7 @@ async def create_maintenance_candidate(
             workflow.exploration_pool,
             parent_exploration_ids or [BASELINE_ID],
             primary_parent_id=primary_parent_id,
+            require_mature_anchor=True,
         )
         submission = ExplorationSubmission(
             name=name.strip(),
@@ -586,11 +586,6 @@ async def create_maintenance_candidate(
     workflow.checkpoint.active_candidate_id = created_id
     maintainer.sync_turn_active_work_bindings()
     workflow.save_checkpoint()
-    await asyncio.to_thread(
-        refresh_maintenance_codebase_hotspots,
-        workflow,
-        maintainer,
-    )
     record_path = (
         workflow.exploration_pool.item_directory(created_id, cand_item.name)
         / cand_item.exploration_record_path

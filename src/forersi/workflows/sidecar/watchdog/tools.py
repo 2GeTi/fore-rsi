@@ -158,7 +158,7 @@ class WatchdogDecision(BaseModel):
     )
     kick_requires_restudy: bool = Field(
         default=False,
-        description="When `True`, reset the respawned Explorer slot into `STUDY_PRIMARY` instead of `SELECT_DIRECTION`.",
+        description="When `True`, reset the respawned Explorer slot into `STUDY` instead of `SELECT_DIRECTION`.",
     )
     kick_disposition: WatchdogKickDisposition = Field(
         default="reset_and_retire",

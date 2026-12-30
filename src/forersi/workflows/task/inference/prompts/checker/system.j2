@@ -5,6 +5,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% extends "sidecar-checker/checker/system.j2" %}
 {% block domain_checker_guidance %}
 
-Inference verification (`{{ target_profile_path }}`, `{{ eval_workers_directory }}`, `{{ frontier_brief_path }}`):
+Inference verification (`{{ target_profile_path }}`, `{{ eval_workers_directory }}`, `{{ exploration_map_path }}`):
 - Verify byte-level device memory bounds, graph/stream capture safety, active kernel/fast-path dispatch (zero silent fallbacks or cold-JIT distortion), every declared checkpoint/dtype/accuracy invariant, and clean synthesis of orthogonal `mature` wins before whole-task closure.
 {% endblock %}

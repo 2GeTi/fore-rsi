@@ -31,7 +31,7 @@ Run `forersi check` before a multi-hour run to verify `rsi-default` static contr
 - Inputs: A `--task` specification (or interactive Coordinator goal) describing the inner task or workflow evolution target, optional read-only `--reference` sessions (`explorations/lineage.sqlite3`, candidate diffs, `shared/`, and `runtime/harnesses/` transcripts), and combined outer plus inner runtime/token/USD budgets.
 - Candidate workflow directories: Outer supervision mounts `knowledge/workflows/` and produces self-contained candidate packages under `workspaces/<id>-<slug>/` (storing only modified delta files, Jinja2 block overrides, optional `knowledge` declarations, and highest-priority `knowledge/` overlay articles) runnable standalone via `forersi --workflow <dir>`.
 - Live switch state: `<inner>/runtime/.workflow-switch` and `<inner>/runtime/active_workflow.json`, archiving prior snapshots under `<inner>/runtime/workflow_archive/` and rolling back unhandled hook or template faults in under 1 ms.
-- Upstream handoff and reports: `shared/upstream_graduation.md` listing blind-verified mature workflow files and immutable host gaps for core promotion, alongside `report.md` and `explorations/frontier_brief.md`.
+- Upstream handoff and reports: `shared/upstream_graduation.md` listing blind-verified mature workflow files and immutable host gaps for core promotion, alongside `report.md` and `explorations/exploration_map.md`.
 
 ## Operating boundaries
 

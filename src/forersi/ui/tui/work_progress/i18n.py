@@ -939,6 +939,7 @@ def provisional_step_label(
         if language == "zh":
             mini_zh = {
                 "select_direction": "选方向",
+                "study": "调研学习",
                 "study_primary": "调研学习",
                 "study_framework": "调研学习",
                 "study_environment": "调研学习",
@@ -948,6 +949,7 @@ def provisional_step_label(
                 "adopt_reference": "评估引用",
                 "check_reference_adoption": "评估引用",
                 "scope_and_design": "摸底设计",
+                "work": "代码实现",
                 "implement_slice_and_verify": "代码实现",
                 "implement_and_probe": "代码实现",
                 "settle_turn": "结项收口",
@@ -959,6 +961,7 @@ def provisional_step_label(
         else:
             mini_en = {
                 "select_direction": "Selecting",
+                "study": "Studying",
                 "study_primary": "Studying",
                 "study_framework": "Studying",
                 "study_environment": "Studying",
@@ -968,6 +971,7 @@ def provisional_step_label(
                 "adopt_reference": "References",
                 "check_reference_adoption": "References",
                 "scope_and_design": "Scoping",
+                "work": "Implementing",
                 "implement_slice_and_verify": "Implementing",
                 "implement_and_probe": "Implementing",
                 "settle_turn": "Settling",
@@ -978,6 +982,7 @@ def provisional_step_label(
                 return label
     key_map = {
         "select_direction": "Selecting direction",
+        "study": "Studying sources",
         "study_primary": "Studying sources",
         "study_framework": "Studying sources",
         "study_environment": "Studying sources",
@@ -987,6 +992,7 @@ def provisional_step_label(
         "adopt_reference": "Checking references",
         "check_reference_adoption": "Checking references",
         "scope_and_design": "Scoping design",
+        "work": "Implementing",
         "implement_slice_and_verify": "Implementing",
         "implement_and_probe": "Implementing",
         "settle_turn": "Settling turn",

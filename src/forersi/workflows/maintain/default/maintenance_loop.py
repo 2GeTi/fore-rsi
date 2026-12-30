@@ -75,7 +75,6 @@ from .tools import (
 from .worktree import (
     compute_candidate_change_ledger,
     discover_git_changed_paths,
-    refresh_maintenance_codebase_hotspots,
     reset_maintenance_worktree_to_base,
     resolve_active_maintainer_worktree,
     resolve_parent_worktree_path,
@@ -137,12 +136,6 @@ async def run_maintenance_subflow(
         if revision is None:
             break
         maintainer = await workflow.ensure_lead_member(workspace_id)
-        if not (workflow.shared_directory / "codebase_hotspots.md").is_file():
-            await asyncio.to_thread(
-                refresh_maintenance_codebase_hotspots,
-                workflow,
-                maintainer,
-            )
         queued = tuple(workflow.checkpoint.pending_wake_reasons)
         if queued:
             wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
@@ -732,11 +725,6 @@ async def execute_maintenance_decision(
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
-        await asyncio.to_thread(
-            refresh_maintenance_codebase_hotspots,
-            workflow,
-            maintainer,
-        )
         workflow.notify_knowledge_curation_progress()
         return False, ("candidate_retired_continue",)
 
@@ -827,11 +815,6 @@ async def execute_maintenance_decision(
                         parent_base=parent_wt,
                         git_base=base_rev,
                     )
-                    await asyncio.to_thread(
-                        refresh_maintenance_codebase_hotspots,
-                        workflow,
-                        maintainer,
-                    )
                 workflow.checkpoint.pending_cycle_state.clear()
                 workflow.checkpoint.completed_slice_ids.clear()
                 workflow.exploration_pool.update(
@@ -913,11 +896,6 @@ async def execute_maintenance_decision(
             workflow.checkpoint.active_candidate_id = None
         if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
             maintainer.active_candidate_id = None
-        await asyncio.to_thread(
-            refresh_maintenance_codebase_hotspots,
-            workflow,
-            maintainer,
-        )
         workflow.notify_knowledge_curation_progress()
         stop_cond = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
         if stop_cond or decision.finalize_session:

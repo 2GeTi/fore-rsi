@@ -1301,7 +1301,7 @@ class BaseWorkflow(ABC):
         knowledge_store: KnowledgeStore | None = None,
         write_brief: bool = True,
     ) -> None:
-        """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
+        """Render `<session>/report.md` (and optional `exploration_map.md`) via the default report publisher."""
         from forersi.reporting.task_report import write_task_report
 
         write_task_report(
@@ -1314,7 +1314,7 @@ class BaseWorkflow(ABC):
         )
 
     @classmethod
-    def render_session_frontier_brief(
+    def render_session_exploration_map(
         cls,
         pool: ExplorationPool,
         goal: str,
@@ -1323,10 +1323,10 @@ class BaseWorkflow(ABC):
         usage: SessionUsageSummary | None = None,
         knowledge_store: KnowledgeStore | None = None,
     ) -> None:
-        """Render `<session>/explorations/frontier_brief.md` via the default brief publisher."""
-        from forersi.reporting.frontier_brief import write_frontier_brief
+        """Render `<session>/explorations/exploration_map.md` via the default map publisher."""
+        from forersi.reporting.exploration_map import write_exploration_map
 
-        write_frontier_brief(
+        write_exploration_map(
             pool,
             goal,
             outcome=outcome,

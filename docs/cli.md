@@ -172,10 +172,9 @@ Each local session stores its deliverables and runtime checkpoints under `<outpu
 ├── operator_intent.md       # Active task requirements and user directives
 ├── target_profile.md        # Bottleneck profile and capability bounds
 ├── reference_landmarks.json # Calibrated external reference benchmarks
-├── codebase_hotspots.md     # Cross-language symbol span map (Lstart-Lend)
 ├── report.md                # Live summary of metrics, costs, and exploration nodes
 ├── report_assets/           # Generated SVG and PNG progress charts
-├── explorations/            # Node records, frontier_brief.md, and lineage.sqlite3
+├── explorations/            # Node records, exploration_map.md, and lineage.sqlite3
 ├── workspaces/              # Isolated Git checkouts per candidate branch
 ├── knowledge/               # Verified 9-section domain articles curated in this session
 ├── watchdog/                # Published Watchdog review reports and published.json index

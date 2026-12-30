@@ -10,7 +10,7 @@ In this `forersi-maintain` Infrastructure-layer session, roles handle core repo 
 - Knowledge (`sidecar-knowledge-live`): curates verified empirical repository mechanisms and failure cliffs into `{{ session_directory }}/knowledge/` on `constraints.knowledge_curation_interval` (horizon-scaled `2..max(6, explorer_slots)` default when omitted, `0` off) and revises or prunes disproved cards in place.
 
 {% if (role_name | default("")) != "Checker" %}Fixed session directories on disk:
-- Shared docs, hotspot symbol maps, notes: `{{ shared_directory }}/` (`operator_intent.md`, `codebase_hotspots.md`, `messages/`).
+- Shared docs and notes: `{{ shared_directory }}/` (`operator_intent.md`, `messages/`).
 - Session knowledge: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
 - Candidate worktrees: `{{ workspaces_directory }}/` | Cross-session primary cache: `{{ shared_cache.root }}/` (`repos/`, `literature/`).
 {% endif %}Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Redirect verbose build, test, or profiler output to `./tmp/` logs and inspect concise summaries. Pair your plain-language causal reasoning in the same turn with your next native tool call or active step exit MCP tool.

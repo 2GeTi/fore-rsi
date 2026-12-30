@@ -20,7 +20,6 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "CODEBASE_HOTSPOTS_FILENAME",
     "CODE_EXTENSIONS",
     "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
@@ -62,7 +61,6 @@ SHARED_DIR_NAME = "shared"
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
 TARGET_PROFILE_FILENAME = "target_profile.md"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
-CODEBASE_HOTSPOTS_FILENAME = "codebase_hotspots.md"
 UPSTREAM_GRADUATION_FILENAME = "upstream_graduation.md"
 
 

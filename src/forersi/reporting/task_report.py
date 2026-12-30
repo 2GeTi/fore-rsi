@@ -32,7 +32,6 @@ from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
-    PROGRESS_FILENAME,
     ExplorationItem,
     ExplorationPool,
     format_item_execution_efficiency,
@@ -70,7 +69,7 @@ from . import (
     resolve_catalog_leader_ids,
 )
 from .chart_layout import ResolvedXAxis, build_chart_session_meta, has_meaningful_time_axis
-from .frontier_brief import write_frontier_brief
+from .exploration_map import write_exploration_map
 from .progress_charts import (
     CHART_MANIFEST_FILENAME,
     prepare_chart_pair_jobs,
@@ -140,9 +139,7 @@ def write_task_report(
 
     kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     if write_brief:
-        # Publish canonical `exploration_map.md` and mirror legacy `frontier_brief.md` until all
-        # workflow prompts and consumers switch over (eliminating stale/missing split).
-        write_frontier_brief(
+        write_exploration_map(
             pool, goal, outcome=outcome, items=items, usage=usage, knowledge_store=kb
         )
 
@@ -496,14 +493,18 @@ def _build_exploration_rows(
         loc = pool.item_directory(eid, item.name).relative_to(directory)
         dur = item.node_duration_seconds(active_seconds)
         raw_c = (
-            (item.branch_stop_reason or item.analysis_summary)
-            if item.status in ("retired", "rejected")
-            else (item.analysis_summary or item.branch_stop_reason)
+            item.checker_conclusion
+            or item.branch_stop_reason
+            or (
+                ("Checker 已批准入树" if is_zh else "Checker approved")
+                if item.status == "mature" and item.checker_name
+                else ("待 Checker 审核" if is_zh else "pending Checker review")
+            )
         )
         rows.append(
             {
                 "id": eid,
-                "progress_url": quote((loc / PROGRESS_FILENAME).as_posix()),
+                "progress_url": quote((loc / item.exploration_record_path).as_posix()),
                 "parents": ", ".join(f"#{p}" for p in item.parent_exploration_ids)
                 if item.parent_exploration_ids
                 else "—",

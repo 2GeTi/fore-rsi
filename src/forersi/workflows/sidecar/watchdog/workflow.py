@@ -19,7 +19,7 @@ from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
+from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
@@ -289,7 +289,7 @@ class SidecarWatchdogWorkflow(
             candidates: list[Path] = [
                 resolve_session_brief_path(root_dir, OPERATOR_INTENT_FILENAME),
                 resolve_session_brief_path(root_dir, TARGET_PROFILE_FILENAME),
-                (root_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
+                (root_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME).resolve(),
             ]
             for candidate in candidates:
                 if candidate.is_file() and candidate not in priority:
@@ -486,7 +486,9 @@ class SidecarWatchdogWorkflow(
             "upstream_graduation_path": resolve_session_brief_path(
                 target_root, UPSTREAM_GRADUATION_FILENAME
             ),
-            "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
+            "exploration_map_path": (
+                target_root / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME
+            ).resolve(),
             "target_session_skills": target_skills,
             "target_session_skills_directory": skills_dir,
             "target_session_knowledge": target_kbs,

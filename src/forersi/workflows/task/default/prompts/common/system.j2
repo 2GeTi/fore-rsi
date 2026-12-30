@@ -4,15 +4,15 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 In this session, roles coordinate through files on disk and execute one focused step per turn:
-- Coordinator: authors `operator_intent.md` from the user's request, sets resource and budget bounds, and answers live user questions from read-only `GlobalSituationSnapshot` without interrupting workers.
-- Explorer: executes focused steps (`STUDY_PRIMARY`, `PREPARE_BASELINE`, `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, `CONCLUDE_EXPLORATION`), scaling out in parallel once `#0` stands up.
+- Coordinator: authors `operator_intent.md` from the user's request, sets resource and budget bounds, and answers live user questions without interrupting workers.
+- Explorer: executes 5 nonlinear steps (`STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`, plus `WORK -> BLIND_CHECK -> SELECT_DIRECTION | WORK | STUDY`), scaling out in parallel once `#0` stands up.
 - Experimenter: owns evaluation environments under `runtime/eval/workers/<seat>/`, runs single or batched experiments freely, watches its own background jobs, and submits pure objective facts via `submit_result`.
 - Checker (`sidecar-checker`): reviews candidate promotions and `--reference` imports in a fresh zero-context cross-family session starting from raw changes and `artifacts/`.
 - Watchdog (`sidecar-watchdog`): rests at zero tokens while healthy and wakes on anomalies or milestones as a circuit breaker, also spot-checking `<session>/knowledge/` asynchronously.
 - Knowledge (`sidecar-knowledge-live`): sole writer for `{{ session_directory }}/knowledge/` using private-draft atomic publishing and two-level hierarchical indexes; runs an async pioneer pass after `#0` settles, then rests at zero tokens until a gentle periodic timer (with new settled progress) or direct teammate/`Watchdog` message wakes it (message `knowledge/knowledge-1` directly via `send_team_message(scope="member")` whenever primary evidence disproves a card).
 {% block workflow_focus %}{% endblock %}
 {% if (role_name | default("")) != "Checker" %}Fixed session directories on disk (browse directly with your native tools):
-- Session living briefs at root `{{ session_directory }}/`: `operator_intent.md`, `target_profile.md`, `codebase_hotspots.md`, `reference_landmarks.json`, `frontier_brief.md`, `report.md`.
+- Session living briefs: `{{ session_directory }}/{operator_intent.md, target_profile.md, reference_landmarks.json, report.md}` and `{{ pool_directory }}/exploration_map.md`.
 - Experimenter workspaces: `{{ eval_workers_directory }}/<seat>/` (isolated writes per seat, readable across Experimenters).
 - Session knowledge & companion probes: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
 - Candidate checkouts: `{{ workspaces_directory }}/` | Node records & raw `artifacts/`: `{{ pool_directory }}/` | Cross-session cache: `{{ shared_cache.root }}/` (`repos/`, `literature/`, `envs/`).

@@ -36,7 +36,7 @@ from forersi.config import WorkflowConfig
 from forersi.sessions.location import is_foreign_os_path
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.evaluation.metrics import (
-    FRONTIER_BRIEF_FILENAME,
+    EXPLORATION_MAP_FILENAME,
     comparable_groups,
     evaluate_landmark_gaps,
     group_measurements,
@@ -111,7 +111,7 @@ SHARED_INFLIGHT_PULSE_MONITOR = InFlightPulseMonitor()
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
-        FRONTIER_BRIEF_FILENAME,
+        EXPLORATION_MAP_FILENAME,
         "record.md",
         "report.md",
     }
@@ -1068,7 +1068,7 @@ def count_settled_candidates_behind_external_reference(
 def is_derived_summary_report_path(candidate_path: str | Path) -> bool:
     """Return `True` when `candidate_path` is a derived/self-reported summary rather than a raw primary artifact.
 
-    Derived reports (`report.md`, `frontier_brief.md`, `record.md`, `experiment_report.md`, and
+    Derived reports (`report.md`, `exploration_map.md`, `record.md`, `experiment_report.md`, and
     `watchdog/` Markdown/JSON digests) are outputs under audit and must never be trusted as
     sole evidence in place of raw harness transcripts, `lineage.sqlite3`, `artifacts/`, `shared/`
     scripts, or workspace source files.
@@ -1317,8 +1317,8 @@ def build_monitored_session_context(
             "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "report_path": str((session_dir / "report.md").resolve()),
             "report_assets_directory": str((session_dir / "report_assets").resolve()),
-            "frontier_brief_path": str(
-                (session_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve()
+            "exploration_map_path": str(
+                (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME).resolve()
             ),
             "watchdog_report_paths": watchdog_paths,
             "disk_free_gib": disk_free_gib,

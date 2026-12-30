@@ -40,7 +40,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     task_state,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
-    CODEBASE_HOTSPOTS_FILENAME,
     OPERATOR_INTENT_FILENAME,
     SHARED_DIR_NAME,
     count_cached_corpus_entries,
@@ -1076,12 +1075,6 @@ def collect_pool_register_state(
             f"{fp['total_lines']} total lines{d_txt} | Largest files: {top_txt}"
         )
     if (
-        hotspots_file := resolve_session_brief_path(session_dir, CODEBASE_HOTSPOTS_FILENAME)
-    ).is_file():
-        footprint_lines.append(
-            f"- Codebase hotspot symbol map (`Lstart-Lend` spans): `{hotspots_file.resolve()}`"
-        )
-    if (
         arch_root := session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
     ).is_dir() and (arch_refs := sorted(p.name for p in arch_root.iterdir() if p.is_dir())):
         footprint_lines.append(
@@ -1451,9 +1444,6 @@ def _build_compact_working_register_pointer(
             f"`{reg_file}` to retain suspended branches and deferred leads across steps and shifts."
         ),
     ]
-    hotspots_candidate = resolve_session_brief_path(target_session, CODEBASE_HOTSPOTS_FILENAME)
-    if hotspots_candidate.is_file():
-        lines.append(f"- Hotspot symbol spans (`Lstart-Lend`): `{hotspots_candidate.resolve()}`")
     session_kb_index = target_session / "knowledge" / "index.md"
     if session_kb_index.is_file():
         session_kb_entries = KnowledgeStore(target_session, package_roots=()).list_session()

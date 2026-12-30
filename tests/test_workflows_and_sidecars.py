@@ -21,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 import forersi
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
-from forersi.reporting.frontier_brief import write_frontier_brief
+from forersi.reporting.exploration_map import write_exploration_map
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.ui.tui.work_progress.panels.node_tabs import clean_inline_record_markdown
@@ -53,12 +53,6 @@ from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
 from forersi.workflows.rsi.default.supervision_loop import compute_first_lap_slot_summary
 from forersi.workflows.rsi.default.tools import SupervisorAgent
 from forersi.workflows.sidecar.watchdog.checkpoint import SidecarWatchdogCheckpoint
-from forersi.workflows.task.default.reference_adoption import (
-    ReferenceAdoptionSubmission,
-    ReferenceNodeSelection,
-    commit_reference_adoption,
-    plan_reference_adoption,
-)
 
 from .conftest import ForersiSandbox, write_cli_launcher
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
@@ -280,20 +274,19 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            })\n"
         "            assert not tool_err(res), res\n"
         "            return\n\n"
-        "        if 'complete_primary_study' in tools:\n"
+        "        if 'complete_study' in tools:\n"
         "            step_m = re.search(r'step=`([^`]+)`', prompt)\n"
         "            step = step_m.group(1) if step_m else ''\n"
         "            ckpt_file = SESS_DIR / 'runtime' / 'workflow' / 'checkpoint.json'\n"
         "            ckpt = json.loads(ckpt_file.read_text(encoding='utf-8')) if ckpt_file.is_file() else {}\n"
-        "            if step == 'study_primary':\n"
+        "            if step == 'study':\n"
         "                rounds = int(ckpt.get('study_rounds', 0))\n"
         "                if rounds == 0:\n"
         "                    assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
         "                    assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
-        "                    res = await client.call_tool('complete_primary_study', {\n"
-        "                        'study_mode': 'cold_start',\n"
+        "                    res = await client.call_tool('complete_study', {\n"
         "                        'summary': 'Round 1 findings https://arxiv.org/abs/2502.00001',\n"
-        "                        'continue_study': True,\n"
+        "                        'next_step': 'study',\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                elif rounds == 1:\n"
@@ -302,43 +295,49 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    tp = SESS_DIR / 'target_profile.md'\n"
         "                    tp.parent.mkdir(parents=True, exist_ok=True)\n"
         "                    tp.write_text('# Target Profile\\n- HBM roof calibrated.\\n', encoding='utf-8')\n"
-        "                    res = await client.call_tool('complete_primary_study', {\n"
-        "                        'study_mode': 'cold_start',\n"
+        "                    res = await client.call_tool('complete_study', {\n"
         "                        'orthogonal_parallel_tracks': 1,\n"
         "                        'summary': 'Cold-start ceiling synthesized.',\n"
         "                        'no_external_benchmarks': True,\n"
-        "                        'continue_study': False,\n"
+        "                        'next_step': 'select_direction',\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                else:\n"
         "                    tp = SESS_DIR / 'target_profile.md'\n"
         "                    tp.write_text('# Target Profile\\n- Calibrated against #0 100 tok/s.\\n', encoding='utf-8')\n"
-        "                    res = await client.call_tool('complete_primary_study', {\n"
-        "                        'study_mode': 'calibrate_baseline',\n"
+        "                    res = await client.call_tool('complete_study', {\n"
         "                        'summary': 'Baseline #0 calibrated.',\n"
-        "                        'continue_study': False,\n"
+        "                        'next_step': 'select_direction',\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                return\n"
-        "            if step == 'prepare_baseline':\n"
-        "                ws0 = SESS_DIR / 'workspaces' / '0-baseline'\n"
-        "                ws0.mkdir(parents=True, exist_ok=True)\n"
-        "                subprocess.run(['git', '-C', str(ws0), 'init', '-q'], check=True)\n"
-        "                subprocess.run(['git', '-C', str(ws0), 'config', 'user.email', 't@forersi.dev'], check=True)\n"
-        "                subprocess.run(['git', '-C', str(ws0), 'config', 'user.name', 'Tester'], check=True)\n"
-        "                (ws0 / 'kernel.py').write_text('x = 1\\n' * 30, encoding='utf-8')\n"
-        "                subprocess.run(['git', '-C', str(ws0), 'add', 'kernel.py'], check=True)\n"
-        "                subprocess.run(['git', '-C', str(ws0), 'commit', '-q', '-m', 'base'], check=True)\n"
-        "                res = await client.call_tool('submit_exploration_item', {\n"
-        "                    'name': 'Baseline',\n"
-        "                    'description': 'Unmodified starting baseline checkout.',\n"
-        "                    'code_workspace_path': str(ws0),\n"
-        "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
-        "                    'target_metrics': [{'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s', 'direction': 'higher'}],\n"
-        "                })\n"
-        "                assert not tool_err(res), res\n"
-        "                return\n"
         "            if step == 'select_direction':\n"
+        "                pool = ExplorationPool(SESS_DIR, read_only=True)\n"
+        "                if not pool.list():\n"
+        "                    ws0 = SESS_DIR / 'workspaces' / '0-baseline'\n"
+        "                    ws0.mkdir(parents=True, exist_ok=True)\n"
+        "                    subprocess.run(['git', '-C', str(ws0), 'init', '-q'], check=True)\n"
+        "                    subprocess.run(['git', '-C', str(ws0), 'config', 'user.email', 't@forersi.dev'], check=True)\n"
+        "                    subprocess.run(['git', '-C', str(ws0), 'config', 'user.name', 'Tester'], check=True)\n"
+        "                    (ws0 / 'kernel.py').write_text('x = 1\\n' * 30, encoding='utf-8')\n"
+        "                    subprocess.run(['git', '-C', str(ws0), 'add', 'kernel.py'], check=True)\n"
+        "                    subprocess.run(['git', '-C', str(ws0), 'commit', '-q', '-m', 'base'], check=True)\n"
+        "                    res = await client.call_tool('submit_exploration_item', {\n"
+        "                        'name': 'Baseline',\n"
+        "                        'description': 'Unmodified starting baseline checkout.',\n"
+        "                        'parent_exploration_ids': [],\n"
+        "                        'code_workspace_path': str(ws0),\n"
+        "                        'experiment_spec': 'python eval_kernel.py --condition c16',\n"
+        "                        'target_metrics': [{'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s', 'direction': 'higher'}],\n"
+        "                    })\n"
+        "                    assert not tool_err(res), res\n"
+        "                    return\n"
+        "                if int(ckpt.get('study_rounds', 0)) < 3:\n"
+        "                    res = await client.call_tool('enter_study', {\n"
+        "                        'focus': 'Calibrate ceiling against #0 100 tok/s.',\n"
+        "                    })\n"
+        "                    assert not tool_err(res), res\n"
+        "                    return\n"
         "                assert 'Live Working Register' in prompt\n"
         "                intent_doc = (SESS_DIR / 'operator_intent.md').resolve()\n"
         "                assert str(intent_doc) in prompt\n"
@@ -353,6 +352,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                res = await client.call_tool('submit_exploration_item', {\n"
         "                    'name': 'TiledKernel',\n"
         "                    'description': 'Shared-memory tiled fusion eliminating global HBM epilogue round-trips on c16.',\n"
+        "                    'expected_outcome': 'Reach ~165 tok/s (+65% vs #0) on c16 within 5s eval.',\n"
         "                    'parent_exploration_ids': ['0'],\n"
         "                    'mechanism_family': 'tiled-fusion',\n"
         "                    'probe_command': 'python -c \"import pathlib; print(len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()))\"',\n"
@@ -362,34 +362,43 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                })\n"
         "                assert not tool_err(res), res\n"
         "                return\n"
-        "            if step == 'implement_and_probe':\n"
+        "            if step == 'work':\n"
         "                pool = ExplorationPool(SESS_DIR, read_only=True)\n"
-        "                ws1 = pathlib.Path(str(pool.get('1').code_workspace_path))\n"
-        "                (ws1 / 'kernel.py').write_text('tile = 64\\n' * 45, encoding='utf-8')\n"
-        "                res = await client.call_tool('submit_exploration_update', {\n"
-        "                    'exploration_id': '1',\n"
-        "                    'has_experiment': True,\n"
-        "                    'evaluation_mode': 'full',\n"
-        "                    'probe_command': 'python -c \"import pathlib; assert len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()) == 45\"',\n"
-        "                    'probe_summary': '64-element CTA tile passes c16 replay (+65% vs #0) and c1 edge-batch fp16 regression check.',\n"
-        "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
-        "                    'causal_notes': 'Target c16 and non-target c1 parity probes passed in <1s.',\n"
-        "                    'target_metrics': [{\n"
-        "                        'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s',\n"
-        "                        'direction': 'higher', 'expected_value': 165.0,\n"
-        "                    }],\n"
-        "                })\n"
-        "                assert not tool_err(res), res\n"
-        "                return\n"
-        "            if step == 'conclude_exploration':\n"
-        "                if 'active_node=`0`' in prompt:\n"
-        "                    res = await client.call_tool('submit_next_action', {\n"
-        "                        'exploration_id': '0',\n"
-        "                        'action': 'continue_exploration',\n"
-        "                        'analysis_summary': 'Baseline #0 measured at 100.0 tok/s.',\n"
-        "                        'causal_notes': 'Calibrated unmodified #0 throughput floor at 100.0 tok/s.',\n"
-        "                        'adopted_conditions': ['c16'],\n"
-        "                        'publish': True,\n"
+        "                if 'Work on node `#0`' in prompt:\n"
+        "                    base_it = pool.get('0')\n"
+        "                    if not base_it.measurements:\n"
+        "                        res = await client.call_tool('submit_experiment', {\n"
+        "                            'exploration_id': '0',\n"
+        "                            'evaluation_mode': 'full',\n"
+        "                            'experiment_spec': 'python eval_kernel.py --condition c16',\n"
+        "                            'target_metrics': [{'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s', 'direction': 'higher'}],\n"
+        "                        })\n"
+        "                        assert not tool_err(res), res\n"
+        "                    else:\n"
+        "                        res = await client.call_tool('submit_for_check', {\n"
+        "                            'exploration_id': '0',\n"
+        "                            'intent': 'accept',\n"
+        "                            'summary': 'Baseline #0 measured at 100.0 tok/s.',\n"
+        "                            'causal_notes': 'Calibrated unmodified #0 throughput floor at 100.0 tok/s.',\n"
+        "                            'adopted_conditions': ['c16'],\n"
+        "                        })\n"
+        "                        assert not tool_err(res), res\n"
+        "                    return\n"
+        "                cand1 = pool.get('1')\n"
+        "                if not cand1.measurements:\n"
+        "                    ws1 = pathlib.Path(str(cand1.code_workspace_path))\n"
+        "                    (ws1 / 'kernel.py').write_text('tile = 64\\n' * 45, encoding='utf-8')\n"
+        "                    res = await client.call_tool('submit_experiment', {\n"
+        "                        'exploration_id': '1',\n"
+        "                        'evaluation_mode': 'full',\n"
+        "                        'probe_command': 'python -c \"import pathlib; assert len(pathlib.Path(\\'kernel.py\\').read_text().splitlines()) == 45\"',\n"
+        "                        'probe_summary': '64-element CTA tile passes c16 replay (+65% vs #0) and c1 edge-batch fp16 regression check.',\n"
+        "                        'experiment_spec': 'python eval_kernel.py --condition c16',\n"
+        "                        'causal_notes': 'Target c16 and non-target c1 parity probes passed in <1s.',\n"
+        "                        'target_metrics': [{\n"
+        "                            'condition': 'c16', 'metric': 'throughput', 'unit': 'tok/s',\n"
+        "                            'direction': 'higher', 'expected_value': 165.0,\n"
+        "                        }],\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                else:\n"
@@ -399,13 +408,12 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        if wd_ckpt.is_file() and json.loads(wd_ckpt.read_text(encoding='utf-8')).get('initial_checkin_done'):\n"
         "                            break\n"
         "                        time.sleep(0.05)\n"
-        "                    res = await client.call_tool('submit_next_action', {\n"
+        "                    res = await client.call_tool('submit_for_check', {\n"
         "                        'exploration_id': '1',\n"
-        "                        'action': 'finish',\n"
-        "                        'analysis_summary': 'TiledKernel reached 168.0 tok/s (+68%) on c16.',\n"
+        "                        'intent': 'finish',\n"
+        "                        'summary': 'TiledKernel reached 168.0 tok/s (+68%) on c16.',\n"
         "                        'causal_notes': 'Measured 168.0 tok/s (+68%) matching 165.0 tok/s target; disproved knowledge/inference/naive-unroll.md above tile=64 due to register spill.',\n"
         "                        'adopted_conditions': ['c16'],\n"
-        "                        'publish': True,\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                return\n\n"
@@ -529,21 +537,21 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             assert 0 < len(rec_bytes) < 8192
             rec_text = rec_bytes.decode("utf-8")
             assert "**" not in rec_text
-            assert "## Evaluation & Targets" in rec_text
-            assert "## Outcome & Causal Notes" in rec_text
+            assert "## Plan & Expectations" in rec_text
+            assert "## Progress & Experiment Log" in rec_text
+            assert "## Checker Official Conclusion & Expectation Reconciliation" in rec_text
         win_record_text = pool.item_file("1", "record.md", name=win_item.name).read_text(
             encoding="utf-8"
         )
-        assert "## Fast Probe (<15s)" in win_record_text
+        assert "Candidate #1 verified cleanly." in win_record_text
         assert "knowledge/inference/naive-unroll.md" in win_record_text
         assert {
             "operator_intent.md",
             "target_profile.md",
-            "codebase_hotspots.md",
             "report.md",
         }.issubset({p.name for p in sess_dir.glob("*.md")})
         assert (sess_dir / "report.md").is_file()
-        assert (sess_dir / "explorations" / "frontier_brief.md").is_file()
+        assert (sess_dir / "explorations" / "exploration_map.md").is_file()
 
         kb_dir = sess_dir / "knowledge"
         assert (kb_dir / "index.md").is_file()
@@ -651,9 +659,9 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         )
         ranked = rank_mature_frontier_nodes(rw_pool.list())
         assert [it.exploration_id for it in ranked] == ["1", bloated_id]
-        brief_text = write_frontier_brief(rw_pool, goal="Maximize c16 kernel throughput").read_text(
-            encoding="utf-8"
-        )
+        brief_text = write_exploration_map(
+            rw_pool, goal="Maximize c16 kernel throughput"
+        ).read_text(encoding="utf-8")
         assert "LOC: 45L" in brief_text and "LOC: 420L" in brief_text
 
 
@@ -786,7 +794,7 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         ),
         task_revision_number=1,
     )
-    unmeasured_id = pool.add(
+    pool.add(
         ExplorationItem(
             name="UnmeasuredRetired",
             description="Retired without valid measurement",
@@ -898,110 +906,21 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         next_wf = next_runner.workflow
         assert isinstance(next_wf, forersi.TaskDefaultWorkflow)
         next_wf.task.publish_task(sub)
-
-        for bad_ids in (["999"], [reclaimed_retired_id], [unmeasured_id]):
-            with pytest.raises(ValueError):
-                plan_reference_adoption(
-                    ReferenceAdoptionSubmission(
-                        nodes=[
-                            ReferenceNodeSelection(session=prior_name, exploration_id=eid)
-                            for eid in bad_ids
-                        ],
-                        rationale="reject invalid or anchorless non-mature node",
-                    ),
-                    workflow=next_wf,
-                )
-
-        plan = plan_reference_adoption(
-            ReferenceAdoptionSubmission(
-                nodes=[
-                    ReferenceNodeSelection(session=prior_name, exploration_id="0"),
-                    ReferenceNodeSelection(session=prior_name, exploration_id=leaf_id),
-                    ReferenceNodeSelection(session=prior_name, exploration_id=reclaimed_retired_id),
-                ],
-                rationale="Adopt #0, mature #1, and reclaimed retired #2 snapshot.",
-            ),
-            workflow=next_wf,
+        assert any(
+            ref.directory.resolve() == ro_ref_dir.resolve() for ref in next_wf.reference_sessions
         )
-        committed = commit_reference_adoption(
-            plan,
-            workflow=next_wf,
-            workgroup_name="explorers",
-            explorer_name="explorer-1",
-            checker_name="checker-1",
-            checker_reason="Verified parity.",
+        inline_supplement = clean_inline_record_markdown(
+            relocated_rec1_text, item=relocated_pool.get(leaf_id)
         )
-        assert committed == ["0", "1", "2"]
-        adopted_leaf = next_wf.exploration_pool.get("1")
-        assert adopted_leaf.status == "mature"
-        assert adopted_leaf.reused_from == f"{prior_name} #{leaf_id}"
-        assert "cuts dispatch overhead" in adopted_leaf.probe_summary
-        assert "c1 parity intact" in adopted_leaf.causal_notes
-        adopted_leaf_record = next_wf.exploration_pool.item_file(
-            "1", "record.md", name=adopted_leaf.name
-        ).read_bytes()
-        assert 0 < len(adopted_leaf_record) < 8192
-        adopted_leaf_text = adopted_leaf_record.decode("utf-8")
-        assert adopted_leaf_text.count("# #1: FrontierWin") == 1
-        assert adopted_leaf_text.count("- Status:") == 1
-        assert adopted_leaf_text.count("## Fast Probe (<15s)") == 1
-        assert "### Follow-up context" in adopted_leaf_text
-        inline_supplement = clean_inline_record_markdown(adopted_leaf_text, item=adopted_leaf)
         assert "# #1: FrontierWin" not in inline_supplement
         assert "- Status:" not in inline_supplement
-        assert "### Adopted from reference session" in inline_supplement
         assert "### Follow-up context" in inline_supplement
-        assert (Path(adopted_leaf.code_workspace_path or "") / "fastpath.py").is_file()
-        adopted_snap = next_wf.exploration_pool.get("2")
-        assert adopted_snap.status == "retired"
-        assert (Path(adopted_snap.code_workspace_path or "") / "reclaimed_opt.py").is_file()
     finally:
         for locked_p in reversed(locked_ro_dirs):
             locked_p.chmod(0o755)
             for child in locked_p.iterdir():
                 if child.is_file() and not child.is_symlink():
                     child.chmod(0o644)
-
-    archive_dir = next_wf.session_directory / "runtime" / "reference_shared_archive" / prior_name
-    assert (archive_dir / "messages" / "global.md").is_file()
-    assert (archive_dir / "explorers.md").is_file()
-    assert (archive_dir / "one_off_scratch_dump.py").is_file()
-    assert (archive_dir / "target_profile.md").is_file()
-    assert (archive_dir / "experiment_runbook.md").is_file()
-    assert (next_wf.session_directory / "target_profile.md").is_file()
-    assert (next_wf.session_directory / "eval_probe.py").is_file()
-    assert not (next_wf.session_directory / "messages").exists()
-    assert not (next_wf.session_directory / "explorers.md").exists()
-    assert not (next_wf.session_directory / "one_off_scratch_dump.py").exists()
-
-    # Adopting a reclaimed `status="mature"` node alone directly seeds `#0`.
-    direct_runner = WorkflowRunner(
-        forersi.TaskInferenceWorkflow,
-        WorkflowConfig(workflow_name="task-inference", references=(prior_name,)),
-        "direct-s3",
-        output_dir,
-        cache_dir=cache_dir,
-    )
-    direct_wf = direct_runner.workflow
-    assert isinstance(direct_wf, forersi.TaskDefaultWorkflow)
-    direct_wf.task.publish_task(sub)
-    direct_plan = plan_reference_adoption(
-        ReferenceAdoptionSubmission(
-            nodes=[ReferenceNodeSelection(session=prior_name, exploration_id=reclaimed_mature_id)],
-            rationale="Adopt reclaimed mature node directly as #0.",
-        ),
-        workflow=direct_wf,
-    )
-    assert commit_reference_adoption(
-        direct_plan,
-        workflow=direct_wf,
-        workgroup_name="explorers",
-        explorer_name="explorer-1",
-        checker_name="checker-1",
-        checker_reason="Verified reclaimed reconstruction.",
-    ) == ["0"]
-    root0 = direct_wf.exploration_pool.get("0")
-    assert (Path(root0.code_workspace_path or "") / "reclaimed_mature.py").is_file()
 
 
 @pytest.mark.asyncio
@@ -1182,7 +1101,7 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             )
             write_private_text(bad_tpl_overlay / "README.md", "# Bad Template Overlay\n")
             write_private_text(
-                bad_tpl_overlay / "prompts" / "explorer" / "study_framework.j2",
+                bad_tpl_overlay / "prompts" / "explorer" / "study.j2",
                 "Bad json filter: {{ missing_overlay_variable | tojson }}\n",
             )
             write_private_text(
@@ -1198,10 +1117,10 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             )
             await wf.activate_workflow_directory(bad_tpl_overlay)
             fallback_rendered = wf.render_role_prompt(
-                "explorer/study_framework.j2",
+                "explorer/study.j2",
                 {"task_file": sess_dir / "runtime" / "task" / "revision_1.json", "feedback": None},
             )
-            assert "STUDY_PRIMARY" in fallback_rendered
+            assert "STUDY" in fallback_rendered
             assert (
                 wf.active_overlay is not None
                 and wf.active_overlay.workflow_cls.__name__ == "EvolvedTaskDefaultWorkflow"

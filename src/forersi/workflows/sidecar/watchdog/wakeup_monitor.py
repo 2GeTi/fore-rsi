@@ -1104,7 +1104,8 @@ def _evaluate_queue_circuit_breakers(
             for p in pulses
             if (p.role or "") == "Explorer"
             and p.state == "running"
-            and (p.step or "").strip().lower() in ("implement_and_probe", "select_direction")
+            and (p.step or "").strip().lower()
+            in ("work", "implement_and_probe", "select_direction")
         ]
         unsnoozed_explorers = [p for p in active_explorers if not _is_member_step_snoozed(ckpt, p)]
         if (

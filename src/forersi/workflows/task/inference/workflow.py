@@ -31,9 +31,9 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     Specialization architecture:
         Coordinator            --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
                                    targets into versioned `TaskSubmission`s and `operator_intent.md`
-        Explorers              --> run single-writer `STUDY_PRIMARY` + `#0` baseline setup (or adopt clean
-                                   `--reference` nodes) before dynamic `1 -> K -> 1` slot scaling across
-                                   orthogonal kernel/runtime tracks
+        Explorers              --> 5-step nonlinear StateGraph (`STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`
+                                   and unique `WORK -> BLIND_CHECK` exit) scaling `1 -> K -> 1` across orthogonal
+                                   kernel/runtime tracks (with read-only `--reference` session directories)
         Experimenter           --> inspect live chip SKU, interconnect (`topo`), NUMA, & caches in parallel
                                    inside `runtime/eval/workers/<seat>/`
         Workgroups             --> maintain continuous warm conversations, consult `knowledge/` +

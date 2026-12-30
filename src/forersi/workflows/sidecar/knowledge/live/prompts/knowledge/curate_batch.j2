@@ -10,7 +10,7 @@ Direct note:
 
 {% endif -%}
 Live wiki turn #{{ curation_turn_number }} (`wake_reason={{ wake_reason | default("periodic_curation") }}`) for `{{ target_session_directory }}` (network: `{{ network_reachability | default("open") }}`).
-- Edit inside private draft directory: `{{ draft_knowledge_dir }}` (index: `{{ draft_index_path }}`; published atomically to `{{ target_knowledge_dir }}` on `{{ tool }}`){% if resumed_draft | default(false) %} — resumed unfinished draft from prior interrupted turn{% endif %}
+- Edit inside private draft directory: `{{ draft_knowledge_dir }}` (index: `{{ draft_index_path }}`; published atomically to `{{ target_knowledge_dir }}` on `{{ tool }}`){% if resumed_draft | default(false) %}; resumed unfinished draft from prior interrupted turn{% endif %}
 {% if draft_overlay_dir %}- Private local overlay draft: `{{ draft_overlay_dir }}` (published atomically to `{{ paired_overlay_dir }}`; never create `index.md` here)
 {% endif %}- Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}
 {% if focus_notes %}- Requested focus from teammate / Watchdog / Coordinator:
@@ -20,7 +20,7 @@ Live wiki turn #{{ curation_turn_number }} (`wake_reason={{ wake_reason | defaul
 Primary evidence coordinates (inspect FIRST before reading any author narrative):
 - Raw transcripts: `{{ transcripts_dir }}`
 - External primary cache: repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
-- Shared context: {% if target_profile_exists | default(false) %}`{{ target_profile_path }}`, {% endif %}`{{ frontier_brief_path }}`, `{{ target_session_directory }}/explorations/lineage.sqlite3`
+- Shared context: {% if target_profile_exists | default(false) %}`{{ target_profile_path }}`, {% endif %}`{{ exploration_map_path }}`, `{{ target_session_directory }}/explorations/lineage.sqlite3`
 {% if primary_node_lines %}- Baseline and recent settled workspaces / patches / raw `artifacts/` / `experiment_report.json`:
 {% for line in primary_node_lines %}{{ line }}
 {% endfor %}{% endif %}
@@ -30,6 +30,6 @@ Primary evidence coordinates (inspect FIRST before reading any author narrative)
 4. If you uncovered a high-leverage external technique or a shared pitfall relevant to an active explorer, send that explorer a natural one-line heads-up via `send_team_message(scope="member", target="<workgroup>/<member>")` with the card path and takeaway.
 5. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
 {% if record_claim_lines %}
-Author `record.md` summaries (unverified claim list — inspect ONLY AFTER checking primary code and `artifacts/` above):
+Author `record.md` summaries (unverified claim list; inspect ONLY AFTER checking primary code and `artifacts/` above):
 {% for line in record_claim_lines %}{{ line }}
 {% endfor %}{% endif %}

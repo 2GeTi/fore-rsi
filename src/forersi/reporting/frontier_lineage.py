@@ -606,8 +606,9 @@ def format_mature_brief_metrics(
     if nm and nm.headlines:
         return "; ".join(nm.headlines[:3])
     return (
-        item.experiment_summary
-        or item.analysis_summary
+        item.checker_conclusion
+        or item.experiment_summary
+        or item.branch_stop_reason
         or ("非指标型里程碑" if is_zh else "unmeasured milestone")
     )
 

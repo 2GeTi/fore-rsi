@@ -919,7 +919,7 @@ async def apply_watchdog_decision(
         report_lines.append(
             f"- Direct `<1s` `kick_and_respawn` on `{decision.kick_target_member}` "
             f"(applied={kicked_ok}, disposition={decision.kick_disposition}, "
-            f"reset_to={'STUDY_PRIMARY' if decision.kick_requires_restudy else 'SELECT_DIRECTION'})"
+            f"reset_to={'STUDY' if decision.kick_requires_restudy else 'SELECT_DIRECTION'})"
         )
 
     elif (

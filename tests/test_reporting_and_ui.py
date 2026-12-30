@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from forersi.reporting.frontier_brief import write_frontier_brief
+from forersi.reporting.exploration_map import write_exploration_map
 from forersi.reporting.task_report import write_task_report
 from forersi.ui.tui.work_progress.app import WorkProgressApp
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal
@@ -26,22 +26,22 @@ from .test_stores_and_git_lineage import build_sample_submission
 
 __all__ = [
     "test_headless_work_progress_app_graphs_and_live_light_theme",
-    "test_reporting_markdown_frontier_brief_and_progress_charts",
+    "test_reporting_markdown_exploration_map_and_progress_charts",
     "test_width_80_budget_harness_modal_layout_and_preset_stacking",
 ]
 
 
-def test_reporting_markdown_frontier_brief_and_progress_charts(
+def test_reporting_markdown_exploration_map_and_progress_charts(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Render `report.md`, `frontier_brief.md`, and paired PNG/SVG milestone/search charts."""
+    """Render `report.md`, `exploration_map.md`, and paired PNG/SVG milestone/search charts."""
     pool = seed_measured_pool(isolated_forersi_sandbox)
     submission = build_sample_submission("Maximize C=16 output token throughput.")
     report_path = write_task_report(
         pool,
         submission.goal,
     )
-    brief_path = write_frontier_brief(
+    brief_path = write_exploration_map(
         pool,
         submission.goal,
     )

@@ -1055,8 +1055,8 @@ class KnowledgeWorkflowBase[
             "eval_workers_directory": (
                 target_session / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
             ).resolve(),
-            "frontier_brief_path": (
-                target_session / "explorations" / "frontier_brief.md"
+            "exploration_map_path": (
+                target_session / "explorations" / "exploration_map.md"
             ).resolve(),
             "operator_intent_path": operator_intent_file_path(target_session),
             "local_operator_intent_path": local_intent,
@@ -1298,7 +1298,7 @@ class KnowledgeWorkflowBase[
             agent.active_before_digest = None
 
     def refresh_mounted_knowledge_stores(self) -> None:
-        """Refresh session `KnowledgeStore` views and trigger `report.md` / `frontier_brief.md` republish."""
+        """Refresh session `KnowledgeStore` views and trigger `report.md` / `exploration_map.md` republish."""
         self.refresh_session_knowledge()
         self.on_session_knowledge_refreshed()
         if self.attached_parent is not None:

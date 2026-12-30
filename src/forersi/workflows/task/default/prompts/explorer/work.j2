@@ -1,0 +1,34 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Work on node `#{{ exploration_item.exploration_id }}` ({{ exploration_item.name }}).
+
+{{ exploration_item.description }}
+- Writable checkout: `{{ exploration_item.code_workspace_path }}` | Working record: `{{ exploration_record_path }}` | Raw `artifacts/`: `{{ artifacts_directory }}`
+- Parent node(s): {{ exploration_item.parent_exploration_ids | human_list(prefix="#", empty="none (root)", code=true) }}{% if parent_workspaces is defined and parent_workspaces %} ({% for pid, pws in parent_workspaces %}`#{{ pid }}` at `{{ pws }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}{% if provisioned_from_parent_id is defined and provisioned_from_parent_id %}; workspace initialized from `#{{ provisioned_from_parent_id }}`{% endif %}.
+{% block extra_context_paths %}{% endblock %}{% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
+{% endif %}{% if reference_directories is defined and reference_directories %}- Read-only `--reference` directories: {{ reference_directories | human_list(code=true) }}.
+{% endif %}{% if feedback is defined and feedback %}- Feedback from Checker / Experimenter / Watchdog: {{ feedback }}
+{% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores vs `#0` and landmarks: {{ comparison_catalog | human_catalog }}.
+{% endif %}{% if exploration_item.target_metrics %}- Declared target metrics: {{ exploration_item.target_metrics | human_metrics }}.
+{% endif %}{% if exploration_item.experiment_result or experiment_results %}
+Latest objective evaluation evidence (always inspect raw `{{ artifacts_directory }}` firsthand):
+{% if exploration_item.experiment_summary %}- Experimenter note: {{ exploration_item.experiment_summary }}
+{% endif %}{% if exploration_item.measurements %}- Recorded measurements: {{ exploration_item.measurements | human_metrics }}.
+{% endif %}{% if experiment_results %}- Submitted label runs: {% for rec in experiment_results %}`{{ rec.label }}` ({{ rec.summary or 'ok' }}){% if not loop.last %}, {% endif %}{% endfor %}.
+{% endif %}{% endif %}
+{% if exploration_item.exploration_id == "0" %}
+{% if is_greenfield | default(false) %}- Greenfield `#0`: write the smallest clean runnable baseline inside `{{ exploration_item.code_workspace_path }}`, verify it runs cleanly, queue it via `submit_experiment`{% if has_experimenter | default(true) %} to `Experimenter`{% endif %}, and once measured submit `#0` via `submit_for_check(intent="accept", ...)`.
+{% else %}- Brownfield `#0`: keep the baseline checkout unmodified inside `{{ exploration_item.code_workspace_path }}`, queue canonical `#0` evaluation via `submit_experiment`, inspect raw `artifacts/`, and submit `#0` via `submit_for_check(intent="accept", ...)`.
+{% endif %}{% else %}
+{% include "principles/periodic_principles_refresh.j2" %}
+{% block implementation_and_eval_guidance %}- Read complete owning modules and callers before editing, test risky assumptions cheaply when practical (no rigid mandatory pre-coding slice ritual), and keep the checkout clean before queueing or checking.
+- When experiment results return (especially if scores are flat or regressed), read the complete firsthand raw outputs and logs in `{{ artifacts_directory }}` from top to bottom (never just glance at the final tail lines or the overall headline score) to understand what actually happened. If you are unsure about the root cause or considering retiring the branch, submit to `BLIND_CHECK` via `submit_for_check` and diagnose it together with `Checker`.{% endblock %}
+{% endif %}
+
+Choose one of the 3 outgoing steps in this turn (explain your causal reasoning, firsthand artifact findings, and complete modules checked in visible prose):
+1. `enter_study(focus=...)`: jump into lock-free `STUDY` carrying this exact workspace whenever you hit an unfamiliar mechanism, API, error, or unexpected result.
+2. `submit_experiment(exploration_id="{{ exploration_item.exploration_id }}", ...)`: queue this checkout to `Experimenter` and wait at zero tokens until objective results return here to `WORK`. In `experiment_spec`, state clearly what question or hypothesis you want verified (and any optional hints); never bind `Experimenter` to copy inefficient commands, as `Experimenter` has full authority to optimize execution, batching, caching, and orchestration.
+3. `submit_for_check(exploration_id="{{ exploration_item.exploration_id }}", intent="accept" | "retire" | "finish", summary=..., ...)`: the sole settlement/exit path (`BLIND_CHECK`). Pass your concise process summary and firsthand observations in `summary` / `causal_notes` (do not self-declare the official node verdict). Use `intent="accept"` (passing non-regressing `adopted_conditions`, or `[]` for stepping stones/reusable work) or `intent="finish"` when ready to enter the tree, OR `intent="retire"` whenever you feel unsure or believe the branch should close; independent `Checker` audits firsthand code and `artifacts/`, writes the official node conclusion and expectation reconciliation, and decides `SELECT_DIRECTION`, `WORK`, or `STUDY`.

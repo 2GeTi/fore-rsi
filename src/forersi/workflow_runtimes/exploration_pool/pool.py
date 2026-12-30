@@ -4,9 +4,9 @@
 """Transactional SQLite and Markdown exploration lineage store (`ExplorationPool`).
 
 `ExplorationPool` owns `<session>/explorations/lineage.sqlite3` and each item's `<id>-<label>/`
-directory (`record.md` and `progress.md`). Active workflows open the pool in read-write mode to
-register items, record reviews and measurements, and publish team slot occupancy; viewers such as
-`WorkProgressApp` and `write_task_report` read consistent snapshots without mutating saved sessions.
+directory (`record.md`). Active workflows open the pool in read-write mode to register items,
+record reviews and measurements, and publish team slot occupancy; viewers such as `WorkProgressApp`
+and `write_task_report` read consistent snapshots without mutating saved sessions.
 """
 
 from __future__ import annotations
@@ -40,7 +40,6 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_DB_FILENAME,
     EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
-    PROGRESS_FILENAME,
     SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationItemStatus,
@@ -51,7 +50,6 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     merge_closed_active_work_interval,
 )
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
-    progress_markdown,
     record_markdown,
 )
 from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
@@ -71,7 +69,6 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     read_items,
     read_only_sqlite_uri,
     row_values,
-    sync_progress_file,
     sync_record_file,
     sync_report_json_measurements,
     validate_exploration_schema,
@@ -239,7 +236,7 @@ class ExplorationPool:
             --> update(status="mature" | "retired")
 
     Every graph write executes inside `BEGIN IMMEDIATE` and pairs filesystem mutations
-    (`record.md`, `progress.md`, directory renames) with an `ExitStack` rollback log so SQLite
+    (`record.md`, directory renames) with an `ExitStack` rollback log so SQLite
     rows and item files stay consistent on failure.
     """
 
@@ -532,7 +529,7 @@ class ExplorationPool:
             BEGIN IMMEDIATE --> allocate next numeric ID (or check explicit ID uniqueness)
                 --> validate acyclic parent links --> [optional] allocate `<workspace_root>/<id>-<name>`
                 --> stamp active-runtime timing & evaluation step --> INSERT row into `explorations`
-                --> create `<id>-<name>/` with `record.md` and `progress.md`
+                --> create `<id>-<name>/` with `record.md`
                 --> COMMIT (or unwind created files via `ExitStack`) --> fire `on_update`
         """
         with self.write_transaction() as (database, undo):
@@ -602,9 +599,6 @@ class ExplorationPool:
             record = directory / EXPLORATION_RECORD_FILENAME
             write_private_text(record, initial_record_markdown(item, extra_entry=record_entry))
             undo.callback(record.unlink)
-            progress = directory / PROGRESS_FILENAME
-            write_private_text(progress, progress_markdown(item))
-            undo.callback(progress.unlink)
 
         exploration.exploration_id = exploration_id
         exploration.task_revision_number = task_revision_number
@@ -632,7 +626,7 @@ class ExplorationPool:
         parent_entries: Mapping[str, str] | None = None,
         **fields: object,
     ) -> ExplorationItem:
-        """Update an exploration node, refresh `record.md` and `progress.md`, and append follow-ups.
+        """Update an exploration node, refresh `record.md`, and append follow-ups.
 
         Pass `reset_experiment="advance"` to archive the completed stage into
         `prior_stage_evaluations` and `experiment_report.stage-<k>-<tag>.{json,md}`, or
@@ -642,7 +636,7 @@ class ExplorationPool:
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> merge & validate `ExplorationItem` --> recheck parent DAG & ancestors
                 --> stamp evaluation completion / node settlement timing --> UPDATE `explorations` row
-                --> rename item directory if `name` changed --> sync `progress.md` and `record.md`
+                --> rename item directory if `name` changed --> sync `record.md`
                 --> append optional `record_entry` and attributed follow-ups on ancestor items
                 --> COMMIT (or restore files via `ExitStack`) --> fire `on_update`
         """
@@ -726,7 +720,6 @@ class ExplorationPool:
             if directory != previous_dir:
                 replace_path(previous_dir, directory)
                 undo.callback(replace_path, directory, previous_dir)
-            sync_progress_file(directory, item, updated, undo)
             sync_record_file(directory, item, updated, undo, extra_entry=record_entry)
             self.append_parent_followups(exploration_id, directory, parents, undo)
         became_reclaimable = (
@@ -879,7 +872,7 @@ class ExplorationPool:
             validate records & stamp UTC `submitted_at` --> BEGIN IMMEDIATE
                 --> fetch each `candidate_id` --> append records & merge optional `extra_updates`
                 --> transition `queued_for_experiment`/`experimenting` -> `exploring` (optional)
-                --> UPDATE `explorations` & sync `progress.md`/`record.md`
+                --> UPDATE `explorations` & sync `record.md`
                 --> COMMIT (or rollback all rows & files) --> fire `on_update`
         """
         raw_batch = [results] if isinstance(results, ExperimentResultRecord) else list(results)
@@ -966,7 +959,6 @@ class ExplorationPool:
                 )
                 database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
                 directory = self.item_directory(candidate_id, updated.name)
-                sync_progress_file(directory, item, updated, undo, only_if_exists=True)
                 sync_record_file(directory, item, updated, undo, only_if_exists=True)
 
         return stamped_records
@@ -1014,6 +1006,7 @@ class ExplorationPool:
         pending_reusable_contributions: Sequence[str] | None = None,
         checker_name: str | None = None,
         checker_model: str | None = None,
+        checker_conclusion: str | None = None,
     ) -> builtins.list[str]:
         """Mark distorted `"valid"` or `"reference"` measurements on `exploration_id` as `"failed"`.
 
@@ -1021,14 +1014,14 @@ class ExplorationPool:
         prior stages, archives unverified `analysis_summary`, `experiment_summary`, and
         `reusable_contributions` into `record.md` and clears those promotional fields atomically so
         both `Checker` and `Watchdog` invalidation paths leave identical failed-trace lineage without
-        leaking invalidated performance claims into `frontier_brief.md` or `report.md`.
+        leaking invalidated performance claims into `exploration_map.md` or `report.md`.
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> rewrite matching `"valid"`/`"reference"` rows to `status="failed", value=None`
                 --> strip invalidated conditions from `adopted_conditions` (retiring non-`#0` nodes when
                     `retire=True` or when a `mature` node is left without valid metrics/adopted conditions)
                 --> archive & clear unverified claims when zero `"valid"`/`"reference"` rows remain
-                --> rewrite `experiment_report*.json`, append note to `record.md`, & sync `progress.md`
+                --> rewrite `experiment_report*.json` & sync `record.md`
                 --> COMMIT --> fire `on_update`
         """
         clean_reason = " ".join(reason.split()).strip()
@@ -1087,6 +1080,7 @@ class ExplorationPool:
                 (retire and exploration_id != BASELINE_ID)
                 or checker_name is not None
                 or checker_model is not None
+                or checker_conclusion is not None
             )
             if (
                 not active_changed
@@ -1161,6 +1155,11 @@ class ExplorationPool:
                     "checker_model": (
                         checker_model if checker_model is not None else item.checker_model
                     ),
+                    "checker_conclusion": (
+                        checker_conclusion.strip()
+                        if (checker_conclusion is not None and checker_conclusion.strip())
+                        else item.checker_conclusion
+                    ),
                 },
                 context={"from_storage": True},
             )
@@ -1224,7 +1223,6 @@ class ExplorationPool:
                 undo,
                 extra_entry="\n\n".join(note_sections),
             )
-            sync_progress_file(directory, item, updated, undo)
         became_reclaimable = (
             updated.status in SETTLED_EXPLORATION_STATUSES
             and not updated.cleanup_pending
@@ -1650,7 +1648,8 @@ class ExplorationPool:
         sync_progress: bool = True,
         require_open_span: bool = False,
     ) -> None:
-        """Write active-work timing fields onto `explorations` and optionally refresh `progress.md`."""
+        """Write active-work timing fields onto `explorations`."""
+        _ = undo, sync_progress
         updated = item.model_copy(update=dict(updates))
         where_clause = (
             "WHERE exploration_id = ? AND active_work_started_at_seconds IS NOT NULL"
@@ -1668,9 +1667,6 @@ class ExplorationPool:
                 exploration_id,
             ),
         )
-        if sync_progress:
-            directory = self.item_directory(exploration_id, updated.name)
-            sync_progress_file(directory, item, updated, undo, only_if_exists=True)
 
     def restore_closed_active_work_spans(
         self,
@@ -1887,7 +1883,7 @@ class ExplorationPool:
             )
 
     def initialize_schema(self) -> None:
-        """Create SQLite tables, indexes, and missing `progress.md` summaries on writable startup."""
+        """Create SQLite tables, indexes, and missing `record.md` summaries on writable startup."""
         with self.connection() as database, database:
             with suppress(sqlite3.OperationalError):
                 database.execute("PRAGMA journal_mode=WAL")
@@ -1933,10 +1929,6 @@ class ExplorationPool:
             for row in database.execute("SELECT * FROM explorations"):
                 decoded_item = item_from_row(row, session_directory=self.directory.parent)
                 item_dir = self.item_directory(row["exploration_id"], row["name"])
-                path = item_dir / PROGRESS_FILENAME
-                text = progress_markdown(decoded_item)
-                if not path.exists() or path.read_text(encoding="utf-8") != text:
-                    write_private_text(path, text)
                 rec_path = item_dir / EXPLORATION_RECORD_FILENAME
                 if not rec_path.exists() or rec_path.stat().st_size == 0:
                     write_private_text(rec_path, record_markdown(decoded_item))

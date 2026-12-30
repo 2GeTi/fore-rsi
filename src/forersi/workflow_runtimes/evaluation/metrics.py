@@ -33,13 +33,13 @@ if TYPE_CHECKING:
 type ComparisonKey = tuple[str, str, str, str]
 type AnchorVerdict = Literal["BEAT", "MATCHED", "BEHIND", "GAP"]
 
-FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
+EXPLORATION_MAP_FILENAME = "exploration_map.md"
 _WILDCARD_LANDMARK_CONDITIONS: frozenset[str] = frozenset({"", "default", "*"})
 _SEAT_ROTATION_RE = re.compile(r"^([a-z0-9_]+-\d+)(?:-(\d+))?$")
 
 __all__ = [
     "BASELINE_ID",
-    "FRONTIER_BRIEF_FILENAME",
+    "EXPLORATION_MAP_FILENAME",
     "AnchorDelta",
     "AnchorGapSummary",
     "AnchorVerdict",

@@ -6,7 +6,7 @@
 Both Task-layer workflows (`TaskDefaultWorkflow`, `TaskInferenceWorkflow`) and Workflow-layer RSI workflows
 (`RsiDefaultWorkflow`) operate over the same session stores (`Task`, `ExplorationPool`,
 `SharedDocs`, `KnowledgeStore`), standby/resume/stop control files, singleflight `report.md` /
-`frontier_brief.md` publishing, and entry `Coordinator` task intake. `TaskPoolWorkflow` and
+`exploration_map.md` publishing, and entry `Coordinator` task intake. `TaskPoolWorkflow` and
 `BaseCoordinatorAgent` own that shared session lifecycle in one place so concrete workflows only
 implement their role orchestration and domain validation rules.
 """
@@ -80,7 +80,7 @@ from forersi.workflow_runtimes.coordinator_loop import (
     pop_coordinator_events,
     write_coordinator_register,
 )
-from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
+from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -257,8 +257,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             elapsed_clock=lambda: self.task.elapsed_seconds,
         )
         self.exploration_pool.clear_open_active_work_spans()
-        self.frontier_brief_path = (
-            self.exploration_pool.directory / FRONTIER_BRIEF_FILENAME
+        self.exploration_map_path = (
+            self.exploration_pool.directory / EXPLORATION_MAP_FILENAME
         ).resolve()
         self.knowledge_store = KnowledgeStore(
             self.session_directory,
@@ -277,7 +277,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.resume_guidance_sent = False
         self.report_requested = asyncio.Event()
         self.report_lock = asyncio.Lock()
-        self.frontier_brief_lock = asyncio.Lock()
+        self.exploration_map_lock = asyncio.Lock()
         self.report_publisher_active = False
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
@@ -547,8 +547,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                         paths.append(doc)
                         if len(paths) >= 6:
                             break
-        if self.frontier_brief_path.is_file() and self.frontier_brief_path not in paths:
-            paths.append(self.frontier_brief_path)
+        if self.exploration_map_path.is_file() and self.exploration_map_path not in paths:
+            paths.append(self.exploration_map_path)
         return tuple(paths)
 
     def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
@@ -1319,7 +1319,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             "knowledge_store": self.knowledge_store,
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
-            "frontier_brief_path": self.frontier_brief_path,
+            "exploration_map_path": self.exploration_map_path,
             "reference_sessions": self.reference_sessions,
             "session_skills": self.session_skills,
             "session_skills_directory": (
@@ -1973,11 +1973,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_requested.set()
 
     async def ensure_fresh_report(self, *, wait_for_full_report: bool | None = None) -> Path:
-        """Refresh `frontier_brief.md` immediately and flush or wake `report.md` publication.
+        """Refresh `exploration_map.md` immediately and flush or wake `report.md` publication.
 
         When the background `publish_task_reports` loop is active (and `wait_for_full_report` is
-        not `True`), updates `explorations/frontier_brief.md` under its lightweight
-        `frontier_brief_lock` (`<20ms`) and wakes `publish_task_reports` asynchronously so
+        not `True`), updates `explorations/exploration_map.md` under its lightweight
+        `exploration_map_lock` (`<20ms`) and wakes `publish_task_reports` asynchronously so
         agent turns and MCP tools never block behind Matplotlib chart rendering. When no
         background publisher is active or during shutdown/finalization, flushes `publish_task_report`
         synchronously.
@@ -1989,7 +1989,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             or self.report_flushed_seq < self.report_dirty_seq
             or kb_dirty
             or report_missing
-            or not self.frontier_brief_path.is_file()
+            or not self.exploration_map_path.is_file()
         )
         if is_dirty:
             use_fast_brief = wait_for_full_report is False or (
@@ -1998,7 +1998,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 and not self.shutting_down
             )
             if use_fast_brief:
-                await self.refresh_frontier_brief()
+                await self.refresh_exploration_map()
                 if kb_dirty or report_missing or self.report_flushed_seq >= self.report_dirty_seq:
                     self.request_report_refresh()
                 else:
@@ -2010,18 +2010,18 @@ class TaskPoolWorkflow(BaseWorkflow):
                 await self.publish_task_report(min_seq=needed_seq)
         return self.overview_report_path
 
-    async def refresh_frontier_brief(self, *, outcome: str | None = None) -> None:
-        """Refresh `explorations/frontier_brief.md` under `frontier_brief_lock` (decoupled from charts)."""
+    async def refresh_exploration_map(self, *, outcome: str | None = None) -> None:
+        """Refresh `explorations/exploration_map.md` under `exploration_map_lock` (decoupled from charts)."""
         if self.storage_abandoned:
             return
         revision = self.task.current_task
         if revision is None:
             return
         effective_outcome = outcome if outcome is not None else self.report_outcome
-        async with self.frontier_brief_lock:
+        async with self.exploration_map_lock:
             brief_task = asyncio.create_task(
                 asyncio.to_thread(
-                    self.render_session_frontier_brief,
+                    self.render_session_exploration_map,
                     self.exploration_pool,
                     revision.task_submission.goal,
                     outcome=effective_outcome,
@@ -2029,14 +2029,14 @@ class TaskPoolWorkflow(BaseWorkflow):
                     knowledge_store=self.knowledge_store,
                 )
             )
-            # Invariant: Wait for any in-flight brief/archive write before releasing `frontier_brief_lock`.
+            # Invariant: Wait for any in-flight map/archive write before releasing `exploration_map_lock`.
             try:
                 await asyncio.shield(brief_task)
             except asyncio.CancelledError:
                 await asyncio.gather(brief_task, return_exceptions=True)
                 raise
             except (OSError, sqlite3.Error, ValueError) as error:
-                logger.warning("Could not refresh {}: {}", self.frontier_brief_path, error)
+                logger.warning("Could not refresh {}: {}", self.exploration_map_path, error)
 
     async def publish_task_reports(self) -> None:
         """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
@@ -2063,7 +2063,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         outcome: str | None = None,
         min_seq: int | None = None,
     ) -> bool:
-        """Render `<session>/report.md`, `explorations/frontier_brief.md`, `runtime/usage.json`, and charts."""
+        """Render `<session>/report.md`, `explorations/exploration_map.md`, `runtime/usage.json`, and charts."""
         if self.storage_abandoned:
             return False
         revision = self.task.current_task
@@ -2077,7 +2077,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 and min_seq is not None
                 and self.report_flushed_seq >= min_seq
                 and self.overview_report_path.is_file()
-                and self.frontier_brief_path.is_file()
+                and self.exploration_map_path.is_file()
             ):
                 return True
             if self.pending_usage_handle is not None:
@@ -2206,7 +2206,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                             self.session_directory,
                             error,
                         )
-                await self.refresh_frontier_brief(outcome=effective_outcome)
+                await self.refresh_exploration_map(outcome=effective_outcome)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
                 self.last_published_kb_sig = self.knowledge_store.combined_signature()
                 self.notify_usage_listeners(merged_summary)

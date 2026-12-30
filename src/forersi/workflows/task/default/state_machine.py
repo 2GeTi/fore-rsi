@@ -1,21 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Declarative small-step state graphs and dynamic slot scaling for `TaskDefaultWorkflow`.
+"""Declarative 5-step small-step state graphs and slot scaling for `TaskDefaultWorkflow`.
 
 All legal cognitive steps, Jinja2 templates, mandatory MCP exit tools, and outgoing transitions
 for `Explorer` and `Experimenter` live in `EXPLORER_STATE_GRAPH` and `EXPERIMENTER_STATE_GRAPH`.
+
+Explorer nonlinear 5-step graph:
+    STUDY <--> SELECT_DIRECTION <--> WORK <--> AWAIT_EXPERIMENT
+      ^                               |
+      |                               v
+      +-------- BLIND_CHECK <---------+
+                     |
+                     +--> SELECT_DIRECTION (accepted or confirmed retired)
+                     +--> WORK             (revise / fix bug / keep attacking)
+                     +--> STUDY            (deepen research before continuing)
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
+)
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
-
-from .checkpoint import NextAction, TargetProfileStudyMode
 
 if TYPE_CHECKING:
     from .tools import ExplorerAgent
@@ -23,24 +36,25 @@ if TYPE_CHECKING:
 __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
     "EXPLORER_STATE_GRAPH",
+    "CheckIntent",
     "ExperimenterStep",
     "ExplorerSlot",
     "ExplorerStep",
-    "PendingConclusionSubmission",
+    "PendingCheckSubmission",
+    "collect_peer_slot_activities",
     "compute_desired_active_explorers",
 ]
 
+type CheckIntent = Literal["accept", "retire", "finish"]
+
 
 class ExplorerStep(StrEnum):
-    """Explicit small-step cognitive states for each autonomous `ExplorerSlot`."""
+    """Explicit 5-step nonlinear cognitive states for each autonomous `ExplorerSlot`."""
 
-    STUDY_PRIMARY = "study_primary"
-    ADOPT_REFERENCE = "adopt_reference"
-    PREPARE_BASELINE = "prepare_baseline"
+    STUDY = "study"
     SELECT_DIRECTION = "select_direction"
-    IMPLEMENT_AND_PROBE = "implement_and_probe"
+    WORK = "work"
     AWAIT_EXPERIMENT = "await_experiment"
-    CONCLUDE_EXPLORATION = "conclude_exploration"
     BLIND_CHECK = "blind_check"
 
     @property
@@ -61,125 +75,95 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
     "task-default/explorer",
     (
         StepSpec(
-            state=ExplorerStep.STUDY_PRIMARY,
-            purpose="Study primary codebase and external open-source SOTA/papers; single-writer update of target_profile.md.",
-            template="explorer/study_framework.j2",
-            exit_tools=frozenset({"complete_primary_study"}),
-            allowed_next=frozenset(
-                {
-                    ExplorerStep.STUDY_PRIMARY,
-                    ExplorerStep.ADOPT_REFERENCE,
-                    ExplorerStep.PREPARE_BASELINE,
-                    ExplorerStep.SELECT_DIRECTION,
-                }
+            state=ExplorerStep.STUDY,
+            purpose=(
+                "Lightweight lock-free study carrying any active workspace: map bottlenecks and "
+                "ceilings, survey primary docs/repos/papers, and update target_profile.md or landmarks."
             ),
-        ),
-        StepSpec(
-            state=ExplorerStep.ADOPT_REFERENCE,
-            purpose="Evaluate attached --reference sessions and adopt compatible verified frontier nodes or decline cleanly.",
-            template="explorer/prepare_baseline.j2",
-            exit_tools=frozenset({"submit_reference_adoption", "submit_exploration_item"}),
+            template="explorer/study.j2",
+            exit_tools=frozenset({"complete_study"}),
             allowed_next=frozenset(
                 {
-                    ExplorerStep.STUDY_PRIMARY,
-                    ExplorerStep.PREPARE_BASELINE,
-                    ExplorerStep.AWAIT_EXPERIMENT,
-                    ExplorerStep.CONCLUDE_EXPLORATION,
+                    ExplorerStep.STUDY,
                     ExplorerStep.SELECT_DIRECTION,
-                }
-            ),
-        ),
-        StepSpec(
-            state=ExplorerStep.PREPARE_BASELINE,
-            purpose="Establish #0 baseline checkout (unedited brownfield repo or minimal runnable greenfield #0).",
-            template="explorer/prepare_baseline.j2",
-            exit_tools=frozenset({"submit_exploration_item", "submit_reference_adoption"}),
-            allowed_next=frozenset(
-                {
-                    ExplorerStep.STUDY_PRIMARY,
-                    ExplorerStep.PREPARE_BASELINE,
-                    ExplorerStep.AWAIT_EXPERIMENT,
-                    ExplorerStep.CONCLUDE_EXPLORATION,
-                    ExplorerStep.SELECT_DIRECTION,
+                    ExplorerStep.WORK,
                 }
             ),
         ),
         StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
-            purpose="Scope one cohesive falsifiable hypothesis, stepping stone, or synthesis node #k.",
+            purpose=(
+                "Inspect frontier and peer directions, coordinate directly if overlapping, and "
+                "pick any parent anchor (#0, historical node, multi-parent merge, or greenfield #0)."
+            ),
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
                 {
                     "submit_exploration_item",
-                    "request_primary_study",
+                    "enter_study",
                     "report_no_viable_direction",
                 }
             ),
             allowed_next=frozenset(
                 {
-                    ExplorerStep.STUDY_PRIMARY,
-                    ExplorerStep.IMPLEMENT_AND_PROBE,
+                    ExplorerStep.STUDY,
+                    ExplorerStep.WORK,
                     ExplorerStep.SELECT_DIRECTION,
                 }
             ),
         ),
         StepSpec(
-            state=ExplorerStep.IMPLEMENT_AND_PROBE,
-            purpose="Implement the node cleanly and verify gain and regression boundaries via a quick local probe before queueing.",
-            template="explorer/exploration.j2",
-            exit_tools=frozenset({"submit_exploration_update"}),
+            state=ExplorerStep.WORK,
+            purpose=(
+                "Implement, run local diagnostics, inspect raw experiment results, then enter "
+                "STUDY, queue an experiment (AWAIT_EXPERIMENT), or submit to BLIND_CHECK."
+            ),
+            template="explorer/work.j2",
+            exit_tools=frozenset(
+                {
+                    "enter_study",
+                    "submit_experiment",
+                    "submit_for_check",
+                }
+            ),
             allowed_next=frozenset(
                 {
-                    ExplorerStep.STUDY_PRIMARY,
+                    ExplorerStep.STUDY,
                     ExplorerStep.AWAIT_EXPERIMENT,
-                    ExplorerStep.CONCLUDE_EXPLORATION,
-                    ExplorerStep.SELECT_DIRECTION,
+                    ExplorerStep.BLIND_CHECK,
                 }
             ),
         ),
         StepSpec(
             state=ExplorerStep.AWAIT_EXPERIMENT,
-            purpose="Zero-token host wait until Experimenter submits objective results.",
+            purpose="Zero-token wait until Experimenter submits objective results or returns a crash.",
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
                 {
-                    ExplorerStep.CONCLUDE_EXPLORATION,
-                    ExplorerStep.IMPLEMENT_AND_PROBE,
+                    ExplorerStep.WORK,
                     ExplorerStep.SELECT_DIRECTION,
-                }
-            ),
-        ),
-        StepSpec(
-            state=ExplorerStep.CONCLUDE_EXPLORATION,
-            purpose="Reconcile raw artifacts against pre-run targets and advance, promote, or retire.",
-            template="explorer/conclude_exploration.j2",
-            exit_tools=frozenset({"submit_next_action"}),
-            allowed_next=frozenset(
-                {
-                    ExplorerStep.IMPLEMENT_AND_PROBE,
-                    ExplorerStep.AWAIT_EXPERIMENT,
-                    ExplorerStep.BLIND_CHECK,
-                    ExplorerStep.SELECT_DIRECTION,
-                    ExplorerStep.STUDY_PRIMARY,
                 }
             ),
         ),
         StepSpec(
             state=ExplorerStep.BLIND_CHECK,
-            purpose="Fresh cross-family blind Checker verification of code, parity, and stop condition.",
+            purpose=(
+                "Unique settlement/exit gate: independent blind Checker verifies firsthand code "
+                "and artifacts and decides next step (SELECT_DIRECTION, WORK, or STUDY)."
+            ),
             template=None,
             exit_tools=frozenset(),
             allowed_next=frozenset(
                 {
-                    ExplorerStep.STUDY_PRIMARY,
                     ExplorerStep.SELECT_DIRECTION,
-                    ExplorerStep.CONCLUDE_EXPLORATION,
+                    ExplorerStep.WORK,
+                    ExplorerStep.STUDY,
                 }
             ),
         ),
     ),
-    reset_origins=frozenset({ExplorerStep.STUDY_PRIMARY, ExplorerStep.SELECT_DIRECTION}),
+    reset_origins=frozenset({ExplorerStep.STUDY, ExplorerStep.SELECT_DIRECTION}),
 )
 
 
@@ -229,47 +213,33 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
 
 
 @dataclass(frozen=True, slots=True)
-class PendingConclusionSubmission:
-    """Typed conclusion payload captured during `CONCLUDE_EXPLORATION` for `BLIND_CHECK`."""
+class PendingCheckSubmission:
+    """In-memory submission payload passed from `WORK` into `BLIND_CHECK`."""
 
     exploration_id: str
-    action: NextAction
-    analysis_summary: str
-    adopted_conditions: tuple[str, ...]
-    publish: bool
+    intent: CheckIntent
+    summary: str
+    adopted_conditions: tuple[str, ...] = ()
     reusable_contributions: tuple[str, ...] | None = None
 
 
 @dataclass(slots=True)
 class ExplorerSlot:
-    """Single natural state owner for one concurrent `Explorer` worker slot."""
+    """Single natural in-memory state owner for one concurrent `Explorer` worker slot."""
 
     slot_index: int
     saved_agent_name: str | None = None
     agent: ExplorerAgent | None = None
-    state: ExplorerStep = ExplorerStep.SELECT_DIRECTION
-    study_mode: TargetProfileStudyMode | None = None
+    state: ExplorerStep = ExplorerStep.STUDY
     active_item_id: str | None = None
-    continuation_parent_id: str | None = None
-    scratch_workspace_path: str | None = None
-    scratch_parent_id: str | None = None
     suggested_direction: str | None = None
     feedback: str | None = None
-    prose_fix_used: bool = False
     no_viable_direction_parked: bool = False
-    prenode_settled_at_elapsed: float = 0.0
     kick_reset_target: ExplorerStep | None = None
     kick_preserve_node: bool = False
     preferred_settings: Any = None
     preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
-    pending_conclusion: PendingConclusionSubmission | None = None
-
-    def mark_prenode_settled(self, elapsed_seconds: float) -> None:
-        """Advance the deterministic watermark marking completion of a pre-node cycle."""
-        self.prenode_settled_at_elapsed = max(
-            float(self.prenode_settled_at_elapsed),
-            round(float(elapsed_seconds), 3),
-        )
+    pending_check: PendingCheckSubmission | None = None
 
     def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
         """Return `True` when bound to an in-flight candidate at an external wait `step`."""
@@ -281,28 +251,15 @@ class ExplorerSlot:
         """Return `True` when bound to an in-flight candidate in `AWAIT_EXPERIMENT` or `BLIND_CHECK`."""
         return self.is_waiting_externally_at()
 
-    @staticmethod
-    def is_checkpoint_waiting_externally(step_state: str, item_id: str | None) -> bool:
-        """Return `True` when a serialized `(step_state, item_id)` checkpoint row is waiting externally."""
-        if item_id is None:
-            return False
-        try:
-            return ExplorerStep(step_state).is_external_wait
-        except ValueError:
-            return False
-
 
 def compute_desired_active_explorers(
     *,
     authorized_max_slots: int,
-    foundation_ready: bool,
-    primary_study_in_progress: bool,
+    baseline_ready: bool,
     suggested_orthogonal_tracks: int,
     requested_directions_count: int,
     in_flight_bound_slots: int,
-    parallel_cold_start_baseline: bool = False,
     greenfield_baseline_pending: bool = False,
-    mid_run_study_slots: int = 0,
     base_role_quota: int | None = None,
     passive_waiting_slots: int = 0,
     elastic_slots: bool = False,
@@ -313,8 +270,7 @@ def compute_desired_active_explorers(
       1. Never exceed `authorized_max_slots` (or `base_role_quota` when `elastic_slots=False`).
       2. Greenfield `#0`: keep 1 active Explorer (`Explorer-1`) until `#0` builds, runs, and
          settles; once `#0` stands up, fan out all configured slots.
-      3. Brownfield cold start: overlap `STUDY_PRIMARY` and `#0` bring-up when `slots >= 2`.
-      4. Steady state: honor `base_role_quota`, expanding onto passive waiting headroom strictly
+      3. Steady state: honor `base_role_quota`, expanding onto passive waiting headroom strictly
          when `elastic_slots=True`.
     """
     cap = max(1, int(authorized_max_slots))
@@ -325,12 +281,8 @@ def compute_desired_active_explorers(
         return 1
     base_cap = min(cap, max(1, quota_floor)) if quota_floor > 0 else cap
     default_parallel = min(base_cap, max(2, quota_floor))
-    if not foundation_ready or primary_study_in_progress:
-        floor_slots = default_parallel if parallel_cold_start_baseline else 1
-        study_headroom = 1 if (parallel_cold_start_baseline and primary_study_in_progress) else 0
-        return min(cap, max(floor_slots, int(in_flight_bound_slots) + study_headroom))
-
-    study_extra = max(0, int(mid_run_study_slots))
+    if not baseline_ready:
+        return min(cap, max(default_parallel, int(in_flight_bound_slots)))
     passive_waiting = (
         max(0, min(int(in_flight_bound_slots), int(passive_waiting_slots))) if elastic_slots else 0
     )
@@ -344,7 +296,48 @@ def compute_desired_active_explorers(
         cap,
         max(
             1,
-            active_coding_target + passive_waiting + study_extra,
-            int(in_flight_bound_slots) + study_extra,
+            active_coding_target + passive_waiting,
+            int(in_flight_bound_slots),
         ),
     )
+
+
+def collect_peer_slot_activities(
+    slots: Sequence[ExplorerSlot],
+    items: Sequence[ExplorationItem],
+    *,
+    viewer_slot_index: int,
+) -> list[str]:
+    """List sibling Explorer seats and their current SQLite directions for direct coordination."""
+    by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    activities: list[str] = []
+    for peer in slots:
+        if peer.slot_index == viewer_slot_index:
+            continue
+        label = (
+            peer.agent.agent_name
+            if peer.agent is not None
+            else (peer.saved_agent_name or f"explorer-{peer.slot_index + 1}")
+        )
+        if (active_it := by_id.get(peer.active_item_id or "")) is not None:
+            if active_it.status not in ACTIVE_EXPLORATION_STATUSES:
+                continue
+            fam = f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
+            parents = (
+                ", ".join(f"#{pid}" for pid in dict.fromkeys(active_it.parent_exploration_ids))
+                or "root"
+            )
+            activities.append(
+                f"`explorers/{label}` on `#{peer.active_item_id}` ({active_it.name}{fam}, "
+                f"parents: {parents}, step `{peer.state}`)"
+            )
+        elif peer.state == ExplorerStep.STUDY and (peer.agent or peer.saved_agent_name):
+            activities.append(f"`explorers/{label}` in `study`")
+        elif (
+            peer.state == ExplorerStep.SELECT_DIRECTION
+            and not peer.no_viable_direction_parked
+            and (peer.agent or peer.suggested_direction)
+        ):
+            hint = f": {peer.suggested_direction[:120]}" if peer.suggested_direction else ""
+            activities.append(f"`explorers/{label}` selecting direction{hint}")
+    return activities

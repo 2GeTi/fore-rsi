@@ -254,22 +254,22 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
         "        StepSpec(\n"
         "            state=BrokenStep.START,\n"
         "            purpose='start',\n"
-        "            template='explorer/exploration.j2',\n"
-        "            exit_tools=frozenset({'submit_exploration_update'}),\n"
+        "            template='explorer/work.j2',\n"
+        "            exit_tools=frozenset({'submit_experiment'}),\n"
         "            allowed_next=frozenset({BrokenStep.START, BrokenStep.TRAP}),\n"
         "        ),\n"
         "        StepSpec(\n"
         "            state=BrokenStep.TRAP,\n"
         "            purpose='trapped state',\n"
-        "            template='explorer/exploration.j2',\n"
-        "            exit_tools=frozenset({'submit_exploration_update'}),\n"
+        "            template='explorer/work.j2',\n"
+        "            exit_tools=frozenset({'submit_experiment'}),\n"
         "            allowed_next=frozenset({BrokenStep.TRAP}),\n"
         "        ),\n"
         "        StepSpec(\n"
         "            state=BrokenStep.DEAD,\n"
         "            purpose='unreachable zero-in-degree state',\n"
-        "            template='explorer/exploration.j2',\n"
-        "            exit_tools=frozenset({'submit_exploration_update'}),\n"
+        "            template='explorer/work.j2',\n"
+        "            exit_tools=frozenset({'submit_experiment'}),\n"
         "            allowed_next=frozenset({BrokenStep.START}),\n"
         "        ),\n"
         "    ),\n"
@@ -283,8 +283,8 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
         "    )\n",
     )
     write_private_text(
-        broken_dir / "prompts" / "explorer" / "exploration.j2",
-        '{% extends "task-default/explorer/exploration.j2" %}\n'
+        broken_dir / "prompts" / "explorer" / "work.j2",
+        '{% extends "task-default/explorer/work.j2" %}\n'
         "{% block typo_nonexistent_hook %}Dead override{% endblock %}\n",
     )
     write_private_text(
@@ -684,7 +684,7 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
             active_member="maintainers/maintainer-1",
             compaction_events=0,
             dynamic_sections=(("Pending Slices", ["- [PENDING] slice-old: legacy draft"]),),
-            touched_paths=["src/forersi/workflows/task/default/prompts/explorer/exploration.j2"],
+            touched_paths=["src/forersi/workflows/task/default/prompts/explorer/work.j2"],
             repository_root=forersi_root,
         )
         assert "<system-reminder>" not in first_prompt

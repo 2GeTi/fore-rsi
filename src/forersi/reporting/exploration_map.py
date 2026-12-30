@@ -36,7 +36,6 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import resolve_exploration_cadence_policy
 from forersi.workflow_runtimes.knowledge.shared_docs import (
-    CODEBASE_HOTSPOTS_FILENAME,
     PER_ITEM_WRAPPER_RE,
     TARGET_PROFILE_FILENAME,
     SharedDocs,
@@ -135,7 +134,7 @@ _BUDGET_PROFILES: tuple[MapBudgetProfile, ...] = tuple(
         (20, 24, 48, 130, 130, 12, 110, 130, True, True, 8, None),
         (16, 16, 32, 95, 100, 8, 90, 95, True, False, 4, None),
         (12, 10, 20, 70, 80, 6, 70, 70, False, False, 0, 500),
-        (8, 0, 12, 55, 65, 4, 55, 55, False, False, 0, 300),
+        (8, 10, 12, 55, 65, 4, 55, 55, False, False, 0, 300),
     )
 )
 
@@ -360,9 +359,16 @@ def _render_causal_table(
             else compact_report_cell(it.experiment_summary or "—", max_chars=48)
         )
         conclusion_raw = (
-            (it.branch_stop_reason or it.analysis_summary or "—")
-            if it.status in ("retired", "rejected")
-            else (it.analysis_summary or it.branch_stop_reason or "—")
+            it.checker_conclusion
+            or (it.branch_stop_reason if it.checker_name else None)
+            or (
+                ("Checker 已批准入树" if is_zh else "Checker approved")
+                if it.status == "mature" and it.checker_name
+                else (
+                    it.branch_stop_reason
+                    or ("待 Checker 审核" if is_zh else "pending Checker review")
+                )
+            )
         )
         conclusion = _escape_table_cell(compact_report_cell(conclusion_raw, max_chars=72))
         lines.append(
@@ -498,14 +504,6 @@ def _render_hot_index(
                 if is_zh
                 else f"- Unabsorbed stepping stones & reusable assets (outside `#{unabs.primary_leader_id}`): {'; '.join(bits)}"
             )
-    hotspots_p = resolve_session_brief_path(resolved_session, CODEBASE_HOTSPOTS_FILENAME)
-    if hotspots_p.is_file():
-        hotspots_rel = hotspots_p.relative_to(resolved_session).as_posix()
-        rows.append(
-            f"- 代码热点符号行号地图：`{hotspots_rel}`"
-            if is_zh
-            else f"- Codebase hotspot spans: `{hotspots_rel}`"
-        )
     if triples := extract_dead_end_triples(items, by_id, limit=4):
         rows.append("- 最近已证伪死路三元组：" if is_zh else "- Recent falsified dead-end triples:")
         rows.extend(f"  {t}" for t in triples)
@@ -646,7 +644,7 @@ def _render_mature_lines(
             max_chars=profile.mature_metrics_chars,
         )
         desc = compact_report_cell(
-            item.analysis_summary or item.description, max_chars=profile.mature_desc_chars
+            item.checker_conclusion or item.description, max_chars=profile.mature_desc_chars
         )
         reus = _reusable_clause(item.reusable_contributions, profile.mature_desc_chars, is_zh)
         rec = _rel_record(pool, directory, eid, item.name)
@@ -1139,7 +1137,7 @@ def _find_pending_review(session_dir: Path) -> tuple[Path, list[str]] | None:
 
 
 def _settled_summary(item: ExplorationItem) -> str:
-    causal = (item.branch_stop_reason or item.analysis_summary or "").strip()
+    causal = (item.checker_conclusion or item.branch_stop_reason or "").strip()
     exp = (item.experiment_summary or "").strip()
     if causal:
         return f"{causal} ({exp})" if (exp and exp not in causal and len(exp) <= 96) else causal

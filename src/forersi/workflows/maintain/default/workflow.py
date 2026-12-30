@@ -54,7 +54,6 @@ from .checkpoint import (
 from .maintenance_loop import run_maintenance_subflow
 from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent, ScopeAndDesignPlan
 from .worktree import (
-    refresh_maintenance_codebase_hotspots,
     resolve_parent_worktree_path,
     resolve_worktree_base_revision,
 )
@@ -528,7 +527,6 @@ class ForersiMaintainWorkflow(
             role_quotas=role_quotas,
             reason=reason,
             active_id_attr="active_candidate_id",
-            on_demoted=lambda: asyncio.to_thread(refresh_maintenance_codebase_hotspots, self),
         )
 
     def apply_watchdog_exploration_policy(
@@ -660,11 +658,6 @@ class ForersiMaintainWorkflow(
                         or cand.verified_workspace_fingerprint,
                         branch_stop_reason=f"Retired on Watchdog `{sender}` reset: {reason}",
                         analysis_summary=f"Watchdog `{sender}` reset poisoned attempt: {reason}",
-                    )
-                    await asyncio.to_thread(
-                        refresh_maintenance_codebase_hotspots,
-                        self,
-                        member,
                     )
                     self.notify_knowledge_curation_progress()
         self.save_checkpoint()

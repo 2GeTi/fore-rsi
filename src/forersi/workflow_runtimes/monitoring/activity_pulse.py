@@ -634,6 +634,7 @@ class InFlightPulseMonitor:
                 )
                 is_explorer_active_step = role_name == "Explorer" and step_key in (
                     "select_direction",
+                    "work",
                     "implement_and_probe",
                 )
                 idle_eval_explorer_grind = all_eval_units_idle and is_explorer_active_step

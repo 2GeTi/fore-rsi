@@ -63,7 +63,6 @@ from forersi.workflow_runtimes.knowledge.resolver import (
     session_knowledge_snapshots_root,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
-    CODEBASE_HOTSPOTS_FILENAME,
     NETWORK_REACHABILITY_ENV_VAR,
     OPERATOR_INTENT_FILENAME,
     SHARED_DIR_NAME,
@@ -117,7 +116,6 @@ _STANDARD_SHARED_DOC_NAMES = frozenset(
     {
         "operator_intent.md",
         "target_profile.md",
-        CODEBASE_HOTSPOTS_FILENAME,
         "reference_landmarks.json",
         "upstream_graduation.md",
         "latest_rsi_review.md",
@@ -578,8 +576,8 @@ def extract_dead_end_triples(
         mech = item.mechanism_family.strip() or " ".join(item.name.split())
         raw_premise = " ".join(
             (
-                item.branch_stop_reason
-                or item.analysis_summary
+                item.checker_conclusion
+                or item.branch_stop_reason
                 or item.experiment_summary
                 or "retired"
             ).split()
@@ -677,15 +675,13 @@ def build_screen1_hot_index(
 
     resolved_session = ctx.session_dir.resolve()
     intent_p = resolve_session_brief_path(resolved_session, OPERATOR_INTENT_FILENAME)
-    hotspots_p = resolve_session_brief_path(resolved_session, CODEBASE_HOTSPOTS_FILENAME)
     profile_p = resolve_session_brief_path(resolved_session, TARGET_PROFILE_FILENAME)
     pointer_specs = (
         (intent_p, intent_p.relative_to(resolved_session).as_posix()),
-        (hotspots_p, hotspots_p.relative_to(resolved_session).as_posix()),
         (profile_p, profile_p.relative_to(resolved_session).as_posix()),
         (
-            ctx.session_dir / pool_mod.EXPLORATIONS_DIR_NAME / mc.FRONTIER_BRIEF_FILENAME,
-            f"{pool_mod.EXPLORATIONS_DIR_NAME}/{mc.FRONTIER_BRIEF_FILENAME}",
+            ctx.session_dir / pool_mod.EXPLORATIONS_DIR_NAME / mc.EXPLORATION_MAP_FILENAME,
+            f"{pool_mod.EXPLORATIONS_DIR_NAME}/{mc.EXPLORATION_MAP_FILENAME}",
         ),
         (ctx.session_dir / "knowledge" / "index.md", "knowledge/index.md"),
     )
@@ -1151,11 +1147,6 @@ def _format_research_and_anchors_line(
                 "not written yet",
             )
         )
-        hotspots_p = resolve_session_brief_path(resolved_session, CODEBASE_HOTSPOTS_FILENAME)
-        if hotspots_p.is_file():
-            extras.append(
-                _format_shared_doc(hotspots_p, hotspots_p.relative_to(resolved_session).as_posix())
-            )
         if ctx.landmarks:
             landmarks_p = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
             src = (
@@ -1721,7 +1712,7 @@ def _format_synthesis_policy_line(ctx: _SessionTelemetryContext) -> str:
         else "`0` (off)"
     )
     return (
-        f"- Cadence policy{ovr}: {cadence_txt}; impasse restudy `{pol.impasse_restudy_streak}`; "
+        f"- Cadence policy{ovr}: {cadence_txt}; "
         f"knowledge curation {cur_txt}; Watchdog reflection {refl_txt}."
     )
 
@@ -2644,9 +2635,9 @@ def summarize_frontier_ledger(
             selected.sort(key=lambda r: r[0][2])
             omitted_n = len(ranked_rows) - len(selected)
             brief_lbl = (
-                f"`{(session_directory / pool_mod.EXPLORATIONS_DIR_NAME / mc.FRONTIER_BRIEF_FILENAME).resolve()}`"
+                f"`{(session_directory / pool_mod.EXPLORATIONS_DIR_NAME / mc.EXPLORATION_MAP_FILENAME).resolve()}`"
                 if session_directory is not None
-                else f"`{pool_mod.EXPLORATIONS_DIR_NAME}/{mc.FRONTIER_BRIEF_FILENAME}`"
+                else f"`{pool_mod.EXPLORATIONS_DIR_NAME}/{mc.EXPLORATION_MAP_FILENAME}`"
             )
             rows = [txt for _, txt in selected]
             rows.append(

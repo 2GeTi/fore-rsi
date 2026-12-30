@@ -38,7 +38,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from forersi.agent_runtimes.usage.store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.workflow_runtimes.knowledge.shared_docs import (
-    CODEBASE_HOTSPOTS_FILENAME,
     OPERATOR_INTENT_FILENAME,
     resolve_session_brief_path,
 )
@@ -1259,14 +1258,6 @@ def build_default_boundary_briefing(
     clarified_goal = " ".join(goal_parts).strip()
 
     facts: list[VerifiedFact] = []
-    hotspots_md = resolve_session_brief_path(session_dir, CODEBASE_HOTSPOTS_FILENAME)
-    if hotspots_md.is_file():
-        facts.append(
-            VerifiedFact(
-                source=str(hotspots_md),
-                fact="Codebase hotspot symbol spans (`Lstart-Lend`) for jumping directly to core classes, functions, and entry points.",
-            )
-        )
     if (
         isinstance(getattr(base, "shared_directory", None), Path)
         and (session_kb := session_dir / "knowledge" / "index.md").is_file()

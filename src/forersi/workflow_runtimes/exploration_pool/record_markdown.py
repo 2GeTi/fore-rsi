@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Deterministic `record.md` and `progress.md` rendering, knowledge-ref extraction, and header parsing.
+"""Deterministic `record.md` rendering, knowledge-ref extraction, and header parsing.
 
 Owns structured Markdown serialization and parsing for `ExplorationItem` records so `ExplorationPool`,
-`--reference` adoption, empirical dossiers, live knowledge disproof wakes, and read-only TUI node
-tabs share one canonical layout independent of Pydantic domain model definitions in `models.py`.
+empirical dossiers, live knowledge disproof wakes, and read-only TUI node tabs share one canonical
+layout independent of Pydantic domain model definitions in `models.py`.
 """
 
 from __future__ import annotations
@@ -13,13 +13,9 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from textwrap import indent
 
 from forersi.workflow_runtimes.exploration_pool.models import (
-    EXPLORATION_RECORD_FILENAME,
     ExplorationItem,
-    format_item_execution_efficiency,
-    format_minute_duration,
     format_seconds,
     normalize_knowledge_ref_entry,
 )
@@ -31,7 +27,6 @@ __all__ = [
     "clip_record_lines_bytes",
     "format_knowledge_ref_label",
     "parse_exploration_record",
-    "progress_markdown",
     "record_markdown",
     "resolve_item_knowledge_refs",
 ]
@@ -84,7 +79,7 @@ class ParsedExplorationRecord:
 def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool], ...]:
     """Collect deduplicated `(knowledge_path, is_disproved)` pairs across `knowledge_refs` and node notes.
 
-    Single source of truth consumed by `record_markdown`, `progress_markdown`, `dossier`,
+    Single source of truth consumed by `record_markdown`, `dossier`,
     `sidecar-knowledge-live` instant disproof wakes, and TUI node views so both explicit
     `knowledge_refs` submissions and `knowledge/<category>/<slug>.md` paths cited or disproved in
     `causal_notes`, `branch_stop_reason`, `analysis_summary`, `probe_summary`, or `description`
@@ -110,6 +105,7 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         record_ref(norm_path, explicit_disproved)
 
     for text_block, allow_prose_disproof in (
+        (item.checker_conclusion or "", True),
         (item.causal_notes, True),
         (item.branch_stop_reason or "", True),
         (item.analysis_summary or "", True),
@@ -144,201 +140,6 @@ def format_knowledge_ref_label(
     """Format one normalized `knowledge/` card reference with an optional `(disproved)` tag."""
     base = f"`{path}`" if code else path
     return f"{base} (disproved)" if is_disproved else base
-
-
-def progress_markdown(item: ExplorationItem) -> str:
-    """Render `item`'s human-readable `progress.md` summary placed alongside `record.md`."""
-    parents = ", ".join(f"#{parent}" for parent in item.parent_exploration_ids) or "None"
-    primary_parent_id = item.parent_exploration_ids[0] if item.parent_exploration_ids else None
-    provisioned_note = ""
-    if item.provisioned_from_parent_id:
-        if primary_parent_id is not None and item.provisioned_from_parent_id != primary_parent_id:
-            provisioned_note = (
-                f" (workspace provisioned from `#{item.provisioned_from_parent_id}`; "
-                f"fallback from primary `#{primary_parent_id}`)"
-            )
-        elif len(item.parent_exploration_ids) > 1:
-            provisioned_note = (
-                f" (workspace provisioned from primary `#{item.provisioned_from_parent_id}`)"
-            )
-    checkout = f"`{item.code_workspace_path}`" if item.code_workspace_path else "Not assigned"
-    fp_line = ""
-    if item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint:
-        if item.drifted_during_measurement():
-            fp_line = (
-                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}` "
-                "(drifted during measurement; re-measure required)\n"
-            )
-        elif item.verified_workspace_fingerprint:
-            fp_line = f"- Workspace fingerprint: verified `{item.verified_workspace_fingerprint}`\n"
-        else:
-            fp_line = (
-                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}`\n"
-            )
-    node_dur = item.node_duration_seconds()
-    node_duration_line = (
-        f"- Node duration: {format_minute_duration(node_dur)}\n"
-        if node_dur is not None and node_dur > 0
-        else ""
-    )
-    timing_details: list[str] = []
-    cur_exp_secs = item.current_experiment_seconds()
-    total_exp_secs = item.total_experiment_seconds()
-    if item.prior_stage_evaluations:
-        latest_bits: list[str] = []
-        if item.expected_duration_seconds is not None:
-            latest_bits.append(f"expected: {format_seconds(item.expected_duration_seconds)}")
-        if item.estimated_seconds is not None:
-            latest_bits.append(f"estimated: {format_seconds(item.estimated_seconds)}")
-        if item.experiment_duration_seconds is not None or cur_exp_secs > 0:
-            latest_bits.append(f"actual: {format_seconds(cur_exp_secs)}")
-        if eff_tag := format_item_execution_efficiency(item, is_zh=False):
-            latest_bits.append(eff_tag)
-        stage_count = len(item.prior_stage_evaluations) + (
-            1
-            if (
-                latest_bits
-                or item.measurements
-                or item.experiment_result is not None
-                or item.status in ("queued_for_experiment", "experimenting")
-            )
-            else 0
-        )
-        if latest_bits:
-            timing_details.append(f"latest stage ({', '.join(latest_bits)})")
-        if total_exp_secs > 0:
-            timing_details.append(
-                f"cumulative across {stage_count} stages: {format_seconds(total_exp_secs)}"
-            )
-    else:
-        if item.expected_duration_seconds is not None:
-            timing_details.append(f"expected: {format_seconds(item.expected_duration_seconds)}")
-        if item.estimated_seconds is not None:
-            timing_details.append(f"estimated: {format_seconds(item.estimated_seconds)}")
-        if item.experiment_duration_seconds is not None or total_exp_secs > 0:
-            timing_details.append(f"actual: {format_seconds(total_exp_secs)}")
-        if eff_tag := format_item_execution_efficiency(item, is_zh=False):
-            timing_details.append(eff_tag)
-    timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
-    summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
-    reusable_line = (
-        f"- Reusable contributions: {'; '.join(item.reusable_contributions)}\n"
-        if item.reusable_contributions
-        else ""
-    )
-    resolved_kb_refs = resolve_item_knowledge_refs(item)
-    kb_refs_line = (
-        "- Knowledge references: "
-        + ", ".join(
-            format_knowledge_ref_label(path, is_disproved)
-            for path, is_disproved in resolved_kb_refs
-        )
-        + "\n"
-        if resolved_kb_refs
-        else ""
-    )
-    reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
-    wf_line = f"- Workflow: `{item.workflow_source}`\n" if item.workflow_source else ""
-    role_bits: list[str] = []
-    for role_label, agent_name, model_name in (
-        ("Explorer", item.explorer_name, item.explorer_model),
-        ("Checker", item.checker_name, item.checker_model),
-        ("Experimenter", item.experimenter_name, item.experimenter_model),
-    ):
-        clean_agent = agent_name.rsplit("/", 1)[-1].strip() if agent_name else ""
-        if clean_agent and model_name:
-            role_bits.append(f"{role_label}: `{clean_agent}` (`{model_name}`)")
-        elif clean_agent:
-            role_bits.append(f"{role_label}: `{clean_agent}`")
-        elif model_name:
-            role_bits.append(f"{role_label}: `{model_name}`")
-    owners_line = f"- Attribution: {', '.join(role_bits)}\n" if role_bits else ""
-    status = "blocked" if item.cleanup_pending else item.status
-    header = (
-        f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
-        f"- Status: `{status}`\n{reused}{wf_line}{owners_line}"
-        f"- Parents: {parents}{provisioned_note}\n- Recorded checkout: {checkout}\n"
-        f"{fp_line}{node_duration_line}{timing_line}{summary}{kb_refs_line}{reusable_line}\n"
-        f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
-    )
-    sections = [header]
-    if item.branch_stop_reason:
-        sections.append(f"\n## Branch stop reason\n\n{item.branch_stop_reason}\n")
-    if item.cleanup_pending:
-        sections.append(
-            "\n## Resource cleanup\n\nThe experiment's resource cleanup has not been confirmed.\n"
-        )
-    if item.probe_command or item.probe_summary:
-        probe_parts = ["\n## Fast probe\n\n"]
-        if item.probe_command:
-            if "\n" in item.probe_command:
-                probe_parts.append(f"```sh\n{item.probe_command}\n```\n\n")
-            else:
-                probe_parts.append(f"- Command: `{item.probe_command}`\n")
-        if item.probe_summary:
-            probe_parts.append(f"{item.probe_summary}\n")
-        sections.append("".join(probe_parts))
-    if item.experiment_spec:
-        sections.append(f"\n## Experiment request\n\n{item.experiment_spec}\n")
-    if item.experiment_commands:
-        commands_text = "\n".join(item.experiment_commands)
-        sections.append(f"\n## Executed commands\n\n```sh\n{commands_text}\n```\n")
-    if item.profile_paths:
-        profile_lines = "".join(f"- `{p}`\n" for p in item.profile_paths)
-        sections.append(f"\n## Profile & diagnostic artifacts\n\n{profile_lines}")
-    if item.target_metrics and not item.measurements:
-        sections.append("\n## Target metrics\n\n")
-        for target in item.target_metrics:
-            exp_clause = (
-                f"expected {target.expected_value:g} " if target.expected_value is not None else ""
-            )
-            sections.append(
-                f"- `{target.condition} / {target.metric}`: {exp_clause}"
-                f"({target.unit}; {target.direction} is better)\n"
-            )
-    explorer_results = item.results_for_viewer("explorer")
-    if explorer_results:
-        sections.append("\n## Experiment results\n\n")
-        for rec in explorer_results:
-            bits: list[str] = []
-            if rec.metrics:
-                bits.append("metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items()))
-            if rec.checks:
-                bits.append(
-                    "checks: "
-                    + ", ".join(f"{k}={'pass' if ok else 'fail'}" for k, ok in rec.checks.items())
-                )
-            if rec.elapsed_seconds is not None:
-                bits.append(f"elapsed: {rec.elapsed_seconds:.1f}s")
-            if rec.summary:
-                bits.append(rec.summary)
-            if rec.artifacts:
-                bits.append("artifacts: " + ", ".join(f"`{p}`" for p in rec.artifacts))
-            sections.append(f"- `[{rec.label}]`: {'; '.join(bits) or 'recorded'}\n")
-    if item.measurements:
-        sections.append("\n## Measurements\n\n")
-        for measurement in item.measurements:
-            value = "No value" if measurement.value is None else str(measurement.value)
-            sections.append(
-                f"- `{measurement.condition} / {measurement.metric}`: {value} "
-                f"({measurement.unit}; {measurement.direction} is better; {measurement.status})\n"
-                f"{indent(f'- Evidence: {measurement.evidence}', '  ')}\n"
-            )
-            for parent in measurement.parents:
-                comparison = (
-                    f"- Measured parent #{parent.exploration_id}: "
-                    f"{parent.value} ({parent.evidence})\n"
-                )
-                sections.append(indent(comparison, "  "))
-    if item.analysis_summary or item.causal_notes or item.adopted_conditions:
-        sections.append("\n## Analysis\n\n")
-        if item.analysis_summary:
-            sections.append(f"{item.analysis_summary}\n\n")
-        if item.causal_notes and item.causal_notes != (item.analysis_summary or ""):
-            sections.append(f"{item.causal_notes}\n\n")
-        if item.adopted_conditions:
-            sections.append("Adopted conditions: " + ", ".join(item.adopted_conditions) + "\n")
-    return "".join(sections)
 
 
 def _format_unit_suffix(unit: str) -> str:
@@ -516,71 +317,70 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
 
     blocks: list[str] = [
         f"# {eid_label}: {clean_title}",
-        lead_desc,
         "\n".join(meta_lines),
     ]
 
-    if item.probe_command or item.probe_summary:
-        probe_lines = ["## Fast Probe (<15s)"]
-        if item.probe_command:
-            cmd_txt = _clip_prose_bytes(
-                item.probe_command,
-                max_bytes=max(110, round(320 * scale)),
+    plan_parts = ["## Plan & Expectations", lead_desc]
+    if item.expected_outcome:
+        plan_parts.append(
+            f"Expected outcome: {_clip_prose_bytes(item.expected_outcome, max_bytes=max(120, round(360 * scale)))}"
+        )
+    if item.target_metrics:
+        target_cap = 6 if scale >= 0.9 else (4 if scale >= 0.5 else 3)
+        t_lines: list[str] = []
+        for target in item.target_metrics[:target_cap]:
+            exp_txt = (
+                f"expected {target.expected_value:g}"
+                if target.expected_value is not None
+                else "baseline anchor"
             )
-            if "\n" in cmd_txt:
-                probe_lines.append(f"```sh\n{cmd_txt}\n```")
-            else:
-                probe_lines.append(f"Command: `{cmd_txt}`")
+            unit_txt = f" {target.unit}" if target.unit else ""
+            t_lines.append(
+                f"- Target `{target.condition} / {target.metric}`: "
+                f"{exp_txt}{unit_txt} (`{target.direction}` is better)"
+            )
+        if len(item.target_metrics) > target_cap:
+            t_lines.append(
+                f"- (+{len(item.target_metrics) - target_cap} more declared target metrics)"
+            )
+        plan_parts.append("\n".join(t_lines))
+    if item.expected_duration_seconds:
+        plan_parts.append(f"Expected runtime: {format_seconds(item.expected_duration_seconds)}")
+    blocks.append("\n\n".join(plan_parts))
+
+    explorer_results = item.results_for_viewer("explorer")
+    has_progress = bool(
+        item.probe_command
+        or item.probe_summary
+        or item.experiment_spec
+        or item.experiment_commands
+        or explorer_results
+        or item.measurements
+        or item.experiment_summary
+        or item.analysis_summary
+        or item.causal_notes
+    )
+    if has_progress:
+        prog_parts = ["## Progress & Experiment Log"]
+        if item.probe_command:
+            cmd_txt = _clip_prose_bytes(item.probe_command, max_bytes=max(110, round(320 * scale)))
+            prog_parts.append(
+                f"```sh\n{cmd_txt}\n```" if "\n" in cmd_txt else f"Local check: `{cmd_txt}`"
+            )
         if item.probe_summary:
-            probe_lines.append(
+            prog_parts.append(
                 _clip_prose_bytes(item.probe_summary, max_bytes=max(140, round(480 * scale)))
             )
-        blocks.append("\n\n".join(probe_lines))
-
-    if item.target_metrics or item.experiment_spec or item.experiment_commands:
-        eval_parts = ["## Evaluation & Targets"]
-        if item.target_metrics:
-            target_cap = 6 if scale >= 0.9 else (4 if scale >= 0.5 else 3)
-            t_lines: list[str] = []
-            for target in item.target_metrics[:target_cap]:
-                exp_txt = (
-                    f"expected {target.expected_value:g}"
-                    if target.expected_value is not None
-                    else "baseline anchor"
-                )
-                unit_txt = f" {target.unit}" if target.unit else ""
-                t_lines.append(
-                    f"- Target `{target.condition} / {target.metric}`: "
-                    f"{exp_txt}{unit_txt} (`{target.direction}` is better)"
-                )
-            if len(item.target_metrics) > target_cap:
-                t_lines.append(
-                    f"- (+{len(item.target_metrics) - target_cap} more declared target metrics)"
-                )
-            eval_parts.append("\n".join(t_lines))
         if item.experiment_spec:
-            eval_parts.append(
-                _clip_prose_bytes(item.experiment_spec, max_bytes=max(120, round(460 * scale)))
+            prog_parts.append(
+                f"Verification question: {_clip_prose_bytes(item.experiment_spec, max_bytes=max(120, round(460 * scale)))}"
             )
         if item.experiment_commands:
             cmds_txt = _clip_prose_bytes(
                 "\n".join(item.experiment_commands[:4]),
                 max_bytes=max(110, round(320 * scale)),
             )
-            eval_parts.append(f"```sh\n{cmds_txt}\n```")
-        blocks.append("\n\n".join(eval_parts))
-
-    explorer_results = item.results_for_viewer("explorer")
-    has_outcome = bool(
-        item.measurements
-        or explorer_results
-        or item.analysis_summary
-        or item.experiment_summary
-        or item.causal_notes
-        or item.reusable_contributions
-    )
-    if has_outcome:
-        out_parts = ["## Outcome & Causal Notes"]
+            prog_parts.append(f"```sh\n{cmds_txt}\n```")
         if explorer_results:
             res_cap = 6 if scale >= 0.5 else 4
             r_lines: list[str] = []
@@ -614,7 +414,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 r_lines.append(
                     f"- (+{len(explorer_results) - res_cap} more objective experiment results in `lineage.sqlite3`)"
                 )
-            out_parts.append("\n".join(r_lines))
+            prog_parts.append("\n".join(r_lines))
         if item.measurements:
             meas_cap = 6 if scale >= 0.5 else 4
             m_lines: list[str] = []
@@ -642,12 +442,15 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 m_lines.append(
                     f"- (+{len(item.measurements) - meas_cap} more measurements in `experiment_report.json`)"
                 )
-            out_parts.append("\n".join(m_lines))
-        if recon_line := _format_item_expectation_reconciliation_line(item):
-            out_parts.append(recon_line)
-        headline = (item.analysis_summary or item.experiment_summary or "").strip()
-        if headline:
-            out_parts.append(_clip_prose_bytes(headline, max_bytes=max(240, round(720 * scale))))
+            prog_parts.append("\n".join(m_lines))
+        if item.experiment_summary:
+            prog_parts.append(
+                f"Experimenter summary: {_clip_prose_bytes(item.experiment_summary, max_bytes=max(180, round(480 * scale)))}"
+            )
+        if item.analysis_summary:
+            prog_parts.append(
+                f"Explorer process note: {_clip_prose_bytes(item.analysis_summary, max_bytes=max(200, round(600 * scale)))}"
+            )
         norm_causal = " ".join(item.causal_notes.split())
         if norm_causal and norm_causal not in (norm_analysis, norm_stop):
             causal_clean = item.causal_notes.replace("**", "").strip()
@@ -661,14 +464,35 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 if has_card_or_profile_ref
                 else max(900, round(2400 * scale))
             )
-            out_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))
+            prog_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))
+        blocks.append("\n\n".join(prog_parts))
+
+    has_checker_section = bool(
+        item.checker_conclusion or item.checker_name or item.reusable_contributions
+    )
+    if has_checker_section:
+        chk_parts = ["## Checker Official Conclusion & Expectation Reconciliation"]
+        if recon_line := _format_item_expectation_reconciliation_line(item):
+            chk_parts.append(recon_line)
+        official_verdict = (item.checker_conclusion or "").strip()
+        if official_verdict:
+            chk_parts.append(
+                _clip_prose_bytes(official_verdict, max_bytes=max(240, round(720 * scale)))
+            )
+        elif item.checker_name:
+            chk_parts.append(
+                _clip_prose_bytes(
+                    item.branch_stop_reason or f"Reviewed by {item.checker_name}.",
+                    max_bytes=max(180, round(480 * scale)),
+                )
+            )
         if item.reusable_contributions:
             contrib_txt = _clip_prose_bytes(
                 "; ".join(item.reusable_contributions[:6]),
                 max_bytes=max(120, round(320 * scale)),
             )
-            out_parts.append(f"- Reusable contributions: {contrib_txt}")
-        blocks.append("\n\n".join(out_parts))
+            chk_parts.append(f"- Reusable contributions: {contrib_txt}")
+        blocks.append("\n\n".join(chk_parts))
 
     return "\n\n".join(blocks).rstrip() + "\n"
 
@@ -725,7 +549,7 @@ def parse_exploration_record(
 ) -> ParsedExplorationRecord:
     """Classify `raw_text` as `ExplorationPool`-managed or legacy prose and split any `---` supplement.
 
-    Called by `sqlite_store.sync_record_file`, `reference_adoption.commit_reference_adoption`, and
+    Called by `sqlite_store.sync_record_file` and
     `ui.tui.work_progress.panels.node_tabs.clean_inline_record_markdown` so structured-head
     recognition and supplement extraction live in one authoritative place independent of host
     workspace path moves or adaptive header shrinking. Pure function with zero disk or database

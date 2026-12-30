@@ -406,7 +406,13 @@ def render_provisional_proposal_view(
 def _describe_provisional_stage(step: str, *, is_zh: bool) -> str:
     """Return a plain-language explanation of what an authoring seat is doing in `step`."""
     cleaned = step.strip().lower()
-    if cleaned in ("study_primary", "study_framework", "study_environment", "survey_and_screen"):
+    if cleaned in (
+        "study",
+        "study_primary",
+        "study_framework",
+        "study_environment",
+        "survey_and_screen",
+    ):
         if is_zh:
             return (
                 "该席位正在通读目标代码库、剖析产物与外部一手文献源码，梳理关键瓶颈与验证边界。"

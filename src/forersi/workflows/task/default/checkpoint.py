@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Durable checkpointing and seat identity recovery for `TaskDefaultWorkflow`.
+"""Minimal durable checkpointing and seat identity recovery for `TaskDefaultWorkflow`.
 
-Tolerates retired fields from older releases via `extra="ignore"` so `forersi resume`,
-`standby`, and `stop` remain backward compatible.
+Active node ownership and lifecycle status live solely in `explorations/lineage.sqlite3`;
+`checkpoint.json` persists only seat name counters/identities, queued evaluation labels,
+inboxes, retired transcript pointers, and closeout coordination flags. Tolerates retired
+fields from older releases via `extra="ignore"`.
 """
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -28,11 +29,7 @@ __all__ = [
     "EXPERIMENTERS_WORKGROUP_NAME",
     "EXPLORERS_WORKGROUP_NAME",
     "EvaluationMode",
-    "ExplorerSlotCheckpoint",
     "InboxNoticeCheckpoint",
-    "NextAction",
-    "PendingConclusionCheckpoint",
-    "TargetProfileStudyMode",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
     "is_canonical_evaluation_mode",
@@ -52,51 +49,6 @@ def is_canonical_evaluation_mode(mode: str | None) -> bool:
     return (mode or "").strip().lower() in ("", "full", "canonical")
 
 
-type TargetProfileStudyMode = Literal[
-    "cold_start",
-    "calibrate_baseline",
-    "refresh_reference_ceiling",
-    "restudy_impasse",
-    "self_requested",
-]
-type NextAction = Literal[
-    "start_new_round",
-    "advance_experiment",
-    "retry_experiment",
-    "continue_exploration",
-    "finish",
-]
-
-
-class PendingConclusionCheckpoint(BaseModel):
-    """Serializable pending `BLIND_CHECK` conclusion preserved across pauses and faults."""
-
-    model_config = ConfigDict(extra="ignore", frozen=True)
-
-    exploration_id: str
-    action: NextAction
-    analysis_summary: str
-    adopted_conditions: tuple[str, ...] = ()
-    publish: bool = True
-    reusable_contributions: tuple[str, ...] | None = None
-
-
-class ExplorerSlotCheckpoint(BaseModel):
-    """Saved identity and explicit small-step state position for one `ExplorerSlot`."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    explorer_name: str
-    step_state: str = "select_direction"
-    item_id: str | None = None
-    suggested_direction: str | None = None
-    prose_fix_used: bool = False
-    dormant: bool = False
-    no_viable_direction_parked: bool = False
-    prenode_settled_at_elapsed: float = 0.0
-    pending_conclusion: PendingConclusionCheckpoint | None = None
-
-
 class TaskDefaultWorkflowCheckpoint(BaseModel):
     """Serializable orchestration checkpoint at `<session>/runtime/workflow/checkpoint.json`."""
 
@@ -105,25 +57,19 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
     baseline_settled: bool = False
-    target_profile_baseline_calibrated: bool = False
-    baseline_measured_profile_sha256: str | None = None
-    inherited_target_profile_sha256: str = ""
-    impasse_restudy_pending: bool = False
     study_rounds: int = 0
     network_reachability: str = ""
-    last_impasse_restudy_settled_count: int = 0
     max_inflight_syntheses_override: int | None = None
     min_non_merge_nodes_between_syntheses_override: int | None = None
-    impasse_restudy_streak_override: int | None = None
     knowledge_curation_interval_override: int | None = None
     watchdog_reflection_interval_override: int | None = None
     exploration_policy_revision: int = 0
     suggested_orthogonal_tracks: int = 0
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_env_ready: bool = False
+    explorer_pool_agents: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     experimenter_checkins: dict[str, str] = Field(default_factory=dict)
-    explorer_pool_slots: list[ExplorerSlotCheckpoint] = Field(default_factory=list)
     queued_experiments: list[tuple[str, EvaluationMode]] = Field(default_factory=list)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
@@ -184,7 +130,6 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             if subdir.is_dir():
                 discovered |= _scan_harness_members(subdir)
 
-    known_explorers = {slot.explorer_name for slot in checkpoint.explorer_pool_slots}
     latest_by_role_seat: dict[tuple[str, str, int], tuple[int, str]] = {}
     for workgroup_name, agent_name in sorted(discovered):
         if agent_name == "coordinator":
@@ -223,12 +168,9 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             elif (
                 workgroup_name == EXPLORERS_WORKGROUP_NAME
                 and role_prefix == "explorer"
-                and agent_name not in known_explorers
+                and agent_name not in checkpoint.explorer_pool_agents
             ):
-                known_explorers.add(agent_name)
-                checkpoint.explorer_pool_slots.append(
-                    ExplorerSlotCheckpoint(explorer_name=agent_name)
-                )
+                checkpoint.explorer_pool_agents.append(agent_name)
     return checkpoint
 
 

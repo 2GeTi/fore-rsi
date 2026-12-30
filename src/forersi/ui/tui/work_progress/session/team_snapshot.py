@@ -102,6 +102,7 @@ _PASSIVE_MEMBER_STEPS: frozenset[str] = frozenset(
 )
 _POST_NODE_STEPS: frozenset[str] = _PASSIVE_MEMBER_STEPS | frozenset(
     {
+        "work",
         "settle_turn",
         "conclude_exploration",
         "implement_and_probe",
@@ -2383,7 +2384,7 @@ def _default_prenode_step(workgroup: str, *, has_items: bool) -> str:
         return "bootstrap_baseline" if not has_items else "diagnose_inner"
     if workgroup == "maintainers":
         return "scope_and_design"
-    return "prepare_baseline" if not has_items else "select_direction"
+    return "study" if not has_items else "select_direction"
 
 
 def _project_provisional_nodes(
