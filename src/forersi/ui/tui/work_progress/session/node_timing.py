@@ -281,9 +281,10 @@ def index_activity_records(
                     tgt[r.node_ids[0]], r.start_seconds, r.end_seconds
                 )
             elif r.step != "inline_fast_screen":
-                lead_meas_iv[r.node_ids[0]] = merge_closed_active_work_interval(
-                    lead_meas_iv[r.node_ids[0]], r.start_seconds, r.end_seconds
-                )
+                for nid in r.node_ids:
+                    lead_meas_iv[nid] = merge_closed_active_work_interval(
+                        lead_meas_iv[nid], r.start_seconds, r.end_seconds
+                    )
             continue
         elif kind in _EXP_KINDS:
             iv_map, m_map = exp_iv, exp_m
@@ -556,8 +557,7 @@ def is_co_lease_standby_node(
         return is_active_lease_standby(eid, context.active_leases_by_node)
     if context.active_leases_by_node:
         return eid not in context.sole_measuring_turn_nodes
-    has_m = any(ph == "experimenting" for ph, _ in context.live_turn_starts_by_node.get(eid, ()))
-    return bool(has_m and eid not in context.lead_measuring_turn_nodes)
+    return False
 
 
 def format_card_total_status_parts(
