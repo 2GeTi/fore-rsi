@@ -1033,9 +1033,15 @@ def render_masthead_cost_badge(
             out.append(
                 rs.replace(" ", "") if compact else rs, Style(color=COLOR_SKY, bold=True, meta=ck)
             )
-            if tcap and task_budgets.time_budget is not None:
-                cs = format_seconds(round(task_budgets.time_budget))
-                out.append(f" / {cs.replace(' ', '') if compact else cs}", Style(dim=True, meta=ck))
+            if tcap:
+                if task_budgets.time_budget is not None:
+                    cs = format_seconds(round(task_budgets.time_budget))
+                    out.append(
+                        f" / {cs.replace(' ', '') if compact else cs}", Style(dim=True, meta=ck)
+                    )
+                else:
+                    unlim = "∞" if (compact or narrow) else translate("Unlimited", language)
+                    out.append(f" / {unlim}", Style(dim=True, meta=ck))
         out.append("]", Style(color=COLOR_BLUE, dim=True, meta=ck))
         return out
 
@@ -1054,6 +1060,13 @@ def render_masthead_cost_badge(
     tip = [translate("Click for cost & usage details", language)]
     if pause_at_cost_usd is not None:
         tip.append(f"{translate('Pause after cost', language)}: {format_usd(pause_at_cost_usd)}")
+    if has_rt:
+        tb_label = (
+            format_seconds(round(task_budgets.time_budget))
+            if task_budgets.time_budget is not None
+            else translate("Unlimited", language)
+        )
+        tip.append(f"{translate('Active runtime', language)}: {tb_label}")
     if usage_summary.by_role:
         role_bits = [
             f"{localize_role_noun(r, language)} {format_token_count(u.total_tokens)}"

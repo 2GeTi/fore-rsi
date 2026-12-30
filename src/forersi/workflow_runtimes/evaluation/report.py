@@ -21,11 +21,13 @@ from typing import Annotated, Literal, Self
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     FiniteFloat,
     PositiveInt,
     ValidationInfo,
+    WithJsonSchema,
     field_validator,
     model_validator,
 )
@@ -105,6 +107,53 @@ def _is_private_eval_path(raw_path: str) -> bool:
     )
 
 
+_ORDERED_METRICS_JSON_SCHEMA: dict[str, object] = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "value": {"type": "number"},
+        },
+        "required": ["name", "value"],
+        "additionalProperties": False,
+    },
+    "default": [],
+    "description": (
+        "Optional primary named scalar metrics ordered from most important to least important "
+        "(for example [{'name': 'overall_score', 'value': 32.78}, ...]); keep secondary "
+        "low-level diagnostics in `artifacts`."
+    ),
+}
+
+
+def _coerce_ordered_metrics(value: object) -> object:
+    """Convert ordered `[{'name', 'value'}]` or `[[name, value]]` arrays into an ordered `dict`."""
+    if isinstance(value, Mapping):
+        return value
+    if not isinstance(value, list):
+        return value
+    ordered: dict[object, object] = {}
+    for index, entry in enumerate(value):
+        if isinstance(entry, Mapping):
+            extra_keys = set(entry) - {"name", "value"}
+            if extra_keys:
+                raise ValueError(
+                    f"metrics[{index}] has unexpected keys: {', '.join(sorted(map(str, extra_keys)))}"
+                )
+            if "name" not in entry or "value" not in entry:
+                raise ValueError(f"metrics[{index}] must provide both 'name' and 'value'")
+            name, metric_val = entry["name"], entry["value"]
+        elif isinstance(entry, list | tuple) and len(entry) == 2:
+            name, metric_val = entry
+        else:
+            raise ValueError(f"metrics[{index}] must be an object {{'name': str, 'value': number}}")
+        if name in ordered:
+            raise ValueError(f"Duplicate metric name {name!r} in metrics")
+        ordered[name] = metric_val
+    return ordered
+
+
 class ExperimentResultRecord(BaseModel):
     """Universal, verdict-free objective experiment result for one candidate under a run `label`.
 
@@ -131,9 +180,16 @@ class ExperimentResultRecord(BaseModel):
             "(for example `'fast'`, `'dev_150'`, `'blind_90'`, `'cuda_fp8'`, or `'ablation_1'`)."
         )
     )
-    metrics: dict[SingleLineText, FiniteFloat] = Field(
+    metrics: Annotated[
+        dict[SingleLineText, FiniteFloat],
+        BeforeValidator(_coerce_ordered_metrics),
+        WithJsonSchema(_ORDERED_METRICS_JSON_SCHEMA, mode="validation"),
+    ] = Field(
         default_factory=dict,
-        description="Optional named scalar metrics (empty for non-scalar UI, proof, or qualitative tasks).",
+        description=(
+            "Optional primary named scalar metrics ordered from most important to least important; "
+            "keep secondary low-level diagnostics in `artifacts`."
+        ),
     )
     checks: dict[SingleLineText, bool] = Field(
         default_factory=dict,

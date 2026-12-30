@@ -504,10 +504,19 @@ class SessionReadModel:
         )
         v_op = bag.op_pause(sdir)
         r_op = v_op if is_root_view else bag.op_pause(rdir)
-        pa_usd = v_op.pause_at_cost_usd
+        is_managed_inner = not is_root_view and any(
+            c.managed and c.directory.resolve() == sdir for c in r_inner
+        )
+        inherited_root_pause = (
+            v_op.pause_at_cost_usd is None
+            and is_managed_inner
+            and r_op.pause_at_cost_usd is not None
+        )
+        pa_usd = r_op.pause_at_cost_usd if inherited_root_pause else v_op.pause_at_cost_usd
         pa_spent = (
             resolve_effective_session_budget_and_usage(
-                sdir, own_usage=usage
+                rdir if inherited_root_pause else sdir,
+                own_usage=None if inherited_root_pause else usage,
             ).combined_usage.total.cost_usd
             if pa_usd is not None
             else None

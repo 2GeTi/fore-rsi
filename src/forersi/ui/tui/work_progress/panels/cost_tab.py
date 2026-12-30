@@ -242,7 +242,7 @@ def _build_kpi_rows(
         tail = (
             f" / {format_seconds(round(budgets.time_budget))}"
             if budgets.time_budget is not None
-            else ""
+            else f" / {tr('Unlimited')}"
         )
         pills.append(
             _pill(
