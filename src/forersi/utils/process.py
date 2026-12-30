@@ -19,11 +19,9 @@ import psutil
 __all__ = [
     "BACKGROUND_PROCESS_FLAGS",
     "CloseableProcessJob",
-    "is_pid_alive",
     "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
-    "terminate_local_pid_tree",
     "terminate_local_pid_tree_sync",
     "terminate_process_tree",
 ]
@@ -190,19 +188,6 @@ def terminate_local_pid_tree_sync(
     for cid in seen_children:
         _reap_direct_posix_child(cid)
     return not is_pid_alive(pid)
-
-
-async def terminate_local_pid_tree(
-    pid: int | None,
-    *,
-    grace_seconds: float = 1.5,
-) -> bool:
-    """Terminate a detached local `pid` and its recursive children off the `asyncio` event loop."""
-    return await asyncio.to_thread(
-        terminate_local_pid_tree_sync,
-        pid,
-        grace_seconds=grace_seconds,
-    )
 
 
 async def terminate_process_tree(

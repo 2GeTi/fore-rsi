@@ -338,28 +338,6 @@ class ExplorationPool:
         queued.sort(key=lambda item: 0 if item.exploration_id == BASELINE_ID else 1)
         return queued
 
-    def get_experiment_results(
-        self,
-        exploration_id: str,
-        *,
-        viewer: ResultVisibilityRole = "explorer",
-        label: str | None = None,
-    ) -> builtins.list[ExperimentResultRecord]:
-        """Return recorded objective experiment results for `exploration_id` projected for `viewer`.
-
-        `hidden_detail_paths` are stripped for `viewer="explorer"` (default) and preserved only
-        for privileged roles (`"experimenter"`, `"checker"`, `"watchdog"`). Aggregate `metrics`,
-        `checks`, public `artifacts`, `summary`, and `elapsed_seconds` remain visible to all roles.
-        """
-        with self.cache_lock:
-            self.refresh_snapshot_cache(require_db=True)
-            cached = self.cached_items_by_id.get(exploration_id)
-            if cached is None:
-                raise FileNotFoundError(
-                    f"Exploration {exploration_id!r} not found in {self.directory}"
-                )
-            return cached.results_for_viewer(viewer, label=label)
-
     def is_empty(self) -> bool:
         """Return True when no exploration items (including baseline `#0`) have been registered yet."""
         with self.cache_lock:
@@ -468,19 +446,6 @@ class ExplorationPool:
     def open_change_monitor(self) -> PoolChangeMonitor:
         """Create a self-healing read-only `PoolChangeMonitor` tracking commits to `self.database_path`."""
         return PoolChangeMonitor(self)
-
-    def archived_attempt_count(
-        self,
-        exploration_id: str,
-        *,
-        name: str | None = None,
-    ) -> int:
-        """Return the number of archived failed `experiment_report.attempt-*.json` files for `exploration_id`."""
-        item_name = name if name is not None else self.get(exploration_id).name
-        item_dir = self.item_directory(exploration_id, item_name)
-        if not item_dir.is_dir():
-            return 0
-        return sum(1 for _ in item_dir.glob("experiment_report.attempt-*.json"))
 
     def sample_elapsed_seconds(self) -> float | None:
         """Return current active session runtime in seconds when a task clock or `elapsed.json` exists."""

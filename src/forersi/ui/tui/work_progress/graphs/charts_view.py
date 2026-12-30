@@ -85,9 +85,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CHART_Y_MODE_OPTIONS",
-    "VALID_CHART_Y_MODES",
     "ProgressChartsView",
-    "client_ssh_active",
     "hide_charts_overlay",
 ]
 
@@ -97,7 +95,6 @@ type _RenderJob = tuple[
 ]
 type _PairKey = tuple[Path, ComparisonKey, ResolvedXAxis, ChartYMode, bool, float | None]
 
-CLIENT_SSH_FILENAME = ".client-ssh"
 CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
 LOCAL_INLINE_CHART_DPI, SSH_INLINE_CHART_DPI, PUBLICATION_EXPORT_DPI = 200, 144, 240
@@ -1109,18 +1106,6 @@ class ProgressChartsView(Static):
 def _write_overlay_sync(path: Path, payload: str) -> None:
     with suppress(OSError):
         write_private_text(path, payload + "\n")
-
-
-def client_ssh_active(root_session_directory: Path) -> bool:
-    marker = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_SSH_FILENAME
-    with suppress(OSError):
-        if marker.is_file() and (raw := marker.read_text(encoding="utf-8").strip()) in ("0", "1"):
-            return raw == "1"
-    return bool(
-        os.environ.get("SSH_CONNECTION")
-        or os.environ.get("SSH_TTY")
-        or os.environ.get("SSH_CLIENT")
-    )
 
 
 def hide_charts_overlay(

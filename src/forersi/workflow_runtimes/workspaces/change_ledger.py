@@ -27,12 +27,9 @@ from forersi.workflow_runtimes.workflow_check.hygiene import EXCLUDED_WALK_DIREC
 from forersi.workflow_runtimes.workspaces.provisioning import is_git_working_tree_dirty
 
 __all__ = [
-    "JINJA_EXTENDS_RE",
     "WorkspaceChangeLedger",
-    "collect_git_worktree_files",
-    "collect_inherited_overlay_entries",
+    "compute_directory_overlay_ledger",
     "compute_workspace_change_ledger",
-    "resolve_effective_jinja_template",
     "run_git_query",
 ]
 

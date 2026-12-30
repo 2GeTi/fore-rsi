@@ -56,7 +56,7 @@ from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sid
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
+from forersi.workflow_runtimes.workspaces.change_ledger import compute_directory_overlay_ledger
 
 from .tools import (
     CheckerAgent,

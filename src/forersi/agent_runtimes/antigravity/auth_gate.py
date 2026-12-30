@@ -71,23 +71,13 @@ from forersi.utils.paths import (
 from .acp import check_auth_method
 
 __all__ = [
-    "AGY_AUTH_POLL_INTERVAL_SECONDS",
-    "AGY_AUTH_PROBE_TIMEOUT_SECONDS",
-    "AGY_AUTH_STAMP_TTL_SECONDS",
     "AGY_AUTH_WAIT_TIMEOUT_SECONDS",
-    "AGY_HEADLESS_AUTH_STATE_FILENAME",
     "can_open_agy_standby",
-    "configured_agy_model_provider",
     "default_agy_installed_path",
     "ensure_agy_cli_authenticated",
     "ensure_agy_headless_auth",
-    "has_agy_account_login",
-    "has_fresh_agy_auth_stamp",
-    "has_unauthenticated_agy_auth_stamp",
     "invalidate_agy_headless_auth",
-    "is_agy_models_table_output",
     "is_agy_session_auth_error",
-    "parse_agy_models_table",
     "read_cached_agy_models",
     "run_agy_interactive_sign_in",
     "write_agy_auth_stamp",
@@ -250,16 +240,6 @@ def parse_agy_models_table(stdout: str) -> tuple[tuple[str, str], ...]:
             seen.add(low)
             rows.append((mid, disp))
     return tuple(rows)
-
-
-def is_agy_models_table_output(returncode: int, stdout: str, stderr: str) -> bool:
-    """Return whether `agy models` exited cleanly with at least one model row."""
-    return (
-        returncode == 0
-        and "Error:" not in stdout
-        and "Error:" not in stderr
-        and bool(parse_agy_models_table(stdout))
-    )
 
 
 def read_cached_agy_models(

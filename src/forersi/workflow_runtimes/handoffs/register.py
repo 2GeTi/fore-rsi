@@ -31,8 +31,6 @@ from forersi.workflow_runtimes.standards import PrincipleTopic, resolve_principl
 
 __all__ = [
     "OPERATOR_INTENT_CONTEXT_HEADING",
-    "OPERATOR_INTENT_DELTA_HEADING",
-    "SEAT_SCRATCHPAD_DIVIDER",
     "SEAT_SCRATCHPAD_HEADING",
     "WORKING_REGISTER_FILENAME",
     "WORKING_REGISTER_HEADING",
@@ -41,8 +39,6 @@ __all__ = [
     "build_and_persist_working_register",
     "build_operator_intent_pointer_lines",
     "clear_operator_intent_delivery",
-    "extract_live_probe_commands",
-    "extract_seat_scratchpad_notes",
     "format_operator_intent_context_block",
     "format_operator_intent_delta_block",
     "format_working_register_reminder",
@@ -51,7 +47,6 @@ __all__ = [
     "read_active_operator_intent_lines",
     "read_operator_intent_block_signatures",
     "read_operator_intent_snapshot",
-    "read_task_goal_and_constraints",
     "restore_operator_intent_delivery",
     "working_register_path",
 ]
@@ -79,9 +74,6 @@ _STANDARD_WORKING_REGISTER_HEADINGS = frozenset(
 )
 _MEMBER_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _REVISION_FILE_NUM_RE = re.compile(r"^revision_(\d+)$")
-_PROBE_CMD_RE = re.compile(
-    r"`((?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:uv\s+run|pytest|python3?|bash|sh|mpirun|torchrun|cargo|forersi|\./\S+)[^`\n]{1,200})`"
-)
 
 
 def working_register_path(session_directory: Path, active_member: str | None = None) -> Path:
@@ -134,27 +126,6 @@ def match_sensitive_principle_paths(
         if norm.endswith((".py", ".rs")) or "verify_local" in norm:
             add_topics("code_style", "code_review")
     return resolve_principle_paths(topics, repository_root=repository_root)
-
-
-def extract_live_probe_commands(shared_dir: Path) -> list[str]:
-    """Extract runnable probe commands from `target_profile.md` and `experiment_runbook.md`."""
-    commands: list[str] = []
-    seen: set[str] = set()
-    for doc_name in ("target_profile.md", "experiment_runbook.md"):
-        doc_path = shared_dir / doc_name
-        if not doc_path.is_file():
-            continue
-        text = ""
-        with suppress(OSError, UnicodeDecodeError):
-            text = doc_path.read_text(encoding="utf-8", errors="replace")
-        for match in _PROBE_CMD_RE.finditer(text):
-            cmd = match.group(1).strip()
-            if cmd and (" " in cmd or "/" in cmd) and cmd not in seen:
-                seen.add(cmd)
-                commands.append(f"`{doc_name}`: `{cmd}`")
-                if len(commands) >= 6:
-                    return commands
-    return commands
 
 
 def _latest_task_submission(session_dir: Path) -> tuple[int, Mapping[str, object]] | None:

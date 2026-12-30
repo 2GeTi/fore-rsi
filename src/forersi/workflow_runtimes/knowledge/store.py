@@ -49,8 +49,6 @@ __all__ = [
     "IGNORED_KNOWLEDGE_ASSET_NAMES",
     "INDEX_FILENAME",
     "KNOWLEDGE_DIR_NAME",
-    "KNOWLEDGE_SECTIONS_EN",
-    "KNOWLEDGE_SECTIONS_ZH",
     "LOCAL_OVERLAY_SNAPSHOT_PREFIX",
     "CompanionAsset",
     "KnowledgeEntry",
@@ -61,12 +59,10 @@ __all__ = [
     "diff_knowledge_snapshots",
     "discover_effective_session_knowledge_roots",
     "discover_persisted_session_knowledge_roots",
-    "extract_lead_summary",
     "initialize_empty_knowledge_tree",
     "is_companion_overlay_only_dir",
     "is_multi_package_collection_dir",
     "knowledge_template_path",
-    "list_knowledge_companion_directories",
     "list_knowledge_companion_files",
     "locate_public_knowledge_anchor",
     "mirror_companion_overlay_tree",
@@ -2094,18 +2090,6 @@ def _matches_category_prefix(entry_category: str, clean_prefix: str) -> bool:
     if not clean_prefix:
         return True
     return entry_category == clean_prefix or entry_category.startswith(f"{clean_prefix}/")
-
-
-def list_knowledge_companion_directories(
-    root: Path, *, category: str | None = None
-) -> tuple[Path, ...]:
-    """Return existing non-empty `<category>/<slug>/` companion directories under `root`."""
-    clean_cat = (category or "").strip().strip("/")
-    return tuple(
-        e.assets_directory
-        for e in _read_indexed_entries(root, source="builtin")
-        if e.companion_assets and _matches_category_prefix(e.category, clean_cat)
-    )
 
 
 def list_knowledge_companion_files(root: Path, *, category: str | None = None) -> tuple[Path, ...]:

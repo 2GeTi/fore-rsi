@@ -27,6 +27,11 @@ from forersi.workflow_runtimes.workflow_check.hygiene import (
     check_workflow_hygiene,
     find_stray_build_artifacts,
 )
+from forersi.workflow_runtimes.workspaces.change_ledger import (
+    WorkspaceChangeLedger,
+    compute_workspace_change_ledger,
+    run_git_query,
+)
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspaces.provisioning import (
     acquire_git_worktree_lock,
@@ -35,11 +40,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     provision_workspace_checkout,
     remove_provisioned_workspace,
     resolve_git_common_dir,
-)
-from forersi.workflows.rsi.change_ledger import (
-    WorkspaceChangeLedger,
-    compute_workspace_change_ledger,
-    run_git_query,
 )
 
 if TYPE_CHECKING:

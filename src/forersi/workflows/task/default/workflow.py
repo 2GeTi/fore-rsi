@@ -98,13 +98,11 @@ from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_mem
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workspaces.change_summary import (
-    collect_workspace_file_deltas,
     collect_workspace_numstat_lines,
     resolve_clean_parent_git_commit,
 )
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
-    is_git_working_tree_dirty,
     resolve_git_head,
 )
 from forersi.workflow_runtimes.workspaces.reclamation import (
@@ -672,62 +670,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return True
         except FileNotFoundError:
             return False
-
-    def is_baseline_workspace_unmodified(self, item: ExplorationItem) -> bool:
-        """Return `True` when `#0` checkout has zero post-snapshot or candidate code modifications."""
-        if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
-            return False
-        ws_path = Path(item.code_workspace_path).resolve()
-        current_fp = compute_workspace_fingerprint(ws_path)
-        if (
-            item.submitted_workspace_fingerprint
-            and current_fp != item.submitted_workspace_fingerprint
-        ):
-            return False
-        if (
-            item.verified_workspace_fingerprint
-            and current_fp != item.verified_workspace_fingerprint
-        ):
-            return False
-
-        record = read_session_workflow_record(self.session_directory) or {}
-        raw_wd = record.get("working_directory")
-        root_wd = (
-            Path(raw_wd.strip()).expanduser().resolve()
-            if isinstance(raw_wd, str)
-            and raw_wd.strip()
-            and Path(raw_wd.strip()).expanduser().is_dir()
-            else self.agent_working_directory
-        )
-        if (ws_path / ".git").exists():
-            if is_git_working_tree_dirty(ws_path):
-                return False
-            if (
-                root_wd is not None
-                and root_wd.is_dir()
-                and root_wd != ws_path
-                and not root_wd.is_relative_to(self.session_directory.resolve())
-                and resolve_clean_parent_git_commit(
-                    ws_path,
-                    baseline_workspace_path=root_wd,
-                    baseline_fingerprint=None,
-                )
-                is not None
-            ):
-                return (
-                    len(collect_workspace_file_deltas(ws_path, baseline_workspace_path=root_wd))
-                    == 0
-                )
-            return True
-
-        if (
-            root_wd is not None
-            and root_wd.is_dir()
-            and root_wd != ws_path
-            and not root_wd.is_relative_to(self.session_directory.resolve())
-        ):
-            return len(collect_workspace_file_deltas(ws_path, baseline_workspace_path=root_wd)) == 0
-        return False
 
     def has_team_experimenter(self) -> bool:
         """Return `True` when `Experimenter` holds active quota in the current `TaskRevision`."""

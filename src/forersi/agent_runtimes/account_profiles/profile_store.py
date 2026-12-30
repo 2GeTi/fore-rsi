@@ -1942,26 +1942,6 @@ def remove_isolated_profile_storage(
 # -------------------------------------------------------------------------
 
 
-def _seed_default_agy_file_token(default_dir: Path, *, home: Path | None = None) -> None:
-    with exclusive_file_lock(
-        harness_profiles_root("antigravity", home=home) / ".provisioning.lock"
-    ):
-        file_token = default_dir / _AGY_FILE_TOKEN_FILENAME
-        if file_token.is_file():
-            return
-        with suppress(OSError):
-            if default_dir.resolve() == default_harness_config_dir(
-                "antigravity", home=home
-            ).resolve() and (payload := _read_desktop_agy_oauth_payload(home=home)):
-                write_private_bytes(file_token, payload[0])
-                invalidate_stat_cached_json(file_token)
-                return
-            unified = default_dir / _AGY_UNIFIED_TOKEN_FILENAME
-            if unified.is_file() and _parse_agy_oauth_token(read_json_object(unified) or {})[0]:
-                write_private_bytes(file_token, unified.read_bytes())
-                invalidate_stat_cached_json(file_token)
-
-
 def _ensure_agy_onboarding_complete(profile_dir: Path) -> None:
     onboarding = profile_dir / "cache/onboarding.json"
     if not (onboarding.is_file() and not onboarding.is_symlink()):
@@ -2550,14 +2530,6 @@ def _agy_wrapper_path(profile_id: str, *, resolved_home: Path, persist: bool = F
         return (profiles_root / "homes" / profile_id).resolve()
     tag = hashlib.sha256(str(resolved_home).encode()).hexdigest()[:12]
     return (profiles_root / "homes" / f"alt-{tag}" / profile_id).resolve()
-
-
-def _link_entry(target: Path, source: Path) -> None:
-    with suppress(OSError):
-        if source.is_dir():
-            link_directory(target, source, replace_stale=True)
-        elif source.is_file() or source.is_symlink():
-            link_or_copy_shared_file(target, source)
 
 
 def _sync_sanitized_json(

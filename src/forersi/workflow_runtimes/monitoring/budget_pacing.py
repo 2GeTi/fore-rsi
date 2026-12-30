@@ -40,7 +40,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TaskBudgets,
-    count_active_or_configured_explorer_slots,
     read_task_budgets,
 )
 
@@ -64,40 +63,26 @@ _LLM_ORCHESTRATION_OVERHEAD_SECONDS = 35.0
 
 __all__ = [
     "DEFAULT_COMBINED_COST_BUDGET_USD",
-    "NON_EXECUTION_ROLE_NAMES",
-    "OPERATOR_PAUSE_STATE_DIR_NAME",
-    "OVERSIGHT_ROLE_NAMES",
     "PARENT_OUTER_SESSION_FILENAME",
-    "REFERENCE_HORIZON_SECONDS",
-    "SIDECAR_KNOWLEDGE_ROLE_NAMES",
     "EffectiveSessionBudgetSnapshot",
     "OperatorPauseState",
     "OversightSpendBreakdown",
     "ProportionalPacingSnapshot",
-    "accumulate_role_spend_buckets",
     "arm_operator_pause_after_cost",
-    "canonicalize_oversight_role_label",
     "check_and_latch_operator_pause_state",
     "clear_triggered_operator_pause_state",
     "collect_richer_session_usage",
     "compute_oversight_spend_breakdown",
     "compute_proportional_pacing",
     "find_managed_inner_directories",
-    "find_managed_inner_usage",
-    "find_outer_supervisor_directory",
-    "find_outer_supervisor_usage",
     "format_oversight_split_clause",
-    "horizon_depth_scale",
     "is_outer_supervising_session",
     "operator_pause_state_path",
     "parent_outer_session_path",
-    "read_checkpoint_json",
     "read_operator_pause_state",
     "read_parent_outer_session_dir",
     "resolve_effective_session_budget_and_usage",
-    "resolve_session_proportional_pacing",
     "resolve_session_reference_directory",
-    "resolve_session_workflow_and_external_refs",
     "write_parent_outer_session_pointer",
 ]
 
@@ -517,56 +502,6 @@ def compute_proportional_pacing(
         default_knowledge_curation_interval=default_kb_interval,
         primary_study_target_sources=study_sources,
         primary_study_target_leads=study_leads,
-    )
-
-
-def resolve_session_proportional_pacing(
-    session_dir: Path,
-    *,
-    usage: SessionUsageSummary | None = None,
-    active_seconds: float | None = None,
-    eval_duration_p50_seconds: float | None = None,
-    node_duration_p50_seconds: float | None = None,
-    companion_session_directory: Path | None = None,
-    configured_watchdog_default: int = 1800,
-) -> ProportionalPacingSnapshot:
-    """Resolve `ProportionalPacingSnapshot` for `session_dir` from single-owner coupled budgets & spend."""
-    resolved = session_dir.expanduser().resolve()
-    eff = resolve_effective_session_budget_and_usage(
-        resolved,
-        own_usage=usage,
-        active_seconds=active_seconds,
-    )
-    split = compute_oversight_spend_breakdown(
-        resolved,
-        eff.own_usage,
-        companion_session_directory=companion_session_directory,
-    )
-    combined_total = eff.combined_usage.total
-    outer_total = eff.own_usage.total if eff.is_outer_session else split.outer_total_usage
-    if eff.is_coupled:
-        if combined_total.cost_usd > 0.0:
-            outer_share = outer_total.cost_usd / combined_total.cost_usd
-        elif combined_total.total_tokens > 0:
-            outer_share = outer_total.total_tokens / combined_total.total_tokens
-        else:
-            outer_share = 0.0
-    else:
-        outer_share = 0.0
-
-    return compute_proportional_pacing(
-        time_budget_seconds=eff.budgets.time_budget,
-        elapsed_seconds=eff.effective_elapsed_seconds,
-        total_tokens=combined_total.total_tokens,
-        worker_share=split.worker_share_pct / 100.0,
-        oversight_share=split.oversight_share_pct / 100.0,
-        knowledge_share=split.knowledge_share_pct / 100.0,
-        outer_spend_share=outer_share,
-        is_coupled_rsi=eff.is_coupled,
-        eval_duration_p50_seconds=eval_duration_p50_seconds,
-        node_duration_p50_seconds=node_duration_p50_seconds,
-        explorer_slots=max(1, count_active_or_configured_explorer_slots(resolved)),
-        configured_watchdog_default=configured_watchdog_default,
     )
 
 
@@ -1205,40 +1140,3 @@ def read_checkpoint_json(session_dir: Path) -> dict[str, object]:
         if isinstance(raw, dict):
             return {str(k): v for k, v in raw.items()}
     return {}
-
-
-def resolve_session_workflow_and_external_refs(
-    session_dir: Path,
-    *,
-    checkpoint_data: Mapping[str, object] | None = None,
-    workflow_name: str = "",
-) -> tuple[str, tuple[str, ...]]:
-    """Resolve `(canonical_workflow_name, session_external_primary_references)` from `session_dir`."""
-    ckpt = checkpoint_data if checkpoint_data is not None else read_checkpoint_json(session_dir)
-    raw_refs = ckpt.get("external_primary_references")
-    ext_refs = (
-        tuple(r.strip() for r in raw_refs if isinstance(r, str) and r.strip())
-        if isinstance(raw_refs, list)
-        else ()
-    )
-    clean_wf = workflow_name.strip().lower()
-    if not clean_wf:
-        rec = read_session_workflow_record(session_dir)
-        if isinstance(rec, Mapping):
-            clean_wf = (
-                str(rec.get("workflow_name") or rec.get("workflow_spec") or "").strip().lower()
-            )
-    if not clean_wf:
-        if (
-            "external_primary_references" in ckpt
-            or "planned_slices" in ckpt
-            or "maintainer_name" in ckpt
-        ):
-            clean_wf = "forersi-maintain"
-        elif (
-            "managed_inner_sessions" in ckpt
-            or "supervisor_review_number" in ckpt
-            or "active_inner_session" in ckpt
-        ):
-            clean_wf = "rsi-default"
-    return clean_wf, ext_refs

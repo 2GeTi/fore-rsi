@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -26,7 +26,6 @@ from forersi.utils.paths import read_json_object, replace_path, write_private_te
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.workgroup import Workgroup
 
 BRIEFINGS_DIR_NAME = "briefings"
@@ -53,8 +52,6 @@ type AttributionCategory = Literal[
 
 __all__ = [
     "BRIEFINGS_DIR_NAME",
-    "CORE_HANDOFF_PRINCIPLES",
-    "MAX_KICK_TURN1_BRIEFING_BYTES",
     "MAX_TURN1_BRIEFING_BYTES",
     "TURN1_DISK_VERIFICATION_CONTRACT",
     "AttributionCategory",
@@ -64,21 +61,17 @@ __all__ = [
     "KickDirective",
     "Turn1Briefing",
     "VerifiedFact",
-    "append_rotation_record",
     "archive_unspawned_member_retirement",
     "build_agent_compaction_note",
     "build_default_boundary_briefing",
     "check_boundary_rotation_due",
     "clear_pending_turn1_briefing",
-    "collect_recent_dead_end_autopsies",
     "consume_pending_turn1_briefing",
     "finalize_quota_failover_handoff",
     "has_pending_turn1_briefing",
     "observe_agent_prompt_tokens",
     "prepare_quota_failover_successor",
     "read_kick_respawn_counts",
-    "read_planned_rotation_counts",
-    "render_turn1_briefing_markdown",
     "retire_agent_onto_successor_seat",
     "retire_unspawned_member_onto_successor_seat",
     "utf8_clip",
@@ -1020,11 +1013,6 @@ def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
         (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
 
 
-def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
-    """Return planned clean-boundary rotation counts keyed by `<workgroup>/<agent>`."""
-    return _read_ledger_counts(runtime_dir, include_kinds={"boundary"}, planned_only=True)
-
-
 def read_kick_respawn_counts(runtime_dir: Path) -> dict[str, int]:
     """Return directional `kick_and_respawn` counts keyed by `<workgroup>/<agent>`."""
     return _read_ledger_counts(runtime_dir, include_kinds={"kick"})
@@ -1048,54 +1036,6 @@ def build_default_boundary_briefing(
         applicable_principles=CORE_HANDOFF_PRINCIPLES,
         invariants_and_acceptance=(TURN1_DISK_VERIFICATION_CONTRACT,),
     )
-
-
-def collect_recent_dead_end_autopsies(
-    pool_items: Sequence[ExplorationItem],
-    *,
-    max_entries: int = 6,
-    latest_autopsy: DeadEndAutopsy | None = None,
-    latest_candidate_key: tuple[str, str] | None = None,
-    patch_path_resolver: Callable[[ExplorationItem], Path | None] | None = None,
-) -> tuple[DeadEndAutopsy, ...]:
-    """Collect deduplicated recent `DeadEndAutopsy` entries directly from `ExplorationPool`."""
-    dead_ends: list[DeadEndAutopsy] = []
-    seen_keys: set[tuple[str, str]] = set()
-    if latest_autopsy is not None:
-        dead_ends.append(latest_autopsy)
-        if latest_candidate_key is not None:
-            seen_keys.add(
-                (latest_candidate_key[0], " ".join(latest_candidate_key[1].split()).lower())
-            )
-    for item in reversed(pool_items):
-        if len(dead_ends) >= max_entries:
-            break
-        if (
-            item.exploration_id
-            and item.exploration_id != "0"
-            and item.status == "retired"
-            and item.branch_stop_reason
-        ):
-            key = (item.exploration_id, " ".join(item.name.split()).lower())
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            patch_path = patch_path_resolver(item) if patch_path_resolver is not None else None
-            route = " ".join(f"#{item.exploration_id} ({item.name})".replace("```", "`").split())[
-                :220
-            ]
-            why = " ".join(item.branch_stop_reason.replace("```", "`").split())[:360]
-            if route and why:
-                dead_ends.append(
-                    DeadEndAutopsy(
-                        attempted_route=route,
-                        physical_falsification=why,
-                        archived_patch_path=str(patch_path)
-                        if patch_path and patch_path.is_file()
-                        else None,
-                    )
-                )
-    return tuple(dead_ends)
 
 
 def _build_agent_turn1_briefing(

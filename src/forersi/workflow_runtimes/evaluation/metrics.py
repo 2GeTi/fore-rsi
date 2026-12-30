@@ -4,20 +4,17 @@
 """Workflow-neutral baseline, parent, and external-landmark metric comparison primitives.
 
 Owns `(condition, metric, unit, direction)` grouping, `#0` baseline resolution, parent/ancestor
-anchor resolution, external landmark gap math (`AnchorGapSummary`, `evaluate_landmark_gaps`),
-and concise comparison formatters shared across `workflow_runtimes`, `reporting`, and `ui`.
+anchor resolution, and external landmark gap math (`AnchorGapSummary`, `evaluate_landmark_gaps`)
+shared across `workflow_runtimes`, `reporting`, and `ui`.
 """
 
 from __future__ import annotations
 
 import math
-import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from decimal import Decimal
-from statistics import median
 from typing import TYPE_CHECKING, Literal
 
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -35,7 +32,6 @@ type AnchorVerdict = Literal["BEAT", "MATCHED", "BEHIND", "GAP"]
 
 EXPLORATION_MAP_FILENAME = "exploration_map.md"
 _WILDCARD_LANDMARK_CONDITIONS: frozenset[str] = frozenset({"", "default", "*"})
-_SEAT_ROTATION_RE = re.compile(r"^([a-z0-9_]+-\d+)(?:-(\d+))?$")
 
 __all__ = [
     "BASELINE_ID",
@@ -48,24 +44,18 @@ __all__ = [
     "Observation",
     "ParentComparisonSummary",
     "ParentMetricAnchor",
-    "build_reference_match_tokens",
     "comparable_groups",
     "comparison_baseline",
     "comparison_key",
     "compute_ancestors_map",
-    "count_nodes_referencing_token",
     "evaluate_landmark_gaps",
-    "format_declared_expected_vs_parents",
     "format_improvement_percent",
     "format_landmark_number",
-    "format_node_expectation_reconciliation",
-    "format_recorded_measurement_comparisons",
     "group_measurements",
     "improvement_percent",
     "match_active_landmarks_for_key",
     "relative_improvement_percent",
     "resolve_parent_metric_anchors",
-    "summarize_longitudinal_expectation_calibration",
 ]
 
 
@@ -666,7 +656,7 @@ def _compute_single_anchor_delta(
 
 
 # ------------------------------------------------------------------
-# Parent / ancestor anchor resolution and citation token helpers
+# Parent / ancestor anchor resolution
 # ------------------------------------------------------------------
 
 
@@ -821,468 +811,3 @@ def resolve_parent_metric_anchors(
         by_direct_parent=by_direct,
         strongest_parent=strongest,
     )
-
-
-def build_reference_match_tokens(raw_reference: str) -> tuple[str, ...]:
-    """Derive case-folded identifier tokens (`owner__repo`, `owner/repo`, `repo`) for citation checks."""
-    cleaned = raw_reference.strip().strip("/").lower()
-    if not cleaned:
-        return ()
-    for prefix in ("https://", "http://"):
-        cleaned = cleaned.removeprefix(prefix)
-    for host in ("github.com/", "www.github.com/", "gitlab.com/", "huggingface.co/"):
-        cleaned = cleaned.removeprefix(host)
-    cleaned = cleaned.removesuffix(".git").strip("/")
-    if not cleaned:
-        return ()
-
-    tokens: list[str] = [cleaned]
-    parts = [segment for segment in cleaned.split("/") if segment]
-    if len(parts) >= 2:
-        tokens.extend((f"{parts[0]}/{parts[1]}", f"{parts[0]}__{parts[1]}"))
-        if len(parts[1]) >= 5:
-            tokens.append(parts[1])
-    base = parts[-1]
-    tokens.append(base)
-    if "__" in base:
-        owner, repo = base.split("__", 1)
-        if owner and repo:
-            tokens.append(f"{owner}/{repo}")
-            if len(repo) >= 5:
-                tokens.append(repo)
-    return tuple(dict.fromkeys(token for token in tokens if len(token) >= 4))
-
-
-def count_nodes_referencing_token(
-    nodes: Sequence[ExplorationItem],
-    raw_reference: str,
-) -> int:
-    """Count how many `nodes` cite `raw_reference` (or its normalized `owner/repo` slug)."""
-    variants = build_reference_match_tokens(raw_reference)
-    if not variants:
-        return 0
-    count = 0
-    for item in nodes:
-        haystack = " ".join(
-            (
-                item.name,
-                item.description,
-                item.analysis_summary or "",
-                item.branch_stop_reason or "",
-                *item.external_refs,
-            )
-        ).lower()
-        if any(token in haystack for token in variants):
-            count += 1
-    return count
-
-
-# ------------------------------------------------------------------
-# Concise parent/expectation comparison formatters
-# ------------------------------------------------------------------
-
-
-def _resolve_primary_anchor(
-    item: ExplorationItem,
-    key: ComparisonKey,
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
-    *,
-    same_run_controls: Sequence[ParentMetricValue] = (),
-    allow_reference: bool = False,
-) -> tuple[str | None, float | None, str, ParentComparisonSummary]:
-    """Return `(anchor_id, anchor_value, anchor_label, parent_summary)` for `item` on `key`."""
-    p_sum = resolve_parent_metric_anchors(
-        item,
-        key,
-        items_by_id,
-        same_run_controls=same_run_controls,
-        allow_reference=allow_reference,
-        candidate_is_reference=allow_reference,
-    )
-    if p_sum.strongest_parent is None and not allow_reference:
-        p_sum = resolve_parent_metric_anchors(
-            item,
-            key,
-            items_by_id,
-            same_run_controls=same_run_controls,
-            allow_reference=True,
-            candidate_is_reference=True,
-        )
-    if (sp := p_sum.strongest_parent) is not None:
-        label = (
-            f"strongest parent #{sp.resolved_id}"
-            if len(p_sum.anchors) > 1
-            else (
-                f"nearest ancestor #{sp.resolved_id}"
-                if sp.is_ancestor_fallback
-                else f"parent #{sp.resolved_id}"
-            )
-        )
-        return sp.resolved_id, sp.value, label, p_sum
-    if (base := baselines_by_key.get(key)) is not None:
-        bid = base.source.exploration_id
-        return bid, base.value, f"#{bid}", p_sum
-    return None, None, "", p_sum
-
-
-def format_declared_expected_vs_parents(
-    item: ExplorationItem,
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
-    *,
-    evaluation_mode: str = "",
-    include_role_tag: bool = False,
-    known_ref_conditions: AbstractSet[str] = frozenset(),
-    known_valid_conditions: AbstractSet[str] = frozenset(),
-    max_targets: int = 3,
-) -> str:
-    """Format `item`'s declared `target_metrics.expected_value` deltas vs its strongest parent."""
-    del evaluation_mode, include_role_tag, known_ref_conditions, known_valid_conditions
-    if not item.exploration_id or item.exploration_id == BASELINE_ID:
-        return ""
-    targets_with_exp = [tm for tm in item.target_metrics if tm.expected_value is not None]
-    if not targets_with_exp:
-        return "no numeric `expected_value` declared in `target_metrics`"
-
-    clauses: list[str] = []
-    for tm in targets_with_exp[:max_targets]:
-        assert tm.expected_value is not None
-        exp_val = float(tm.expected_value)
-        usuf = f" {tm.unit}" if tm.unit else ""
-        _, anchor_val, anchor_lbl, _ = _resolve_primary_anchor(
-            item, tm.comparison_key(), items_by_id, baselines_by_key
-        )
-        exp_txt = f"{format_landmark_number(exp_val)}{usuf}"
-        if anchor_val is not None:
-            signed_delta = exp_val - anchor_val
-            oriented = signed_delta if tm.direction == "higher" else -signed_delta
-            pct_txt = (
-                f" / {format_improvement_percent(oriented / abs(anchor_val) * 100.0)}"
-                if anchor_val != 0
-                else ""
-            )
-            delta_txt = (
-                f" ({format_landmark_number(signed_delta, signed=True)}{usuf}{pct_txt} "
-                f"vs {anchor_lbl}={format_landmark_number(anchor_val)}{usuf})"
-            )
-        else:
-            delta_txt = " (no measured parent/baseline yet)"
-        clauses.append(f"`{tm.condition}/{tm.metric}` expected {exp_txt}{delta_txt}")
-    if len(targets_with_exp) > max_targets:
-        clauses.append(f"+{len(targets_with_exp) - max_targets} more")
-    return "; ".join(clauses)
-
-
-def format_recorded_measurement_comparisons(
-    item: ExplorationItem,
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
-    landmarks: Sequence[ReferenceLandmark] = (),
-    *,
-    limit: int | None = None,
-    include_evidence: bool = False,
-) -> tuple[list[str], list[str]]:
-    """Format post-run measurements comparing actual values against expected, parents, `#0`, and landmarks."""
-    eid = item.exploration_id or ""
-    expected_by_pair = {
-        (tm.condition.strip().lower(), tm.metric.strip().lower()): float(tm.expected_value)
-        for tm in item.target_metrics
-        if tm.expected_value is not None
-    }
-    matched_pairs: set[tuple[str, str]] = set()
-    rows: list[str] = []
-    shown = item.measurements[:limit] if limit is not None else item.measurements
-    for m in shown:
-        m_key = comparison_key(m)
-        usuf = f" {m.unit}" if m.unit else ""
-        val_txt = f"{format_landmark_number(m.value)}{usuf}" if m.value is not None else "null"
-        comps: list[str] = []
-        pair_low = (m.condition.strip().lower(), m.metric.strip().lower())
-        if eid != BASELINE_ID and (exp_val := expected_by_pair.get(pair_low)) is not None:
-            matched_pairs.add(pair_low)
-            exp_txt = f"{format_landmark_number(exp_val)}{usuf}"
-            if m.value is not None:
-                diff_exp = format_landmark_number(m.value - exp_val, signed=True)
-                pct_exp = relative_improvement_percent(m, exp_val, allow_reference=True)
-                pct_txt = f" / {format_improvement_percent(pct_exp)}" if pct_exp is not None else ""
-                comps.append(f"expected {exp_txt} (actual vs expected: {diff_exp}{usuf}{pct_txt})")
-            else:
-                comps.append(f"expected {exp_txt}")
-        if eid != BASELINE_ID and m.value is not None and m.status in ("valid", "reference"):
-            allow_ref = m.status == "reference"
-            p_summary = resolve_parent_metric_anchors(
-                item,
-                m_key,
-                items_by_id,
-                same_run_controls=m.parents,
-                allow_reference=allow_ref,
-                candidate_is_reference=allow_ref,
-            )
-            if (sp := p_summary.strongest_parent) is not None:
-                sp_pct = relative_improvement_percent(m, sp.value, allow_reference=True)
-                if sp_pct is not None:
-                    sp_delta = format_landmark_number(m.value - sp.value, signed=True)
-                    sp_tag = (
-                        f"strongest parent #{sp.resolved_id}"
-                        if len(p_summary.anchors) > 1
-                        else (
-                            f"nearest ancestor #{sp.resolved_id}"
-                            if sp.is_ancestor_fallback
-                            else f"parent #{sp.resolved_id}"
-                        )
-                    )
-                    comps.append(
-                        f"{format_improvement_percent(sp_pct)} ({sp_delta}{usuf}) vs {sp_tag} "
-                        f"({format_landmark_number(sp.value)}{usuf})"
-                    )
-            if (base := baselines_by_key.get(m_key)) is not None and (
-                g0 := improvement_percent(m, base, allow_reference=allow_ref)
-            ) is not None:
-                base_eid = base.source.exploration_id
-                cum_tag = (
-                    f"#{base_eid} cumulative"
-                    if p_summary.strongest_parent is not None and base_eid == BASELINE_ID
-                    else f"#{base_eid}"
-                )
-                comps.append(
-                    f"{format_improvement_percent(g0)} vs {cum_tag} "
-                    f"({format_landmark_number(base.value)}{usuf})"
-                )
-            for delta in evaluate_landmark_gaps(m_key, m.value, landmarks).all_deltas:
-                prefix = (
-                    "vs external floor "
-                    if delta.role == "floor"
-                    else (
-                        "vs theoretical bound "
-                        if delta.anchor.kind == "theoretical_bound"
-                        else "vs leaderboard target "
-                    )
-                )
-                comps.append(prefix + delta.format_clause(include_label=True, is_zh=False))
-        comp_txt = f" ({'; '.join(comps)})" if comps else ""
-        ev_txt = f" (raw evidence: {m.evidence})" if include_evidence else ""
-        st_fmt = f"({m.status})" if include_evidence else f"(`{m.status}`)"
-        rows.append(f"`{m.condition} / {m.metric}` {st_fmt}: `{val_txt}`{comp_txt}{ev_txt}")
-
-    alignment_notes: list[str] = []
-    if eid != BASELINE_ID and item.measurements:
-        unmatched = [
-            f"`{tm.condition} / {tm.metric}`={format_landmark_number(tm.expected_value)}"
-            f"{f' {tm.unit}' if tm.unit else ''}"
-            for tm in item.target_metrics
-            if tm.expected_value is not None
-            and (tm.condition.strip().lower(), tm.metric.strip().lower()) not in matched_pairs
-        ]
-        if not expected_by_pair:
-            alignment_notes.append(
-                "pre-run `expected_value` alignment: none declared in `target_metrics`"
-            )
-        elif unmatched:
-            alignment_notes.append(
-                "pre-run `expected_value` declared on unmeasured condition(s): "
-                + ", ".join(unmatched[:4])
-            )
-    return rows, alignment_notes
-
-
-def _collect_node_expectation_deltas(
-    item: ExplorationItem,
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
-) -> list[tuple[str, str, str, float, float, str | None, float | None, float | None]]:
-    """Collect `(condition, metric, unit, expected, actual, anchor_id, expected_pct, actual_pct)`."""
-    if item.exploration_id == BASELINE_ID or not item.target_metrics or not item.measurements:
-        return []
-    meas_by_pair = {
-        (m.condition.strip().lower(), m.metric.strip().lower()): m
-        for m in item.measurements
-        if m.status in ("valid", "reference") and m.value is not None
-    }
-    deltas: list[tuple[str, str, str, float, float, str | None, float | None, float | None]] = []
-    for tm in item.target_metrics:
-        if tm.expected_value is None:
-            continue
-        m = meas_by_pair.get((tm.condition.strip().lower(), tm.metric.strip().lower()))
-        if m is None or m.value is None:
-            continue
-        anchor_id, anchor_val, _, _ = _resolve_primary_anchor(
-            item,
-            comparison_key(m),
-            items_by_id,
-            baselines_by_key,
-            same_run_controls=m.parents,
-            allow_reference=(m.status == "reference"),
-        )
-        exp_val, act_val = float(tm.expected_value), float(m.value)
-        exp_pct: float | None = None
-        act_pct: float | None = None
-        if anchor_val is not None and anchor_val != 0.0:
-            sign = 1.0 if m.direction == "higher" else -1.0
-            exp_pct = sign * (exp_val - anchor_val) / abs(anchor_val) * 100.0
-            act_pct = sign * (act_val - anchor_val) / abs(anchor_val) * 100.0
-        deltas.append(
-            (m.condition, m.metric, m.unit, exp_val, act_val, anchor_id, exp_pct, act_pct)
-        )
-    return deltas
-
-
-def format_node_expectation_reconciliation(
-    item: ExplorationItem,
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
-    *,
-    exec_mode_override: str | None = None,
-    load_seconds_override: float | None = None,
-    active_eval_seconds_override: float | None = None,
-    max_metrics: int = 4,
-) -> list[str]:
-    """Format concise pre-run expected vs actual metric and duration lines for one node."""
-    del exec_mode_override
-    if item.exploration_id == BASELINE_ID:
-        return []
-    lines: list[str] = []
-    deltas = _collect_node_expectation_deltas(item, items_by_id, baselines_by_key)
-    for cond, metric, unit, exp_val, act_val, anchor_id, exp_pct, act_pct in deltas[:max_metrics]:
-        usuf = f" {unit}" if unit else ""
-        exp_txt = f"{format_landmark_number(exp_val)}{usuf}"
-        act_txt = f"{format_landmark_number(act_val)}{usuf}"
-        if anchor_id is not None and exp_pct is not None and act_pct is not None:
-            gap_pp = act_pct - exp_pct
-            lines.append(
-                f"effect `{cond} / {metric}`: expected {exp_txt} "
-                f"({format_improvement_percent(exp_pct)} vs #{anchor_id}) -> "
-                f"actual {act_txt} ({format_improvement_percent(act_pct)} vs #{anchor_id}; "
-                f"{gap_pp:+.2f} pp vs expected)"
-            )
-        else:
-            diff_txt = format_landmark_number(act_val - exp_val, signed=True)
-            lines.append(
-                f"effect `{cond} / {metric}`: expected {exp_txt} -> "
-                f"actual {act_txt} ({diff_txt}{usuf} vs expected)"
-            )
-    if len(deltas) > max_metrics:
-        lines.append(f"effect: +{len(deltas) - max_metrics} additional target(s)")
-
-    load_s = (
-        load_seconds_override if load_seconds_override is not None else item.startup_load_seconds
-    )
-    eval_s = (
-        active_eval_seconds_override
-        if active_eval_seconds_override is not None
-        else item.active_eval_seconds
-    )
-    span_s = round(max(0.0, float(load_s or 0.0)) + max(0.0, float(eval_s or 0.0)))
-    bench_s = span_s if span_s > 0 else item.current_experiment_seconds()
-    ref_pre = (
-        item.expected_duration_seconds
-        if item.expected_duration_seconds is not None
-        else item.estimated_seconds
-    )
-    if bench_s > 0 and ref_pre and ref_pre > 0:
-        diff_s = bench_s - int(ref_pre)
-        diff_pct = round(diff_s / float(ref_pre) * 100.0)
-        lines.append(
-            f"duration: expected {ref_pre}s -> actual {bench_s}s ({diff_s:+d}s / {diff_pct:+d}%)"
-        )
-    return lines
-
-
-def _normalize_seat_base(member_name: str | None) -> str:
-    """Collapse rotated seat names (`explorers/explorer-2-3`) to their canonical seat (`explorer-2`)."""
-    raw = (member_name or "").strip().rsplit("/", 1)[-1].strip()
-    if not raw:
-        return "unattributed"
-    match = _SEAT_ROTATION_RE.fullmatch(raw)
-    return match.group(1) if match is not None else raw
-
-
-def summarize_longitudinal_expectation_calibration(
-    items: Sequence[ExplorationItem],
-    items_by_id: Mapping[str, ExplorationItem],
-    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline | None],
-    *,
-    hardware_leases: Sequence[Mapping[str, object]] = (),
-    now_epoch: float | None = None,
-    active_elapsed_seconds: float | None = None,
-) -> str:
-    """Summarize longitudinal pre-run vs actual effect calibration across measured nodes by seat."""
-    del hardware_leases, now_epoch, active_elapsed_seconds
-    node_records: list[tuple[float, str, str, str, float | None, float | None]] = []
-    for idx, item in enumerate(items):
-        eid = (item.exploration_id or "").strip()
-        if (
-            not eid
-            or eid == BASELINE_ID
-            or item.reused_from is not None
-            or item.status in ("rejected", "experimenting")
-        ):
-            continue
-        if not any(
-            m.status in ("valid", "reference") and m.value is not None for m in item.measurements
-        ):
-            continue
-        deltas = _collect_node_expectation_deltas(item, items_by_id, baselines_by_key)
-        pct_pairs = [
-            (ep, ap) for _, _, _, _, _, _, ep, ap in deltas if ep is not None and ap is not None
-        ]
-        pos_pairs = [(ep, ap) for ep, ap in pct_pairs if ep > 0.05]
-        chosen = pos_pairs or pct_pairs
-        exp_med = float(median(ep for ep, _ in chosen)) if chosen else None
-        act_med = float(median(ap for _, ap in chosen)) if chosen else None
-        order_key = (
-            float(item.completed_at_seconds)
-            if item.completed_at_seconds is not None
-            else (
-                float(item.measured_at_seconds)
-                if item.measured_at_seconds is not None
-                else float(item.evaluation_step or idx)
-            )
-        )
-        node_records.append(
-            (
-                order_key,
-                eid,
-                _normalize_seat_base(item.explorer_name),
-                item.status,
-                exp_med,
-                act_med,
-            )
-        )
-
-    if not node_records:
-        return ""
-    node_records.sort(key=lambda row: row[0])
-    by_seat: dict[str, list[tuple[float, str, str, str, float | None, float | None]]] = defaultdict(
-        list
-    )
-    for rec in node_records:
-        by_seat[rec[2]].append(rec)
-
-    seat_clauses: list[str] = []
-    for seat in sorted(by_seat):
-        recs = by_seat[seat]
-        mat_n = sum(1 for r in recs if r[3] == "mature")
-        ret_n = sum(1 for r in recs if r[3] == "retired")
-        eff_recs = [(r[4], r[5]) for r in recs if r[4] is not None and r[5] is not None]
-        bits = [f"{len(recs)} measured ({mat_n} mature, {ret_n} retired)"]
-        if eff_recs:
-            s_exp = float(median(e for e, _ in eff_recs))
-            s_act = float(median(a for _, a in eff_recs))
-            bits.append(
-                f"effect median expected {format_improvement_percent(s_exp)} vs actual "
-                f"{format_improvement_percent(s_act)}"
-            )
-        seat_clauses.append(f"`{seat}` [{'; '.join(bits)}]")
-
-    wave_tags = [
-        f"`#{eid}` ({st}"
-        + (
-            f", exp {format_improvement_percent(exp_m)} -> act {format_improvement_percent(act_m)}"
-            if exp_m is not None and act_m is not None
-            else ""
-        )
-        + ")"
-        for _, eid, _, st, exp_m, act_m in node_records[-5:]
-    ]
-    return f"by seat: {'; '.join(seat_clauses)} | recent wave: {', '.join(wave_tags)}"

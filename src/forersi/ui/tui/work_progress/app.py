@@ -283,9 +283,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.viewer_active, self.ssh_pty_viewer_active, self.presence_poll_tick = True, False, 0
         self._disable_tooltips = True
 
-    def _set_pointer_shape(self, shape: str) -> None:
-        _ = shape
-
     @property
     def pool(self) -> ExplorationPool | None:
         return self.read_model.pool

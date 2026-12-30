@@ -85,7 +85,6 @@ __all__ = [
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
-    "KNOWLEDGE_CURATION_REQUESTS_FILENAME",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_CADENCE_REVISIONS_FILENAME",
     "TASK_DIR_NAME",
@@ -101,28 +100,20 @@ __all__ = [
     "TaskBudgets",
     "TaskStop",
     "compute_cost_budget_remaining",
-    "enqueue_knowledge_curation_request",
     "is_cadence_override_superseded",
     "knowledge_curation_requests_path",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
-    "parse_reference_landmarks",
     "parse_task_budgets",
-    "parse_task_exploration_policy",
     "pop_knowledge_curation_request",
-    "read_declared_knowledge_curation_interval",
     "read_latest_task_revision",
     "read_latest_task_revision_with_number",
-    "read_no_external_benchmarks_confirmed",
     "read_reference_landmarks",
     "read_task_budgets",
     "read_task_cadence_revisions",
-    "read_task_revision_by_number",
     "read_task_stop",
-    "record_checker_falsified_landmarks",
     "resolve_default_knowledge_curation_interval",
     "resolve_effective_time_budget",
-    "resolve_effective_watchdog_interval_seconds",
     "resolve_exploration_cadence_policy",
     "write_discovered_landmarks",
 ]
@@ -373,79 +364,6 @@ def write_discovered_landmarks(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
     )
     return landmarks_path
-
-
-def record_checker_falsified_landmarks(
-    session_directory: Path,
-    landmark_labels: Sequence[str],
-    *,
-    falsified_by_node_id: str,
-) -> int:
-    """Persist blind-Checker-confirmed physical disproofs onto matching `ReferenceLandmark` entries."""
-    targets = {
-        cleaned.lower()
-        for raw in landmark_labels
-        if isinstance(raw, str) and (cleaned := raw.strip())
-    }
-    if not targets:
-        return 0
-    resolved_session = session_directory.expanduser().resolve()
-    existing_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
-    landmarks_path = resolve_session_brief_path(
-        resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
-    )
-    _, existing_superseded, existing_no_benchmarks = read_discovered_landmarks_state(existing_path)
-    active_landmarks = read_reference_landmarks(resolved_session)
-    if not active_landmarks:
-        return 0
-
-    clean_node_id = falsified_by_node_id.strip().lstrip("#")
-    updated: list[ReferenceLandmark] = []
-    falsified_count = 0
-    for lm in active_landmarks:
-        matches = (
-            lm.label.strip().lower() in targets
-            or f"{lm.condition.strip().lower()}/{lm.label.strip().lower()}" in targets
-        )
-        if matches:
-            falsified_count += 1
-            updated.append(
-                ReferenceLandmark(
-                    condition=lm.condition,
-                    metric=lm.metric,
-                    label=lm.label,
-                    value=lm.value,
-                    unit=lm.unit,
-                    direction=lm.direction,
-                    kind=lm.kind,
-                    source_ref=lm.source_ref,
-                    reproducible_in_env=lm.reproducible_in_env,
-                    falsified_by_checker=True,
-                    falsified_by_node_id=clean_node_id or lm.falsified_by_node_id,
-                )
-            )
-        else:
-            updated.append(lm)
-
-    if falsified_count > 0:
-        payload: dict[str, object] = {
-            "landmarks": [lm.to_dict() for lm in updated],
-            "superseded_labels": sorted(existing_superseded),
-            "no_external_benchmarks": existing_no_benchmarks and not bool(updated),
-        }
-        write_private_text(
-            landmarks_path,
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        )
-    return falsified_count
-
-
-def read_no_external_benchmarks_confirmed(session_directory: Path) -> bool:
-    """Return `True` when `STUDY_PRIMARY` explicitly confirmed an open problem with zero external benchmarks."""
-    resolved_session = session_directory.expanduser().resolve()
-    landmarks_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
-    _, _, no_benchmarks = read_discovered_landmarks_state(landmarks_path)
-    return no_benchmarks and not bool(read_reference_landmarks(resolved_session))
 
 
 def read_reference_landmarks(
@@ -896,51 +814,6 @@ def resolve_effective_time_budget(
     if outer_dir := read_parent_outer_session_dir(resolved):
         return _extract_raw_time_budget(read_latest_task_revision(outer_dir))
     return None
-
-
-def resolve_effective_watchdog_interval_seconds(
-    payload: Mapping[str, object] | None,
-    *,
-    session_directory: Path | None = None,
-    default: int = 1800,
-) -> int | None:
-    """Resolve Watchdog check-in interval calibrated to physical `time_budget` scale.
-
-    Returns `None` only when `agent_team.watchdog_interval_seconds` is explicitly `null`.
-    When a finite `constraints.time_budget` is present (including inherited from a coupled outer
-    RSI session), scales the default interval smoothly via `compute_proportional_pacing`
-    (`~time_budget * (0.45 - 0.15 * horizon_scale)`, saturating at `default` on multi-hour runs)
-    and caps explicit overrides at half the total task budget.
-    """
-    configured: int | None = default
-    if isinstance(payload, Mapping):
-        sub = payload.get("task_submission", payload)
-        team = sub.get("agent_team") if isinstance(sub, Mapping) else None
-        if isinstance(team, Mapping) and "watchdog_interval_seconds" in team:
-            raw_val = team.get("watchdog_interval_seconds")
-            if raw_val is None:
-                return None
-            if (
-                isinstance(raw_val, int | float)
-                and not isinstance(raw_val, bool)
-                and math.isfinite(float(raw_val))
-                and float(raw_val) > 0.0
-            ):
-                configured = max(1, round(float(raw_val)))
-    assert configured is not None
-    time_budget = resolve_effective_time_budget(session_directory, payload=payload)
-    if time_budget is None:
-        return configured
-    from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
-
-    pacing = compute_proportional_pacing(
-        time_budget_seconds=time_budget,
-        configured_watchdog_default=default,
-    )
-    if configured == default:
-        return pacing.watchdog_fallback_seconds
-    half_budget_cap = max(60, round(time_budget * 0.5))
-    return min(configured, half_budget_cap)
 
 
 def resolve_default_knowledge_curation_interval(
@@ -1414,51 +1287,6 @@ def _read_knowledge_curation_request_file(queue_file: Path) -> KnowledgeCuration
         scout_focuses=tuple(focuses),
         reason=reason,
     )
-
-
-def enqueue_knowledge_curation_request(
-    session_directory: Path,
-    *,
-    flush_unsettled_batch: bool = False,
-    scout_focus: str | Sequence[str] | None = None,
-    reason: str = "",
-) -> Path | None:
-    """Atomically coalesce a cross-process curation flush and/or `scout_focus` onto `session_directory`.
-
-    Called by `RsiDefaultWorkflow.request_knowledge_curation_flush` when forwarding outer
-    `Coordinator` or `Watchdog` requests into a managed `<inner_session>/` so the inner session's
-    `sidecar-knowledge-live` curates and scouts directly into `<inner_session>/knowledge/`.
-    """
-    incoming_focuses: list[str] = []
-    if isinstance(scout_focus, str):
-        if cleaned := " ".join(scout_focus.strip().split()):
-            incoming_focuses.append(cleaned)
-    elif isinstance(scout_focus, Sequence):
-        for item in scout_focus:
-            if (
-                isinstance(item, str)
-                and (cleaned := " ".join(item.strip().split()))
-                and cleaned not in incoming_focuses
-            ):
-                incoming_focuses.append(cleaned)
-    if not flush_unsettled_batch and not incoming_focuses:
-        return None
-
-    queue_file = knowledge_curation_requests_path(session_directory)
-    existing = _read_knowledge_curation_request_file(queue_file)
-    merged_focuses = list(existing.scout_focuses)
-    for foc in incoming_focuses:
-        if foc not in merged_focuses:
-            merged_focuses.append(foc)
-    clean_reason = " ".join(reason.strip().split()) or existing.reason
-    payload = {
-        "flush_unsettled_batch": bool(existing.flush_unsettled_batch or flush_unsettled_batch),
-        "scout_focuses": merged_focuses,
-        "reason": clean_reason,
-    }
-    queue_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(queue_file, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-    return queue_file
 
 
 def pop_knowledge_curation_request(session_directory: Path) -> KnowledgeCurationRequest | None:

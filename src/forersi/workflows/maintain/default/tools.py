@@ -36,8 +36,8 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspaces.change_ledger import run_git_query
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
-from forersi.workflows.rsi.change_ledger import run_git_query
 
 from .worktree import (
     compute_candidate_change_ledger,

@@ -20,7 +20,6 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "CODE_EXTENSIONS",
     "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
     "NETWORK_REACHABILITY_ENV_VAR",
@@ -29,7 +28,6 @@ __all__ = [
     "REFERENCE_LANDMARKS_FILENAME",
     "SHARED_DIR_NAME",
     "TARGET_PROFILE_FILENAME",
-    "TEXT_EXTENSIONS",
     "UPSTREAM_GRADUATION_FILENAME",
     "UPSTREAM_ISSUES_FILENAME",
     "WORKGROUPS_SHARED_DIR_NAME",
@@ -40,11 +38,6 @@ __all__ = [
     "count_cached_corpus_entries",
     "extract_operator_intent_headings",
     "extract_target_profile_top_bottleneck",
-    "format_byte_size",
-    "is_abstract_or_landing_stub_file",
-    "is_operator_intent_entry_heading",
-    "list_cached_corpus_entries",
-    "list_cached_literature_stubs",
     "normalize_team_message_newlines",
     "probe_network_reachability",
     "resolve_session_brief_path",
@@ -795,8 +788,8 @@ _HTML_TAG_STRIP_RE = re.compile(
 def is_abstract_or_landing_stub_file(path: Path) -> bool:
     """Return `True` when `path` is an HTML abstract or paper-landing stub rather than a full text.
 
-    Called by `list_cached_corpus_entries`, `list_cached_literature_stubs`, and `external_refs`
-    validation so arXiv `/abs/` or scholarly abstract landing HTML pages in `cache/literature/`
+    Called by `list_cached_corpus_entries` and `external_refs` validation so arXiv `/abs/` or
+    scholarly abstract landing HTML pages in `cache/literature/`
     (including extensionless/numeric `curl -LO` saves such as `2502.00001`) are never counted or
     cited as read full-text papers while preserving full-text PDFs, LaTeX/text sources, large
     scholarly full-text HTML articles (`arxiv.org/html`, `ar5iv`, PMC, Nature, ACM), official API
@@ -839,17 +832,6 @@ def is_abstract_or_landing_stub_file(path: Path) -> bool:
         if len(visible_text) < 10_000:
             return True
     return False
-
-
-def list_cached_literature_stubs(literature_dir: Path | None) -> tuple[Path, ...]:
-    """Return on-disk HTML abstract/landing stub files inside `literature_dir` excluded from full texts."""
-    stubs: list[Path] = []
-    if literature_dir is not None and literature_dir.is_dir():
-        with suppress(OSError):
-            for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
-                if not entry.name.startswith(".") and is_abstract_or_landing_stub_file(entry):
-                    stubs.append(entry)
-    return tuple(stubs)
 
 
 def list_cached_corpus_entries(

@@ -43,10 +43,6 @@ from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import is_foreign_os_path, read_session_workflow_record
 from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.evaluation.metrics import (
-    evaluate_landmark_gaps,
-    group_measurements,
-)
 from forersi.workflow_runtimes.evaluation.report import (
     PRIVATE_EVAL_CONTAINER_NAME,
     resolve_existing_private_eval_directory,
@@ -60,11 +56,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     database_commit_token,
     is_unprobed_draft_retirement,
-    item_settlement_order_key,
-)
-from forersi.workflow_runtimes.exploration_pool.task_state import (
-    count_active_or_configured_explorer_slots,
-    read_reference_landmarks,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
@@ -72,9 +63,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
-    "DERIVED_SUMMARY_REPORT_FILENAMES",
     "READ_TOOL_TOKENS",
-    "WORKFLOW_TELEMETRY_SUMMARY_FILENAME",
     "MemberSnapshot",
     "NodeSnapshot",
     "SessionMonitor",
@@ -89,19 +78,13 @@ __all__ = [
     "compute_touched_file_line_deltas",
     "count_member_tool_breakdown",
     "count_member_tool_calls",
-    "count_settled_candidates_behind_external_reference",
-    "count_settled_nodes_for_workflow_source",
     "extract_dead_end_triples",
     "filter_non_report_primary_paths",
     "format_session_snapshot",
-    "matches_workflow_source",
-    "normalize_workflow_source_targets",
-    "read_active_explorer_slot_count",
     "read_agent_state_rows",
     "read_pool_items_safe",
     "resolve_cache_subdirs",
     "resolve_monitored_session_target",
-    "summarize_full_evaluation_durations",
     "write_workflow_telemetry_summary",
 ]
 
@@ -882,11 +865,6 @@ def summarize_full_evaluation_durations(
     return float(median(durations)), len(durations)
 
 
-def read_active_explorer_slot_count(session_directory: Path) -> int:
-    """Return active/configured Explorer slot count (`>= 1`) from task state."""
-    return max(1, count_active_or_configured_explorer_slots(session_directory))
-
-
 def extract_dead_end_triples(
     items: Sequence[ExplorationItem],
     items_by_id: Mapping[str, ExplorationItem] | None = None,
@@ -906,88 +884,6 @@ def extract_dead_end_triples(
         if len(out) >= limit:
             break
     return out
-
-
-def count_settled_candidates_behind_external_reference(
-    session_directory: Path,
-    items: Sequence[ExplorationItem],
-) -> int:
-    """Count trailing hardware-settled candidates that still trail external reference landmarks."""
-    landmarks = read_reference_landmarks(session_directory)
-    if not landmarks:
-        return 0
-    _, grouped = group_measurements(list(items))
-    is_behind_any = False
-    for key, observations in grouped.items():
-        vals = [obs.measurement.value for obs in observations if obs.measurement.value is not None]
-        if not vals:
-            continue
-        direction = next((obs.measurement.direction for obs in observations), "higher")
-        best_val = max(vals) if direction == "higher" else min(vals)
-        gap = evaluate_landmark_gaps(key, best_val, landmarks)
-        if gap.vs_floor is not None and gap.vs_floor.is_behind:
-            is_behind_any = True
-            break
-    if not is_behind_any:
-        return 0
-    ordered = [
-        item
-        for _, item in sorted(
-            enumerate(items),
-            key=lambda pair: item_settlement_order_key(pair[0], pair[1]),
-        )
-        if item.exploration_id != BASELINE_ID
-        and item.reused_from is None
-        and item.status in SETTLED_EXPLORATION_STATUSES
-        and not is_unprobed_draft_retirement(item)
-    ]
-    return len(ordered)
-
-
-def normalize_workflow_source_targets(workflow_dir: str) -> frozenset[str]:
-    """Normalize a workflow overlay directory string into comparable canonical strings."""
-    cleaned = workflow_dir.strip()
-    if not cleaned:
-        return frozenset()
-    targets = {cleaned}
-    with suppress(OSError, ValueError):
-        resolved = Path(cleaned).expanduser().resolve()
-        targets.add(str(resolved))
-        targets.add(resolved.name)
-    return frozenset(targets)
-
-
-def matches_workflow_source(source: str | None, targets: frozenset[str]) -> bool:
-    """Return whether `source` matches any normalized workflow directory target."""
-    if not source or not targets:
-        return False
-    cleaned = source.strip()
-    if cleaned in targets:
-        return True
-    with suppress(OSError, ValueError):
-        resolved = Path(cleaned).expanduser().resolve()
-        if str(resolved) in targets or resolved.name in targets:
-            return True
-    return False
-
-
-def count_settled_nodes_for_workflow_source(
-    session_directory: Path | None,
-    workflow_dir: str,
-) -> int:
-    """Count settled candidates executed under `workflow_dir`."""
-    if session_directory is None or not session_directory.is_dir():
-        return 0
-    targets = normalize_workflow_source_targets(workflow_dir)
-    if not targets:
-        return 0
-    return sum(
-        1
-        for it in read_pool_items_safe(session_directory)
-        if it.exploration_id != BASELINE_ID
-        and it.status in SETTLED_EXPLORATION_STATUSES
-        and matches_workflow_source(it.workflow_source, targets)
-    )
 
 
 def compute_touched_file_line_deltas(

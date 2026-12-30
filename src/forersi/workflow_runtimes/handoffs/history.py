@@ -40,7 +40,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
-from forersi.workflow_runtimes.handoffs.briefing import BRIEFINGS_DIR_NAME, utf8_clip
+from forersi.workflow_runtimes.handoffs.briefing import utf8_clip
 from forersi.workflow_runtimes.handoffs.register import (
     SEAT_SCRATCHPAD_HEADING,
     build_and_persist_working_register,
@@ -58,18 +58,11 @@ RECENT_FULL_READ_SHIFTS = 3
 _SAFE_SEAT_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 __all__ = [
-    "BRIEFINGS_DIR_NAME",
-    "LIVE_HERITAGE_DIR_NAME",
-    "MAX_LINEAGE_TOC_BYTES",
-    "TEXT_VIEWS_DIR_NAME",
     "SeatHeritageBundle",
     "build_compaction_heritage_lines",
     "build_seat_heritage_handoff_lines",
-    "lineage_heritage_path",
     "live_heritage_path",
     "persist_rotation_seat_heritage",
-    "session_briefings_directory",
-    "session_live_heritage_directory",
     "session_transcript_text_views_directory",
 ]
 
@@ -85,15 +78,6 @@ class SeatHeritageBundle:
     register_file: Path | None = None
     generation_count: int = 0
     recent_shift_count: int = 0
-
-
-def session_briefings_directory(session_directory: Path) -> Path:
-    """Return `<session>/runtime/briefings` storing pending Turn-1 markers and rotation ledgers."""
-    return (
-        session_directory.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / BRIEFINGS_DIR_NAME
-    )
 
 
 def session_live_heritage_directory(session_directory: Path) -> Path:
