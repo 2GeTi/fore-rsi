@@ -213,6 +213,25 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                     else InnerRoleAllocation.model_validate(raw_entry)
                 )
                 role_map[entry.role] = list(entry.allocations)
+            inner_watchdog = [
+                alloc
+                for alloc in role_map.get("Watchdog", ())
+                if alloc.quota == "unlimited" or (isinstance(alloc.quota, int) and alloc.quota > 0)
+            ]
+            has_outer_watchdog = any(
+                alloc.quota == "unlimited" or (isinstance(alloc.quota, int) and alloc.quota > 0)
+                for alloc in parsed.agent_team.roles.get("Watchdog", ())
+            )
+            if inner_watchdog and not has_outer_watchdog:
+                updated_outer_roles = dict(parsed.agent_team.roles)
+                updated_outer_roles["Watchdog"] = inner_watchdog
+                parsed = parsed.model_copy(
+                    update={
+                        "agent_team": parsed.agent_team.model_copy(
+                            update={"roles": updated_outer_roles}
+                        )
+                    }
+                )
             _, scrubbed = await _validate_inner_submission(
                 workflow,
                 parsed.model_copy(
