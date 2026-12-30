@@ -10,12 +10,9 @@ Coordinator-declared `reference_benchmarks` with primary-study calibrated extern
 
 from __future__ import annotations
 
-import ctypes
 import json
 import math
-import os
 import re
-import stat
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -23,13 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import (
-    is_foreign_os_path,
-    read_json_object,
-    replace_path,
-    safe_expanduser,
-    write_private_text,
-)
+from forersi.utils.paths import replace_path, write_private_text
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
@@ -108,16 +99,13 @@ __all__ = [
     "compute_cost_budget_remaining",
     "enqueue_knowledge_curation_request",
     "is_cadence_override_superseded",
-    "is_readonly_filesystem_path",
     "knowledge_curation_requests_path",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
-    "parse_authorized_public_ref_roots",
     "parse_reference_landmarks",
     "parse_task_budgets",
     "parse_task_exploration_policy",
     "pop_knowledge_curation_request",
-    "read_authorized_public_ref_roots",
     "read_declared_knowledge_curation_interval",
     "read_latest_task_revision",
     "read_latest_task_revision_with_number",
@@ -1072,185 +1060,6 @@ def read_latest_task_revision(session_directory: Path) -> Mapping[str, object] |
     """Load the latest `<session>/runtime/task/revision_<N>.json` object, or `None` if absent."""
     _, payload = read_latest_task_revision_with_number(session_directory)
     return payload
-
-
-def _is_windows_readonly_dir(path: Path) -> bool:
-    """Probe non-destructive `FILE_ADD_FILE` directory write access on Windows via `CreateFileW`."""
-    win_dll_cls = getattr(ctypes, "WinDLL", None)
-    if win_dll_cls is None:
-        return not os.access(path, os.W_OK)
-    kernel32 = win_dll_cls("kernel32", use_last_error=True)
-    kernel32.CreateFileW.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-    ]
-    kernel32.CreateFileW.restype = ctypes.c_void_p
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = ctypes.c_int
-    invalid_handle = ctypes.c_void_p(-1).value
-    handle = kernel32.CreateFileW(
-        str(path),
-        0x0002,  # FILE_ADD_FILE
-        0x00000007,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        None,
-        3,  # OPEN_EXISTING
-        0x02000000,  # FILE_FLAG_BACKUP_SEMANTICS
-        None,
-    )
-    if handle == invalid_handle:
-        get_last_error = getattr(ctypes, "get_last_error", None)
-        return bool(
-            callable(get_last_error) and get_last_error() in (5, 19)
-        )  # ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT
-    kernel32.CloseHandle(handle)
-    return False
-
-
-def _is_posix_readonly_mount(path: Path) -> bool:
-    """Return `True` when `path` resides on a POSIX read-only mounted filesystem (`ST_RDONLY`)."""
-    statvfs = getattr(os, "statvfs", None)
-    st_rdonly = getattr(os, "ST_RDONLY", 0)
-    if not callable(statvfs) or not st_rdonly:
-        return False
-    with suppress(OSError):
-        return bool(statvfs(path).f_flag & st_rdonly)
-    return False
-
-
-def is_readonly_filesystem_path(path: Path) -> bool:
-    """Return `True` when `path` exists on disk and is not writable by the current user/mount."""
-    try:
-        st = path.stat()
-    except OSError:
-        return False
-    if os.name == "nt":
-        if stat.S_ISDIR(st.st_mode):
-            return _is_windows_readonly_dir(path)
-        file_attrs = getattr(st, "st_file_attributes", 0)
-        readonly_flag = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0)
-        return bool(
-            (readonly_flag and (file_attrs & readonly_flag))
-            or (st.st_mode & stat.S_IWRITE) == 0
-            or not os.access(path, os.W_OK)
-        )
-    if _is_posix_readonly_mount(path):
-        return True
-    geteuid = getattr(os, "geteuid", None)
-    if callable(geteuid) and geteuid() == 0:
-        return (st.st_mode & 0o222) == 0 or not os.access(path, os.W_OK)
-    return not os.access(path, os.W_OK)
-
-
-def _read_session_launch_cwds(session_root: Path, launch_cwd: Path | None) -> tuple[Path, ...]:
-    """Collect resolved launch/agent working directories from `runtime/workflow.json` and caller hints."""
-    raw_dirs: list[Path] = []
-    if launch_cwd is not None:
-        raw_dirs.append(launch_cwd)
-    wf_record = read_json_object(session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json")
-    if wf_record is not None:
-        for key in ("working_directory", "agent_working_directory"):
-            raw_val = wf_record.get(key)
-            if (
-                isinstance(raw_val, str)
-                and raw_val.strip()
-                and (expanded := safe_expanduser(raw_val.strip())) is not None
-            ):
-                raw_dirs.append(expanded)
-    resolved_dirs: list[Path] = []
-    for cand in raw_dirs:
-        with suppress(OSError, ValueError):
-            res = cand.expanduser().resolve()
-            if res != res.parent and res not in resolved_dirs:
-                resolved_dirs.append(res)
-    return tuple(resolved_dirs)
-
-
-def parse_authorized_public_ref_roots(
-    payload: Mapping[str, object] | None,
-    *,
-    session_directory: Path,
-    launch_cwd: Path | None = None,
-) -> tuple[Path, ...]:
-    """Validate Coordinator-declared `constraints.readonly_public_refs` whitelist roots.
-
-    Trusts only the immutable `TaskConstraints.readonly_public_refs` list from a `TaskRevision`
-    payload, requiring each admitted root to be an existing read-only path outside the filesystem
-    root, current session, sibling sessions directory, and launch/agent working directories.
-    """
-    if not isinstance(payload, Mapping):
-        return ()
-    sub = payload.get("task_submission", payload)
-    raw_constraints = sub.get("constraints") if isinstance(sub, Mapping) else None
-    if not isinstance(raw_constraints, Mapping):
-        return ()
-    raw_refs = raw_constraints.get("readonly_public_refs")
-    if not isinstance(raw_refs, list) or not raw_refs:
-        return ()
-
-    session_root = session_directory.expanduser().resolve()
-    sessions_parent = session_root.parent
-    launch_cwds = _read_session_launch_cwds(session_root, launch_cwd)
-    roots: list[Path] = []
-    seen: set[Path] = set()
-    for entry in raw_refs:
-        if not isinstance(entry, str):
-            continue
-        cleaned = entry.strip().strip("`'\"")
-        if (
-            not cleaned
-            or "\n" in cleaned
-            or "\r" in cleaned
-            or "\x00" in cleaned
-            or "://" in cleaned
-            or is_foreign_os_path(cleaned)
-        ):
-            continue
-        cand = safe_expanduser(cleaned)
-        if cand is None or not cand.is_absolute():
-            continue
-        with suppress(OSError, ValueError):
-            resolved = cand.resolve()
-            if (
-                not resolved.exists()
-                or resolved == resolved.parent
-                or resolved == session_root
-                or resolved.is_relative_to(session_root)
-                or session_root.is_relative_to(resolved)
-                or (
-                    sessions_parent != sessions_parent.parent
-                    and (resolved == sessions_parent or resolved.is_relative_to(sessions_parent))
-                )
-                or any(
-                    resolved == wd or resolved.is_relative_to(wd) or wd.is_relative_to(resolved)
-                    for wd in launch_cwds
-                )
-                or not is_readonly_filesystem_path(resolved)
-            ):
-                continue
-            if resolved not in seen:
-                seen.add(resolved)
-                roots.append(resolved)
-    return tuple(roots)
-
-
-def read_authorized_public_ref_roots(
-    session_directory: Path,
-    *,
-    launch_cwd: Path | None = None,
-) -> tuple[Path, ...]:
-    """Read validated `constraints.readonly_public_refs` roots from immutable `runtime/task/revision_<N>.json`."""
-    resolved_session = session_directory.expanduser().resolve()
-    payload = read_latest_task_revision(resolved_session)
-    return parse_authorized_public_ref_roots(
-        payload,
-        session_directory=resolved_session,
-        launch_cwd=launch_cwd,
-    )
 
 
 def read_task_cadence_revisions(session_directory: Path) -> dict[str, int]:

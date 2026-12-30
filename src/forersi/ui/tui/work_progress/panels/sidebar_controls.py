@@ -11,20 +11,15 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar
 
 from loguru import logger
 from rich.style import Style
 from rich.text import Text
-from textual import on
-from textual.app import ComposeResult
-from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal
 from textual.css.query import NoMatches, WrongType
-from textual.screen import ModalScreen
 from textual.widgets import Button, Static, Tab, Tabs
 
-from forersi.agent_runtimes.pane_state import (
+from forersi.agent_runtimes.base_runtime import (
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
 )
@@ -37,6 +32,7 @@ from forersi.agent_runtimes.usage.summary import (
 from forersi.config import Config, UiLanguage, WorkflowConfig
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal
+from forersi.ui.tui.work_progress.graphs.agent_team_graph import CoordinatorRefreshModal
 from forersi.ui.tui.work_progress.i18n import (
     ACTIVE_STATUSES,
     COLOR_AMBER,
@@ -77,6 +73,7 @@ from forersi.utils.terminal import (
     run_terminal,
     terminal_session_snapshot,
 )
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     SessionProgress,
@@ -87,22 +84,14 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     effective_quota_auto_resume_enabled,
     spawn_detached_session_resume,
 )
-from forersi.workflow_runtimes.runtime.operator_lifecycle import coordinator_rotate_request_path
-from forersi.workflow_runtimes.runtime.session_records import (
-    read_workflow_session,
-    resolve_saved_workflow_class,
-    resume_request_path,
-    session_record_path,
-    stop_request_path,
-)
-from forersi.workflow_runtimes.runtime.subworkflows import (
+from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_root_owning_session_dir,
 )
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
-    "CoordinatorRefreshModal",
     "MastheadTabLabelsSig",
     "SidebarControlTuple",
     "available_masthead_cost_columns",
@@ -446,7 +435,7 @@ async def focus_exploration_item_pane(
 
 
 async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
-    """Query `session.snapshot` across POSIX RPC and Windows CLI to detect active viewers."""
+    """Query `herdr.sock` `session.snapshot` to detect whether an attached client views this pane."""
     if not inside_forersi_pane():
         return None
     herdr_session = active_terminal_session_name(root_session_directory.name)
@@ -454,8 +443,8 @@ async def query_terminal_viewer_active(root_session_directory: Path) -> bool | N
     if not herdr_pane:
         return None
     with suppress(OSError, subprocess.SubprocessError, ValueError):
-        snap = await terminal_session_snapshot(herdr_session)
-        if isinstance(snap, dict):
+        res = await call_terminal_rpc(herdr_session, "session.snapshot")
+        if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
             clients = snap.get("attached_clients")
             attached = int(clients) > 0 if isinstance(clients, int) else True
             viewed = snap.get("viewed_pane_ids")
@@ -544,33 +533,27 @@ async def publish_sidebar_resume_metadata(
 # -------------------------------------------------------------------------
 
 
-async def resume_child_session(
-    target_directory: Path,
-    *,
-    preserve_pause_at_cost: bool = False,
-) -> bool:
+async def resume_child_session(target_directory: Path) -> bool:
     """Resume a standalone non-root inner session via `resume.request` (SSH/standby) or detached subprocess."""
     resolved_target = target_directory.resolve()
     if resolve_enclosing_parent_session_dir(resolved_target) is not None:
         return False
-    child_record = await asyncio.to_thread(read_workflow_session, resolved_target)
+    child_record = await asyncio.to_thread(WorkflowRunner.read_workflow_session, resolved_target)
     if child_record is not None and child_record.get("state") == WorkflowState.RUNNING.value:
         return False
     if child_record is not None and (
         child_record.get("remote_ssh_target") or child_record.get("standby_live")
     ):
-        payload = "resume_preserve_pause\n" if preserve_pause_at_cost else "resume\n"
         await asyncio.to_thread(
             write_private_text,
-            resume_request_path(resolved_target),
-            payload,
+            WorkflowRunner.resume_request_path(resolved_target),
+            "resume\n",
         )
     else:
         await asyncio.to_thread(
             spawn_detached_session_resume,
             resolved_target.name,
             resolved_target.parent,
-            preserve_pause_at_cost=preserve_pause_at_cost,
         )
     return True
 
@@ -579,15 +562,13 @@ async def resume_root_session(
     root_session_directory: Path,
     *,
     root_standby_live: bool,
-    preserve_pause_at_cost: bool = False,
 ) -> float:
     """Resume the root session via standby/SSH `resume.request` or `start_interactive_host`; return refresh delay."""
-    existing_record = read_workflow_session(root_session_directory)
-    payload = "resume_preserve_pause\n" if preserve_pause_at_cost else "resume\n"
+    existing_record = WorkflowRunner.read_workflow_session(root_session_directory)
     if root_standby_live or (
         existing_record is not None and bool(existing_record.get("remote_ssh_target"))
     ):
-        write_private_text(resume_request_path(root_session_directory), payload)
+        write_private_text(WorkflowRunner.resume_request_path(root_session_directory), "resume\n")
         return 0.3
 
     from forersi.cli.parser import parse_args
@@ -600,15 +581,17 @@ async def resume_root_session(
     host_args = ["--session", session_name, "--output-dir", str(output_dir)]
     config = parse_args(["resume", *host_args])
     config.output_dir = output_dir
-    record = session_record_path(output_dir, session_name)
+    record = WorkflowRunner.session_record_path(output_dir, session_name)
     with session_startup(session_name):
-        current = read_workflow_session(root_session_directory)
+        current = WorkflowRunner.read_workflow_session(root_session_directory)
         if current is not None and current.get("state") == WorkflowState.RUNNING.value:
             return 0.1
         if current is not None and (
             current.get("standby_live") or current.get("remote_ssh_target")
         ):
-            write_private_text(resume_request_path(root_session_directory), payload)
+            write_private_text(
+                WorkflowRunner.resume_request_path(root_session_directory), "resume\n"
+            )
             return 0.3
         await start_interactive_host(
             config,
@@ -616,7 +599,6 @@ async def resume_root_session(
             workspace_id,
             host_args,
             mode="resume",
-            preserve_pause_at_cost=preserve_pause_at_cost,
         )
     return 0.3
 
@@ -628,15 +610,15 @@ async def terminate_root_session(
     root_standby_live: bool,
 ) -> None:
     """Signal a live/SSH root host to finish, or finalize a paused session stop directly on disk."""
-    existing_record = read_workflow_session(root_session_directory)
+    existing_record = WorkflowRunner.read_workflow_session(root_session_directory)
     if (
         root_workflow_state == WorkflowState.RUNNING
         or root_standby_live
         or (existing_record is not None and bool(existing_record.get("remote_ssh_target")))
     ):
-        write_private_text(stop_request_path(root_session_directory), "finish\n")
+        write_private_text(WorkflowRunner.stop_request_path(root_session_directory), "finish\n")
         return
-    wf_cls = resolve_saved_workflow_class(root_session_directory)
+    wf_cls = WorkflowRunner.resolve_saved_workflow_class(root_session_directory)
     await wf_cls.finalize_paused_session_stop(root_session_directory, "Stopped from UI")
 
 
@@ -682,16 +664,6 @@ async def build_budget_settings_modal(
         entry.managed and entry.directory.resolve() == resolved_target
         for entry in root_inner_sessions
     )
-    from forersi.workflow_runtimes.monitoring.budget_pacing import (
-        resolve_effective_session_budget_and_usage,
-    )
-
-    effective_budget = await asyncio.to_thread(
-        lambda: resolve_effective_session_budget_and_usage(
-            resolved_target,
-            own_usage=target_usage,
-        )
-    )
     return BudgetHarnessModal(
         session_directory=resolved_target,
         root_session_directory=root_session_directory,
@@ -700,112 +672,10 @@ async def build_budget_settings_modal(
         output_dir=root_session_directory.parent,
         language=language,
         usage_summary=target_usage,
-        effective_budget=effective_budget,
         workflow_state=target_state,
         pause_diag=target_diag,
         quota_notices=target_notices,
     )
-
-
-class CoordinatorRefreshModal(ModalScreen[bool]):
-    """Lightweight user-confirmation dialog for in-place lossless `Coordinator` session refresh."""
-
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "cancel", show=False),
-        Binding("enter,r", "confirm", show=False),
-    ]
-
-    CSS = """
-    CoordinatorRefreshModal {
-        align: center middle;
-        background: $background 78%;
-        #coord-refresh-dialog {
-            width: 72;
-            max-width: 94%;
-            height: auto;
-            background: $background;
-            color: $text;
-            border: round #c27803;
-            padding: 1 2;
-        }
-        #coord-refresh-title {
-            text-style: bold;
-            margin-bottom: 1;
-        }
-        #coord-refresh-body {
-            margin-bottom: 1;
-        }
-        #coord-refresh-actions {
-            height: 1;
-            align-horizontal: right;
-        }
-        #coord-refresh-actions > Button {
-            height: 1;
-            min-height: 1;
-            width: auto;
-            min-width: 0;
-            margin-left: 1;
-            padding: 0;
-            border: none !important;
-            tint: transparent;
-            text-style: bold;
-        }
-        #coord-refresh-confirm {
-            padding: 0 1;
-            background: #2563eb !important;
-            color: #ffffff !important;
-        }
-        #coord-refresh-confirm:hover, #coord-refresh-confirm:focus {
-            background: #1d4ed8 !important;
-            color: #ffffff !important;
-        }
-        #coord-refresh-cancel {
-            background: $background !important;
-            color: $text-muted !important;
-        }
-        #coord-refresh-cancel:hover, #coord-refresh-cancel:focus {
-            background: $background !important;
-            color: $text !important;
-        }
-    }
-    """
-
-    def __init__(
-        self,
-        *,
-        title_text: str,
-        body_text: str,
-        confirm_label: str,
-        cancel_label: str,
-    ) -> None:
-        """Bind localized dialog strings for operator confirmation."""
-        super().__init__()
-        self.title_text = title_text
-        self.body_text = body_text
-        self.confirm_label = confirm_label
-        self.cancel_label = cancel_label
-
-    def compose(self) -> ComposeResult:
-        """Compose title, Class-1 carry-over explanation, and Confirm / Cancel buttons."""
-        cancel_clean = self.cancel_label.strip()
-        if not (cancel_clean.startswith("[") and cancel_clean.endswith("]")):
-            cancel_clean = f"[{cancel_clean}]"
-        with Vertical(id="coord-refresh-dialog"):
-            yield Static(self.title_text, id="coord-refresh-title")
-            yield Static(self.body_text, id="coord-refresh-body")
-            with Horizontal(id="coord-refresh-actions"):
-                yield Button(Text(cancel_clean), id="coord-refresh-cancel")
-                yield Button(Text(self.confirm_label.strip()), id="coord-refresh-confirm")
-
-    @on(Button.Pressed, "#coord-refresh-confirm")
-    def action_confirm(self) -> None:
-        """Confirm lossless in-place Coordinator rotation."""
-        self.dismiss(True)
-
-    @on(Button.Pressed, "#coord-refresh-cancel")
-    def action_cancel(self) -> None:
-        """Cancel Coordinator rotation without touching the live terminal pane."""
-        self.dismiss(False)
 
 
 def build_coordinator_refresh_modal(
@@ -835,14 +705,14 @@ def build_coordinator_refresh_modal(
             "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.",
             language,
         ),
-        confirm_label=translate("Refresh now (R)", language),
-        cancel_label=translate("Cancel (Esc)", language),
+        confirm_label=translate("Refresh now [R]", language),
+        cancel_label=translate("Cancel [Esc]", language),
     )
 
 
 def write_coordinator_rotate_request(session_directory: Path, agent_name: str) -> None:
     """Write a one-shot request asking the live host to rotate `agent_name` in place."""
-    request_file = coordinator_rotate_request_path(session_directory)
+    request_file = BaseWorkflow.coordinator_rotate_request_path(session_directory)
     with suppress(OSError):
         request_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(request_file, f"{agent_name}\n")
@@ -1386,7 +1256,7 @@ def render_masthead_cost_badge(
     badge_widget.display = True
     avail_cols = getattr(badge_widget.app.size, "width", 0) or 120
     is_narrow_bar = 0 < avail_cols < 62
-    click = {"@click": "app.open_detail_tab('cost-tab')"}
+    click = {"@click": "app.show_cost"}
 
     def _build_candidate(
         *,

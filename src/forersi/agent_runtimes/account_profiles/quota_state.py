@@ -63,7 +63,6 @@ __all__ = [
     "GOOGLE_AI_ULTRA_MODELS",
     "GOOGLE_AI_ULTRA_POOL_KEY",
     "INVALID_API_KEY_RE",
-    "LOCAL_AUTH_TIMEOUT_RE",
     "PI_DEFAULT_POOL_KEY",
     "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
@@ -77,9 +76,7 @@ __all__ = [
     "format_compact_eta_seconds",
     "harness_model_matches_quota_key",
     "is_burst_rate_limit_fault",
-    "is_local_auth_gate_timeout",
     "is_profile_model_exhausted",
-    "is_session_auth_expired_error",
     "merge_exhausted_models",
     "models_match_quota_key",
     "parse_burst_retry_delay_seconds",
@@ -197,15 +194,9 @@ INVALID_API_KEY_RE = re.compile(
     r"|no\s+api\s+key\s+found\s+for\b",
     re.IGNORECASE,
 )
-LOCAL_AUTH_TIMEOUT_RE = re.compile(
-    r"timed out waiting for (?:local antigravity )?singleflight (?:auth lock|sign-in check)"
-    r"|singleflight auth lock"
-    r"|auth probe timed out"
-    r"|['\"]?agy models['\"]?\s+probe timed out",
-    re.IGNORECASE,
-)
 SESSION_AUTH_EXPIRED_RE = re.compile(
-    r"authentication[_ ](?:error|failed|required|unavailable)"
+    r"authentication[_ ](?:error|failed(?:\s+or\s+timed\s+out)?|required|unavailable)"
+    r"|\bauth\s+timed\s+out\b"
     r"|token[_ ]expired"
     r"|not logged in(?:to)?"
     r"|\b(?:unauthorized|unauthenticated)\b"
@@ -215,18 +206,6 @@ SESSION_AUTH_EXPIRED_RE = re.compile(
     r"|sign in again",
     re.IGNORECASE,
 )
-
-
-def is_local_auth_gate_timeout(detail: str) -> bool:
-    """Return whether `detail` is a local auth lock or local probe timeout, never remote 401."""
-    return bool(detail and LOCAL_AUTH_TIMEOUT_RE.search(detail))
-
-
-def is_session_auth_expired_error(detail: str) -> bool:
-    """Return whether `detail` reflects an actual expired or missing sign-in, excluding local timeouts."""
-    return bool(
-        detail and not is_local_auth_gate_timeout(detail) and SESSION_AUTH_EXPIRED_RE.search(detail)
-    )
 
 
 def is_burst_rate_limit_fault(detail: str) -> bool:
@@ -249,8 +228,8 @@ def parse_burst_retry_delay_seconds(detail: str) -> float | None:
 
 def classify_profile_quota_or_auth_fault(detail: str) -> tuple[bool, bool]:
     """Return `(is_quota_fault, is_auth_fault)` for a raw CLI/provider failure string."""
-    is_auth_fault = is_session_auth_expired_error(detail) or bool(
-        INVALID_API_KEY_RE.search(detail)
+    is_auth_fault = bool(
+        SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail)
     )
     is_burst = is_burst_rate_limit_fault(detail)
     is_quota_fault = not is_burst and bool(
@@ -425,7 +404,7 @@ def resolve_effective_harness_model(
     - `codex`: `<CODEX_HOME>/config.toml` `model` when configured, else `codex-main`
     - `claude`: `<CLAUDE_CONFIG_DIR>/settings.json` `model` / `ANTHROPIC_MODEL`, else `claude-sonnet`
     - `pi`: `<PI_CODING_AGENT_DIR>/settings.json` `defaultProvider`/`defaultModel` adapted to the
-      profile's configured credentials, single configured provider, or neutral `pi-default/*`
+      profile's configured credentials, else `google-ai-ultra/*` (or single configured provider)
     """
     normalized = normalize_budget_harness_key(harness_key)
     cleaned = normalize_quota_model_key(model)
@@ -460,7 +439,7 @@ def resolve_effective_harness_model(
         if normalized == "claude":
             return CLAUDE_DEFAULT_SONNET_KEY
         if normalized == "pi":
-            return PI_DEFAULT_POOL_KEY
+            return GOOGLE_AI_ULTRA_POOL_KEY
         return normalized
 
     default_cfg_dir = default_harness_config_dir(normalized, home=home)
@@ -561,11 +540,13 @@ def resolve_effective_harness_model(
                 resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
             else:
                 resolved_key = f"{def_prov}/*"
+        elif "google-ai-ultra" in providers or not providers:
+            resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
         elif len(providers) == 1:
             only_prov = next(iter(providers))
             resolved_key = f"{only_prov}/*"
         else:
-            resolved_key = PI_DEFAULT_POOL_KEY
+            resolved_key = GOOGLE_AI_ULTRA_POOL_KEY
     else:
         resolved_key = normalized
 
@@ -747,9 +728,9 @@ def classify_harness_model_quota_family(
             return "Claude Sonnet"
 
     if normalized == "pi":
-        if effective == PI_DEFAULT_POOL_KEY:
-            return "Default"
-        if effective == GOOGLE_AI_ULTRA_POOL_KEY or effective.startswith("google-ai-ultra/"):
+        if effective in (GOOGLE_AI_ULTRA_POOL_KEY, PI_DEFAULT_POOL_KEY) or effective.startswith(
+            "google-ai-ultra/"
+        ):
             return "Google Ultra"
         if effective.startswith("google/"):
             return "Google Flash" if bool(model_tokens & GEMINI_FLASH_TIER_TOKENS) else "Google Pro"
@@ -767,7 +748,7 @@ def classify_harness_model_quota_family(
         if mapped := _PI_PROVIDER_FAMILY_LABELS.get(effective):
             return mapped
         if "gemini" in model_tokens:
-            return "Google Flash" if bool(model_tokens & GEMINI_FLASH_TIER_TOKENS) else "Google Pro"
+            return "Google Ultra"
 
     if normalized == "antigravity" and _is_agy_3p_model_key(effective):
         return "Claude"
@@ -1043,7 +1024,6 @@ def clear_profile_quota_exhaustion(
     exact_key: str | None = None,
     only_unknown_reset: bool = False,
     only_expired_reset: bool = False,
-    only_auth_expired: bool = False,
     preserve_auth_expired: bool = False,
     max_exhausted_at: float | None = None,
     home: Path | None = None,
@@ -1059,8 +1039,7 @@ def clear_profile_quota_exhaustion(
             raw_reset = bucket[key].get("resets_at")
             exhausted_epoch = valid_epoch(bucket[key].get("exhausted_at"))
             if (
-                (only_auth_expired and bucket[key].get("auth_expired") is not True)
-                or (preserve_auth_expired and bucket[key].get("auth_expired") is True)
+                (preserve_auth_expired and bucket[key].get("auth_expired") is True)
                 or (exact_key is not None and key != exact_key)
                 or (
                     model is not None
@@ -1221,18 +1200,15 @@ def load_pruned_quota_state(
                 if exhausted_epoch is None or exhausted_epoch + 86400.0 <= now:
                     mutated = True
                     continue
-            if entry.get("auth_expired") is True:
-                if is_local_auth_gate_timeout(str(entry.get("reason") or "")):
-                    mutated = True
-                    continue
-                if (
-                    isinstance(recorded_mtime := entry.get("cred_mtime_ns"), int)
-                    and not isinstance(recorded_mtime, bool)
-                    and _profile_credential_mtime_ns(normalized_harness, profile_id, home=home)
-                    > recorded_mtime
-                ):
-                    mutated = True
-                    continue
+            if (
+                entry.get("auth_expired") is True
+                and isinstance(recorded_mtime := entry.get("cred_mtime_ns"), int)
+                and not isinstance(recorded_mtime, bool)
+                and _profile_credential_mtime_ns(normalized_harness, profile_id, home=home)
+                > recorded_mtime
+            ):
+                mutated = True
+                continue
             if profile_id == "default":
                 recorded_identity = str(entry.get("identity") or "").strip().lower()
                 if recorded_identity:

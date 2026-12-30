@@ -20,13 +20,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.paths import safe_expanduser
+from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
-from forersi.workflow_runtimes.runtime import loader
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .cross_sections import (
     CompanionSidecarSpec,
@@ -43,6 +42,7 @@ from .models import (
     WorkflowCheckBundle,
 )
 from .static_contracts import (
+    WorkflowIntrospectionUnit,
     clear_static_contract_caches,
     cluster_lifecycle_entrypoints,
     collect_first_party_import_closure,
@@ -85,6 +85,7 @@ _HYGIENE_CACHE: dict[tuple[Path, int], tuple[str, ...]] = {}
 class _LoadedVerification:
     bundle: WorkflowCheckBundle
     session_directory: Path
+    units: tuple[WorkflowIntrospectionUnit, ...]
 
 
 def verify_workflow_contracts(
@@ -131,10 +132,7 @@ def verify_workflow_contracts(
         sys.dont_write_bytecode = prior_no_bytecode
 
 
-def verify_all_builtin_workflows(
-    *,
-    skip_package_hygiene: bool = False,
-) -> dict[str, WorkflowCheckBundle]:
+def verify_all_builtin_workflows() -> dict[str, WorkflowCheckBundle]:
     """Verify every built-in workflow discovered under `src/forersi/workflows/`."""
     results: dict[str, WorkflowCheckBundle] = {}
     prior_no_bytecode = sys.dont_write_bytecode
@@ -152,7 +150,6 @@ def verify_all_builtin_workflows(
                     workflow_name=wf_name,
                     sandbox_root=wf_sandbox,
                     allow_inner_coupling=True,
-                    skip_package_hygiene=skip_package_hygiene,
                 ).bundle
     finally:
         clear_static_contract_caches()
@@ -296,7 +293,6 @@ def _verify_loaded_workflow(
     inner_workflow_spec: str | Path | None = None,
     allow_inner_coupling: bool = True,
     layer_prefix: str = "primary",
-    skip_package_hygiene: bool = False,
 ) -> _LoadedVerification:
     outputs_dir = sandbox_root / "outputs"
     cache_dir = sandbox_root / "cache"
@@ -352,7 +348,7 @@ def _verify_loaded_workflow(
     advisories: list[str] = []
     package_dir = _resolve_workflow_package_dir(workflow_cls, workflow_spec)
 
-    if not skip_package_hygiene and package_dir is not None and package_dir.is_dir():
+    if package_dir is not None and package_dir.is_dir():
         h_key = (package_dir, package_dir.stat().st_mtime_ns)
         cached_h = _HYGIENE_CACHE.get(h_key)
         if cached_h is None:
@@ -362,15 +358,13 @@ def _verify_loaded_workflow(
             _HYGIENE_CACHE[h_key] = cached_h
         violations.extend(f"[{workflow_name}::hygiene] {item}" for item in cached_h)
 
-    for contract_issue in workflow_cls.validate_workflow_subclass_contracts():
-        violations.append(f"[{workflow_name}::subclass-contract] {contract_issue}")
-
     ref_snapshot: ReferenceRealitySnapshot | None = None
     if layer_prefix != "inner" and valid_ref_dirs:
-        ref_snapshot, ref_v = snapshot_reference_reality_in_sandbox(
+        ref_snapshot, ref_v, ref_a = snapshot_reference_reality_in_sandbox(
             valid_ref_dirs[0], sandbox_root / "ref_snapshots"
         )
         violations.extend(ref_v)
+        advisories.extend(ref_a)
 
     workflow_obj = _instantiate_sandbox_workflow(
         workflow_cls=workflow_cls,
@@ -479,7 +473,7 @@ def _verify_loaded_workflow(
         if synthesized_gate_graph is not None:
             graph_summaries.append(synthesized_gate_graph)
 
-    companion_specs, comp_v = _mount_companion_sidecars(
+    companion_specs, comp_v, comp_a = _mount_companion_sidecars(
         workflow_obj=workflow_obj,
         workflow_name=workflow_name,
         task_path=sandbox_task_path,
@@ -490,6 +484,7 @@ def _verify_loaded_workflow(
         role_schemas=role_schemas,
     )
     violations.extend(comp_v)
+    advisories.extend(comp_a)
     companion_names = tuple(c.sidecar_name for c in companion_specs)
     companion_pkg_dirs = {
         c.sidecar_name: c.package_dir for c in companion_specs if c.package_dir is not None
@@ -499,6 +494,13 @@ def _verify_loaded_workflow(
         pfx for c in companion_specs for pfx in c.prompt_prefixes if pfx not in own_prefixes
     }
 
+    prefix_tool_map: dict[str, Mapping[str, Mapping[str, Any]]] = {}
+    for r_name, pfxs in role_prefixes.items():
+        for pfx in pfxs:
+            prefix_tool_map[pfx] = role_schemas.get(r_name, {})
+    for comp in companion_specs:
+        for pfx in comp.prompt_prefixes:
+            prefix_tool_map.setdefault(pfx, role_schemas.get(comp.role_name, {}))
     primary_include_prefixes: frozenset[str] | None = None
     if companion_only_prefixes:
         discovered_primary_prefixes = {
@@ -508,12 +510,15 @@ def _verify_loaded_workflow(
             if len(j2_path.relative_to(root).parts) > 1
         }
         primary_include_prefixes = frozenset(discovered_primary_prefixes - companion_only_prefixes)
-    tpl_checked, br_checked, ast_v = verify_workflow_templates_ast(
+    tpl_checked, br_checked, ast_v, ast_a = verify_workflow_templates_ast(
         workflow_name,
         prompts_dirs,
+        prefix_tool_map,
         include_prefixes=primary_include_prefixes,
+        uses_resident_coordinator=uses_resident_coord,
     )
     violations.extend(ast_v)
+    advisories.extend(ast_a)
 
     for comp in companion_specs:
         tpl_checked += comp.templates_checked
@@ -544,7 +549,6 @@ def _verify_loaded_workflow(
                 skills=(*skills, *(str(s.directory) for s in workflow_obj.session_skills)),
                 knowledge=knowledge,
                 fallback_on_reference_error=(inner_workflow_spec is None),
-                skip_package_hygiene=skip_package_hygiene,
             )
             advisories.extend(coupled_warn)
             if coupled_verif is not None:
@@ -553,7 +557,32 @@ def _verify_loaded_workflow(
                     for v in coupled_verif.bundle.violations
                 )
 
-    sections, sec_v = render_call_site_cross_sections(
+    own_units: list[WorkflowIntrospectionUnit] = [
+        WorkflowIntrospectionUnit(
+            scope_name=workflow_name,
+            workflow_obj=workflow_obj,
+            package_dir=package_dir,
+            role_instances=role_instances,
+            role_schemas=own_role_schemas,
+            is_companion=False,
+        ),
+        *(
+            WorkflowIntrospectionUnit(
+                scope_name=f"{workflow_name}[{c.sidecar_name}]",
+                workflow_obj=c.sidecar_obj,
+                package_dir=c.package_dir,
+                role_instances={c.role_name: c.agent_instance},
+                role_schemas={c.role_name: role_schemas.get(c.role_name, {})},
+                is_companion=True,
+            )
+            for c in companion_specs
+        ),
+    ]
+    all_units = (
+        (*own_units, *coupled_verif.units) if coupled_verif is not None else tuple(own_units)
+    )
+
+    sections, sec_v, sec_a = render_call_site_cross_sections(
         workflow_obj=workflow_obj,
         workflow_name=workflow_name,
         task_path=sandbox_task_path,
@@ -566,6 +595,7 @@ def _verify_loaded_workflow(
         uses_resident_coordinator=uses_resident_coord,
     )
     violations.extend(sec_v)
+    advisories.extend(sec_a)
     growth_md = build_prompt_growth_markdown(workflow_name, sections)
 
     def _mount_rel(py_path: Path) -> str:
@@ -638,7 +668,7 @@ def _verify_loaded_workflow(
         navigation_index_markdown=index_md,
         prompt_growth_markdown=growth_md,
     )
-    return _LoadedVerification(bundle, workflow_obj.session_directory)
+    return _LoadedVerification(bundle, workflow_obj.session_directory, tuple(all_units))
 
 
 # ---------------------------------------------------------------------------
@@ -749,13 +779,14 @@ def _mount_companion_sidecars(
     cache_dir: Path,
     probe_agent_config: AgentConfig,
     role_schemas: dict[str, dict[str, dict[str, Any]]],
-) -> tuple[tuple[CompanionSidecarSpec, ...], list[str]]:
+) -> tuple[tuple[CompanionSidecarSpec, ...], list[str], list[str]]:
     declared_roles = getattr(workflow_obj, "companion_role_names", frozenset())
     if not declared_roles:
-        return (), []
+        return (), [], []
 
     mounted: list[CompanionSidecarSpec] = []
     violations: list[str] = []
+    advisories: list[str] = []
     mounted_sidecar_names: set[str] = set()
 
     for role_name in ("Checker", "Watchdog", "Knowledge", *sorted(str(r) for r in declared_roles)):
@@ -764,7 +795,7 @@ def _mount_companion_sidecars(
         sidecar_name = loader.companion_sidecar_workflow_name(role_name)
         if sidecar_name is None or sidecar_name in mounted_sidecar_names:
             continue
-        try:
+        with suppress(Exception):
             sidecar_cls = loader.load_workflow_class(sidecar_name)
             sidecar_pkg_dir = _resolve_workflow_package_dir(sidecar_cls, sidecar_name)
             sidecar_dir = (sandbox_root / "subworkflows" / sidecar_name).resolve()
@@ -842,12 +873,15 @@ def _mount_companion_sidecars(
                 )
                 cls_pfx = sc_role_cls.__name__.removesuffix("Agent").lower()
                 pfxs = tuple(dict.fromkeys((sc_role_name.lower(), cls_pfx)))
-                tpl_c, br_c, ast_v = verify_workflow_templates_ast(
+                tpl_c, br_c, ast_v, ast_a = verify_workflow_templates_ast(
                     sidecar_name,
                     combined_dirs,
+                    {p: schemas for p in pfxs},
                     include_prefixes=frozenset(pfxs),
+                    uses_resident_coordinator=False,
                 )
                 violations.extend(ast_v)
+                advisories.extend(ast_a)
 
                 matched_graph = None
                 for sc_g in sc_graphs:
@@ -897,12 +931,7 @@ def _mount_companion_sidecars(
                         package_dir=sidecar_pkg_dir,
                     )
                 )
-        except Exception as exc:
-            violations.append(
-                f"[{workflow_name}[{sidecar_name}]::{role_name}] Failed to mount or verify "
-                f"companion sidecar ({type(exc).__name__}: {exc})"
-            )
-    return tuple(mounted), violations
+    return tuple(mounted), violations, advisories
 
 
 def _read_recorded_session_workflow_spec(session_dir: Path) -> str | None:
@@ -913,12 +942,8 @@ def _read_recorded_session_workflow_spec(session_dir: Path) -> str | None:
             payload = json.loads(active_wf.read_text(encoding="utf-8"))
             if isinstance(payload, Mapping) and payload.get("status") == "active":
                 wf_dir = str(payload.get("workflow_dir") or "").strip()
-                if (
-                    wf_dir
-                    and (expanded_wf := safe_expanduser(wf_dir)) is not None
-                    and expanded_wf.is_dir()
-                ):
-                    return str(expanded_wf.resolve())
+                if wf_dir and Path(wf_dir).expanduser().is_dir():
+                    return str(Path(wf_dir).expanduser().resolve())
                 host_spec = str(payload.get("host_workflow_spec") or "").strip()
                 if host_spec and host_spec != "generic":
                     return host_spec
@@ -1017,7 +1042,6 @@ def _instantiate_coupled_inner_verification(
     skills: Sequence[str],
     knowledge: Sequence[str] = (),
     fallback_on_reference_error: bool,
-    skip_package_hygiene: bool = False,
 ) -> tuple[_LoadedVerification | None, list[str]]:
     warnings: list[str] = []
     candidates = [inner_spec]
@@ -1045,7 +1069,6 @@ def _instantiate_coupled_inner_verification(
                 knowledge=knowledge,
                 allow_inner_coupling=False,
                 layer_prefix="inner",
-                skip_package_hygiene=skip_package_hygiene,
             )
         except Exception as exc:
             if idx == 0 and len(candidates) > 1:
@@ -1115,6 +1138,7 @@ def _populate_readonly_mount(mount_dir: Path, bundle: WorkflowCheckBundle) -> No
         hdr = (
             f"<!-- role={sec.role_name} template={sec.template_name} "
             f"variant={sec.variant_label} step={sec.step_name or 'none'} "
+            f"call_site={sec.call_site_location or 'n/a'} "
             f"expected_tools={','.join(sec.expected_tools)} -->\n\n"
         )
         (cs_root / fname).write_text(f"{hdr}{sec.rendered_text}\n", encoding="utf-8")

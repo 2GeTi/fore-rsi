@@ -6,14 +6,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,16 +25,18 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_host_home,
     resolve_profile_config_dir,
 )
-from forersi.agent_runtimes.base_runtime import AgentRuntime
+from forersi.agent_runtimes.base_runtime import (
+    AgentRuntime,
+    MessageDeliveryMode,
+    resolve_ephemeral_subagent_auth,
+)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
-    resolve_ephemeral_subagent_auth,
     terminate_ephemeral_tree,
 )
 from forersi.agent_runtimes.installation import get_or_install_cli
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
-from forersi.agent_runtimes.pane_state import MessageDeliveryMode
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
@@ -60,25 +61,23 @@ from forersi.agent_runtimes.antigravity.telemetry.webhook_events import (
     mount_agy_webhook_routes,
     sync_agy_status_from_disk,
 )
-from forersi.agent_runtimes.isolation import (
-    AGY_SOURCE_CLI_DIR_ENV,
-    agy_isolated_workflow_homes_root,
-    stage_isolated_agy_home,
-    sync_isolated_agy_credentials,
-)
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import (
     append_unique_lines,
-    safe_expanduser,
     write_private_text,
 )
-from forersi.utils.process import terminate_process_tree
 from forersi.utils.terminal import (
     read_terminal_agent,
+    remove_terminal_pane,
     send_terminal_agent_keys,
     submit_terminal_agent_prompt,
+    wait_terminal_agent,
+)
+from forersi.workflow_runtimes.knowledge.skills import (
+    agy_isolated_workflow_homes_root,
+    stage_isolated_agy_home,
 )
 
 from .auth_gate import (
@@ -92,7 +91,6 @@ from .customizations import (
     cleanup_agy_mcp_server_caches,
     ensure_agy_mcp_server_name,
     materialize_agy_member_workspace,
-    read_frozen_agy_role_rule_body,
     refresh_agy_member_rules_and_skills,
     resolve_agy_model_args,
     sanitize_composer_prompt,
@@ -146,7 +144,6 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     harness_name = "agy"
     supports_ephemeral_subagent = True
-    PANE_EXIT_KEYS = ("esc", "ctrl+d", "ctrl+d")
     START_ACK_TIMEOUT_SECONDS = 60.0
     DISPATCH_READY_TIMEOUT_SECONDS = 150.0
     MCP_WARMUP_RETRY_INTERVAL_SECONDS = 20.0
@@ -186,9 +183,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.settings_file = self.get_agent_file_path(".settings.json")
         self.status_file = self.get_agent_file_path(".status.json")
         self.id_file = self.get_agent_file_path(".id")
-        self.add_dirs_file = self.get_agent_file_path(".add-dirs.json")
         self.mcp_name_file = self.get_agent_file_path(".mcp-name")
-        self._frozen_add_dirs: tuple[Path, ...] | None = None
         self.user_statusline_command: str | None = None
 
         self.changed = asyncio.Condition()
@@ -223,17 +218,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
         self.headless_stop_error: str | None = None
-        self.headless_stop_settled_at: float | None = None
-        self.headless_stop_fully_idle = False
-        self.headless_stop_event = asyncio.Event()
-        self.headless_active_subagents = 0
         self.headless_awaiting_background = False
         self.headless_steer_preempted = False
         self.kick_in_progress = False
         self.tui_preempt_steer_pending = False
         self.tui_preempt_cancelled = False
         self.active_process_started_wall: float = 0.0
-        self.last_isolated_agy_home: Path | None = None
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -349,7 +339,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.subagents.clear_pending_spawns()
+            self.subagents.pending_step_spawns = 0
             self.completed_step_cancelled = False
             self.failure = None
             self.changed.notify_all()
@@ -383,7 +373,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.launched_skill_directories = self.skill_directories
         self.config_restart_pending = False
         add_dir_args: list[str] = []
-        for directory in self.resolved_add_directories():
+        for directory in dict.fromkeys(
+            (*accessible_dirs, self.agent_working_directory, self.member_workspace.resolve())
+        ):
             add_dir_args.extend(["--add-dir", str(directory)])
         command = [
             sys.executable,
@@ -418,25 +410,19 @@ class AntigravityAgentRuntime(AgentRuntime):
         )
         host_home = resolve_host_home().resolve()
         source_home_raw = profile_overrides.get("HOME") or profile_overrides.get("USERPROFILE")
-        source_home = (
-            (safe_expanduser(source_home_raw) if source_home_raw else None) or host_home
-        )
+        source_home = Path(source_home_raw).expanduser() if source_home_raw else host_home
         member_home_root = (
             agy_isolated_workflow_homes_root(self.workflow_directory, home=host_home)
             / self.get_agent_file_path("").name
         )
         isolated_home = stage_isolated_agy_home(source_home, member_home_root)
-        self.last_isolated_agy_home = isolated_home
-        source_cli_dir = (source_home / ".gemini" / "antigravity-cli").resolve()
         isolated_home_overrides: dict[str, str | None] = {
             "FORERSI_HOST_HOME": str(host_home),
-            AGY_SOURCE_CLI_DIR_ENV: str(source_cli_dir),
             "HOME": str(isolated_home),
         }
         if os.name == "nt":
             isolated_home_overrides["USERPROFILE"] = str(isolated_home)
         return {
-            **self.agent_config.environment_variables,
             "HERDR_AGENT": self.harness_name,
             **profile_overrides,
             **isolated_home_overrides,
@@ -645,7 +631,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                 resolve_profile_config_dir(
                     "antigravity",
                     self.resolve_member_oauth_profile_id(),
-                    ensure_links=True,
                 )
                 / "conversations"
             )
@@ -710,10 +695,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_executable = await self.ensure_installed()
         self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
         self.subagents.reset_watermark(self.conversation_files())
-        self.headless_stop_settled_at = None
-        self.headless_stop_fully_idle = False
-        self.headless_stop_event.clear()
-        self.headless_active_subagents = 0
         self.failure = None
         return True
 
@@ -731,9 +712,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def _clear_active_id_state(self, watermark_files: Sequence[Path]) -> None:
         self.id_file.unlink(missing_ok=True)
-        self.add_dirs_file.unlink(missing_ok=True)
         self.status_file.unlink(missing_ok=True)
-        self._frozen_add_dirs = None
         self.conversation_id = None
         self.transcript_published = False
         self.expected_launch_id = None
@@ -1104,19 +1083,13 @@ class AntigravityAgentRuntime(AgentRuntime):
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self.changed.wait(), timeout=timeout)
         finally:
-            if not self.headless_active:
-                with suppress(OSError):
-                    await asyncio.to_thread(self.snapshot_active_conversation)
-
-    async def refresh_foreground_work_state(self) -> None:
-        """Refresh headless subagent activity off the event loop before polling step completion."""
-        if self.headless_active:
-            self.headless_active_subagents = await asyncio.to_thread(self.native_active_subagents)
+            with suppress(OSError):
+                await asyncio.to_thread(self.snapshot_active_conversation)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""
         if self.headless_active:
-            return bool(self.headless_in_flight_steps) or self.headless_active_subagents > 0
+            return bool(self.headless_in_flight_steps) or self.native_active_subagents() > 0
         sync_agy_status_from_disk(self)
         return (
             self.active_turn
@@ -1127,8 +1100,6 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def interrupt_completed_turn(self) -> None:
         """Settle a completed `agy` turn once native execution is idle without cancelling active work."""
         if self.headless_active:
-            active_subagents = await asyncio.to_thread(self.native_active_subagents)
-            self.headless_active_subagents = active_subagents
             process: asyncio.subprocess.Process | None = None
             job: WindowsProcessJob | None = None
             async with self.changed:
@@ -1137,10 +1108,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     and not self.awaiting_turn_start
                     and not self.has_pending_prompt
                     and not self.headless_in_flight_steps
-                    and active_subagents == 0
+                    and self.native_active_subagents() == 0
                 ):
                     live_proc = self.headless_process
-                    if live_proc is not None:
+                    if live_proc is not None and live_proc.returncode is None:
                         self.completed_step_cancelled = True
                         process = live_proc
                         job = self.headless_job
@@ -1150,18 +1121,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.headless_awaiting_background = False
                         self.completed_step_cancelled = False
                     self.changed.notify_all()
-            if process is not None:
-                if process.stdin is not None:
-                    with suppress(OSError):
-                        if not process.stdin.is_closing():
-                            process.stdin.close()
-                self.headless_stop_event.set()
-                await terminate_process_tree(
-                    process,
-                    timeout=1.5,
-                    job=job,
-                    assume_pgrp_leader=(os.name != "nt"),
-                )
+            if process is not None and process.returncode is None:
+                await terminate_ephemeral_tree(process, job)
             return
 
         sync_agy_status_from_disk(self)
@@ -1212,18 +1173,44 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.subagents.clear_pending_spawns()
+            self.subagents.pending_step_spawns = 0
             self.active_turn = False
             self.workflow_turn_active = False
             self.failure = None
             self.changed.notify_all()
 
-        await super().stop_agent_runtime(fast=fast)
-        if self.last_isolated_agy_home is not None:
-            await asyncio.to_thread(sync_isolated_agy_credentials, self.last_isolated_agy_home)
-        await asyncio.to_thread(self.sync_owned_conversations)
+        agent = await self.get_agent()
+        if agent is None:
+            self.sync_owned_conversations()
+            if self.closed and self.server_name:
+                cleanup_agy_mcp_server_caches((self.server_name,))
+            return
+        target = str(agent["terminal_id"])
+        await send_terminal_agent_keys(
+            self.terminal_session_name,
+            target=target,
+            keys=("esc", "ctrl+d", "ctrl+d"),
+        )
+        timeout_ms = 1_500 if fast else 30_000
+        try:
+            await wait_terminal_agent(
+                self.terminal_session_name,
+                target=target,
+                until_stopped=True,
+                timeout_ms=timeout_ms,
+            )
+        except subprocess.CalledProcessError:
+            if not fast:
+                raise
+            with suppress(subprocess.CalledProcessError):
+                await remove_terminal_pane(
+                    self.terminal_session_name,
+                    key=self.pane_key,
+                    terminal_id=target,
+                )
+        self.sync_owned_conversations()
         if self.closed and self.server_name:
-            await asyncio.to_thread(cleanup_agy_mcp_server_caches, (self.server_name,))
+            cleanup_agy_mcp_server_caches((self.server_name,))
 
     @classmethod
     def has_saved_member(
@@ -1266,34 +1253,28 @@ class AntigravityAgentRuntime(AgentRuntime):
             return False
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
-    def _read_conversation_id_readonly(self) -> str | None:
-        """Read `conversation_id` from memory or `.id` without mutating `self.conversation_id`."""
-        if self.conversation_id is not None:
-            return self.conversation_id
-        if self.id_file.is_file():
-            with suppress(OSError, ValueError):
-                return str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
-        return None
-
     def native_session_id(self) -> str | None:
         """Return this member's Antigravity `conversation_id` UUID (live or persisted in `.id`)."""
-        if self.conversation_id is None:
-            resolved = self._read_conversation_id_readonly()
-            if resolved is not None:
-                self.conversation_id = resolved
+        if self.conversation_id is None and self.id_file.is_file():
+            with suppress(OSError, ValueError):
+                self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
         return self.conversation_id
 
     def native_active_subagents(self) -> int:
         """Return the number of active native `agy` subagents tracked in `transcript.jsonl`."""
         if self.closed or self.dormant:
             return 0
-        return self.subagents.active_count(self.conversation_files(), id_file=self.id_file)
+        _, active_on_disk, _ = self.subagents.inspect(
+            self.conversation_files(),
+            id_file=self.id_file,
+            include_child_mtime=False,
+        )
+        return active_on_disk + self.subagents.pending_step_spawns
 
     def sync_owned_conversations(
         self,
         *extra_ids: str | None,
         in_flight: bool = False,
-        active_only: bool = False,
     ) -> None:
         """Bind native `brain/<uuid>` trees into `<session>/runtime/harnesses/agy/conversations/`."""
         bind_agy_member_conversations(
@@ -1301,7 +1282,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.conversation_id,
             *extra_ids,
             in_flight=in_flight,
-            active_only=active_only,
         )
 
     def snapshot_active_conversation(self) -> None:
@@ -1322,10 +1302,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.transcript_published = False
             write_private_text(self.id_file, normalized + "\n")
         if changed or not self.transcript_published:
-            self.sync_owned_conversations(
-                in_flight=self.workflow_turn_active or self.active_turn,
-                active_only=True,
-            )
+            self.sync_owned_conversations(in_flight=self.workflow_turn_active or self.active_turn)
             has_owned_transcript = any(
                 transcript_path.is_relative_to(self.workflow_directory)
                 for transcript_path in self.conversation_files()
@@ -1338,7 +1315,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return workflow-owned (or first-turn native) `transcript.jsonl` for `conversation_id`."""
-        conversation_id = self._read_conversation_id_readonly()
+        conversation_id = self.native_session_id()
         if conversation_id is None:
             return ()
         transcript_path = find_agy_transcript(
@@ -1354,24 +1331,14 @@ class AntigravityAgentRuntime(AgentRuntime):
         remove_agy_workflow_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     @classmethod
-    def snapshot_portable_storage(
-        cls,
-        workflow_directory: Path,
-        *,
-        member_stems: Collection[str] | None = None,
-    ) -> bool:
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
         """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
-        return snapshot_agy_portable_storage(
-            cls.harness_dir(workflow_directory),
-            member_stems=member_stems,
-        )
+        snapshot_agy_portable_storage(cls.harness_dir(workflow_directory))
 
     @classmethod
-    def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
         """Link relocated `conversations/<member>/<uuid>` trees and archive missing or foreign IDs."""
-        return reconcile_agy_relocated_storage(
-            workflow_directory, cls.harness_dir(workflow_directory)
-        )
+        reconcile_agy_relocated_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     # -------------------------------------------------------------------------
     # Private prompt dispatcher, `/status` & `/turn` routes, and config helpers
@@ -1534,91 +1501,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                 return not bool(ANSI_DIM_COMPOSER_RE.search(raw_lines[idx - 1]))
         return False
 
-    def frozen_system_prompt_on_disk(self) -> str | None:
-        """Return the frozen role rule prompt currently persisted on disk for an active conversation."""
-        if not self.has_saved_conversation():
-            return None
-        return read_frozen_agy_role_rule_body(self.member_workspace)
-
-    def resolved_add_directories(self) -> tuple[Path, ...]:
-        """Return a stable `--add-dir` directory tuple frozen for the lifetime of an active conversation."""
-        resolved_wf = self.workflow_directory.resolve()
-        resolved_ws = self.member_workspace.resolve()
-        resolved_cwd = self.agent_working_directory.resolve()
-        current_dirs = tuple(
-            dict.fromkeys(
-                (
-                    *self.accessible_directories(),
-                    resolved_cwd,
-                    resolved_ws,
-                )
-            )
-        )
-
-        def _is_covered(candidate: Path, roots: Sequence[Path]) -> bool:
-            for root in roots:
-                with suppress(ValueError, OSError):
-                    if candidate == root or candidate.is_relative_to(root):
-                        return True
-            return False
-
-        if self.has_saved_conversation():
-            if self._frozen_add_dirs is None and self.add_dirs_file.is_file():
-                with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                    raw = json.loads(self.add_dirs_file.read_text(encoding="utf-8"))
-                    if isinstance(raw, list):
-                        parsed = tuple(
-                            Path(entry)
-                            for entry in raw
-                            if isinstance(entry, str) and entry.strip()
-                        )
-                        if parsed:
-                            self._frozen_add_dirs = parsed
-            if self._frozen_add_dirs:
-                existing = tuple(
-                    directory
-                    for directory in self._frozen_add_dirs
-                    if directory == resolved_wf or directory.exists()
-                )
-                covers_core = (
-                    bool(existing)
-                    and _is_covered(resolved_wf, existing)
-                    and _is_covered(resolved_ws, existing)
-                    and _is_covered(resolved_cwd, existing)
-                )
-                if covers_core:
-                    # Monotonically append any newly created external stable parent (e.g. a
-                    # `workspaces/` or `worktrees/` parent created after Turn 1) without dropping
-                    # or reordering earlier `--add-dir` entries.
-                    additions = tuple(
-                        directory
-                        for directory in current_dirs
-                        if directory.exists() and not _is_covered(directory, existing)
-                    )
-                    if not additions:
-                        return existing
-                    expanded = tuple(dict.fromkeys((*existing, *additions)))
-                    self._frozen_add_dirs = expanded
-                    with suppress(OSError):
-                        write_private_text(
-                            self.add_dirs_file,
-                            json.dumps([str(directory) for directory in expanded]) + "\n",
-                        )
-                    return expanded
-
-        self._frozen_add_dirs = current_dirs
-        with suppress(OSError):
-            write_private_text(
-                self.add_dirs_file,
-                json.dumps([str(directory) for directory in current_dirs]) + "\n",
-            )
-        return current_dirs
-
     def prepare_member_customizations(self, *, system_prompt: str | None) -> bool:
         """Materialize member-private `.agents/` files (`mcp_config.json`, rules, `hooks.json`) and settings.
-
-        Preserves existing `.agents/rules/forersi-role.md` on disk whenever this member already has
-        a saved conversation so hot restarts and step transitions never invalidate KV-cached prefixes.
 
         Returns `True` when at least one valid leaf skill was written to `.agents/skills.json`.
         """
@@ -1634,14 +1518,12 @@ class AntigravityAgentRuntime(AgentRuntime):
             skill_directories=self.skill_directories,
             effective_prompt=self.effective_system_prompt(system_prompt),
             use_gemini_api_key=(self.resolve_member_api_key_entry() is not None),
-            preserve_existing_role_rule=self.has_saved_conversation(),
         )
         return self.has_mounted_skills
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/rules/forersi-role.md` for fresh conversations; freeze prefix on live ones."""
-        has_live_conversation = self.has_saved_conversation()
-        if not has_live_conversation and (
+        """Update `.agents/rules/forersi-role.md` and schedule pane restart when dirs, skills, or keys change."""
+        if (
             self.launched_directories != self.accessible_directories()
             or self.launched_skill_directories != self.skill_directories
         ):
@@ -1651,7 +1533,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.member_workspace,
             skill_directories=self.skill_directories,
             effective_prompt=self.effective_system_prompt(),
-            preserve_existing_role_rule=has_live_conversation,
         )
 
     def ensure_mcp_server_name(self) -> str:

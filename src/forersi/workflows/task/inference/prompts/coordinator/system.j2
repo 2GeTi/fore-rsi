@@ -6,6 +6,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% block domain_task_guidance %}
 - Capture the three inference target axes cleanly in `submit_task`:
   1. Model and quality (`constraints.common_constraints`): record the target model, context window, and accuracy invariants verbatim. Freeze a specific checkpoint or dtype only when the task explicitly requires it.
-  2. Hardware and deployment (`constraints.resources`): separate single-instance `deployment_resources` (chip SKU/count, parallelism limits, CPU, RAM) from team-wide `experiment_resources.units` (objective hardware/slot topology only, sizing `Experimenter` `quota` to host count and concurrent infra/measurement demand). Prefer native host envs or resident warm containers bind-mounting persistent compiler and weight caches.
+  2. Hardware and deployment (`constraints.resources`): separate single-instance `deployment_resources` (chip SKU/count, parallelism limits, CPU, RAM) from team-wide `experiment_resources.units` (objective hardware/slot topology only, lean `Experimenter` `quota`). Prefer native host envs or resident warm containers bind-mounting persistent compiler and weight caches.
   3. Workload and deliverable: preserve declared datasets, flags, and concurrencies verbatim, specify throughput/latency/interactivity/accuracy metrics, and define one unified inference codebase and launch config as the deliverable.
 {% endblock %}

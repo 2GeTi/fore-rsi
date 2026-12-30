@@ -18,19 +18,18 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     describe_session_auth,
-    describe_session_oauth_pool,
-    is_member_mid_conversation,
     list_account_profiles,
     normalize_member_base_seat,
+)
+from forersi.agent_runtimes.base_runtime import TERMINAL_PANE_STATES
+from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
+from forersi.agent_runtimes.session_profiles import (
+    describe_session_oauth_pool,
+    is_member_mid_conversation,
     resolve_member_session_oauth_profile_id,
     session_oauth_state_signature,
     summarize_session_oauth_pool_health,
 )
-from forersi.agent_runtimes.pane_state import (
-    COMPLETED_WORKFLOW_TOKENS,
-    TERMINAL_PANE_STATES,
-)
-from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
 from forersi.agent_runtimes.usage.store import split_member_reference
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
@@ -48,13 +47,10 @@ from forersi.reporting import (
 )
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import resolve_session_storage
-from forersi.sessions.remote_mirror.storage import format_ssh_sync_warning_entry
-from forersi.ui.tui.work_progress.graphs.sidecar_graphs import SidecarGraphPollCache
-from forersi.ui.tui.work_progress.graphs.sidecar_models import (
+from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CompanionSidecarBundle,
+    SidecarGraphPollCache,
     SidecarViewProjection,
-)
-from forersi.ui.tui.work_progress.graphs.sidecar_parsers import (
     build_own_sidecar_delivery_bundle,
     companion_sidecar_stat_signature,
     read_companion_sidecar_bundle,
@@ -64,10 +60,6 @@ from forersi.ui.tui.work_progress.i18n import PauseDiagnostic, clean_model_label
 from forersi.ui.tui.work_progress.runtime import (
     installed_ui_package_mtime_ns,
     progress_runtime_stamp_path,
-)
-from forersi.ui.tui.work_progress.session.node_projection import (
-    NodeStatusProjection,
-    build_node_status_projection,
 )
 from forersi.ui.tui.work_progress.session.node_timing import (
     PhaseTimingPollCache,
@@ -95,9 +87,10 @@ from forersi.ui.tui.work_progress.session.subworkflows import (
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import (
     AgentTeamSnapshot,
+    NodeStatusProjection,
     build_agent_team_snapshot,
+    build_node_status_projection,
 )
-from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -124,17 +117,11 @@ from forersi.workflow_runtimes.knowledge.store import (
     discover_effective_session_knowledge_roots,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.runtime.operator_pause import read_operator_pause_state
-from forersi.workflow_runtimes.runtime.session_records import (
-    read_workflow_session,
-    runtime_directory,
-    session_record_file,
-    stop_request_path,
-)
-from forersi.workflow_runtimes.runtime.subworkflows import (
+from forersi.workflow_runtimes.subworkflows import (
     discover_session_subworkflows,
 )
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "SessionPollCache",
@@ -162,8 +149,6 @@ class SessionViewSnapshot:
     workflow_state: WorkflowState | None
     standby_live: bool
     stop_reason: str | None
-    pause_at_cost_usd: float | None
-    pause_effective_spent_usd: float | None
     workflow_signature: tuple[int, int] | None
     has_task_report: bool
     usage_summary: SessionUsageSummary
@@ -196,7 +181,6 @@ class SessionViewSnapshot:
     sidecar_projection: SidecarViewProjection | None = None
     report_timestamps: Mapping[Path, str] = field(default_factory=dict)
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
-    ssh_sync_warnings: tuple[tuple[str, str, str], ...] = ()
 
     def data_signature(self) -> tuple[object, ...]:
         """Return the structural tuple controlling full `WorkProgressApp.redraw()` passes."""
@@ -210,10 +194,6 @@ class SessionViewSnapshot:
             self.workflow_state,
             self.standby_live,
             self.stop_reason,
-            self.pause_at_cost_usd,
-            round(self.pause_effective_spent_usd, 2)
-            if self.pause_effective_spent_usd is not None
-            else None,
             self.report_paths,
             self.has_task_report,
             self.usage_summary.total,
@@ -315,8 +295,6 @@ class SessionPollCache:
         self.usage_poll_tick = 0
         self.live_usage_synced = False
         self.usage_summary = SessionUsageSummary()
-        self.cached_pause_effective_spent_usd: float | None = None
-        self.cached_pause_effective_sig: object = None
         self.reference_models: dict[str, str] = {}
         self.sidecar_graph_cache.clear()
 
@@ -341,7 +319,7 @@ class SessionPollCache:
         entry_archive_path: Path | None,
     ) -> SessionViewSnapshot:
         """Read incremental session updates on a worker thread and return an immutable snapshot."""
-        workflow = read_workflow_session(self.session_directory)
+        workflow = WorkflowRunner.read_workflow_session(self.session_directory)
         raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
         state_changed = raw_state != self.last_raw_state
         self.last_raw_state = raw_state
@@ -444,7 +422,6 @@ class SessionPollCache:
                 fallback_charts=bool(self.items and not report_paths),
             )
         )
-        pause_at_cost_usd = read_operator_pause_state(self.session_directory).pause_at_cost_usd
         sidecar_projection = self.sidecar_graph_cache.poll(
             session_directory=self.session_directory,
             root_session_directory=self.root_session_directory,
@@ -475,7 +452,10 @@ class SessionPollCache:
             stats_cache=self.inner_stats_cache,
             discovered_subworkflows=discovered_subs,
         )
-        workflow_signature = file_stat_signature(session_record_file(self.session_directory))
+        workflow_signature = file_stat_signature(
+            WorkflowRunner.runtime_directory(self.session_directory)
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
         if is_root_view:
             root_workflow = workflow
             root_task_stop = task_stop
@@ -490,10 +470,11 @@ class SessionPollCache:
             )
             inner_experiment_pulse = read_inner_experiment_pulse(self.session_directory)
         else:
-            root_workflow = read_workflow_session(self.root_session_directory)
+            root_workflow = WorkflowRunner.read_workflow_session(self.root_session_directory)
             root_task_stop = read_task_stop(self.root_session_directory)
             root_workflow_signature = file_stat_signature(
-                session_record_file(self.root_session_directory)
+                WorkflowRunner.runtime_directory(self.root_session_directory)
+                / WorkflowConfig.SESSION_RECORD_NAME
             )
             root_ckpt = read_json_object(
                 self.root_session_directory
@@ -530,74 +511,6 @@ class SessionPollCache:
             pool_changed=pool_changed,
             state_changed=state_changed,
         )
-        pause_effective_spent_usd: float | None = None
-        if pause_at_cost_usd is None:
-            self.cached_pause_effective_spent_usd = None
-            self.cached_pause_effective_sig = None
-        else:
-            from forersi.workflow_runtimes.monitoring.budget_pacing import (
-                PARENT_OUTER_SESSION_FILENAME,
-                resolve_effective_session_budget_and_usage,
-            )
-
-            managed_children = tuple(child for child in root_inner_sessions if child.managed)
-            has_parent_pointer = (
-                self.session_directory
-                / WorkflowConfig.RUNTIME_DIR_NAME
-                / PARENT_OUTER_SESSION_FILENAME
-            ).is_file()
-            is_potentially_coupled = (
-                bool(managed_children)
-                or has_parent_pointer
-                or not is_root_view
-                or workflow_name == "rsi-default"
-            )
-            if not is_potentially_coupled:
-                pause_effective_spent_usd = usage.total.cost_usd
-                self.cached_pause_effective_spent_usd = pause_effective_spent_usd
-                self.cached_pause_effective_sig = None
-            else:
-                child_usage_sigs = tuple(
-                    (
-                        child.directory,
-                        file_stat_signature(
-                            child.directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json"
-                        ),
-                        child.state,
-                    )
-                    for child in managed_children
-                )
-                root_usage_sig = (
-                    None
-                    if is_root_view
-                    else file_stat_signature(
-                        self.root_session_directory
-                        / WorkflowConfig.RUNTIME_DIR_NAME
-                        / "usage.json"
-                    )
-                )
-                spend_sig: object = (
-                    round(usage.total.cost_usd, 6),
-                    usage.total.total_tokens,
-                    root_usage_sig,
-                    child_usage_sigs,
-                )
-                any_coupled_running = raw_state == WorkflowState.RUNNING.value or any(
-                    child.state == WorkflowState.RUNNING.value for child in managed_children
-                )
-                if (
-                    self.cached_pause_effective_spent_usd is None
-                    or spend_sig != self.cached_pause_effective_sig
-                    or (any_coupled_running and self.usage_poll_tick % 3 == 0)
-                ):
-                    self.cached_pause_effective_spent_usd = (
-                        resolve_effective_session_budget_and_usage(
-                            self.session_directory,
-                            own_usage=usage,
-                        ).combined_usage.total.cost_usd
-                    )
-                    self.cached_pause_effective_sig = spend_sig
-                pause_effective_spent_usd = self.cached_pause_effective_spent_usd
         resource_telemetry = read_resource_telemetry(self.session_directory, self.items)
 
         _, _, root_workflow_state, root_standby_live, root_stop_reason = _parse_workflow_record(
@@ -615,7 +528,6 @@ class SessionPollCache:
             if is_root_view
             else _read_ssh_disconnect_marker(self.root_session_directory)
         )
-        ssh_sync_warnings = _read_ssh_sync_warnings_marker(self.root_session_directory)
         root_auto_resume = effective_quota_auto_resume_enabled(self.root_session_directory)
         viewed_auto_resume = (
             root_auto_resume
@@ -728,8 +640,6 @@ class SessionPollCache:
             workflow_state=workflow_state,
             standby_live=standby_live,
             stop_reason=stop_reason,
-            pause_at_cost_usd=pause_at_cost_usd,
-            pause_effective_spent_usd=pause_effective_spent_usd,
             workflow_signature=workflow_signature,
             has_task_report=has_task_report,
             usage_summary=usage,
@@ -762,7 +672,6 @@ class SessionPollCache:
             sidecar_projection=sidecar_projection,
             report_timestamps=report_timestamps,
             item_record_paths=effective_record_paths,
-            ssh_sync_warnings=ssh_sync_warnings,
         )
 
     def poll_usage_summary(
@@ -910,12 +819,13 @@ class SessionPollCache:
         dict[str, int | None],
     ]:
         """Backfill `tool_calls` and saved members from transcripts when `agent_states.json` is absent or legacy."""
+        from forersi.agent_runtimes.base_runtime import COMPLETED_WORKFLOW_TOKENS
         from forersi.agent_runtimes.usage.saved_transcript import (
             discover_saved_members,
             infer_member_role_name,
         )
         from forersi.workflow_runtimes.handoffs.roster import read_saved_role_quota_caps
-        from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
+        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
         raw_members = (
             raw_states.get("members")
@@ -1014,13 +924,15 @@ def load_off_view_budget_context(
 ) -> _OffViewBudgetContext:
     """Load usage, workflow state, and pause diagnosis off-thread for `BudgetHarnessModal`."""
     usage_summary = collect_session_usage(target_dir)
-    workflow_record = read_workflow_session(target_dir) or {}
+    workflow_record = WorkflowRunner.read_workflow_session(target_dir) or {}
     raw_state = str(workflow_record.get("state") or "")
     workflow_state = (
         WorkflowState(raw_state) if raw_state in {s.value for s in WorkflowState} else None
     )
     task_stop = Task(target_dir, auto_start_clock=False).recorded_stop
-    workflow_sig = file_stat_signature(session_record_file(target_dir))
+    workflow_sig = file_stat_signature(
+        WorkflowRunner.runtime_directory(target_dir) / WorkflowConfig.SESSION_RECORD_NAME
+    )
     pause_diag = diagnose_session_pause(
         target_dir,
         state_value=workflow_state.value if workflow_state is not None else None,
@@ -1079,7 +991,7 @@ def _resolve_running_stopping_mode(
             return "finish"
         if raw_mode == "pause":
             return "pause"
-    stop_file = stop_request_path(root_session_directory)
+    stop_file = WorkflowRunner.stop_request_path(root_session_directory)
     if stop_file.is_file():
         try:
             payload = stop_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -1108,8 +1020,8 @@ def _resolve_watchdog_reports_directory(
     if raw_ckpt is not None:
         raw_target = raw_ckpt.get("target_session") or raw_ckpt.get("target_session_dir")
         if isinstance(raw_target, str) and raw_target.strip():
-            target_path = safe_expanduser(raw_target.strip())
-            if target_path is not None and (target_path / "watchdog" / "published.json").is_file():
+            target_path = Path(raw_target.strip()).expanduser()
+            if (target_path / "watchdog" / "published.json").is_file():
                 return target_path.resolve()
     if resolved.parent.name == "subworkflows":
         parent_session = resolved.parent.parent
@@ -1120,7 +1032,7 @@ def _resolve_watchdog_reports_directory(
 
 def _read_ssh_disconnect_marker(session_directory: Path) -> str | None:
     """Read `<session>/runtime/.client-ssh-error` when a local `--ssh` mirror stream dropped."""
-    marker = runtime_directory(session_directory) / ".client-ssh-error"
+    marker = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-error"
     if not marker.is_file():
         return None
     try:
@@ -1128,35 +1040,6 @@ def _read_ssh_disconnect_marker(session_directory: Path) -> str | None:
     except OSError:
         return None
     return content or None
-
-
-def _read_ssh_sync_warnings_marker(
-    session_directory: Path,
-) -> tuple[tuple[str, str, str], ...]:
-    """Read `<session>/runtime/.client-ssh-sync-warnings.json` as `(path, reason, label)` tuples."""
-    marker = runtime_directory(session_directory) / ".client-ssh-sync-warnings.json"
-    if not marker.is_file():
-        return ()
-    try:
-        parsed = json.loads(marker.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return ()
-    if not isinstance(parsed, Mapping):
-        return ()
-    raw_warnings = parsed.get("warnings")
-    if not isinstance(raw_warnings, list):
-        return ()
-    entries: list[tuple[str, str, str]] = []
-    for item in raw_warnings:
-        if not isinstance(item, Mapping):
-            continue
-        path = str(item.get("path") or "").strip()
-        if not path:
-            continue
-        reason = str(item.get("reason") or "").strip()
-        entries.append((path, reason, format_ssh_sync_warning_entry(item)))
-    entries.sort(key=lambda entry: (entry[0], entry[1]))
-    return tuple(entries)
 
 
 def _enrich_team_oauth_pools_and_members(

@@ -37,7 +37,13 @@ impl HeadlessServer {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let listener = crate::server::handoff::bind_listener(&socket_path)?;
+        let listener = match crate::server::handoff::bind_listener(&socket_path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                self.handoff_in_progress = false;
+                return Err(err);
+            }
+        };
 
         let mut pane_by_terminal = HashMap::new();
         for ws in &self.app.state.workspaces {
@@ -48,9 +54,9 @@ impl HeadlessServer {
             }
         }
 
-        self.phase = ServerPhase::HandoffInProgress;
+        self.handoff_in_progress = true;
         self.disconnect_all_clients_for_handoff();
-        let _ = reject_pending_client_connections(self.client_listener.raw_listener());
+        let _ = reject_pending_client_connections(&self.client_listener);
 
         let mut paused_terminal_ids = Vec::new();
         for terminal_id in pane_by_terminal.keys() {
@@ -219,7 +225,7 @@ impl HeadlessServer {
     }
 
     pub(super) fn finish_live_handoff_shutdown(&mut self) {
-        self.phase = ServerPhase::ShuttingDown;
+        self.shutting_down = true;
         self.app.state.should_quit = true;
         self.app.policy.persist_session = false;
         info!("live handoff completed; old server exiting");
@@ -253,7 +259,7 @@ impl HeadlessServer {
         listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
 
         self.api_server = Some(api_server);
-        self.client_listener.replace(listener);
+        self.client_listener = listener;
         self.client_socket_path = client_path;
         self.client_socket_identity = client_socket_identity;
         Ok(())
@@ -277,7 +283,7 @@ impl HeadlessServer {
                 runtime.set_handoff_reader_paused(false);
             }
         }
-        self.phase = ServerPhase::Running;
+        self.handoff_in_progress = false;
         let _ = std::fs::remove_file(socket_path);
     }
 
@@ -296,7 +302,7 @@ impl HeadlessServer {
     pub(super) fn nudge_handoff_panes_on_first_client_attach(&mut self) {}
     /// Initiates graceful shutdown.
     pub(super) fn initiate_shutdown(&mut self) {
-        if self.phase.is_shutting_down() {
+        if self.shutting_down {
             return;
         }
         let reason = if self.host_shutdown_requested.load(Ordering::Acquire) {
@@ -307,7 +313,7 @@ impl HeadlessServer {
                 .unwrap_or(ShutdownReason::Unknown)
         };
         info!(%reason, "server shutdown initiated");
-        self.phase = ServerPhase::ShuttingDown;
+        self.shutting_down = true;
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         let shutdown_msg = ServerMessage::ServerShutdown {
@@ -339,7 +345,7 @@ impl HeadlessServer {
             self.send_to_all_clients(shutdown_msg);
 
             // Give writer threads a moment to flush before closing.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::thread::sleep(Duration::from_millis(50));
         }
 
         // Reject only the requests already queued when shutdown reached cleanup.

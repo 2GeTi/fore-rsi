@@ -22,12 +22,6 @@ def cli() -> int:
               +-- KeyboardInterrupt      --> exit status 130
     """
     configure_utf8_stdio()
-    import os
-
-    if "FORERSI_HANDOFF_ENV_FILE" in os.environ:
-        from forersi.ui.tui.host_terminal import consume_handoff_environment
-
-        consume_handoff_environment()
     from forersi.main import main
 
     exit_code: int | None = None

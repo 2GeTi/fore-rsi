@@ -510,17 +510,10 @@ fn write_host_color_scheme_report_mode_emits_mode_sequences() {
 }
 
 #[test]
-fn color_scheme_change_event_decodes_host_appearance() {
+fn color_scheme_change_event_requests_host_theme_query() {
     let events = crate::input::raw_input::parse_raw_input_bytes_sync(b"\x1b[?997;1n");
 
-    assert!(matches!(
-        events.as_slice(),
-        [
-            crate::input::raw_input::RawInputEvent::HostColorSchemeChanged(
-                crate::host_term::theme::HostAppearance::Dark
-            )
-        ]
-    ));
+    assert!(crate::input::raw_input::events_require_host_terminal_theme_query(&events));
 }
 
 #[test]

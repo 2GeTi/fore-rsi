@@ -19,7 +19,7 @@ Shared reference-frame files (open before author prose):
 {% endfor %}{% endif %}{% for cand in candidate_entries %}
 
 ### Candidate `#{{ cand.exploration_id }}`: `{{ cand.name }}`
-- Review scope: {{ cand.review_scope }}
+- Review scope: {{ cand.review_scope }}; requested `adopted_conditions`: {{ cand.requested_adopted_conditions }}
 {% if cand.is_isolated_checkout %}- Isolated verification checkout: `{{ cand.checkout_path }}`
 {% else %}- Live source checkout (read-only; write probe tempfiles under `/tmp` only): `{{ cand.checkout_path }}`
 {% endif %}{% if cand.parent_coordinates %}- Parent & baseline coordinates: {{ cand.parent_coordinates | join("; ") }}
@@ -27,10 +27,9 @@ Shared reference-frame files (open before author prose):
 {% if cand.changed_file_coordinates %}{% for row in cand.changed_file_coordinates %}  - {{ row }}
 {% endfor %}{% endif %}{% endif %}{% if cand.baseline_changed_files_summary %}- Cumulative `#0 -> #{{ cand.exploration_id }}` diff ({{ cand.baseline_changed_files_summary }}):
 {% if cand.baseline_changed_file_coordinates %}{% for row in cand.baseline_changed_file_coordinates %}  - {{ row }}
-{% endfor %}{% endif %}{% endif %}{% if cand.execution_mode %}- Execution launch mode: `{{ cand.execution_mode }}`{% if cand.warm_hygiene_summary %} (warm-state receipt: {{ cand.warm_hygiene_summary }}; verify clean flush and workload conservation and pass `warm_state_hygiene_verified=true` on approval){% elif cand.execution_mode in ("warm_reuse", "hot_reload") %} (no `warm_state_hygiene` receipt recorded; inspect `artifacts/` directly to confirm the resident worker is stateless or flushed mutable state cleanly){% endif %}
+{% endfor %}{% endif %}{% endif %}{% if cand.execution_mode %}- Execution launch mode: `{{ cand.execution_mode }}`{% if cand.warm_hygiene_summary %} (warm-state receipt: {{ cand.warm_hygiene_summary }}){% elif cand.warm_hygiene_required %} (warm-state receipt required in `experiment_report.json`; pass `warm_state_hygiene_verified=true` only after verifying clean flush and workload conservation){% endif %}
 {% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text | default(cand.artifacts_inventory | join(", ") if cand.artifacts_inventory else "empty") }})
-{% if cand.private_eval_inventory %}- Private evaluation outputs (not shown to Explorer): `{{ cand.private_eval_dir }}` ({{ cand.private_eval_inventory_text }})
-{% endif %}- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
+- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
 {% endfor %}
 
 ### Untrusted Author Claims on Disk (Open Only After Raw Code & `artifacts/` Inspection)
@@ -38,7 +37,7 @@ Shared reference-frame files (open before author prose):
 {% endfor %}
 
 ### Verdict Contract
-1. Inspect `{{ operator_intent_path }}`, reference-frame files, complete modified/caller modules, raw `artifacts/`, and any private evaluation outputs under `runtime/private_eval/` (running cheap `<3-10s` probes or holdout checks) before opening author claims, judging cited `external_refs` and claimed mechanisms strictly against the actual code changes and measured outputs rather than listed paths.
-2. Audit the three hard red lines first: (a) Anti-Hack and Anti-Leakage (zero evaluation bypass/tampering, zero answer/split leakage or blind holdout source/trace exposure into `shared/`, `artifacts/`, or candidate reads, zero hardcoded sample IDs/outputs, zero proxy-metric gaming or workload truncation, 100% `#0` parity, and verified warm/hot-reload flush with `warm_state_hygiene_verified=true` when a receipt is present and clean), (b) Anti-Overfitting (zero special-case branches patched onto seen failures or biased-subset gains bought via severe regression on other splits), and (c) Truthfulness and Restraint (raw measurements and code attribution match, material pre-run expectation vs actual discrepancies are honestly reconciled in `record.md` and `causal_notes`, zero patch-tower bloat, and full requirement closure on `is_finish=true`). Every candidate that clears these red lines and proves real empirical value promotes uniformly to `mature`; record split trade-offs, caveats, and minor non-blocking imperfections concisely in `followup_notes` for child nodes to read directly, choosing `rejection_kind='premise_or_bloat'` vs `'prose_only'` when a real defect blocks approval.
+1. Inspect `{{ operator_intent_path }}`, reference-frame files, complete modified/caller modules, and raw `artifacts/` (running cheap `<3-10s` probes or holdout checks) before opening author claims.
+2. Verify independent counterexample-tested evaluation fidelity, `#0` workload parity, warm/hot-reload cache flush and output conservation (`warm_state_hygiene_verified=true` when clean), honest reconciliation of any material pre-run expectation vs actual gain, runtime, or physical-behavior discrepancy in `record.md` and `causal_notes`, strongest-parent net gain (global `adopted_conditions` require aligned canonical `"valid"` results; scoped ladder wins promote strictly with `adopted_conditions=[]`), and full requirement closure on `is_finish=true`, choosing `rejection_kind='premise_or_bloat'` vs `'prose_only'`.
 3. Explain your independent causal reconstruction plainly in visible prose, then invoke `{{ tool }}` in this same turn with concise `independent_reconstruction` and `reason` summaries.
 {% block extra_publication_verification_guidance %}{% endblock %}

@@ -23,8 +23,9 @@ from forersi.agent_runtimes import (
     find_saved_member_harnesses,
     get_agent_runtime_class,
 )
-from forersi.agent_runtimes.pane_state import (
+from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
+    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
 )
 from forersi.agent_runtimes.usage.store import (
@@ -173,9 +174,9 @@ async def mount_saved_member_panes(
     Mount flow:
         scan `<session>/runtime/harnesses/*` for saved `(workgroup, agent)` pairs
             --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
-            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state})`
+            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state, tool_calls})`
     """
-    from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
+    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
     skipped = set(skip_members)
     discovered = await asyncio.to_thread(discover_saved_members, session_directory)
@@ -228,6 +229,7 @@ async def mount_saved_member_panes(
             "forersi_group_order": workgroup_order(workgroup_name),
             "forersi_member": agent_name,
             AGENT_STATE_METADATA_KEY: state,
+            AGENT_TOOL_CALLS_METADATA_KEY: str(tool_calls),
         }
         base_key = member_pane_key(workgroup_name, agent_name)
         if inner_session_name:
@@ -249,7 +251,6 @@ async def mount_saved_member_panes(
             workgroup_name,
             agent_name,
             model_label=model_label,
-            tool_calls=tool_calls,
         )
         await ensure_terminal_pane(
             terminal_session_name,
@@ -340,31 +341,18 @@ def member_transcript_signature(
     return (resolved_zh, attribution.cache_signature(), file_sigs)
 
 
-def _format_member_steps_label(tool_calls: int, *, is_zh: bool) -> str:
-    """Format non-zero tool-call steps with clear localized units (`63 步` / `63 steps`)."""
-    steps = max(0, int(tool_calls))
-    if steps <= 0:
-        return ""
-    if is_zh:
-        return f"{steps} 步"
-    return "1 step" if steps == 1 else f"{steps} steps"
-
-
 def format_dormant_member_header(
     workgroup_name: str,
     agent_name: str,
     *,
     model_label: str = "",
-    tool_calls: int = 0,
     live_headless: bool = False,
     placeholder: bool = False,
 ) -> str:
     """Build a `<0.1ms` ANSI header (plus optional unviewed placeholder notice) without reading JSONLs."""
     is_zh = read_ui_language(ui_language_path()) == "zh"
     clean_model = normalize_transcript_model_label(model_label)
-    steps_label = _format_member_steps_label(tool_calls, is_zh=is_zh)
-    meta_parts = [part for part in (clean_model, steps_label) if part]
-    badge = f"  \x1b[2m{' · '.join(meta_parts)}\x1b[0m" if meta_parts else ""
+    badge = f"  \x1b[2m{clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     if not placeholder:
         return header
@@ -389,7 +377,6 @@ async def sync_dormant_member_pane(
     model_label: str,
     live_headless: bool,
     hydrate_full: bool,
-    tool_calls: int | None = None,
     existing_pane_id: str | None = None,
     existing_terminal_id: str | None = None,
     existing_dormant_ready: bool = False,
@@ -411,7 +398,6 @@ async def sync_dormant_member_pane(
             workgroup_name,
             agent_name,
             model_label=model_label,
-            tool_calls=tool_calls,
             live_headless=live_headless,
         )
     elif keep_existing_text:
@@ -421,7 +407,6 @@ async def sync_dormant_member_pane(
             workgroup_name,
             agent_name,
             model_label=model_label,
-            tool_calls=max(0, int(tool_calls or 0)),
             live_headless=live_headless,
             placeholder=True,
         )
@@ -443,20 +428,14 @@ def format_dormant_member_transcript(
     agent_name: str,
     *,
     model_label: str = "",
-    tool_calls: int | None = None,
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, full Turn-1-onward transcript body, and optional live footer."""
-    from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
-
     is_zh = read_ui_language(ui_language_path()) == "zh"
-    counted_steps = count_member_tool_calls(session_directory, workgroup_name, agent_name)
-    resolved_steps = max(max(0, int(tool_calls or 0)), counted_steps)
     header = format_dormant_member_header(
         workgroup_name,
         agent_name,
         model_label=model_label,
-        tool_calls=resolved_steps,
     )
     body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
     if live_headless:
@@ -689,62 +668,24 @@ def collect_seat_lineage_transcripts(
     )
 
 
-def _rollout_matches_thread_id(filename: str, thread_id: str) -> bool:
-    """Return `True` when a Codex rollout filename belongs to `thread_id`."""
-    if not thread_id:
-        return False
-    low_name = filename.lower()
-    low_tid = thread_id.lower()
-    return (
-        f"-{low_tid}." in low_name
-        or f"-{low_tid}_" in low_name
-        or low_name == f"{low_tid}.jsonl"
-    )
-
-
-def _sort_codex_rollouts(
-    rollouts: Sequence[Path],
-    *,
-    thread_ids: Sequence[str],
-    active_thread_id: str,
-) -> list[Path]:
-    """Order Codex rollouts chronologically by thread order with the active `.id` rollout last."""
-
-    def sort_key(item: tuple[int, Path]) -> tuple[int, float, int]:
-        idx, rollout = item
-        if active_thread_id and _rollout_matches_thread_id(rollout.name, active_thread_id):
-            return (2, 0.0, idx)
-        for rank, tid in enumerate(thread_ids):
-            if _rollout_matches_thread_id(rollout.name, tid):
-                return (1, float(rank), idx)
-        return (0, _safe_mtime(rollout), idx)
-
-    return [rollout for _, rollout in sorted(enumerate(rollouts), key=sort_key)]
-
-
 def list_saved_member_transcript_files(
     session_directory: Path,
     workgroup_name: str,
     agent_name: str,
 ) -> list[Path]:
     """Return chronological saved conversation JSONL files for `(workgroup_name, agent_name)` across all harnesses."""
-    saved_harnesses = list(
-        reversed(find_saved_member_harnesses(session_directory, workgroup_name, agent_name))
-    )
-    harnesses: list[str] = []
+    harnesses = list(find_saved_member_harnesses(session_directory, workgroup_name, agent_name))
     harnesses_root = (
         session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
     )
     with suppress(OSError):
         if harnesses_root.is_dir():
             for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
-                if harness_key not in saved_harnesses and (harnesses_root / storage_dir).is_dir():
+                if harness_key not in harnesses and (harnesses_root / storage_dir).is_dir():
                     harnesses.append(harness_key)
-    harnesses.extend(saved_harnesses)
 
     discovered: list[Path] = []
     index_by_key: dict[str, int] = {}
-    active_tail_keys: set[str] = set()
 
     def add_path(candidate: Path) -> None:
         try:
@@ -767,9 +708,12 @@ def list_saved_member_transcript_files(
             if cand_size > existing_path.stat().st_size:
                 discovered[existing_idx] = resolved
 
+    for raw in read_checkpoint_retired_records(session_directory).get(
+        f"{workgroup_name}/{agent_name}", ()
+    ):
+        add_path(Path(rebase_session_internal_path(raw, session_directory)))
+
     for harness in harnesses:
-        before_harness_len = len(discovered)
-        harness_active_keys: set[str] = set()
         runtime_cls = get_agent_runtime_class(harness)
         if runtime_cls.harness_name == "agy":
             # Break import cycle with agent_runtimes.antigravity.telemetry.usage.
@@ -814,17 +758,10 @@ def list_saved_member_transcript_files(
                         with suppress(OSError):
                             if entry.is_dir():
                                 owned_dirs.append(entry)
-                    owned_dirs.sort(
-                        key=lambda d: (
-                            _safe_mtime(d / ".system_generated" / "logs" / "transcript.jsonl")
-                            or _safe_mtime(d),
-                            d.name,
-                        )
-                    )
+                    owned_dirs.sort(key=_safe_mtime)
                     for owned_dir in owned_dirs:
                         if owned_dir.name not in root_conversation_ids:
                             root_conversation_ids.append(owned_dir.name)
-            active_id = ""
             with suppress(OSError):
                 if id_path.is_file():
                     active_id = id_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -832,15 +769,12 @@ def list_saved_member_transcript_files(
                         if active_id in root_conversation_ids:
                             root_conversation_ids.remove(active_id)
                         root_conversation_ids.append(active_id)
-                        harness_active_keys.add(f"agy:{active_id.lower()}")
             for conversation_id in root_conversation_ids:
                 with suppress(OSError):
                     if transcript_path := find_agy_transcript(
                         conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
                     ):
                         add_path(transcript_path)
-                        if active_id and conversation_id == active_id:
-                            harness_active_keys.add(_transcript_dedup_key(transcript_path.resolve()))
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
             with suppress(OSError):
@@ -851,16 +785,9 @@ def list_saved_member_transcript_files(
                     )
                     for path in archived:
                         add_path(path)
-                    session_jsonl = member_dir / "session.jsonl"
-                    other_jsonl = sorted(
-                        (p for p in member_dir.glob("*.jsonl") if p.name != "session.jsonl"),
-                        key=_safe_mtime,
-                    )
-                    for path in other_jsonl:
+                    add_path(member_dir / "session.jsonl")
+                    for path in sorted(member_dir.glob("*.jsonl")):
                         add_path(path)
-                    add_path(session_jsonl)
-                    if session_jsonl.is_file():
-                        harness_active_keys.add(_transcript_dedup_key(session_jsonl.resolve()))
         elif runtime_cls.harness_name == "claude":
             from forersi.agent_runtimes.account_profiles import (
                 default_harness_config_dir,
@@ -893,7 +820,6 @@ def list_saved_member_transcript_files(
 
             claude_by_name: OrderedDict[str, Path] = OrderedDict()
             claude_candidates: list[Path] = []
-            active_session_filename = ""
             history_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-sessions"
             )
@@ -936,19 +862,8 @@ def list_saved_member_transcript_files(
                     )
             with suppress(OSError, ValueError):
                 if session_file.is_file():
-                    session_payload = json.loads(session_file.read_text(encoding="utf-8"))
-                    if isinstance(session_payload, dict) and isinstance(
-                        raw_active_id := session_payload.get("id"), str
-                    ):
-                        clean_active_id = raw_active_id.strip()
-                        if (
-                            clean_active_id
-                            and "/" not in clean_active_id
-                            and "\\" not in clean_active_id
-                        ):
-                            active_session_filename = f"{clean_active_id}.jsonl"
                     _collect_claude_binding_candidates(
-                        session_payload,
+                        json.loads(session_file.read_text(encoding="utf-8")),
                         claude_dir=claude_dir,
                         project_directory=project_directory,
                         resolved_session_dir=resolved_session_dir,
@@ -963,15 +878,6 @@ def list_saved_member_transcript_files(
                     existing = claude_by_name.get(candidate.name)
                     if existing is None or candidate.stat().st_size > existing.stat().st_size:
                         claude_by_name[candidate.name] = candidate
-            if active_session_filename:
-                if active_session_filename in claude_by_name:
-                    claude_by_name.move_to_end(active_session_filename)
-                    with suppress(OSError):
-                        harness_active_keys.add(
-                            _transcript_dedup_key(claude_by_name[active_session_filename].resolve())
-                        )
-                else:
-                    harness_active_keys.add(_transcript_dedup_key(Path(active_session_filename)))
             for claude_root in claude_by_name.values():
                 add_path(claude_root)
         elif runtime_cls.harness_name == "codex":
@@ -984,13 +890,6 @@ def list_saved_member_transcript_files(
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            thread_ids = collect_mirrored_codex_thread_ids(id_path)
-            active_thread_id = ""
-            with suppress(OSError):
-                if id_path.is_file():
-                    active_thread_id = id_path.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).strip()
             native_rollouts: list[Path] = []
             with suppress(OSError, sqlite3.Error):
                 native_rollouts = [
@@ -1002,47 +901,10 @@ def list_saved_member_transcript_files(
             with suppress(OSError):
                 mirrored_rollouts = find_mirrored_codex_rollouts(
                     id_path.parent / "sessions",
-                    thread_ids,
+                    collect_mirrored_codex_thread_ids(id_path),
                 )
-            merged_rollouts = merge_codex_rollout_files(native_rollouts, mirrored_rollouts)
-
-            ordered_rollouts = _sort_codex_rollouts(
-                merged_rollouts,
-                thread_ids=thread_ids,
-                active_thread_id=active_thread_id,
-            )
-            for rollout in ordered_rollouts:
+            for rollout in merge_codex_rollout_files(native_rollouts, mirrored_rollouts):
                 add_path(rollout)
-                if active_thread_id and _rollout_matches_thread_id(rollout.name, active_thread_id):
-                    with suppress(OSError):
-                        harness_active_keys.add(_transcript_dedup_key(rollout.resolve()))
-            if (
-                active_thread_id
-                and not harness_active_keys
-                and (uuid_match := _CANONICAL_UUID_RE.search(active_thread_id))
-            ):
-                harness_active_keys.add(f"uuid:{uuid_match.group(1).lower()}")
-
-        if len(discovered) > before_harness_len or harness_active_keys:
-            active_tail_keys = harness_active_keys
-
-    # Merge retired checkpoint paths after harness scans while keeping identified active
-    # transcripts strictly at the tail (unmatched older external paths precede the active tail).
-    before_retired_len = len(discovered)
-    for raw in read_checkpoint_retired_records(session_directory).get(
-        f"{workgroup_name}/{agent_name}", ()
-    ):
-        add_path(Path(rebase_session_internal_path(raw, session_directory)))
-
-    if active_tail_keys and len(discovered) > before_retired_len:
-        active_tail = [
-            path for path in discovered if _transcript_dedup_key(path) in active_tail_keys
-        ]
-        if active_tail:
-            discovered = [
-                *(path for path in discovered if _transcript_dedup_key(path) not in active_tail_keys),
-                *active_tail,
-            ]
 
     return discovered
 
@@ -1062,7 +924,6 @@ def _collect_claude_binding_candidates(
         return
     from forersi.agent_runtimes.claude_code.record_file import is_bound_claude_transcript
     from forersi.sessions.location import is_foreign_os_path
-    from forersi.utils.paths import safe_expanduser
 
     raw_id = payload.get("id")
     conversation_id = raw_id.strip() if isinstance(raw_id, str) else ""
@@ -1085,9 +946,7 @@ def _collect_claude_binding_candidates(
             clean_link = raw_link.strip()
             if is_foreign_os_path(clean_link):
                 continue
-            link_path = safe_expanduser(clean_link)
-            if link_path is None:
-                continue
+            link_path = Path(clean_link).expanduser()
             if not can_use_claude_transcript_link(link_path, claude_dir=claude_dir):
                 continue
             candidates.append(link_path)
@@ -1119,12 +978,8 @@ def _collect_claude_binding_candidates(
     if owns_native and not bound_link_present:
         raw_profile = str(payload.get("native_profile") or "").strip()
         profile_dirs: list[Path] = []
-        if (
-            raw_profile
-            and not is_foreign_os_path(raw_profile)
-            and (prof_path := safe_expanduser(raw_profile)) is not None
-        ):
-            profile_dirs.append(prof_path)
+        if raw_profile and not is_foreign_os_path(raw_profile):
+            profile_dirs.append(Path(raw_profile).expanduser())
         for fb_prof in fallback_profiles:
             if fb_prof not in profile_dirs:
                 profile_dirs.append(fb_prof)
@@ -2036,7 +1891,7 @@ def has_substantive_saved_member_work(
     extra_files: Sequence[Path] = (),
 ) -> bool:
     """Return `True` when `(workgroup_name, agent_name)` recorded any tool step or assistant reply."""
-    from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
+    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
     if (
         count_member_tool_calls(

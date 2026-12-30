@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import ConfigDict, Field
 
-from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,

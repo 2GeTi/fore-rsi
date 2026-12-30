@@ -42,6 +42,7 @@ from .sandbox_mount import (
     verify_workflow_contracts,
 )
 from .static_contracts import (
+    WorkflowIntrospectionUnit,
     extract_and_lint_mcp_schemas,
     infer_role_continuity_policy,
     verify_state_graph,
@@ -61,6 +62,7 @@ __all__ = [
     "StateStepSummary",
     "WorkflowCheckBundle",
     "WorkflowCognitiveCheckResult",
+    "WorkflowIntrospectionUnit",
     "build_navigation_index_markdown",
     "build_source_walkthrough_prompt",
     "collect_check_context_documents",

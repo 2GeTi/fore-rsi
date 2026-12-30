@@ -5,17 +5,13 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
-from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     compute_settled_since_primary_advance,
@@ -23,12 +19,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     count_trailing_zero_hardware_retirements,
     measure_self_retire_escalation,
 )
-from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
-    read_authorized_public_ref_roots,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
 )
@@ -68,8 +63,6 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_zero_hardware_retire_watermark",
     "seen_closed_door_streak_watermark",
     "seen_idle_queue_gap_watermark",
-    "seen_stalled_queue_watermark",
-    "seen_deterministic_fault_reason",
     "seen_idle_empty_hw_watermark",
     "seen_queue_backlog_watermark",
     "seen_zero_eval_burn_watermark",
@@ -79,7 +72,6 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_target_settled_turns",
     "seen_inner_watchdog_stopped_state",
     "seen_inner_experiment_blocker",
-    "seen_inner_deterministic_fault_reason",
     "seen_inner_retired_streak_watermark",
     "seen_inner_reference_lag_watermark",
     "seen_inner_self_retire_streak_watermark",
@@ -98,84 +90,18 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "DEFAULT_FRONTIER_STALL_THRESHOLD",
     "DEFAULT_HIGH_SPEND_ZERO_PROBE_TOKENS",
-    "PoolAnomalyStreaks",
     "SidecarWatchdogCheckpoint",
     "WatchdogCheckinSample",
     "WatchdogInterventionRecord",
     "WatchdogWakePolicy",
     "build_inflight_criteria",
     "capture_applied_interventions",
-    "compute_pool_anomaly_streaks",
     "format_active_wake_policy_summary",
     "format_watchdog_self_utilization_telemetry",
     "member_matches_policy_list",
-    "merge_pending_interventions",
     "normalize_watchdog_member_key",
-    "read_pending_agent_inboxes",
     "reconcile_pending_interventions",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class PoolAnomalyStreaks:
-    """Pure read-only snapshot of pool stagnation and external-grounding streak counters."""
-
-    slots: int = 0
-    retired_streak: int = 0
-    self_retire_streak: int = 0
-    zero_hw_streak: int = 0
-    zero_hw_floor: int = 2
-    reference_lag: int = 0
-    closed_door_streak: int = 0
-
-
-def compute_pool_anomaly_streaks(
-    session_dir: Path,
-    items: Sequence[ExplorationItem],
-    *,
-    zero_hw_multiplier: int = 1,
-) -> PoolAnomalyStreaks:
-    """Compute read-only pool anomaly streak counters from `session_dir` and `items`.
-
-    Safe to run inside `asyncio.to_thread(...)` without touching `SidecarWatchdogCheckpoint`;
-    callers apply the returned `PoolAnomalyStreaks` back on the event loop thread.
-    """
-    if not items:
-        return PoolAnomalyStreaks()
-    landmarks = read_reference_landmarks(session_dir)
-    no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
-    wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
-    slots = read_active_explorer_slot_count(session_dir)
-    item_list = list(items)
-
-    streak = max(
-        count_trailing_non_mature_candidates(item_list),
-        compute_settled_since_primary_advance(
-            item_list,
-            landmarks=landmarks,
-            workflow_name=wf_name,
-        ),
-    )
-    self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
-    zero_hw = count_trailing_zero_hardware_retirements(item_list)
-    zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
-    ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
-    closed_door = count_trailing_closed_door_candidates(
-        item_list,
-        session_external_refs=session_ext_refs,
-        no_external_benchmarks=no_benchmarks,
-        workflow_name=wf_name,
-        authorized_roots=read_authorized_public_ref_roots(session_dir),
-    )
-    return PoolAnomalyStreaks(
-        slots=slots,
-        retired_streak=streak,
-        self_retire_streak=self_retire,
-        zero_hw_streak=zero_hw,
-        zero_hw_floor=zero_hw_floor,
-        reference_lag=ref_lag,
-        closed_door_streak=closed_door,
-    )
 
 
 def normalize_watchdog_member_key(raw_key: str) -> str:
@@ -203,7 +129,6 @@ class WatchdogInterventionRecord(BaseModel):
     action: str
     target: str
     directive_summary: str
-    message_fingerprint: str = ""
     baseline_step: str = ""
     baseline_item_ids: list[str] = Field(default_factory=list)
     baseline_turn_started_at: float | None = None
@@ -353,8 +278,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_zero_hardware_retire_watermark: int = 0
     seen_closed_door_streak_watermark: int = 0
     seen_idle_queue_gap_watermark: int = 0
-    seen_stalled_queue_watermark: int = 0
-    seen_deterministic_fault_reason: str = ""
     seen_idle_empty_hw_watermark: int = 0
     seen_queue_backlog_watermark: int = 0
     seen_zero_eval_burn_watermark: int = 0
@@ -365,7 +288,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_target_settled_turns: int = 0
     seen_inner_watchdog_stopped_state: str = ""
     seen_inner_experiment_blocker: str = ""
-    seen_inner_deterministic_fault_reason: str = ""
     seen_inner_retired_streak_watermark: int = 0
     seen_inner_reference_lag_watermark: int = 0
     seen_inner_self_retire_streak_watermark: int = 0
@@ -479,66 +401,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         self.pending_urgent_wake_reasons.clear()
         self.pending_interventions.clear()
 
-    def sync_pool_anomaly_watermarks(
-        self,
-        session_dir: Path,
-        items: Sequence[ExplorationItem],
-        *,
-        stall_step: int,
-        base_stall_floor: int,
-        zero_hw_multiplier: int = 1,
-        check_closed_door: bool = True,
-        inner: bool = False,
-        precomputed_streaks: PoolAnomalyStreaks | None = None,
-    ) -> None:
-        """Advance streak watermarks for already-thresholded anomalies audited in a completed review.
-
-        Sub-threshold streaks reset to `0` so the first crossing of `stall_step` still fires on
-        future evaluations instead of being masked by intermediate settled-node check-ins.
-        Must be called on the event loop thread owning this checkpoint; pass `precomputed_streaks`
-        from `asyncio.to_thread(compute_pool_anomaly_streaks, ...)` to keep disk I/O off-loop.
-        """
-        if not items:
-            return
-        attr_prefix = "seen_inner_" if inner else "seen_"
-        streaks = (
-            precomputed_streaks
-            if precomputed_streaks is not None
-            else compute_pool_anomaly_streaks(
-                session_dir,
-                items,
-                zero_hw_multiplier=zero_hw_multiplier,
-            )
-        )
-        effective_step = max(1, int(stall_step))
-        effective_floor = max(1, int(base_stall_floor))
-        setattr(
-            self,
-            f"{attr_prefix}retired_streak_watermark",
-            streaks.retired_streak if streaks.retired_streak >= effective_step else 0,
-        )
-        setattr(self, f"{attr_prefix}self_retire_streak_watermark", streaks.self_retire_streak)
-        setattr(
-            self,
-            f"{attr_prefix}zero_hardware_retire_watermark",
-            streaks.zero_hw_streak if streaks.zero_hw_streak >= streaks.zero_hw_floor else 0,
-        )
-        setattr(
-            self,
-            f"{attr_prefix}reference_lag_watermark",
-            streaks.reference_lag if streaks.reference_lag >= effective_step else 0,
-        )
-        setattr(
-            self,
-            f"{attr_prefix}closed_door_streak_watermark",
-            streaks.closed_door_streak
-            if (
-                check_closed_door
-                and streaks.closed_door_streak >= max(effective_step, effective_floor, streaks.slots)
-            )
-            else 0,
-        )
-
     def evaluate_pool_anomaly_streaks(
         self,
         session_dir: Path,
@@ -549,18 +411,9 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         base_stall_floor: int,
         zero_hw_multiplier: int = 1,
         check_closed_door: bool = True,
-        allow_routine_streaks: bool = True,
         inner: bool = False,
-        precomputed_streaks: PoolAnomalyStreaks | None = None,
     ) -> list[str]:
-        """Advance pool blocker and routine streak watermarks uniformly on the event loop thread.
-
-        Priority-0 `exploration_pool_blocked` always fires immediately; routine stagnation streaks
-        (`frontier_stall_streak`, `external_reference_lag_streak`, self-retire, zero-hardware,
-        and closed-door streaks) respect `allow_routine_streaks` so active `min_quiet_seconds`
-        windows stay undisturbed until expiry or `horizon_mode='tight'`. Pass `precomputed_streaks`
-        from `asyncio.to_thread(compute_pool_anomaly_streaks, ...)` to avoid blocking the loop.
-        """
+        """Advance pool blocker, stall, self-retire, reference-lag, and closed-door watermarks uniformly."""
         attr_prefix = "seen_inner_" if inner else "seen_"
         reason_prefix = f"inner_session({session_dir.name}): " if inner else ""
         reasons: list[str] = []
@@ -572,76 +425,81 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
             setattr(self, blocker_attr, blocker)
             reasons.append(f"{reason_prefix}exploration_pool_blocked({blocker})")
 
-        if not items or not allow_routine_streaks:
+        if not items:
             return reasons
 
-        streaks = (
-            precomputed_streaks
-            if precomputed_streaks is not None
-            else compute_pool_anomaly_streaks(
-                session_dir,
-                items,
-                zero_hw_multiplier=zero_hw_multiplier,
-            )
+        landmarks = read_reference_landmarks(session_dir)
+        no_benchmarks = read_no_external_benchmarks_confirmed(session_dir)
+        wf_name, session_ext_refs = resolve_session_workflow_and_external_refs(session_dir)
+        slots = read_active_explorer_slot_count(session_dir)
+        item_list = list(items)
+
+        streak = max(
+            count_trailing_non_mature_candidates(item_list),
+            compute_settled_since_primary_advance(
+                item_list,
+                landmarks=landmarks,
+                workflow_name=wf_name,
+            ),
         )
-
         retired_attr = f"{attr_prefix}retired_streak_watermark"
-        if streaks.retired_streak == 0:
+        if streak == 0:
             setattr(self, retired_attr, 0)
-        elif (
-            streaks.retired_streak >= stall_step
-            and streaks.retired_streak >= getattr(self, retired_attr) + stall_step
-        ):
-            setattr(self, retired_attr, streaks.retired_streak)
-            reasons.append(
-                f"{reason_prefix}frontier_stall_streak(non_advancing={streaks.retired_streak})"
-            )
+        elif streak >= stall_step and streak >= getattr(self, retired_attr) + stall_step:
+            setattr(self, retired_attr, streak)
+            reasons.append(f"{reason_prefix}frontier_stall_streak(non_advancing={streak})")
 
+        self_retire = measure_self_retire_escalation(item_list, active_explorer_slots=slots)
         sr_attr = f"{attr_prefix}self_retire_streak_watermark"
-        if streaks.self_retire_streak == 0:
+        if self_retire == 0:
             setattr(self, sr_attr, 0)
-        elif streaks.self_retire_streak > getattr(self, sr_attr):
-            setattr(self, sr_attr, streaks.self_retire_streak)
+        elif self_retire > getattr(self, sr_attr):
+            setattr(self, sr_attr, self_retire)
             reasons.append(
                 f"{reason_prefix}local_self_retire_without_promotion_streak("
-                f"streak={streaks.self_retire_streak},slots={streaks.slots})"
+                f"streak={self_retire},slots={slots})"
             )
 
+        zero_hw = count_trailing_zero_hardware_retirements(item_list)
+        zero_hw_floor = max(2, slots) * max(1, zero_hw_multiplier)
         zhw_attr = f"{attr_prefix}zero_hardware_retire_watermark"
-        if streaks.zero_hw_streak < streaks.zero_hw_floor:
+        if zero_hw < zero_hw_floor:
             setattr(self, zhw_attr, 0)
-        elif streaks.zero_hw_streak > getattr(self, zhw_attr):
-            setattr(self, zhw_attr, streaks.zero_hw_streak)
+        elif zero_hw > getattr(self, zhw_attr):
+            setattr(self, zhw_attr, zero_hw)
             reasons.append(
                 f"{reason_prefix}zero_hardware_local_self_retire_streak("
-                f"streak={streaks.zero_hw_streak},slots={streaks.slots})"
+                f"streak={zero_hw},slots={slots})"
             )
 
+        ref_lag = count_settled_candidates_behind_external_reference(session_dir, item_list)
         ref_attr = f"{attr_prefix}reference_lag_watermark"
-        if streaks.reference_lag == 0:
+        if ref_lag == 0:
             setattr(self, ref_attr, 0)
-        elif (
-            streaks.reference_lag >= stall_step
-            and streaks.reference_lag >= getattr(self, ref_attr) + stall_step
-        ):
-            setattr(self, ref_attr, streaks.reference_lag)
+        elif ref_lag >= stall_step and ref_lag >= getattr(self, ref_attr) + stall_step:
+            setattr(self, ref_attr, ref_lag)
             reasons.append(
-                f"{reason_prefix}external_reference_lag_streak("
-                f"settled_behind_reference={streaks.reference_lag})"
+                f"{reason_prefix}external_reference_lag_streak(settled_behind_reference={ref_lag})"
             )
 
+        closed_door = count_trailing_closed_door_candidates(
+            item_list,
+            session_external_refs=session_ext_refs,
+            no_external_benchmarks=no_benchmarks,
+            workflow_name=wf_name,
+        )
         cd_attr = f"{attr_prefix}closed_door_streak_watermark"
-        if streaks.closed_door_streak < base_stall_floor:
+        if closed_door < base_stall_floor:
             setattr(self, cd_attr, 0)
         elif (
             check_closed_door
-            and streaks.closed_door_streak >= max(stall_step, streaks.slots)
-            and streaks.closed_door_streak >= getattr(self, cd_attr) + stall_step
+            and closed_door >= max(stall_step, slots)
+            and closed_door >= getattr(self, cd_attr) + stall_step
         ):
-            setattr(self, cd_attr, streaks.closed_door_streak)
+            setattr(self, cd_attr, closed_door)
             reasons.append(
                 f"{reason_prefix}closed_door_zero_external_ref_streak("
-                f"streak={streaks.closed_door_streak},slots={streaks.slots})"
+                f"streak={closed_door},slots={slots})"
             )
         return reasons
 
@@ -806,35 +664,14 @@ def _compact_directive_summary(raw_text: str, *, max_chars: int = 140) -> str:
     return single if len(single) <= max_chars else single[: max_chars - 1].rstrip() + "…"
 
 
-def _lookup_member_entry[T](
-    member: str,
-    mapping: Mapping[str, T],
-) -> T | None:
-    """Resolve `member` against `mapping` by exact key, normalized key, or unique short agent name."""
-    if (direct := mapping.get(member)) is not None:
-        return direct
-    target_norm = normalize_watchdog_member_key(member)
-    if not target_norm:
-        return None
-    target_short = target_norm.rsplit("/", 1)[-1]
-    short_matches: list[T] = []
-    for key, val in mapping.items():
-        key_norm = normalize_watchdog_member_key(key)
-        if key_norm == target_norm:
-            return val
-        if key_norm.rsplit("/", 1)[-1] == target_short:
-            short_matches.append(val)
-    return short_matches[0] if len(short_matches) == 1 else None
-
-
 def _extract_member_live_tuple(
     member: str,
     pulse_by_member: Mapping[str, MemberInFlightPulse],
     state_by_member: Mapping[str, Mapping[str, object]],
 ) -> tuple[MemberInFlightPulse | None, str, str, list[str], float | None, str]:
     """Resolve `(pulse, state, step, item_ids, turn_started_at, transcript_path)` for `member`."""
-    p = _lookup_member_entry(member, pulse_by_member)
-    st = _lookup_member_entry(member, state_by_member) or {}
+    p = pulse_by_member.get(member)
+    st = state_by_member.get(member, {})
     cur_state = p.state if p is not None else str(st.get("state") or "idle")
     cur_step = str((p.step if p is not None else st.get("step")) or "").strip()
     raw_ids = list(p.item_ids) if p is not None else (st.get("item_ids") or [])
@@ -881,7 +718,6 @@ def capture_applied_interventions(
             action=kind,
             target=member,
             directive_summary=_compact_directive_summary(text),
-            message_fingerprint=" ".join(text.split()).strip()[:200],
             baseline_step=cur_step,
             baseline_item_ids=item_ids,
             baseline_turn_started_at=turn_ts,
@@ -927,133 +763,14 @@ def capture_applied_interventions(
     return out
 
 
-def merge_pending_interventions(
-    still_open: Sequence[WatchdogInterventionRecord],
-    new_records: Sequence[WatchdogInterventionRecord],
-) -> list[WatchdogInterventionRecord]:
-    """Merge unread prior interventions with newly issued ones without slicing away open steers."""
-    merged: list[WatchdogInterventionRecord] = []
-    for rec in (*still_open, *new_records):
-        dedup_key = (
-            rec.action,
-            normalize_watchdog_member_key(rec.target),
-            rec.message_fingerprint or rec.directive_summary,
-        )
-        merged = [
-            existing
-            for existing in merged
-            if (
-                existing.action,
-                normalize_watchdog_member_key(existing.target),
-                existing.message_fingerprint or existing.directive_summary,
-            )
-            != dedup_key
-        ]
-        merged.append(rec)
-    return merged
-
-
-def read_pending_agent_inboxes(
-    target_dir: Path,
-    *,
-    parent_workflow: object | None = None,
-) -> dict[str, list[dict[str, str]]] | None:
-    """Read live (or persisted `checkpoint.json`) `pending_agent_inboxes`, or `None` if unavailable."""
-    raw_inboxes: Mapping[str, object] | None = None
-    if parent_workflow is not None:
-        workgroups = getattr(parent_workflow, "workgroups", None)
-        snap_fn = getattr(workgroups, "snapshot_pending_inboxes", None)
-        if callable(snap_fn):
-            with suppress(Exception):
-                snap = snap_fn()
-                if isinstance(snap, Mapping):
-                    raw_inboxes = snap
-    if raw_inboxes is None:
-        ckpt_file = (
-            target_dir
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / CHECKPOINT_FILENAME
-        )
-        if ckpt_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                parsed = json.loads(ckpt_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, Mapping) and isinstance(
-                    disk_inboxes := parsed.get("pending_agent_inboxes"), Mapping
-                ):
-                    raw_inboxes = disk_inboxes
-    if raw_inboxes is None:
-        return None
-    if not raw_inboxes:
-        return {}
-
-    normalized: dict[str, list[dict[str, str]]] = {}
-    for raw_member, raw_entries in raw_inboxes.items():
-        member_key = str(raw_member or "").strip()
-        if not member_key or not isinstance(raw_entries, Sequence) or isinstance(
-            raw_entries, str | bytes
-        ):
-            continue
-        cleaned_entries: list[dict[str, str]] = []
-        for entry in raw_entries:
-            if isinstance(entry, Mapping):
-                sender = str(entry.get("sender") or "").strip()
-                msg = str(entry.get("message") or "").strip()
-                ckey = str(entry.get("coalesce_key") or "").strip()
-            else:
-                sender = str(getattr(entry, "sender", "") or "").strip()
-                msg = str(getattr(entry, "message", "") or "").strip()
-                ckey = str(getattr(entry, "coalesce_key", "") or "").strip()
-            if msg:
-                cleaned_entries.append({"sender": sender, "message": msg, "coalesce_key": ckey})
-        if cleaned_entries:
-            normalized[member_key] = cleaned_entries
-    return normalized
-
-
-def _is_intervention_pending_in_inbox(
-    rec: WatchdogInterventionRecord,
-    pending_agent_inboxes: Mapping[str, Sequence[Mapping[str, object]]],
-) -> bool:
-    """Return `True` when `rec`'s notice is still sitting unread inside `pending_agent_inboxes`."""
-    if not pending_agent_inboxes:
-        return False
-    target_norm = normalize_watchdog_member_key(rec.target)
-    target_short = target_norm.rsplit("/", 1)[-1]
-    matched_notices: list[Mapping[str, object]] = []
-    for member_key, entries in pending_agent_inboxes.items():
-        key_norm = normalize_watchdog_member_key(str(member_key))
-        if key_norm == target_norm or key_norm.rsplit("/", 1)[-1] == target_short:
-            matched_notices.extend(entries)
-    if not matched_notices:
-        return False
-
-    fp = " ".join(rec.message_fingerprint.split()).strip()
-    summary_prefix = " ".join(rec.directive_summary.rstrip("…").split()).strip()
-    for notice in matched_notices:
-        msg = " ".join(str(notice.get("message") or "").split()).strip()
-        sender = str(notice.get("sender") or "").strip().lower()
-        if not msg:
-            continue
-        if fp and (msg.startswith(fp) or fp in msg):
-            return True
-        if summary_prefix and len(summary_prefix) >= 12 and summary_prefix in msg:
-            return True
-        if not fp and ("watchdog" in sender or "auditor" in sender):
-            return True
-    return False
-
-
 def reconcile_pending_interventions(
     records: Sequence[WatchdogInterventionRecord],
     *,
     pulses: Sequence[MemberInFlightPulse],
     agent_state_rows: Sequence[Mapping[str, object]],
     items: Sequence[ExplorationItem],
-    pending_agent_inboxes: Mapping[str, Sequence[Mapping[str, object]]] | None = None,
-    current_review_number: int | None = None,
 ) -> tuple[list[str], list[WatchdogInterventionRecord]]:
-    """Reconcile prior Watchdog interventions against `pending_agent_inboxes`, live steps, and node outcomes."""
+    """Reconcile prior Watchdog interventions against live step boundaries, exec deltas, and node outcomes."""
     if not records:
         return [], []
     pulse_by_member = {p.member: p for p in pulses}
@@ -1071,29 +788,6 @@ def reconcile_pending_interventions(
             p, cur_state, cur_step, cur_items, cur_ts, cur_tx = _extract_member_live_tuple(
                 rec.target, pulse_by_member, state_by_member
             )
-            still_unread_in_inbox = (
-                pending_agent_inboxes is not None
-                and rec.action in ("queue_steer", "preempt_steer")
-                and _is_intervention_pending_in_inbox(rec, pending_agent_inboxes)
-            )
-            if still_unread_in_inbox:
-                kind_lbl = "queued note" if rec.action == "queue_steer" else "steer notice"
-                age_clause = (
-                    f" for {max(1, current_review_number - rec.review_number)} check-in(s)"
-                    if current_review_number is not None and current_review_number > rec.review_number
-                    else ""
-                )
-                followups.append(
-                    f"Check-in #{rec.review_number} {kind_lbl} to `{rec.target}` "
-                    f'("{rec.directive_summary}"): still unread in `pending_agent_inboxes`'
-                    f"{age_clause} (`{rec.target}` is currently `{cur_state}` on "
-                    f"`{cur_step or 'idle'}`; do not pile up duplicate `queue_steer` notes or "
-                    "repeat passive `observe` if blockage persists; inspect live state and "
-                    "escalate causally via `preempt_steer` or `kick_respawn`)."
-                )
-                still_open.append(rec)
-                continue
-
             same_inflight_turn = (
                 cur_state == "running"
                 and cur_step == rec.baseline_step
@@ -1105,18 +799,12 @@ def reconcile_pending_interventions(
                     or cur_tx == rec.baseline_transcript_path
                 )
             )
-            if pending_agent_inboxes is None and rec.action == "queue_steer" and same_inflight_turn:
-                age_clause = (
-                    f" across {max(1, current_review_number - rec.review_number)} check-in(s)"
-                    if current_review_number is not None and current_review_number > rec.review_number
-                    else ""
-                )
+            if rec.action == "queue_steer" and same_inflight_turn:
                 followups.append(
                     f"Check-in #{rec.review_number} queued note to `{rec.target}` "
-                    f'("{rec.directive_summary}"): still waiting for next step boundary'
-                    f"{age_clause} (`{rec.target}` is still inside its in-flight "
-                    f"`{cur_step or 'active'}` turn; avoid stacking duplicate `queue_steer` notes "
-                    "and escalate via `preempt_steer` or `kick_respawn` if the seat is stuck)."
+                    f'("{rec.directive_summary}"): waiting for next step boundary (`{rec.target}` '
+                    f"is still inside its in-flight `{cur_step or 'active'}` turn and has not read "
+                    "the queued note yet; avoid sending duplicate steers)."
                 )
                 still_open.append(rec)
                 continue
@@ -1137,23 +825,11 @@ def reconcile_pending_interventions(
             ]
             node_clause = f"; prior bound node(s): {', '.join(prior_nodes)}" if prior_nodes else ""
             if rec.action == "queue_steer":
-                if cur_state in ("retired", "failed"):
-                    followups.append(
-                        f"Check-in #{rec.review_number} queued note to `{rec.target}` "
-                        f'("{rec.directive_summary}"): target seat is now `{cur_state}` '
-                        f"(not active; items: {cur_it_txt}{node_clause})."
-                    )
-                else:
-                    inbox_verified = (
-                        "drained from `pending_agent_inboxes`"
-                        if pending_agent_inboxes is not None
-                        else "delivered across step boundary"
-                    )
-                    followups.append(
-                        f"Check-in #{rec.review_number} queued note to `{rec.target}` "
-                        f'("{rec.directive_summary}"): {inbox_verified} -> `{rec.target}` '
-                        f"is now `{cur_state}` on `{cur_step or 'idle'}` (items: {cur_it_txt}{delta_txt}{node_clause})."
-                    )
+                followups.append(
+                    f"Check-in #{rec.review_number} queued note to `{rec.target}` "
+                    f'("{rec.directive_summary}"): delivered across step boundary -> `{rec.target}` '
+                    f"is now `{cur_state}` on `{cur_step or 'idle'}` (items: {cur_it_txt}{delta_txt}{node_clause})."
+                )
             elif rec.action == "preempt_steer":
                 followups.append(
                     f"Check-in #{rec.review_number} mid-turn preempt steer to `{rec.target}` "

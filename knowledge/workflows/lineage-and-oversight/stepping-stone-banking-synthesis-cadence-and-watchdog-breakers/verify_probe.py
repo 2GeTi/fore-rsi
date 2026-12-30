@@ -17,7 +17,7 @@ __all__ = [
     "simulate_stepping_stone_compounding",
 ]
 
-PromotionKind = Literal["mature", "retire"]
+PromotionKind = Literal["adopt_leader", "bank_stepping_stone", "retire"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,17 +47,15 @@ class WatchdogAuditInput:
 
 
 def classify_promotion(outcome: CandidateOutcome, *, max_fan_in: int = 5) -> PromotionKind:
-    """Promote verified global highs and orthogonal breakthroughs uniformly to `mature`, else retire."""
+    """Separate leader adoption, stepping-stone banking, and strict retirement."""
     if not outcome.parity_and_hygiene_ok or not outcome.raw_artifacts_verified:
         return "retire"
     if len(outcome.parent_ids) > max_fan_in and not outcome.beats_global_leader:
         return "retire"
-    if (
-        outcome.beats_global_leader
-        or outcome.beats_own_parent_orthogonally
-        or outcome.clean_correctness_or_infra
-    ):
-        return "mature"
+    if outcome.beats_global_leader:
+        return "adopt_leader"
+    if outcome.beats_own_parent_orthogonally or outcome.clean_correctness_or_infra:
+        return "bank_stepping_stone"
     return "retire"
 
 
@@ -84,7 +82,7 @@ def simulate_stepping_stone_compounding(
     orthogonal_branch_gains: tuple[float, ...],
     enable_stepping_stones: bool,
 ) -> float:
-    """Compare final compounded frontier with vs without preserving non-leader orthogonal mature branches."""
+    """Compare final compounded frontier with vs without `adopted_conditions=[]` banking."""
     leader = base_score + parallel_trunk_gain
     banked: list[float] = []
     for gain in orthogonal_branch_gains:
@@ -98,7 +96,7 @@ def simulate_stepping_stone_compounding(
 
 def run_falsification_probe() -> None:
     """Stress-test stepping-stone retention, mega-merge guards, and Watchdog breakers."""
-    # Forward invariant 1: orthogonal win on older parent promotes uniformly to `mature` instead of retiring.
+    # Forward invariant 1: orthogonal win on older parent banks as stepping stone instead of retiring.
     orthogonal = CandidateOutcome(
         node_id="32",
         parent_ids=("19",),
@@ -109,7 +107,7 @@ def run_falsification_probe() -> None:
         tail_divergence=3.35,
         raw_artifacts_verified=True,
     )
-    assert classify_promotion(orthogonal) == "mature"
+    assert classify_promotion(orthogonal) == "bank_stepping_stone"
 
     # Forward invariant 2: banking 3 orthogonal wins compounds past greedy single-track hill climbing.
     greedy_final = simulate_stepping_stone_compounding(

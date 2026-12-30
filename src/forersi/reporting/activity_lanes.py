@@ -59,14 +59,14 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     read_task_active_windows,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
+from forersi.workflow_runtimes.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.monitoring.activity_log import (
     ACTIVITY_LOG_FILENAME,
     ActivityRecord,
     normalize_role_activity_kind,
     read_activity_records,
 )
-from forersi.workflow_runtimes.runtime.loader import discover_builtin_workflows
-from forersi.workflow_runtimes.runtime.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.types import RoleActivityKind
 
 type NodeLifecycleOutcome = Literal["mature", "retired", "rejected", "active"]

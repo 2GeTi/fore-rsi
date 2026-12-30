@@ -16,9 +16,7 @@ from forersi.workflow_runtimes.evaluation.metrics import format_landmark_number
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
-    canonical_valid_conditions,
     collect_workspace_code_footprint,
-    has_canonical_valid_measurements,
 )
 from forersi.workflow_runtimes.workspaces.provisioning import is_populated_checkout_directory
 
@@ -47,6 +45,7 @@ __all__ = [
     "format_folded_leaf_counts",
     "format_mature_brief_metrics",
     "is_foundation_milestone",
+    "is_stepping_stone_mature",
     "node_equivalence_tier",
     "rank_mature_frontier_nodes",
     "render_frontier_lineage_graph",
@@ -195,26 +194,14 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
     gains_by_id: dict[str, dict[ComparisonKey, tuple[float, str]]] = {}
     headlines_by_id: dict[str, dict[ComparisonKey, str]] = {}
     items_by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
-    canonical_conds_by_id = {
-        eid: set(canonical_valid_conditions(it.measurements))
-        for eid, it in items_by_id.items()
-    }
+    status_by_id = {eid: it.status for eid, it in items_by_id.items()}
     for key, obs_list in sorted(comparable.items()):
         condition, metric, unit, direction = key
         base = baselines_by_key.get(key)
         best_obs = None
         best_oriented: float | None = None
         for obs in obs_list:
-            if (
-                not obs.is_mature
-                or obs.measurement.status != "valid"
-                or obs.measurement.value is None
-                or obs.measurement.condition not in canonical_conds_by_id.get(obs.exploration_id, ())
-                or (
-                    obs.measurement.scope
-                    and obs.measurement.scope.strip().lower() != "global"
-                )
-            ):
+            if obs.measurement.status != "valid" or obs.measurement.value is None:
                 continue
             oriented_val = (
                 obs.measurement.value if direction == "higher" else -obs.measurement.value
@@ -222,19 +209,17 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
             if best_obs is None or best_oriented is None or oriented_val > best_oriented:
                 best_obs = obs
                 best_oriented = oriented_val
+            elif (
+                oriented_val == best_oriented
+                and status_by_id.get(obs.exploration_id) == "mature"
+                and status_by_id.get(best_obs.exploration_id) != "mature"
+            ):
+                best_obs = obs
 
         best_id = best_obs.exploration_id if best_obs is not None else None
         best_val = best_obs.measurement.value if best_obs is not None else None
         for obs in obs_list:
-            if (
-                obs.measurement.status != "valid"
-                or obs.measurement.value is None
-                or obs.measurement.condition not in canonical_conds_by_id.get(obs.exploration_id, ())
-                or (
-                    obs.measurement.scope
-                    and obs.measurement.scope.strip().lower() != "global"
-                )
-            ):
+            if obs.measurement.status != "valid" or obs.measurement.value is None:
                 continue
             val = obs.measurement.value
             oriented_by_id.setdefault(obs.exploration_id, {})[key] = (
@@ -297,16 +282,16 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
         for eid in node_ids
     }
 
-    mature_valid_ids = [
+    mature_adopting_ids = [
         item.exploration_id
         for item in items
         if item.status == "mature"
         and item.exploration_id is not None
         and item.exploration_id != BASELINE_ID
-        and has_canonical_valid_measurements(item)
+        and bool(item.adopted_conditions)
     ]
     pareto_ids: set[str] = set()
-    for uid in mature_valid_ids:
+    for uid in mature_adopting_ids:
         u_summary = by_node.get(uid)
         if u_summary is None or not u_summary.oriented:
             continue
@@ -317,7 +302,7 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
         ):
             continue
         dominated = False
-        for vid in mature_valid_ids:
+        for vid in mature_adopting_ids:
             if vid == uid:
                 continue
             v_summary = by_node.get(vid)
@@ -542,15 +527,16 @@ def render_frontier_lineage_graph(
             tags.append("mature")
             if nid in pareto_ids:
                 tags.append("Pareto")
-            if is_foundation_milestone(node):
-                has_ref_only = any(
-                    m.status == "reference" and m.value is not None for m in node.measurements
-                )
+            if node.adopted_conditions:
                 tags.append(
-                    ("快筛" if is_zh else "screen")
-                    if has_ref_only
-                    else ("里程碑" if is_zh else "milestone")
+                    f"已采纳: {', '.join(node.adopted_conditions)}"
+                    if is_zh
+                    else f"adopted: {', '.join(node.adopted_conditions)}"
                 )
+            elif is_foundation_milestone(node):
+                tags.append("里程碑" if is_zh else "milestone")
+            elif is_stepping_stone_mature(node):
+                tags.append("垫脚石" if is_zh else "stepping-stone")
         elif node.status in ACTIVE_EXPLORATION_STATUSES:
             tags.append(node.status)
             if owner_tag := (node.explorer_name or node.workgroup_name):
@@ -717,7 +703,7 @@ def format_mature_brief_metrics(
             if is_zh
             else f"{cov_lbl} metrics, avg {mean_lbl}, min {min_lbl}: "
         )
-        if len(gain_pairs) <= 6:
+        if len(gain_pairs) <= 3:
             selected = [clause for _, clause in gain_pairs]
         else:
             ordered = sorted(gain_pairs, key=lambda pair: pair[0], reverse=True)
@@ -725,24 +711,7 @@ def format_mature_brief_metrics(
         return prefix + "; ".join(selected)
     clauses = node_metrics.headlines if node_metrics is not None else ()
     if clauses:
-        return "; ".join(clauses[:6])
-    scoped_clauses = [
-        f"{m.condition}/{m.metric}={format_landmark_number(m.value)}{f' {m.unit}' if m.unit else ''} ({m.scope.strip()})"
-        for m in item.measurements
-        if m.status == "valid"
-        and m.value is not None
-        and m.scope
-        and m.scope.strip().lower() != "global"
-    ]
-    if scoped_clauses:
-        return "; ".join(scoped_clauses[:6])
-    ref_clauses = [
-        f"{m.condition}/{m.metric}={format_landmark_number(m.value)}{f' {m.unit}' if m.unit else ''} (reference)"
-        for m in item.measurements
-        if m.status == "reference" and m.value is not None
-    ]
-    if ref_clauses:
-        return "; ".join(ref_clauses[:6])
+        return "; ".join(clauses[:3])
     return (
         item.experiment_summary
         or item.analysis_summary
@@ -750,13 +719,20 @@ def format_mature_brief_metrics(
     )
 
 
-def is_foundation_milestone(item: ExplorationItem) -> bool:
-    """Return True when a non-baseline `mature` node has no canonical global `valid` measurements yet."""
+def is_stepping_stone_mature(item: ExplorationItem) -> bool:
+    """Return True when a non-baseline `mature` node promotes with `adopted_conditions=[]`."""
     return (
         item.status == "mature"
         and item.exploration_id is not None
         and item.exploration_id != BASELINE_ID
-        and not has_canonical_valid_measurements(item)
+        and not item.adopted_conditions
+    )
+
+
+def is_foundation_milestone(item: ExplorationItem) -> bool:
+    """Return True when a non-baseline `mature` node banks a non-metric foundation milestone."""
+    return is_stepping_stone_mature(item) and not any(
+        m.status == "valid" for m in item.measurements
     )
 
 
@@ -764,14 +740,14 @@ def node_equivalence_tier(
     item: ExplorationItem,
     metrics: FrontierMetricSummary,
 ) -> tuple[tuple[int, int, int, int], list[float], dict[ComparisonKey, float]]:
-    """Return `((is_pareto, has_valid_metrics, no_regression, coverage), gains, oriented)`."""
+    """Return `((is_frontier, is_stepping_stone, no_regression, coverage), gains, oriented)`."""
     eid = item.exploration_id or ""
     summary = metrics.by_node.get(eid)
     oriented = summary.oriented if summary is not None else {}
     gains = [g for g, _ in summary.gains] if summary is not None else []
     tier = (
-        int(eid in metrics.pareto_ids),
-        int(bool(oriented)),
+        int(eid in metrics.pareto_ids or bool(item.adopted_conditions)),
+        int(is_stepping_stone_mature(item)),
         int((bool(gains) and min(gains) >= -0.5) or not gains),
         len(oriented),
     )

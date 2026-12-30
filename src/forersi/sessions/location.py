@@ -14,28 +14,23 @@ import json
 import os
 import re
 import sqlite3
-import time
 from collections.abc import Collection, Mapping
 from contextlib import closing, suppress
 from pathlib import Path
 from uuid import uuid4
 
-from forersi.config import WorkflowConfig, session_index_path, user_state_dir
+from forersi.config import WorkflowConfig, user_state_dir
 from forersi.utils.paths import (
     is_foreign_os_path,
     read_json_object,
     read_jsonl_objects,
     remove_directory_tree,
-    safe_expanduser,
-    try_lock_file_nonblocking,
-    unlock_file,
     write_private_text,
 )
 
 __all__ = [
     "CONTEXT_SCOPE_ROOT_ENV",
     "HOST_LOCATION_MARKER_NAME",
-    "ORPHAN_SESSION_CWD_MIN_AGE_SECONDS",
     "PORTABLE_ACTIVE_WORKFLOW_DIR_NAME",
     "PORTABLE_BASELINE_META_NAME",
     "PORTABLE_BASELINE_WORKSPACE_NAME",
@@ -56,12 +51,9 @@ __all__ = [
     "is_relocated_session_directory",
     "is_remote_ssh_mirror_directory",
     "is_valid_terminal_session_name",
-    "isolated_session_cwd_path",
     "looks_like_workflow_path_spec",
     "match_session_workspace_node_id",
-    "materialize_isolated_session_cwd_if_needed",
     "owns_native_harness_storage",
-    "prune_orphan_session_cwds",
     "read_session_workflow_record",
     "rebase_session_internal_path",
     "rebase_task_file_path",
@@ -75,7 +67,6 @@ __all__ = [
     "resolve_session_workspace_subpath",
     "resolve_sibling_or_subworkflow_session_dir",
     "session_logical_name",
-    "session_orphan_gc_output_dirs",
     "split_workflow_spec_class_suffix",
 ]
 
@@ -88,14 +79,6 @@ PORTABLE_BASELINE_WORKSPACE_NAME = "0-portable"
 PORTABLE_BASELINE_META_NAME = ".portable-baseline.json"
 SESSION_CWDS_DIR_NAME = "session-cwds"
 STARTER_CWD_DIR_NAME = "starter_cwd"
-SESSION_CWDS_GC_LOCK_NAME = ".session-cwds-gc.lock"
-SESSION_CWDS_GC_STAMP_NAME = ".session-cwds-gc.stamp"
-ORPHAN_SESSION_CWD_MIN_AGE_SECONDS = 86_400.0
-DEFAULT_ORPHAN_SESSION_CWD_MAX_REMOVALS = 256
-DEFAULT_ORPHAN_SESSION_CWD_MAX_DURATION_SECONDS = 1.5
-DEFAULT_ORPHAN_SESSION_CWD_SWEEP_INTERVAL_SECONDS = 3_600.0
-ORPHAN_SESSION_CWD_BACKLOG_RETRY_SECONDS = 60.0
-SESSION_CWD_MTIME_TOUCH_INTERVAL_SECONDS = 3_600.0
 SAFE_SESSION_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 WORKSPACES_SEGMENT_RE = re.compile(r"(?:^|[/\\])workspaces[/\\]([^/\\]+)$")
 
@@ -186,8 +169,8 @@ def is_directory_usable_for_cache(candidate: Path | str) -> bool:
     if not raw_value or is_foreign_os_path(raw_value):
         return False
     try:
-        expanded = safe_expanduser(raw_value)
-        if expanded is None or not expanded.is_absolute():
+        expanded = Path(raw_value).expanduser()
+        if not expanded.is_absolute():
             return False
         if expanded.is_dir():
             return os.access(expanded, os.W_OK)
@@ -329,9 +312,7 @@ def resolve_local_workflow_spec_dir(workflow_spec: str) -> Path | None:
     if not raw_value:
         return None
     path_portion, _ = split_workflow_spec_class_suffix(raw_value)
-    candidate_path = safe_expanduser(path_portion)
-    if candidate_path is None:
-        return None
+    candidate_path = Path(path_portion).expanduser()
     if candidate_path.is_file() and candidate_path.name == "workflow.py":
         return candidate_path.parent.resolve()
     if candidate_path.is_dir() and (candidate_path / "workflow.py").is_file():
@@ -442,20 +423,19 @@ def match_session_workspace_node_id(
     spec_path_text, _ = split_workflow_spec_class_suffix(raw_workflow_path.strip())
     if not spec_path_text:
         return None
-    candidate_path = safe_expanduser(spec_path_text)
-    if candidate_path is not None:
-        if candidate_path.name == "workflow.py":
-            candidate_path = candidate_path.parent
-        with suppress(OSError):
-            resolved = candidate_path.resolve()
-            if (direct_id := workspace_path_to_id.get(resolved)) is not None:
-                return direct_id
-            if resolved.parent == workspaces_directory.resolve():
-                prefix, separator, _ = resolved.name.partition("-")
-                if separator and (
-                    prefix in node_ids or (allow_unregistered_numeric_prefix and prefix.isdigit())
-                ):
-                    return prefix
+    candidate_path = Path(spec_path_text).expanduser()
+    if candidate_path.name == "workflow.py":
+        candidate_path = candidate_path.parent
+    with suppress(OSError):
+        resolved = candidate_path.resolve()
+        if (direct_id := workspace_path_to_id.get(resolved)) is not None:
+            return direct_id
+        if resolved.parent == workspaces_directory.resolve():
+            prefix, separator, _ = resolved.name.partition("-")
+            if separator and (
+                prefix in node_ids or (allow_unregistered_numeric_prefix and prefix.isdigit())
+            ):
+                return prefix
 
     normalized = spec_path_text.replace("\\", "/").rstrip("/").removesuffix("/workflow.py")
     parts = [part for part in normalized.split("/") if part]
@@ -562,8 +542,7 @@ def rebase_workflow_spec(
         return cleaned_spec
 
     portable_directory = session_root / WorkflowConfig.RUNTIME_DIR_NAME / PORTABLE_WORKFLOW_DIR_NAME
-    spec_expanded = safe_expanduser(spec_path_text)
-    if prefer_portable and (spec_expanded is None or not is_inside(spec_expanded, session_root)):
+    if prefer_portable and not is_inside(Path(spec_path_text).expanduser(), session_root):
         in_session_workspace = resolve_session_workspace_subpath(
             spec_path_text,
             session_root=session_root,
@@ -584,7 +563,7 @@ def rebase_workflow_spec(
 
     if resolve_local_workflow_spec_dir(spec_path_text) is not None:
         return cleaned_spec
-    if spec_path_text.endswith(".py") and spec_expanded is not None and spec_expanded.is_file():
+    if spec_path_text.endswith(".py") and Path(spec_path_text).expanduser().is_file():
         return cleaned_spec
 
     workspace_target = resolve_session_workspace_subpath(
@@ -640,8 +619,6 @@ def detect_unmarked_session_relocation(
         return True
     if detect_unmarked_lineage_relocation(session_root):
         return True
-    if detect_unmarked_git_worktree_relocation(session_root):
-        return True
     if detect_unmarked_harness_relocation(runtime_dir, session_root):
         return True
 
@@ -661,9 +638,8 @@ def detect_unmarked_session_relocation(
         )
         if co_relocated is None:
             return False
-        if (expanded_raw := safe_expanduser(raw_path_text)) is not None:
-            with suppress(OSError):
-                return expanded_raw.resolve() != co_relocated
+        with suppress(OSError):
+            return Path(raw_path_text).expanduser().resolve() != co_relocated
         return True
 
     active_path = runtime_dir / "active_workflow.json"
@@ -676,20 +652,11 @@ def detect_unmarked_session_relocation(
                 )
                 for dir_key in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
                     active_dir = str(active_payload.get(dir_key) or "").strip()
-                    if not active_dir:
-                        continue
-                    active_expanded = safe_expanduser(active_dir)
-                    if (
-                        (
-                            dir_key == effective_key
-                            and (active_expanded is None or not active_expanded.is_dir())
-                        )
+                    if active_dir and (
+                        (dir_key == effective_key and not Path(active_dir).expanduser().is_dir())
                         or (
                             rebase_session_internal_path(active_dir, session_root) != active_dir
-                            and (
-                                active_expanded is None
-                                or not is_inside(active_expanded, session_root)
-                            )
+                            and not is_inside(Path(active_dir).expanduser(), session_root)
                         )
                         or points_to_foreign_co_relocated_workspace(active_dir)
                     ):
@@ -709,10 +676,7 @@ def detect_unmarked_session_relocation(
                     if (
                         archived_dir
                         and rebase_session_internal_path(archived_dir, session_root) != archived_dir
-                        and (
-                            (archived_expanded := safe_expanduser(archived_dir)) is None
-                            or not is_inside(archived_expanded, session_root)
-                        )
+                        and not is_inside(Path(archived_dir).expanduser(), session_root)
                     ):
                         return True
                     for spec_key in ("previous_workflow_spec", "next_workflow_dir"):
@@ -723,20 +687,20 @@ def detect_unmarked_session_relocation(
 
     saved_working_dir = record.get("working_directory")
     if isinstance(saved_working_dir, str) and saved_working_dir.strip():
-        working_dir_candidate = safe_expanduser(saved_working_dir)
-        if working_dir_candidate is None or not working_dir_candidate.is_dir():
+        working_dir_candidate = Path(saved_working_dir).expanduser()
+        if not working_dir_candidate.is_dir():
             return True
         if rebase_session_internal_path(
             saved_working_dir, session_root
         ) != saved_working_dir and not is_inside(working_dir_candidate, session_root):
             return True
     saved_agent_cwd = record.get("agent_working_directory")
-    if isinstance(saved_agent_cwd, str) and saved_agent_cwd.strip():
-        agent_cwd_candidate = safe_expanduser(saved_agent_cwd)
-        if agent_cwd_candidate is None or (
-            not is_isolated_session_cwd(agent_cwd_candidate) and not agent_cwd_candidate.is_dir()
-        ):
-            return True
+    if (
+        isinstance(saved_agent_cwd, str)
+        and saved_agent_cwd.strip()
+        and not Path(saved_agent_cwd).expanduser().is_dir()
+    ):
+        return True
     saved_cache = record.get("cache_dir")
     if (
         isinstance(saved_cache, str)
@@ -746,8 +710,8 @@ def detect_unmarked_session_relocation(
         return True
     saved_task = record.get("task")
     if isinstance(saved_task, str) and saved_task.strip():
-        task_candidate = safe_expanduser(saved_task)
-        if task_candidate is None or not task_candidate.is_file():
+        task_candidate = Path(saved_task).expanduser()
+        if not task_candidate.is_file():
             return True
         if rebase_session_internal_path(saved_task, session_root) != saved_task and not is_inside(
             task_candidate, session_root
@@ -755,11 +719,10 @@ def detect_unmarked_session_relocation(
             return True
     saved_spec = str(record.get("workflow_spec") or "").strip()
     spec_path_text, _ = split_workflow_spec_class_suffix(saved_spec)
-    spec_expanded = safe_expanduser(spec_path_text) if saved_spec else None
     if saved_spec and (
         (
             rebase_session_internal_path(spec_path_text, session_root) != spec_path_text
-            and (spec_expanded is None or not is_inside(spec_expanded, session_root))
+            and not is_inside(Path(spec_path_text).expanduser(), session_root)
         )
         or points_to_foreign_co_relocated_workspace(spec_path_text)
     ):
@@ -768,7 +731,7 @@ def detect_unmarked_session_relocation(
         saved_spec
         and looks_like_workflow_path_spec(spec_path_text)
         and resolve_local_workflow_spec_dir(spec_path_text) is None
-        and (spec_expanded is None or not spec_expanded.exists())
+        and not Path(spec_path_text).expanduser().exists()
     )
 
 
@@ -849,9 +812,8 @@ def detect_unmarked_subworkflows_relocation(runtime_dir: Path, session_root: Pat
             if not isinstance(entry, dict):
                 continue
             raw_subworkflow_dir = str(entry.get("directory") or "").strip()
-            if raw_subworkflow_dir and (
-                (sub_path := safe_expanduser(raw_subworkflow_dir)) is None
-                or not is_inside(sub_path, session_root)
+            if raw_subworkflow_dir and not is_inside(
+                Path(raw_subworkflow_dir).expanduser(), session_root
             ):
                 return True
     return False
@@ -875,66 +837,19 @@ def detect_unmarked_lineage_relocation(session_root: Path) -> bool:
         workspace_path_text = str(raw_workspace_path).strip()
         if not workspace_path_text:
             continue
-        ws_expanded = safe_expanduser(workspace_path_text)
         if (
             segment_match := WORKSPACES_SEGMENT_RE.search(workspace_path_text.rstrip("/\\"))
         ) is not None:
-            if (ws_expanded is None or not is_inside(ws_expanded, session_root)) and (
+            if not is_inside(Path(workspace_path_text).expanduser(), session_root) and (
                 str(exploration_id) != "0"
-                or ws_expanded is None
-                or not ws_expanded.exists()
+                or not Path(workspace_path_text).expanduser().exists()
                 or (
                     session_root / WorkflowConfig.WORKSPACES_DIR_NAME / segment_match.group(1)
                 ).exists()
             ):
                 return True
-        elif str(exploration_id) == "0" and (ws_expanded is None or not ws_expanded.exists()):
+        elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
             return True
-    return False
-
-
-def detect_unmarked_git_worktree_relocation(session_root: Path) -> bool:
-    """Return `True` when any `workspaces/*/.git` pointer is dangling or owned by another checkout."""
-    workspaces_root = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
-    if not workspaces_root.is_dir():
-        return False
-    with suppress(OSError):
-        for workspace_dir in workspaces_root.iterdir():
-            if not workspace_dir.is_dir() or workspace_dir.is_symlink():
-                continue
-            dot_git = workspace_dir / ".git"
-            if not dot_git.is_file():
-                continue
-            try:
-                raw_pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                continue
-            if not raw_pointer.startswith("gitdir:"):
-                continue
-            raw_target = raw_pointer.removeprefix("gitdir:").strip()
-            if not raw_target or is_foreign_os_path(raw_target):
-                return True
-            target_path = (
-                (workspace_dir / raw_target).resolve()
-                if not Path(raw_target).is_absolute()
-                else Path(raw_target)
-            )
-            if not target_path.is_dir():
-                return True
-            back_pointer = target_path / "gitdir"
-            if back_pointer.is_file():
-                try:
-                    raw_owner = back_pointer.read_text(encoding="utf-8", errors="replace").strip()
-                    if raw_owner:
-                        owner_path = (
-                            (target_path / raw_owner).resolve()
-                            if not Path(raw_owner).is_absolute()
-                            else Path(raw_owner).resolve()
-                        )
-                        if owner_path != dot_git.resolve():
-                            return True
-                except OSError:
-                    continue
     return False
 
 
@@ -957,9 +872,7 @@ def detect_unmarked_harness_relocation(runtime_dir: Path, session_root: Path) ->
                         continue
                     if is_foreign_os_path(raw_link):
                         return True
-                    link_path = safe_expanduser(raw_link)
-                    if link_path is None:
-                        continue
+                    link_path = Path(raw_link).expanduser()
                     if link_path.is_symlink():
                         resolved_target = link_path.resolve()
                         normalized_target = str(resolved_target).replace("\\", "/")
@@ -1028,50 +941,28 @@ def _extract_session_uuid_from_record(record: Mapping[str, object] | None) -> st
     return uuid4().hex
 
 
-def isolated_session_cwd_path(session_uuid: str) -> Path:
-    """Return `<user_state_dir>/session-cwds/<session_uuid>` without creating it on disk."""
+def ensure_isolated_session_cwd(session_uuid: str) -> Path:
+    """Idempotently create `<user_state_dir>/session-cwds/<session_uuid>/` with an empty `.git` boundary."""
     clean_uuid = (
         session_uuid.strip()
         if SAFE_SESSION_UUID_RE.fullmatch(session_uuid.strip())
         else uuid4().hex
     )
-    return (user_state_dir() / SESSION_CWDS_DIR_NAME / clean_uuid).resolve()
-
-
-def ensure_isolated_session_cwd(session_uuid: str) -> Path:
-    """Idempotently create `<user_state_dir>/session-cwds/<session_uuid>/` with an empty `.git` boundary."""
-    cwd_dir = isolated_session_cwd_path(session_uuid)
-    already_existed = cwd_dir.is_dir()
+    cwd_dir = (user_state_dir() / SESSION_CWDS_DIR_NAME / clean_uuid).resolve()
     cwd_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     git_dir = cwd_dir / ".git"
     if not git_dir.exists():
         (git_dir / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)
         (git_dir / "refs").mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(git_dir / "HEAD", "ref: refs/heads/main\n")
-    elif already_existed:
-        with suppress(OSError):
-            if (time.time() - cwd_dir.stat().st_mtime) >= SESSION_CWD_MTIME_TOUCH_INTERVAL_SECONDS:
-                os.utime(cwd_dir, None)
     return cwd_dir
-
-
-def materialize_isolated_session_cwd_if_needed(directory: Path) -> Path:
-    """Materialize `directory` when it targets `<user_state_dir>/session-cwds/<uuid>`, else return as-is."""
-    try:
-        resolved = directory.resolve()
-        cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
-    except OSError:
-        return directory
-    if resolved.parent == cwds_root and SAFE_SESSION_UUID_RE.fullmatch(resolved.name):
-        return ensure_isolated_session_cwd(resolved.name)
-    return resolved
 
 
 def is_isolated_session_cwd(directory: Path) -> bool:
     """Return whether `directory` is a ForeRSI-managed `<user_state_dir>/session-cwds/<uuid>` folder."""
     try:
         cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
-        resolved = directory.resolve()
+        resolved = directory.expanduser().resolve()
     except OSError:
         return False
     return resolved != cwds_root and resolved.is_relative_to(cwds_root)
@@ -1083,46 +974,29 @@ def resolve_session_agent_working_directory(
     binds_launch_repository_cwd: bool,
     launch_working_directory: Path,
     record: Mapping[str, object] | None = None,
-    create: bool = False,
 ) -> tuple[str, Path, Path]:
-    """Resolve constant `(session_uuid, agent_working_directory, context_scope_root)` for `session_directory`.
-
-    Pure path resolution by default (`create=False`) so workflow construction, `forersi check`,
-    and read-only probes never leak empty `.git` directories into `<user_state_dir>/session-cwds/`.
-    Pass `create=True` (or call `materialize_isolated_session_cwd_if_needed`) right before launching
-    an actual agent subprocess or terminal pane.
-    """
+    """Resolve constant `(session_uuid, agent_working_directory, context_scope_root)` for `session_directory`."""
     _ = session_directory
     session_uuid = _extract_session_uuid_from_record(record)
     if not binds_launch_repository_cwd:
-        isolated = (
-            ensure_isolated_session_cwd(session_uuid)
-            if create
-            else isolated_session_cwd_path(session_uuid)
-        )
+        isolated = ensure_isolated_session_cwd(session_uuid)
         return session_uuid, isolated, isolated
 
     if record is not None:
         raw_saved = record.get("agent_working_directory")
-        if (
-            isinstance(raw_saved, str)
-            and raw_saved.strip()
-            and (saved_candidate := safe_expanduser(raw_saved.strip())) is not None
-            and saved_candidate.is_dir()
-        ):
-            resolved_saved = saved_candidate.resolve()
-            raw_scope = record.get("context_scope_root")
-            expanded_scope = (
-                safe_expanduser(raw_scope.strip())
-                if isinstance(raw_scope, str) and raw_scope.strip()
-                else None
-            )
-            scope_root = (
-                expanded_scope.resolve()
-                if expanded_scope is not None and expanded_scope.is_dir()
-                else resolved_saved
-            )
-            return session_uuid, resolved_saved, scope_root
+        if isinstance(raw_saved, str) and raw_saved.strip():
+            saved_candidate = Path(raw_saved.strip()).expanduser()
+            if saved_candidate.is_dir():
+                resolved_saved = saved_candidate.resolve()
+                raw_scope = record.get("context_scope_root")
+                scope_root = (
+                    Path(raw_scope.strip()).expanduser().resolve()
+                    if isinstance(raw_scope, str)
+                    and raw_scope.strip()
+                    and Path(raw_scope.strip()).expanduser().is_dir()
+                    else resolved_saved
+                )
+                return session_uuid, resolved_saved, scope_root
 
     repo_root = resolve_enclosing_git_root(launch_working_directory)
     return session_uuid, repo_root, repo_root
@@ -1132,9 +1006,8 @@ def ensure_saved_session_agent_working_directory(
     session_directory: Path,
     *,
     fallback_working_directory: Path | None = None,
-    materialize: bool = True,
 ) -> Path | None:
-    """Idempotently repair `agent_working_directory` in `runtime/workflow.json` (and optionally materialize it)."""
+    """Idempotently materialize `agent_working_directory` from `runtime/workflow.json` before backend launch."""
     record_path = (
         session_directory.expanduser().resolve()
         / WorkflowConfig.RUNTIME_DIR_NAME
@@ -1151,10 +1024,9 @@ def ensure_saved_session_agent_working_directory(
 
     binds_repo = bool(record.get("binds_launch_repository_cwd"))
     raw_wd = record.get("working_directory")
-    expanded_wd = safe_expanduser(raw_wd) if isinstance(raw_wd, str) and raw_wd.strip() else None
     launch_wd = (
-        expanded_wd.resolve()
-        if expanded_wd is not None and expanded_wd.is_dir()
+        Path(raw_wd).expanduser().resolve()
+        if isinstance(raw_wd, str) and raw_wd.strip() and Path(raw_wd).expanduser().is_dir()
         else (fallback_working_directory or Path.cwd()).expanduser().resolve()
     )
     session_uuid, agent_cwd, scope_root = resolve_session_agent_working_directory(
@@ -1162,7 +1034,6 @@ def ensure_saved_session_agent_working_directory(
         binds_launch_repository_cwd=binds_repo,
         launch_working_directory=launch_wd,
         record=record,
-        create=materialize,
     )
     changed = False
     if record.get("session_uuid") != session_uuid:
@@ -1178,261 +1049,6 @@ def ensure_saved_session_agent_working_directory(
         with suppress(OSError):
             write_private_text(record_path, json.dumps(record, indent=2) + "\n")
     return agent_cwd
-
-
-def _extract_record_session_cwd_uuids(record: Mapping[str, object]) -> set[str]:
-    """Extract referenced `session-cwds/` leaf UUIDs from one `workflow.json` mapping."""
-    found: set[str] = set()
-    raw_uuid = record.get("session_uuid")
-    if isinstance(raw_uuid, str) and SAFE_SESSION_UUID_RE.fullmatch(raw_uuid.strip()):
-        found.add(raw_uuid.strip())
-    raw_agent_cwd = record.get("agent_working_directory")
-    if isinstance(raw_agent_cwd, str) and raw_agent_cwd.strip():
-        normalized = raw_agent_cwd.strip().replace("\\", "/").rstrip("/")
-        marker = f"/{SESSION_CWDS_DIR_NAME}/"
-        if marker in normalized:
-            tail = normalized.rsplit(marker, 1)[-1]
-            if SAFE_SESSION_UUID_RE.fullmatch(tail):
-                found.add(tail)
-    return found
-
-
-def session_orphan_gc_output_dirs(session_directory: Path) -> tuple[Path, ...]:
-    """Return output directories covering `session_directory` and any enclosing root session for GC."""
-    current = session_directory
-    with suppress(OSError):
-        current = session_directory.resolve()
-    dirs: list[Path] = []
-    seen: set[Path] = set()
-    while True:
-        parent = current.parent
-        if parent == current:
-            break
-        if parent not in seen:
-            seen.add(parent)
-            dirs.append(parent)
-        if parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME or parent.parent == parent:
-            break
-        current = parent.parent
-    return tuple(dirs)
-
-
-def _is_safe_session_leaf_name(name: str) -> bool:
-    """Return whether `name` is a single non-traversal directory name safe to join onto `output_dir`."""
-    return bool(
-        name
-        and name not in {".", ".."}
-        and "/" not in name
-        and "\\" not in name
-        and "\x00" not in name
-        and not Path(name).is_absolute()
-    )
-
-
-def _collect_referenced_session_cwd_uuids(
-    *,
-    extra_output_dirs: Collection[Path] = (),
-    keep_uuids: Collection[str] = (),
-) -> set[str] | None:
-    """Collect normalized `session-cwds/<uuid>` names referenced by live/saved sessions, fail-closed (`None`) on I/O or parse errors."""
-    referenced: set[str] = {
-        os.path.normcase(cleaned)
-        for raw in keep_uuids
-        if (cleaned := str(raw).strip()) and SAFE_SESSION_UUID_RE.fullmatch(cleaned)
-    }
-    session_roots: list[Path] = []
-
-    index_path = session_index_path()
-    if index_path.is_file():
-        try:
-            with (
-                closing(sqlite3.connect(index_path, timeout=2.0)) as connection,
-                closing(connection.execute("SELECT session_name, output_dir FROM sessions")) as cursor,
-            ):
-                for session_name, output_dir in cursor.fetchall():
-                    if not isinstance(session_name, str) or not isinstance(output_dir, str):
-                        continue
-                    clean_name = session_name.strip()
-                    clean_out = output_dir.strip()
-                    if (
-                        not clean_out
-                        or is_foreign_os_path(clean_out)
-                        or not _is_safe_session_leaf_name(clean_name)
-                    ):
-                        continue
-                    if (expanded_out := safe_expanduser(clean_out)) is None:
-                        continue
-                    session_roots.append(expanded_out / clean_name)
-        except (sqlite3.Error, OSError):
-            return None
-
-    for output_dir in extra_output_dirs:
-        try:
-            resolved_out = output_dir.resolve()
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            return None
-        try:
-            with os.scandir(resolved_out) as entries:
-                for entry in entries:
-                    if entry.is_dir(follow_symlinks=False):
-                        session_roots.append(Path(entry.path))
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            return None
-
-    seen_dirs: set[Path] = set()
-    pending = list(session_roots)
-    while pending:
-        current = pending.pop()
-        try:
-            resolved_dir = current.resolve()
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            return None
-        if resolved_dir in seen_dirs:
-            continue
-        try:
-            if not resolved_dir.is_dir():
-                continue
-        except OSError:
-            return None
-        seen_dirs.add(resolved_dir)
-
-        record_path = (
-            resolved_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-        )
-        try:
-            raw_record_text = record_path.read_text(encoding="utf-8")
-        except (FileNotFoundError, NotADirectoryError):
-            raw_record_text = None
-        except (OSError, UnicodeError):
-            return None
-        if raw_record_text is not None:
-            try:
-                parsed_record = json.loads(raw_record_text)
-            except json.JSONDecodeError:
-                return None
-            if not isinstance(parsed_record, Mapping):
-                return None
-            for uid in _extract_record_session_cwd_uuids(parsed_record):
-                referenced.add(os.path.normcase(uid))
-
-        pending.extend(discover_managed_inner_session_dirs(resolved_dir))
-        sub_root = resolved_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        try:
-            with os.scandir(sub_root) as sub_entries:
-                for sub_entry in sub_entries:
-                    if sub_entry.is_dir(follow_symlinks=False):
-                        pending.append(Path(sub_entry.path))
-        except (FileNotFoundError, NotADirectoryError):
-            pass
-        except OSError:
-            return None
-    return referenced
-
-
-def prune_orphan_session_cwds(
-    *,
-    min_age_seconds: float = ORPHAN_SESSION_CWD_MIN_AGE_SECONDS,
-    max_removals: int | None = DEFAULT_ORPHAN_SESSION_CWD_MAX_REMOVALS,
-    max_duration_seconds: float | None = DEFAULT_ORPHAN_SESSION_CWD_MAX_DURATION_SECONDS,
-    min_sweep_interval_seconds: float = DEFAULT_ORPHAN_SESSION_CWD_SWEEP_INTERVAL_SECONDS,
-    extra_output_dirs: Collection[Path] = (),
-    keep_uuids: Collection[str] = (),
-    now: float | None = None,
-) -> int:
-    """Incrementally remove unreferenced `<user_state_dir>/session-cwds/<uuid>` orphans older than `min_age_seconds`.
-
-    Called off-loop on `WorkflowRunner.run` startup and `cleanup_session_agent_working_directories`.
-    Protected by a non-blocking cross-process lock, a sweep cooldown stamp, `sessions.sqlite3` +
-    output-directory reference scanning (aborting safely if `sessions.sqlite3` is unreadable), and
-    per-sweep removal/time caps so large NFS backlogs drain smoothly without stalling live sessions.
-    """
-    state_root = user_state_dir()
-    cwds_root = (state_root / SESSION_CWDS_DIR_NAME).resolve()
-    if not cwds_root.is_dir():
-        return 0
-    base_now = time.time() if now is None else now
-    stamp_path = state_root / SESSION_CWDS_GC_STAMP_NAME
-    if min_sweep_interval_seconds > 0.0:
-        with suppress(OSError):
-            if (base_now - stamp_path.stat().st_mtime) < min_sweep_interval_seconds:
-                return 0
-
-    lock_path = state_root / SESSION_CWDS_GC_LOCK_NAME
-    try:
-        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock_handle = lock_path.open("a+b")
-    except OSError:
-        return 0
-    locked = False
-    try:
-        if not try_lock_file_nonblocking(lock_handle):
-            return 0
-        locked = True
-        if min_sweep_interval_seconds > 0.0:
-            with suppress(OSError):
-                if (base_now - stamp_path.stat().st_mtime) < min_sweep_interval_seconds:
-                    return 0
-
-        referenced = _collect_referenced_session_cwd_uuids(
-            extra_output_dirs=extra_output_dirs,
-            keep_uuids=keep_uuids,
-        )
-        if referenced is None:
-            return 0
-
-        cutoff = base_now - max(0.0, float(min_age_seconds))
-        started_mono = time.monotonic()
-        removed = 0
-        hit_budget = False
-        with suppress(OSError), os.scandir(cwds_root) as entries:
-            for entry in entries:
-                if max_removals is not None and removed >= max_removals:
-                    hit_budget = True
-                    break
-                if (
-                    max_duration_seconds is not None
-                    and (time.monotonic() - started_mono) >= max_duration_seconds
-                ):
-                    hit_budget = True
-                    break
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                if os.path.normcase(entry.name) in referenced:
-                    continue
-                try:
-                    entry_mtime = entry.stat(follow_symlinks=False).st_mtime
-                except OSError:
-                    continue
-                if entry_mtime > cutoff:
-                    continue
-                git_head = Path(entry.path) / ".git" / "HEAD"
-                with suppress(OSError):
-                    if git_head.stat(follow_symlinks=False).st_mtime > cutoff:
-                        continue
-                remove_directory_tree(Path(entry.path), ignore_errors=True)
-                removed += 1
-
-        with suppress(OSError):
-            write_private_text(stamp_path, f"{int(base_now)}\n")
-            if hit_budget and min_sweep_interval_seconds > ORPHAN_SESSION_CWD_BACKLOG_RETRY_SECONDS:
-                retry_mtime = (
-                    base_now
-                    - min_sweep_interval_seconds
-                    + ORPHAN_SESSION_CWD_BACKLOG_RETRY_SECONDS
-                )
-                os.utime(stamp_path, (retry_mtime, retry_mtime))
-        return removed
-    finally:
-        if locked:
-            unlock_file(lock_handle)
-        with suppress(OSError):
-            lock_handle.close()
 
 
 def cleanup_session_agent_working_directories(session_directory: Path) -> None:
@@ -1455,13 +1071,9 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
             if isinstance(raw_uuid, str) and SAFE_SESSION_UUID_RE.fullmatch(raw_uuid.strip()):
                 candidates.append((cwds_root / raw_uuid.strip()).resolve())
             raw_agent_cwd = record.get("agent_working_directory")
-            if (
-                isinstance(raw_agent_cwd, str)
-                and raw_agent_cwd.strip()
-                and (expanded_agent_cwd := safe_expanduser(raw_agent_cwd.strip())) is not None
-            ):
+            if isinstance(raw_agent_cwd, str) and raw_agent_cwd.strip():
                 with suppress(OSError):
-                    candidates.append(expanded_agent_cwd.resolve())
+                    candidates.append(Path(raw_agent_cwd.strip()).expanduser().resolve())
             for target in dict.fromkeys(candidates):
                 if is_isolated_session_cwd(target) and target.exists():
                     remove_directory_tree(target, ignore_errors=True)
@@ -1473,10 +1085,6 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
                     for entry in sorted(sub_root.iterdir())
                     if entry.is_dir() and not entry.is_symlink()
                 )
-    with suppress(OSError):
-        prune_orphan_session_cwds(
-            extra_output_dirs=session_orphan_gc_output_dirs(session_directory),
-        )
 
 
 def discover_managed_inner_session_dirs(session_directory: Path) -> list[Path]:
@@ -1569,10 +1177,8 @@ def resolve_sibling_or_subworkflow_session_dir(
             return mirror_sibling
 
     if not is_foreign_os_path(cleaned):
-        candidate = safe_expanduser(cleaned)
-        if candidate is not None and (
-            candidate.is_absolute() or len(candidate.parts) > 1 or "/" in normalized
-        ):
+        candidate = Path(cleaned).expanduser()
+        if candidate.is_absolute() or len(candidate.parts) > 1 or "/" in normalized:
             with suppress(OSError):
                 resolved_candidate = candidate.resolve()
                 if resolved_candidate.is_dir():

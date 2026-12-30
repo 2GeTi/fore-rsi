@@ -12,18 +12,16 @@ from typing import ClassVar
 
 from pydantic import Field
 
-from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
-from forersi.workflow_runtimes.knowledge.shared_docs import resolve_scoped_cache_namespace
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from ..agents import (
     KnowledgeCheckpointBase,
     KnowledgeCoordinatorAgent,
+    KnowledgeWorkflowBase,
     SurveyKnowledgeAgent,
 )
-from ..workflow_base import KnowledgeWorkflowBase
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
 __all__ = [
@@ -69,9 +67,8 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             SurveyStep.AUTHOR_KNOWLEDGE,
             template="knowledge/author_knowledge.j2",
             purpose=(
-                "Run `<15s` verification probes, author/merge/revise 9-section Markdown cards "
-                "inside private staging, and pass single-owner `sidecar-checker` blind review "
-                "before atomic publication to `target_knowledge_dir`."
+                "Run `<15s` verification probes, author/merge/revise 9-section Markdown cards in place "
+                "on `target_knowledge_dir`, and pass single-owner `sidecar-checker` blind review."
             ),
             exit_tools=frozenset({"submit_knowledge_turn"}),
             allowed_next=frozenset({SurveyStep.SURVEY_AND_SCREEN}),
@@ -99,27 +96,27 @@ class SidecarKnowledgeSurveyWorkflow(
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` + `sidecar-checker` review, then exit."""
-        if await self.resume_pending_blind_review(workspace_id=workspace_id) is not None:
-            return
+        if (resumed := await self.resume_pending_blind_review()) is not None:
+            _, resumed_outcome = resumed
+            if resumed_outcome.approved:
+                return
         agent = await self.ensure_lead_member(workspace_id)
         target_kb_dir = self.resolve_target_knowledge_dir()
 
         if not self.checkpoint.screening_completed:
             await self._execute_screening_step(agent, target_kb_dir)
-        await self.reset_lead_context_if_due(agent)
+        if await self.rotate_lead_if_needed(agent):
+            agent = await self.ensure_lead_member(workspace_id)
 
-        evidence_paths: list[Path] = []
-        for raw in (*self.checkpoint.cached_repos, *self.checkpoint.cached_literature):
-            expanded = safe_expanduser(raw)
-            if expanded is not None and expanded.exists():
-                evidence_paths.append(expanded.resolve())
+        evidence_paths = [
+            Path(raw).expanduser().resolve()
+            for raw in (*self.checkpoint.cached_repos, *self.checkpoint.cached_literature)
+            if Path(raw).expanduser().exists()
+        ]
         for cache_sub in (self.shared_cache.repos_dir, self.shared_cache.literature_dir):
             if cache_sub.is_dir() and cache_sub.resolve() not in evidence_paths:
                 evidence_paths.append(cache_sub.resolve())
 
-        scope_ns = resolve_scoped_cache_namespace(self.session_directory)
-        lit_cache_dir = self.shared_cache.literature_dir.resolve() / scope_ns
-        repos_cache_dir = self.shared_cache.repos_dir.resolve() / scope_ns
         await self.execute_knowledge_turn_with_review(
             agent,
             template_name="knowledge/author_knowledge.j2",
@@ -129,8 +126,8 @@ class SidecarKnowledgeSurveyWorkflow(
                 "cached_repos": list(self.checkpoint.cached_repos),
                 "cached_literature": list(self.checkpoint.cached_literature),
                 "credibility_and_probe_plan": self.checkpoint.credibility_and_probe_plan,
-                "literature_cache_dir": lit_cache_dir,
-                "repos_cache_dir": repos_cache_dir,
+                "literature_cache_dir": self.shared_cache.literature_dir.resolve(),
+                "repos_cache_dir": self.shared_cache.repos_dir.resolve(),
             },
             evidence_paths=tuple(evidence_paths),
             register_lines=(
@@ -148,9 +145,8 @@ class SidecarKnowledgeSurveyWorkflow(
     ) -> None:
         """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into `SharedCache`."""
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
-        scope_ns = resolve_scoped_cache_namespace(self.session_directory)
-        lit_dir = self.shared_cache.literature_dir.resolve() / scope_ns
-        repos_dir = self.shared_cache.repos_dir.resolve() / scope_ns
+        lit_dir = self.shared_cache.literature_dir.resolve()
+        repos_dir = self.shared_cache.repos_dir.resolve()
         screening_lines = [f"- Target knowledge directory: `{target_kb_dir}`"]
         if paired_overlay_dir is not None:
             screening_lines.append(
@@ -159,17 +155,13 @@ class SidecarKnowledgeSurveyWorkflow(
         screening_lines.extend(
             (f"- Literature cache: `{lit_dir}`", f"- Repository cache: `{repos_dir}`")
         )
-        resolved_probe = self.apply_probe_shell_environment(agent)
-        outbound, feedback = await self.build_knowledge_step_prompt(
+        outbound, feedback = await self._build_knowledge_step_prompt(
             agent,
             template_name="knowledge/survey_and_screen.j2",
             tool_name="complete_survey_screening",
             active_step=SurveyStep.SURVEY_AND_SCREEN.value,
             target_dir=target_kb_dir,
             paired_overlay_dir=paired_overlay_dir,
-            published_dir=target_kb_dir,
-            published_overlay_dir=paired_overlay_dir,
-            probe_python_path=resolved_probe.probe_python,
             prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
             section_title="Multi-Source Survey & Credibility Screening",
             section_lines=screening_lines,
@@ -191,10 +183,12 @@ class SidecarKnowledgeSurveyWorkflow(
                 step=SurveyStep.SURVEY_AND_SCREEN.value,
             )
         sc = agent.pending_screening
-        async with self.mutate_checkpoint():
+        async with self._steering_lock:
             self.consume_pending_feedback_blocks(feedback)
             self.checkpoint.screening_completed = True
             self.checkpoint.screened_topics = list(sc.topics)
             self.checkpoint.cached_repos = list(sc.cached_repos)
             self.checkpoint.cached_literature = list(sc.cached_literature)
             self.checkpoint.credibility_and_probe_plan = sc.credibility_and_probe_plan
+            self.save_checkpoint()
+        await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True)

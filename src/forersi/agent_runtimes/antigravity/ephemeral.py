@@ -3,7 +3,6 @@
 
 """Headless `agy --print` ephemeral subagent execution and native conversation cleanup."""
 
-import asyncio
 import json
 import os
 import sqlite3
@@ -31,16 +30,14 @@ from forersi.agent_runtimes.ephemeral import (
     iter_jsonl_dicts,
     run_headless_cli,
 )
-from forersi.agent_runtimes.isolation import (
-    AGY_SOURCE_CLI_DIR_ENV,
+from forersi.agent_runtimes.usage.pricing import float_field, int_field
+from forersi.sessions.location import is_isolated_session_cwd
+from forersi.sessions.manager import immediate_sqlite_transaction
+from forersi.workflow_runtimes.knowledge.skills import (
     agy_isolated_homes_root,
     remove_isolated_agy_home,
     stage_isolated_agy_home,
 )
-from forersi.agent_runtimes.usage.pricing import float_field, int_field
-from forersi.sessions.location import is_isolated_session_cwd
-from forersi.sessions.manager import immediate_sqlite_transaction
-from forersi.utils.paths import safe_expanduser
 
 from .auth_gate import (
     AGY_AUTH_WAIT_TIMEOUT_SECONDS,
@@ -160,7 +157,7 @@ async def run_agy_ephemeral_subagent(
             tool_matcher = "|".join(denied_tools)
 
         use_gemini_key = bool(
-            (environment.get("GEMINI_API_KEY") or environment.get("GOOGLE_API_KEY"))
+            environment.get("GEMINI_API_KEY")
             and environment.get("AGY_ADC_AUTH", "").lower() != "true"
         )
         has_mounted_skills, skill_parent_dirs = materialize_agy_ephemeral_workspace(
@@ -183,16 +180,10 @@ async def run_agy_ephemeral_subagent(
             if not key.startswith("FORERSI_AGY_") and key != "FORERSI_MCP_ADDRESS_FILE"
         }
         source_home_raw = env.get("HOME") or env.get("USERPROFILE")
-        source_home = (safe_expanduser(source_home_raw) if source_home_raw else None) or host_home
+        source_home = Path(source_home_raw).expanduser() if source_home_raw else host_home
         try:
-            isolated_home = await asyncio.to_thread(
-                stage_isolated_agy_home,
-                source_home,
-                home_tmp_dir,
-            )
-            source_cli_dir = (source_home / ".gemini" / "antigravity-cli").resolve()
+            isolated_home = stage_isolated_agy_home(source_home, home_tmp_dir)
             env["FORERSI_HOST_HOME"] = str(host_home)
-            env[AGY_SOURCE_CLI_DIR_ENV] = str(source_cli_dir)
             env["HOME"] = str(isolated_home)
             if os.name == "nt":
                 env["USERPROFILE"] = str(isolated_home)
@@ -253,7 +244,7 @@ async def run_agy_ephemeral_subagent(
                     env,
                     wait_timeout_seconds=effective_auth_wait,
                 )
-            except (RuntimeError, TimeoutError) as error:
+            except RuntimeError as error:
                 raise ToolError(f"Ephemeral `agy -p` failed: {error}") from error
 
             stdout, stderr, code, timed_out = await run_headless_cli(
@@ -275,20 +266,20 @@ async def run_agy_ephemeral_subagent(
         finally:
             # Stage: Remove transient `agy` `.db`, `brain/`, summary rows, and isolated home links.
             session_ids.update(read_hook_conversation_id(cid_file))
-            await asyncio.to_thread(delete_agy_conversations, session_ids)
+            delete_agy_conversations(session_ids)
             if isolated_home is not None:
-                await asyncio.to_thread(remove_isolated_agy_home, isolated_home)
+                remove_isolated_agy_home(isolated_home)
 
     if timed_out:
         return replace(parsed, timed_out=True)
     if error_detail is not None:
         if is_agy_session_auth_error(error_detail):
-            await asyncio.to_thread(invalidate_agy_headless_auth, executable, environment=env)
+            invalidate_agy_headless_auth(executable, environment=env)
         raise ToolError(f"Ephemeral `agy -p` returned an error: {error_detail}")
     if code != 0 and not parsed.output:
         detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
         if is_agy_session_auth_error(detail):
-            await asyncio.to_thread(invalidate_agy_headless_auth, executable, environment=env)
+            invalidate_agy_headless_auth(executable, environment=env)
         raise ToolError(f"Ephemeral `agy -p` failed: {detail}")
     return parsed
 

@@ -20,6 +20,8 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -32,7 +34,6 @@ from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
-    exclusive_file_lock,
     remove_directory_tree,
     replace_path,
     write_private_bytes,
@@ -107,6 +108,10 @@ MAX_SNAPSHOT_UNTRACKED_FILE_BYTES = 32 * 1024 * 1024
 MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES = 128 * 1024 * 1024
 LINEAGE_LOCK_TIMEOUT_SECONDS = 180.0
 SNAPSHOT_CACHE_VERSION = 1
+
+SESSION_LINEAGE_LOCK_GUARD = threading.Lock()
+SESSION_LINEAGE_THREAD_LOCKS: dict[str, threading.RLock] = {}
+HELD_SESSION_LINEAGE_LOCKS = threading.local()
 
 
 @dataclass(frozen=True, slots=True)
@@ -675,17 +680,12 @@ def sync_external_lineage_bundles(
     return failed_dirs, cache_dirty
 
 
-def snapshot_portable_git_lineage(session_root: Path) -> bool:
-    """Refresh Git snapshot refs and `<session>/runtime/git_lineage/lineage.bundle` for portability.
-
-    Returns `True` only when lineage inspection, snapshot ref creation, bundle export, and cache
-    persistence completed without error so session snapshots never stamp `.host-location.json`
-    over incomplete Git bundles.
-    """
+def snapshot_portable_git_lineage(session_root: Path) -> None:
+    """Refresh Git snapshot refs and `<session>/runtime/git_lineage/lineage.bundle` for portability."""
     resolved_session = session_root.resolve()
     database_path = resolved_session / "explorations" / "lineage.sqlite3"
     if not database_path.is_file():
-        return True
+        return
 
     from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 
@@ -699,13 +699,13 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
                 resolved_session,
                 error,
             )
-            return False
+            return
         if not items:
-            return True
-        try:
+            return
+        with suppress(OSError, ValueError):
             existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
             if not any(item_id != BASELINE_ID for item_id in git_common_by_id):
-                return True
+                return
             items_by_id = {
                 item.exploration_id: item for item in items if item.exploration_id is not None
             }
@@ -742,7 +742,7 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
                         cache["primary_common_dir"] = str(primary_local)
                         snap_dirty = True
                     bundle_commons = {primary_local}
-            failed_dirs, bundle_dirty = sync_external_lineage_bundles(
+            _, bundle_dirty = sync_external_lineage_bundles(
                 resolved_session,
                 external_common_dirs=bundle_commons,
                 session_namespace=session_ns,
@@ -750,21 +750,6 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
             )
             if snap_dirty or bundle_dirty:
                 save_snapshot_cache(resolved_session, cache)
-            if failed_dirs:
-                logger.warning(
-                    "Portable Git lineage bundle export failed for {} repository(s) under {}",
-                    len(failed_dirs),
-                    resolved_session,
-                )
-                return False
-            return True
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            logger.warning(
-                "Failed to snapshot portable Git lineage for {}: {}",
-                resolved_session,
-                error,
-            )
-            return False
 
 
 def hydrate_relocated_git_lineage_refs(
@@ -954,12 +939,76 @@ def iter_session_lineage_bundles(session_root: Path) -> list[Path]:
 def acquire_session_lineage_lock(session_root: Path) -> Generator[None]:
     """Serialize Git lineage metadata, bundle export, and reclamation across threads and processes."""
     resolved_session = session_root.resolve()
-    if not resolved_session.is_dir():
+    key = str(resolved_session)
+    held: set[str] | None = getattr(HELD_SESSION_LINEAGE_LOCKS, "keys", None)
+    if held is None:
+        held = set()
+        HELD_SESSION_LINEAGE_LOCKS.keys = held
+    if key in held:
         yield
         return
-    lock_file = session_lineage_directory(resolved_session) / LINEAGE_LOCK_FILENAME
-    with exclusive_file_lock(lock_file, timeout_seconds=LINEAGE_LOCK_TIMEOUT_SECONDS):
-        yield
+
+    with SESSION_LINEAGE_LOCK_GUARD:
+        thread_lock = SESSION_LINEAGE_THREAD_LOCKS.get(key)
+        if thread_lock is None:
+            thread_lock = threading.RLock()
+            SESSION_LINEAGE_THREAD_LOCKS[key] = thread_lock
+
+    with thread_lock:
+        lineage_dir = session_lineage_directory(resolved_session)
+        fd: int | None = None
+        locked_os = False
+        if resolved_session.is_dir():
+            lock_file = lineage_dir / LINEAGE_LOCK_FILENAME
+            with suppress(OSError):
+                lineage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+            if fd is not None:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        deadline = time.monotonic() + LINEAGE_LOCK_TIMEOUT_SECONDS
+                        while True:
+                            try:
+                                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                                locked_os = True
+                                break
+                            except OSError:
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError(
+                                        f"Timed out waiting for Git lineage lock: {lock_file}"
+                                    ) from None
+                                time.sleep(0.02)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                        locked_os = True
+                except BaseException:
+                    with suppress(OSError):
+                        os.close(fd)
+                    raise
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+            if fd is not None:
+                if locked_os:
+                    with suppress(OSError):
+                        if os.name == "nt":
+                            import msvcrt
+
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                with suppress(OSError):
+                    os.close(fd)
 
 
 def read_session_snapshot_namespace_from_dir(session_root: Path) -> str | None:

@@ -8,34 +8,29 @@ from __future__ import annotations
 import asyncio
 import math
 from pathlib import Path
-from time import monotonic
 from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
+from forersi.workflow_runtimes.exploration_pool import resolve_item_knowledge_refs
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     knowledge_curation_requests_path,
     pop_knowledge_curation_request,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.handoffs.roster import (
-    is_kernel_inference_or_rsi_task,
-    is_opus_model,
-)
+from forersi.workflow_runtimes.handoffs.roster import is_opus_model
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     read_checkpoint_json,
     resolve_session_proportional_pacing,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
-    summarize_full_evaluation_durations,
-)
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation, infer_model_family
-from forersi.workflow_runtimes.runtime.subworkflows import (
+from forersi.workflow_runtimes.monitoring.status_header import summarize_full_evaluation_durations
+from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
     is_attached_parent_stopping,
     publish_attached_sidecar_submission,
@@ -45,12 +40,16 @@ from forersi.workflow_runtimes.runtime.subworkflows import (
     subworkflows_directory,
 )
 from forersi.workflows.sidecar.checker.attach import (
+    _is_kernel_inference_or_rsi_task,
     build_checker_sidecar_submission,
 )
 
-from ..agents import KnowledgeAgent
+from ..agents import (
+    PENDING_REVIEW_DIR_NAME,
+    PENDING_REVIEW_MANIFEST_FILENAME,
+    KnowledgeAgent,
+)
 from ..dossier import collect_settled_empirical_node_ids
-from ..staging import STAGING_STATE_FILENAME, read_staged_knowledge_state
 from .workflow import (
     ProactiveScoutPlan,
     SidecarKnowledgeLiveWorkflow,
@@ -61,7 +60,7 @@ from .workflow import (
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
-    from forersi.workflow_runtimes.runtime.subworkflows import SubworkflowResult
+    from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 
 __all__ = [
@@ -73,9 +72,6 @@ __all__ = [
 
 ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME = "sidecar-knowledge-live"
 CLOSEOUT_KNOWLEDGE_FLUSH_TIMEOUT_SECONDS = 600.0
-_MAX_ATTACHED_CONSECUTIVE_FAULTS = 3
-_ATTACHED_FAULT_BACKOFF_BASE_SECONDS = 15.0
-_ATTACHED_FAULT_BACKOFF_MAX_SECONDS = 300.0
 
 
 class AttachedKnowledgeLiveSidecar:
@@ -103,8 +99,6 @@ class AttachedKnowledgeLiveSidecar:
         ] = ((), ())
         self._synced_prompts_dirs: tuple[Path, ...] = ()
         self._pending_scout_focuses: list[str] = []
-        self._consecutive_faults: int = 0
-        self._fault_backoff_until: float = 0.0
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -130,8 +124,6 @@ class AttachedKnowledgeLiveSidecar:
         ) and cleaned not in self._pending_scout_focuses:
             self._pending_scout_focuses.append(cleaned)
         self.flush_event.set()
-        self._consecutive_faults = 0
-        self._fault_backoff_until = 0.0
         self.wake_event.set()
 
     def request_scout(self, focus: str) -> None:
@@ -142,36 +134,14 @@ class AttachedKnowledgeLiveSidecar:
             self.wake_event.set()
 
     async def run(self) -> None:
-        """Single background `while` loop comparing settled pool IDs against `processed_node_ids`.
-
-        Backoff & recovery flow:
-            [idle] wait for wake_event | closing | parent stop
-            [fault backoff active] wait for wake_event | closing | parent stop | sleep(remaining_backoff)
-                --> on timer expiry retry `maybe_curate()` automatically without waiting for new nodes
-                --> on repeated failures escalate capped exponential backoff (15s -> 30s -> ... -> 300s)
-                    and notify `Watchdog` every `_MAX_ATTACHED_CONSECUTIVE_FAULTS` streak milestone
-                    without permanently locking any trigger key
-        """
+        """Single background `while` loop comparing settled pool IDs against `processed_node_ids`."""
         self.wake_event.set()
         while not self._is_stopping():
-            remaining_backoff = self._fault_backoff_until - monotonic()
-            if remaining_backoff > 0.0 and not self.flush_event.is_set():
-                await self.parent.wait_for_first_signal(
-                    self.wake_event.wait(),
-                    self._closing_event.wait(),
-                    self.parent.stop_requested.wait(),
-                    self.parent.task.wait_for_stop(),
-                    asyncio.sleep(remaining_backoff),
-                )
-            else:
-                await self.parent.wait_for_first_signal(
-                    self.wake_event.wait(),
-                    self._closing_event.wait(),
-                    self.parent.stop_requested.wait(),
-                    self.parent.task.wait_for_stop(),
-                )
-            if self._is_stopping():
-                break
+            await self.parent.wait_for_first_signal(
+                self.wake_event.wait(),
+                self.parent.stop_requested.wait(),
+                self.parent.task.wait_for_stop(),
+            )
             self.wake_event.clear()
             explicit = self.flush_event.is_set()
             self.flush_event.clear()
@@ -182,35 +152,11 @@ class AttachedKnowledgeLiveSidecar:
                 if current is not None and current.cancelling() == 0 and self._is_stopping():
                     return
                 raise
-            except Exception as err:
-                self._consecutive_faults += 1
-                backoff_s = min(
-                    _ATTACHED_FAULT_BACKOFF_MAX_SECONDS,
-                    _ATTACHED_FAULT_BACKOFF_BASE_SECONDS
-                    * (2 ** min(max(0, self._consecutive_faults - 1), 10)),
-                )
-                self._fault_backoff_until = monotonic() + backoff_s
+            except Exception:
                 logger.opt(exception=True).warning(
-                    "Background `sidecar-knowledge-live` curation pass failed on {} "
-                    "(consecutive fault #{}, scheduling retry in {:.0f}s)",
+                    "Background `sidecar-knowledge-live` curation pass failed on {}",
                     self.parent.session_directory,
-                    self._consecutive_faults,
-                    backoff_s,
                 )
-                if (
-                    self._consecutive_faults >= _MAX_ATTACHED_CONSECUTIVE_FAULTS
-                    and self._consecutive_faults % _MAX_ATTACHED_CONSECUTIVE_FAULTS == 0
-                ):
-                    notify_fn = getattr(self.parent, "request_watchdog_review", None)
-                    if callable(notify_fn):
-                        notify_fn(
-                            f"sidecar_knowledge_live_fault_streak(count={self._consecutive_faults},"
-                            f"error={type(err).__name__}: {str(err)[:160]})",
-                            urgent=False,
-                        )
-            else:
-                if self._fault_backoff_until > 0.0 and self._fault_backoff_until <= monotonic():
-                    self._fault_backoff_until = 0.0
 
     def _parent_blocked_by_budget_quota_or_stop(self) -> bool:
         """Return `True` when `parent` is stopping on operator pause/stop, quota exhaustion, or budget/deadline caps."""
@@ -240,7 +186,11 @@ class AttachedKnowledgeLiveSidecar:
             self.parent.session_directory
         ).knowledge_curation_interval
         if interval <= 0 and not self.flush_event.is_set():
-            return False
+            has_disproof = await asyncio.to_thread(
+                self._has_unprocessed_disproved_knowledge_ref_sync
+            )
+            if not has_disproof:
+                return False
         self.flush_event.clear()
         rev = self.parent.task.current_task
         rem_budgets = _remaining_parent_budgets(self.parent, rev) if rev is not None else None
@@ -294,16 +244,34 @@ class AttachedKnowledgeLiveSidecar:
                 stop_wait.cancel()
                 await asyncio.gather(stop_wait, return_exceptions=True)
 
-    def _has_disk_pending_scout_focuses_sync(self) -> bool:
-        """Return `True` when the persisted sidecar checkpoint holds deferred `pending_scout_focuses`."""
-        sidecar_dir = (
-            subworkflows_directory(self.parent.session_directory)
-            / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
-        )
-        saved_ckpt = read_checkpoint_json(sidecar_dir)
-        raw_focuses = saved_ckpt.get("pending_scout_focuses")
-        return isinstance(raw_focuses, list) and any(
-            isinstance(foc, str) and foc.strip() for foc in raw_focuses
+    def _has_unprocessed_disproved_knowledge_ref_sync(self) -> bool:
+        """Return `True` when any unprocessed settled empirical node flags `is_disproved=True` on a knowledge card."""
+        if self.parent.exploration_pool.is_empty():
+            return False
+        items = self.parent.exploration_pool.list()
+        settled_ids = collect_settled_empirical_node_ids(items)
+        if not settled_ids:
+            return False
+        if self.subworkflow is not None:
+            done_set = set(self.subworkflow.checkpoint.processed_node_ids)
+        else:
+            sidecar_dir = (
+                subworkflows_directory(self.parent.session_directory)
+                / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
+            )
+            saved_ckpt = read_checkpoint_json(sidecar_dir)
+            raw_done = saved_ckpt.get("processed_node_ids")
+            done_set = (
+                {str(nid).strip() for nid in raw_done if str(nid).strip()}
+                if isinstance(raw_done, list)
+                else set()
+            )
+        items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
+        return any(
+            is_disproved
+            for nid in settled_ids
+            if nid not in done_set and (item := items_by_id.get(nid)) is not None
+            for _, is_disproved in resolve_item_knowledge_refs(item)
         )
 
     async def maybe_curate(
@@ -352,39 +320,32 @@ class AttachedKnowledgeLiveSidecar:
                     self.subworkflow is not None
                     and bool(self.subworkflow.checkpoint.pending_scout_focuses)
                 )
-                or (
-                    self.subworkflow is None
-                    and await asyncio.to_thread(self._has_disk_pending_scout_focuses_sync)
-                )
             )
             pending_sub_steering = bool(
                 self.subworkflow is not None
-                and self.subworkflow.has_pending_steering_or_mail()
+                and (
+                    (self.subworkflow.checkpoint.pending_feedback or "").strip()
+                    or "team_message_received" in self.subworkflow.checkpoint.pending_wake_reasons
+                )
             )
-            sidecar_wf_runtime = (
+            pending_review_manifest = (
                 subworkflows_directory(self.parent.session_directory)
                 / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+                / PENDING_REVIEW_DIR_NAME
+                / PENDING_REVIEW_MANIFEST_FILENAME
             )
-            disk_staged_state = await asyncio.to_thread(
-                read_staged_knowledge_state,
-                sidecar_wf_runtime / STAGING_STATE_FILENAME,
-            )
-            has_pending_review = bool(
-                disk_staged_state is not None and disk_staged_state.status == "pending_review"
-            )
-            has_pending_draft = bool(
-                disk_staged_state is not None and disk_staged_state.status == "drafting"
-            )
+            has_pending_review = pending_review_manifest.is_file()
             has_explicit_request = (
-                explicit_flush
-                or has_pending_scouts
-                or pending_sub_steering
-                or has_pending_review
-                or has_pending_draft
+                explicit_flush or has_pending_scouts or pending_sub_steering or has_pending_review
             )
+            disproof_urgent_wake = False
             if interval <= 0 and not has_explicit_request:
+                disproof_urgent_wake = await asyncio.to_thread(
+                    self._has_unprocessed_disproved_knowledge_ref_sync
+                )
+            if interval <= 0 and not has_explicit_request and not disproof_urgent_wake:
                 if self.subworkflow is not None or self.runner_task is not None:
                     if revision is not None:
                         await self.sync_with_parent(revision)
@@ -422,9 +383,9 @@ class AttachedKnowledgeLiveSidecar:
                     sub_wf.enqueue_scout_focus(focus)
             allow_zero_interval = (
                 explicit_flush
+                or disproof_urgent_wake
                 or pending_sub_steering
                 or has_pending_review
-                or has_pending_draft
                 or (allow_proactive_scouting and bool(sub_wf.checkpoint.pending_scout_focuses))
             )
             try:
@@ -433,19 +394,8 @@ class AttachedKnowledgeLiveSidecar:
                     allow_curation_when_zero_interval=allow_zero_interval,
                 )
                 if has_pending_review:
-                    if not explicit_flush and self._fault_backoff_until > monotonic():
-                        return False
-                    resumed_outcome = await sub_wf.resume_pending_live_review(
-                        sub_wf.active_workspace_id
-                    )
-                    self._consecutive_faults = 0
-                    self._fault_backoff_until = 0.0
-                    if (
-                        resumed_outcome is not None
-                        and not explicit_flush
-                        and not has_pending_scouts
-                        and not sub_wf.has_pending_steering_or_mail()
-                    ):
+                    resumed_outcome = await sub_wf.resume_pending_live_review()
+                    if resumed_outcome is not None and not explicit_flush and not has_pending_scouts:
                         return resumed_outcome.approved
                 if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
                     return False
@@ -453,7 +403,10 @@ class AttachedKnowledgeLiveSidecar:
                 settled_ids = collect_settled_empirical_node_ids(items)
                 done_set = set(sub_wf.checkpoint.processed_node_ids)
                 unprocessed = [nid for nid in settled_ids if nid not in done_set]
-                has_steering = sub_wf.has_pending_steering_or_mail()
+                has_steering = bool(
+                    (sub_wf.checkpoint.pending_feedback or "").strip()
+                    or "team_message_received" in sub_wf.checkpoint.pending_wake_reasons
+                )
 
                 full_node_p50, _ = summarize_full_evaluation_durations(
                     items,
@@ -493,6 +446,7 @@ class AttachedKnowledgeLiveSidecar:
                         target_session_dir=self.parent.session_directory,
                         items=items,
                         interval=interval,
+                        impasse_streak=cadence.impasse_restudy_streak,
                         network_reachability=net_state,
                         scouted_signatures=sub_wf.checkpoint.scouted_trigger_signatures,
                         pending_focuses=sub_wf.checkpoint.pending_scout_focuses,
@@ -509,6 +463,15 @@ class AttachedKnowledgeLiveSidecar:
                 else:
                     scout_plan = ProactiveScoutPlan()
 
+                items_by_id = {
+                    eid: item for item in items if (eid := (item.exploration_id or "").strip())
+                }
+                has_disproved_knowledge_ref = any(
+                    is_disproved
+                    for nid in unprocessed
+                    if (item := items_by_id.get(nid)) is not None
+                    for _, is_disproved in resolve_item_knowledge_refs(item)
+                )
                 kb_dilation = pacing.knowledge_overhead_dilation
                 if pacing.overhead_dilation > 1.35:
                     kb_dilation = max(kb_dilation, pacing.overhead_dilation)
@@ -521,27 +484,17 @@ class AttachedKnowledgeLiveSidecar:
                 )
                 batch_due = bool(unprocessed) and (
                     explicit_flush
+                    or has_disproved_knowledge_ref
                     or (effective_interval > 0 and len(unprocessed) >= effective_interval)
                 )
-                if (
-                    not batch_due
-                    and not scout_plan.should_scout
-                    and not has_steering
-                    and not has_pending_draft
-                ):
-                    return False
-
-                if not explicit_flush and self._fault_backoff_until > monotonic():
+                if not batch_due and not scout_plan.should_scout and not has_steering:
                     return False
 
                 batch_for_turn = (
                     unprocessed
                     if (
                         batch_due
-                        or (
-                            (scout_plan.should_scout or has_steering or has_pending_draft)
-                            and bool(unprocessed)
-                        )
+                        or ((scout_plan.should_scout or has_steering) and bool(unprocessed))
                     )
                     else ()
                 )
@@ -552,8 +505,6 @@ class AttachedKnowledgeLiveSidecar:
                     network_reachability=net_state,
                     pacing=pacing,
                 )
-                self._consecutive_faults = 0
-                self._fault_backoff_until = 0.0
                 return outcome.approved
             finally:
                 latest_interval = resolve_exploration_cadence_policy(
@@ -651,7 +602,8 @@ class AttachedKnowledgeLiveSidecar:
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
             sub_wf.publish_agent_states()
             await sync_workflow_sidebar_panes(sub_wf)
-            await sub_wf.sync_owned_checker_sidecar()
+            if sub_wf._owned_checker_sidecar is not None:
+                await sub_wf._owned_checker_sidecar.sync_with_parent(sub_wf.task.current_task)
 
     async def close(self, *, completed: bool = False) -> None:
         """Stop the resident `SidecarKnowledgeLiveWorkflow` cleanly when parent exits."""
@@ -716,9 +668,7 @@ class AttachedKnowledgeLiveSidecar:
                 sub_base.attached_parent = self.parent
                 sub_base.attached_ready = ready_event
                 sub_base.parent_checker_sidecar = self.checker_sidecar
-                sub_base.team_quotas.cached_standby_targets = (
-                    self.parent.team_quotas.cached_standby_targets
-                )
+                sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
                 sub_base.on_session_knowledge_refreshed()
                 sub_base.on_operator_interrupt = self.notify_progress
@@ -832,17 +782,11 @@ def build_knowledge_live_sidecar_submission(
     if not allow_zero_quota and _remaining_parent_budgets(parent, revision) is None:
         return None
     parent_sub = revision.task_submission
-    effective_roles = parent.team_quotas.effective_revision_roles(revision)
+    effective_roles = parent.effective_revision_team_roles(revision)
     raw_allocs = list(effective_roles.get("Knowledge", ()))
     if raw_allocs and not any(a.quota != 0 for a in raw_allocs) and not allow_zero_quota:
         return None
-    avoid_opus = is_kernel_inference_or_rsi_task(
-        workflow_name=parent.workflow_name,
-        knowledge=getattr(parent, "knowledge", ()),
-        skills=getattr(parent, "skills", ()),
-        goal=parent_sub.goal,
-        task_comments=parent_sub.task_comments,
-    )
+    avoid_opus = _is_kernel_inference_or_rsi_task(parent, parent_sub)
     if not raw_allocs:
         donors = [
             a
@@ -913,6 +857,7 @@ def build_knowledge_live_sidecar_submission(
     checker_allocs = [
         alloc.model_copy(
             update={
+                "quota": 1 if alloc.quota != 0 else 0,
                 "specialty": "",
                 "skills": (),
                 "knowledge": (),
@@ -953,25 +898,8 @@ def build_knowledge_live_sidecar_submission(
             None,
         )
         if cross_checker is not None:
-            preserved_checker_quota: int | str = (
-                "unlimited"
-                if any(a.quota == "unlimited" for a in checker_allocs)
-                else max(
-                    1,
-                    sum(
-                        int(a.quota)
-                        for a in checker_allocs
-                        if isinstance(a.quota, int) and a.quota > 0
-                    ),
-                )
-            )
             promoted = cross_checker.model_copy(
-                update={
-                    "quota": preserved_checker_quota,
-                    "specialty": "",
-                    "skills": (),
-                    "knowledge": (),
-                }
+                update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
             )
             promoted_key = (
                 canonical_harness_name(promoted.harness)

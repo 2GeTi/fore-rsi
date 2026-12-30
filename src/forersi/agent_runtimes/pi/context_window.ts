@@ -52,7 +52,7 @@ function isDirectoryWithin(candidateDir: string, rootDir: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-/** Filter out global and ancestor `AGENTS.md` / `CLAUDE.md` files located outside `FORERSI_CONTEXT_SCOPE_ROOT`. */
+/** Filter out ancestor `AGENTS.md` / `CLAUDE.md` files located outside `FORERSI_CONTEXT_SCOPE_ROOT`. */
 function filterScopedContextFiles(
   contextFiles: Array<{ path: string; content: string }> | undefined,
 ): void {
@@ -60,10 +60,11 @@ function filterScopedContextFiles(
   const rawScopeRoot = process.env[contextScopeRootEnv]?.trim();
   if (!rawScopeRoot) return;
   const scopeRoot = canonicalizeDirectory(rawScopeRoot);
+  const globalAgentDir = canonicalizeDirectory(getAgentDir());
   const filtered = contextFiles.filter(entry => {
     if (!entry || typeof entry.path !== "string" || !entry.path) return false;
     const entryDir = canonicalizeDirectory(dirname(entry.path));
-    return isDirectoryWithin(entryDir, scopeRoot);
+    return isDirectoryWithin(entryDir, scopeRoot) || isDirectoryWithin(entryDir, globalAgentDir);
   });
   if (filtered.length !== contextFiles.length) {
     contextFiles.splice(0, contextFiles.length, ...filtered);

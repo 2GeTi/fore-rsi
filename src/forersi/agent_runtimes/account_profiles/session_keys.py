@@ -34,7 +34,6 @@ from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
     read_json_object,
     read_text_optional,
-    safe_expanduser,
     try_lock_file_nonblocking,
     unlock_file,
     write_private_text,
@@ -42,23 +41,19 @@ from forersi.utils.paths import (
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
-    PI_ENV_KEY_TO_PROVIDER,
+    CLAUDE_SECRET_ENV_KEYS,
+    PI_AMBIENT_KEY_ENV_VARS,
     default_harness_config_dir,
-    inspect_profile_directory,
     state_root_for_home,
 )
 from .provisioning import (
     HARNESS_AMBIENT_API_KEYS,
-    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
-    is_promoted_profile_dir,
-    isolated_profiles_directory,
     resolve_profile_config_dir,
     sync_isolated_profile_links,
 )
 
 __all__ = [
     "API_KEY_PROBE_CACHE_FILENAME",
-    "HOST_OCCUPANCY_STALE_SECONDS",
     "SESSION_API_KEYS_FILENAME",
     "SESSION_SINGLE_API_KEY_FILENAME",
     "DisabledKeyRecord",
@@ -95,7 +90,6 @@ type SessionAuthMode = Literal["default", "oauth", "api_key"]
 SESSION_API_KEYS_FILENAME = "api_keys.json"
 SESSION_SINGLE_API_KEY_FILENAME = "api_key"
 API_KEY_PROBE_CACHE_FILENAME = "api_key_probes.json"
-HOST_OCCUPANCY_STALE_SECONDS = 3600.0
 
 _HARNESS_RUNTIME_SUBDIR: dict[str, str] = {
     "antigravity": "agy",
@@ -637,7 +631,7 @@ def infer_enclosing_session_dir(paths: Iterable[Path | None]) -> Path | None:
         if raw_path is None:
             continue
         with suppress(OSError):
-            resolved = raw_path.resolve()
+            resolved = Path(raw_path).expanduser().resolve()
             for candidate in (resolved, *resolved.parents):
                 if candidate in seen:
                     continue
@@ -747,46 +741,41 @@ def session_key_launch_overrides(
 ) -> dict[str, str | None]:
     """Return subprocess environment overrides (`None` to unset) enforcing `entry` or `auth_mode`."""
     normalized = normalize_budget_harness_key(harness_key)
-    strip_ambient_keys = entry is None and (
-        auth_mode == "oauth" or _has_signed_in_oauth_profile(normalized)
-    )
-    ambient_key_unsets: dict[str, str | None] = dict.fromkeys(
-        HARNESS_AMBIENT_API_KEYS.get(normalized, ())
-    )
-    oauth_gateway_unsets: dict[str, str | None] = dict.fromkeys(
-        HARNESS_AMBIENT_OAUTH_GATEWAY_VARS.get(normalized, ())
-    )
     if normalized == "antigravity":
         if entry is not None:
-            return {**ambient_key_unsets, "GEMINI_API_KEY": entry.secret}
-        if strip_ambient_keys:
-            return {**ambient_key_unsets, **oauth_gateway_unsets}
+            return {"GEMINI_API_KEY": entry.secret, "GEMINI_API_KEYS": None}
+        if auth_mode == "oauth":
+            return {"GEMINI_API_KEY": None, "GEMINI_API_KEYS": None}
         return {"GEMINI_API_KEYS": None}
 
     if normalized == "claude":
+        unsets: dict[str, str | None] = dict.fromkeys(
+            (*CLAUDE_SECRET_ENV_KEYS, "ANTHROPIC_API_KEYS")
+        )
         if entry is not None:
-            return {**ambient_key_unsets, "ANTHROPIC_API_KEY": entry.secret}
-        if strip_ambient_keys:
-            return {**ambient_key_unsets, **oauth_gateway_unsets}
+            return {**unsets, "ANTHROPIC_API_KEY": entry.secret}
+        if auth_mode == "oauth":
+            return unsets
         return {"ANTHROPIC_API_KEYS": None}
 
     if normalized == "codex":
         if entry is not None:
             slot_home = materialize_session_key_home("codex", session_directory, entry)
             return {
-                **ambient_key_unsets,
                 "CODEX_HOME": str(slot_home),
                 "OPENAI_API_KEY": entry.secret,
+                "OPENAI_API_KEYS": None,
             }
-        if strip_ambient_keys:
-            return {**ambient_key_unsets, **oauth_gateway_unsets}
+        if auth_mode == "oauth":
+            return {"OPENAI_API_KEY": None, "OPENAI_API_KEYS": None}
         return {"OPENAI_API_KEYS": None}
 
+    unsets_pi: dict[str, str | None] = dict.fromkeys((*PI_AMBIENT_KEY_ENV_VARS, "PI_API_KEYS"))
     if entry is not None:
         slot_home = materialize_session_key_home("pi", session_directory, entry)
-        return {**ambient_key_unsets, "PI_CODING_AGENT_DIR": str(slot_home)}
-    if strip_ambient_keys:
-        return {**ambient_key_unsets, **oauth_gateway_unsets}
+        return {**unsets_pi, "PI_CODING_AGENT_DIR": str(slot_home)}
+    if auth_mode == "oauth":
+        return unsets_pi
     return {"PI_API_KEYS": None}
 
 
@@ -823,12 +812,8 @@ def _resolve_coupled_outer_session_dir(session_directory: Path) -> Path | None:
         if not raw_ref or raw_ref in {".", ".."}:
             continue
         normalized_ref = raw_ref.replace("\\", "/").rstrip("/")
-        direct = safe_expanduser(raw_ref)
-        if (
-            direct is not None
-            and ("/" in normalized_ref or direct.is_absolute())
-            and direct.is_dir()
-        ):
+        direct = Path(raw_ref).expanduser()
+        if ("/" in normalized_ref or direct.is_absolute()) and direct.is_dir():
             resolved_direct = direct.resolve()
             if resolved_direct != resolved_inner:
                 return resolved_direct
@@ -923,7 +908,7 @@ def mutate_locked_private_json(
     """Atomically read-modify-write `target_file` (`0o600`) under per-file thread + OS file lock.
 
     Called off the `asyncio` event loop (`asyncio.to_thread` or synchronous CLI startup) by
-    `oauth_pool` (`oauth_profiles.json`) and session auth writers. Yields a mutable JSON
+    `session_profiles` (`oauth_profiles.json`) and session auth writers. Yields a mutable JSON
     dictionary copy, persists `0o600` UTF-8 JSON only when modified or absent, and updates
     `_PRIVATE_JSON_CACHE` under `<1us` `_PRIVATE_JSON_LOCK` without holding `_PRIVATE_JSON_LOCK`
     across lock spin-waits, disk I/O, or caller computations.
@@ -987,88 +972,28 @@ def mutate_locked_private_json(
 # -------------------------------------------------------------------------
 
 
-def _has_signed_in_oauth_profile(normalized_harness: str) -> bool:
-    """Return whether `normalized_harness` has any signed-in OAuth profile on disk."""
-    default_dir = default_harness_config_dir(normalized_harness)
-    if inspect_profile_directory(normalized_harness, default_dir, is_default=True).has_oauth:
-        return True
-    profiles_dir = isolated_profiles_directory(normalized_harness)
-    if profiles_dir.is_dir():
-        with suppress(OSError):
-            for entry_dir in profiles_dir.iterdir():
-                if (
-                    entry_dir.is_dir()
-                    and not entry_dir.name.startswith(".")
-                    and is_promoted_profile_dir(entry_dir)
-                    and inspect_profile_directory(
-                        normalized_harness, entry_dir, is_default=False
-                    ).has_oauth
-                ):
-                    return True
-    return False
-
-
 def _load_env_key_pool(
     normalized_harness: str,
     *,
     inferred_pi_provider: str,
 ) -> tuple[SessionApiKeyEntry, ...]:
-    """Load explicit plural `*_API_KEYS`, or singular `*_API_KEY` strictly as fallback when no OAuth exists."""
-    tokens: list[str] = []
+    """Load explicit plural `*_API_KEYS` (and `GEMINI_API_KEY` on `antigravity`) from `os.environ`."""
+    raw_blob = ""
     if normalized_harness == "antigravity":
-        if raw_blob := os.environ.get("GEMINI_API_KEYS", "").strip():
-            tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
-        elif (
-            (
-                raw_single := os.environ.get("GEMINI_API_KEY", "").strip()
-                or os.environ.get("GOOGLE_API_KEY", "").strip()
-            )
-            and not _has_signed_in_oauth_profile("antigravity")
-        ):
-            tokens.extend(
-                part.strip() for part in re.split(r"[\s,;]+", raw_single) if part.strip()
-            )
+        raw_blob = (
+            os.environ.get("GEMINI_API_KEYS", "").strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+        )
     elif normalized_harness == "codex":
-        if raw_blob := os.environ.get("OPENAI_API_KEYS", "").strip():
-            tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
-        elif (
-            (raw_single := os.environ.get("OPENAI_API_KEY", "").strip())
-            and not _has_signed_in_oauth_profile("codex")
-        ):
-            tokens.extend(
-                part.strip() for part in re.split(r"[\s,;]+", raw_single) if part.strip()
-            )
+        raw_blob = os.environ.get("OPENAI_API_KEYS", "").strip()
     elif normalized_harness == "claude":
-        if raw_blob := os.environ.get("ANTHROPIC_API_KEYS", "").strip():
-            tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
-        elif (
-            (raw_single := os.environ.get("ANTHROPIC_API_KEY", "").strip())
-            and not _has_signed_in_oauth_profile("claude")
-        ):
-            tokens.extend(
-                part.strip() for part in re.split(r"[\s,;]+", raw_single) if part.strip()
-            )
+        raw_blob = os.environ.get("ANTHROPIC_API_KEYS", "").strip()
     elif normalized_harness == "pi":
-        if raw_blob := os.environ.get("PI_API_KEYS", "").strip():
-            tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
-        elif not _has_signed_in_oauth_profile("pi"):
-            by_provider: dict[str, list[str]] = {}
-            for env_var, provider_name in PI_ENV_KEY_TO_PROVIDER.items():
-                if raw_secret := os.environ.get(env_var, "").strip():
-                    for part in re.split(r"[\s,;]+", raw_secret):
-                        cleaned = part.strip()
-                        if cleaned:
-                            by_provider.setdefault(provider_name, []).append(
-                                cleaned if ":" in cleaned else f"{provider_name}:{cleaned}"
-                            )
-            # Never mix distinct providers into one modulo-sharded Pi pool.
-            if inferred_pi_provider:
-                tokens.extend(by_provider.get(inferred_pi_provider, ()))
-            elif len(by_provider) == 1:
-                tokens.extend(next(iter(by_provider.values())))
+        raw_blob = os.environ.get("PI_API_KEYS", "").strip()
 
-    if not tokens:
+    if not raw_blob:
         return ()
+    tokens = [part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip()]
     entries: list[SessionApiKeyEntry] = []
     seen: set[str] = set()
     for token in tokens:

@@ -5,27 +5,23 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
-import ctypes
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import threading
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.config import user_state_dir
-from forersi.utils.paths import read_json_object, safe_expanduser
+from forersi.utils.paths import read_json_object
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
@@ -45,18 +41,13 @@ __all__ = [
     "agy_profile_credential_paths",
     "claude_account_file_for_dir",
     "compute_agy_oauth_digest",
-    "compute_agy_oauth_match_digests",
     "configured_pi_providers",
     "default_harness_config_dir",
-    "desktop_agy_keychain_cache_generation",
-    "desktop_agy_watch_paths",
     "find_claude_cli",
     "find_pi_cli",
     "has_local_pi_credentials",
     "infer_harnesses_from_quota_text",
     "inspect_profile_directory",
-    "is_local_desktop_host",
-    "matches_agy_desktop_identity",
     "parse_agy_oauth_token_dict",
     "parse_agy_oauth_token_file",
     "profile_config",
@@ -74,27 +65,7 @@ AGY_KEYCHAIN_SERVICE = "gemini"
 AGY_KEYCHAIN_UNIFIED_ACCOUNT = "antigravity-unified"
 GO_KEYRING_BASE64_PREFIX = "go-keyring-base64:"
 _DESKTOP_AGY_KEYCHAIN_TTL_SECONDS = 1.5
-_DESKTOP_AGY_KEYCHAIN_FAILURE_TTL_SECONDS = 15.0
-_DESKTOP_AGY_KEYCHAIN_CACHE_LOCK = threading.Lock()
-_DESKTOP_AGY_KEYCHAIN_QUERY_LOCK = threading.Lock()
-_DESKTOP_AGY_KEYCHAIN_REFRESHING: set[Path] = set()
-_DESKTOP_AGY_KEYCHAIN_GENERATION = 0
-_MacosKeychainStatus = Literal["ok", "not_found", "locked_or_error", "unavailable"]
-
-
-@dataclass(frozen=True, slots=True)
-class _MacosKeychainCacheEntry:
-    """Thread-safe macOS Keychain lookup cache keyed by host home and keychain file stat."""
-
-    host_home: Path
-    keychain_sig: tuple[tuple[int, int], ...]
-    expires_at_mono: float
-    status: _MacosKeychainStatus
-    payload: tuple[bytes, dict[str, object]] | None
-    identity_key: str
-
-
-_DESKTOP_AGY_KEYCHAIN_CACHE: _MacosKeychainCacheEntry | None = None
+_DESKTOP_AGY_KEYCHAIN_CACHE: tuple[float, tuple[bytes, dict[str, object]] | None] | None = None
 SIGNED_OUT_PROFILE_ID = "none"
 ISOLATED_PROFILE_HARNESSES: frozenset[str] = frozenset({"antigravity", "codex", "claude", "pi"})
 HARNESS_DIR_ENV_VAR: dict[str, str] = {
@@ -186,7 +157,6 @@ class ProfileDirectoryInspection:
     identity: str
     fingerprint: str
     quota_account_seed: str
-    credential_digests: frozenset[str] = frozenset()
 
 
 def resolve_host_home(home: Path | None = None) -> Path:
@@ -194,10 +164,8 @@ def resolve_host_home(home: Path | None = None) -> Path:
     if home is not None:
         return home.expanduser()
     candidate = Path.home().expanduser()
-    if (
-        (host_home := os.environ.get("FORERSI_HOST_HOME", "").strip())
-        and (host_path := safe_expanduser(host_home)) is not None
-    ):
+    if host_home := os.environ.get("FORERSI_HOST_HOME", "").strip():
+        host_path = Path(host_home).expanduser()
         profile_roots = [
             user_state_dir() / "account_profiles",
             host_path / ".local" / "state" / "forersi" / "account_profiles",
@@ -234,11 +202,10 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
     """Return the baseline host configuration directory for `harness_key` without profile overrides."""
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
-    if (
-        (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is not None
-        and (env_value := os.environ.get(env_var, "").strip())
-        and (env_path := safe_expanduser(env_value)) is not None
+    if (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is not None and (
+        env_value := os.environ.get(env_var, "").strip()
     ):
+        env_path = Path(env_value).expanduser()
         with suppress(OSError):
             resolved_env = env_path.resolve()
             profiles_root = (state_root_for_home(home) / "account_profiles").resolve()
@@ -256,12 +223,7 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
 def find_claude_cli(home: Path | None = None) -> Path | None:
     """Locate the `claude` executable, honoring `$FORERSI_CLAUDE_EXECUTABLE` when configured."""
     if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE", "").strip():
-        expanded_launcher = safe_expanduser(launcher)
-        return (
-            resolve_cli_executable(str(expanded_launcher))
-            if expanded_launcher is not None
-            else None
-        )
+        return resolve_cli_executable(os.path.expanduser(launcher))
     resolved_home = resolve_host_home(home)
     return find_installed_cli(
         "claude", resolved_home / ".local/bin" / ("claude.exe" if os.name == "nt" else "claude")
@@ -281,10 +243,13 @@ def find_pi_cli(home: Path | None = None) -> Path | None:
 def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None) -> bool:
     """Return whether the native CLI executable for `harness_key` is installed locally."""
     normalized = normalize_budget_harness_key(harness_key)
+    resolved_home = resolve_host_home(home)
     if normalized == "antigravity":
         from forersi.agent_runtimes.antigravity.auth_gate import default_agy_installed_path
 
-        return find_installed_cli("agy", default_agy_installed_path(home=home)) is not None
+        fallback = resolved_home / ".local/bin" / ("agy.cmd" if os.name == "nt" else "agy")
+        target = default_agy_installed_path() if home is None else fallback
+        return find_installed_cli("agy", target) is not None
     if normalized == "codex":
         from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
 
@@ -293,8 +258,7 @@ def resolve_harness_cli_installed(harness_key: str, *, home: Path | None = None)
         return (
             find_installed_cli(
                 "codex",
-                CodexAgentRuntime.default_bin_directory(home=home)
-                / ("codex.exe" if os.name == "nt" else "codex"),
+                resolved_home / ".local/bin" / ("codex.exe" if os.name == "nt" else "codex"),
             )
             is not None
         )
@@ -346,220 +310,29 @@ def parse_agy_oauth_token_file(token_path: Path) -> tuple[bool, str, str, str]:
     return parse_agy_oauth_token_dict(read_json_object(token_path) or {})
 
 
-def _is_linux_container(env: Mapping[str, str], *, check_filesystem: bool) -> bool:
-    """Return `True` when executing inside a Docker/Podman/OCI container environment."""
-    if env.get("container", "").strip():
-        return True
-    if not check_filesystem:
-        return False
-    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
-
-
-def _linux_has_real_desktop_session(
-    env: Mapping[str, str],
-    *,
-    check_filesystem: bool,
-) -> bool:
-    """Distinguish a genuine local Linux desktop session from containers or headless Xvfb."""
-    if _is_linux_container(env, check_filesystem=check_filesystem):
-        return False
-    session_type = env.get("XDG_SESSION_TYPE", "").strip().lower()
-    if session_type in ("tty", "unspecified"):
-        return False
-    has_desktop_marker = bool(
-        session_type in ("x11", "wayland")
-        or env.get("XDG_CURRENT_DESKTOP", "").strip()
-        or env.get("DESKTOP_SESSION", "").strip()
-    )
-    wayland = env.get("WAYLAND_DISPLAY", "").strip()
-    if wayland:
-        if has_desktop_marker:
-            return True
-        if not check_filesystem:
-            return True
-        wayland_path = Path(wayland)
-        if not wayland_path.is_absolute():
-            runtime_dir = env.get("XDG_RUNTIME_DIR", "").strip()
-            if not runtime_dir:
-                return False
-            wayland_path = Path(runtime_dir) / wayland
-        return wayland_path.exists()
-    display = env.get("DISPLAY", "").strip()
-    return bool(display and has_desktop_marker)
-
-
-def _macos_has_graphic_session() -> bool:
-    """Return `True` when this macOS process holds Aqua GUI access (`sessionHasGraphicAccess`)."""
-    if sys.platform != "darwin":
-        return False
-    try:
-        security_lib = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
-        session_get_info = security_lib.SessionGetInfo
-        session_get_info.argtypes = [
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        session_get_info.restype = ctypes.c_int32
-        out_sid = ctypes.c_uint32(0)
-        out_attrs = ctypes.c_uint32(0)
-        # `<Security/AuthSession.h>`: `callerSecuritySession = -1` (0xFFFFFFFF),
-        # `sessionHasGraphicAccess = 0x0010`.
-        status = int(
-            session_get_info(
-                ctypes.c_uint32(0xFFFFFFFF),
-                ctypes.byref(out_sid),
-                ctypes.byref(out_attrs),
-            )
-        )
-        return status == 0 and bool(out_attrs.value & 0x0010)
-    except (OSError, AttributeError, ValueError):
-        return False
-
-
-def _windows_has_interactive_desktop() -> bool:
-    """Return `True` when this Windows process runs in an interactive non-Session-0 desktop."""
-    if sys.platform != "win32":
-        return False
-    try:
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-
-        session_id = wintypes.DWORD(0)
-        if kernel32.ProcessIdToSessionId(
-            kernel32.GetCurrentProcessId(), ctypes.byref(session_id)
-        ) and int(session_id.value) == 0:
-            return False
-
-        class _UserObjectFlags(ctypes.Structure):
-            _fields_ = [
-                ("fInherit", wintypes.BOOL),
-                ("fReserved", wintypes.BOOL),
-                ("dwFlags", wintypes.DWORD),
-            ]
-
-        hwinsta = user32.GetProcessWindowStation()
-        if not hwinsta:
-            return False
-        uof = _UserObjectFlags()
-        needed = wintypes.DWORD(0)
-        # `UOI_FLAGS = 1`, `WSF_VISIBLE = 0x0001`.
-        ok = user32.GetUserObjectInformationW(
-            ctypes.c_void_p(hwinsta),
-            ctypes.c_int(1),
-            ctypes.byref(uof),
-            ctypes.c_uint32(ctypes.sizeof(uof)),
-            ctypes.byref(needed),
-        )
-        return bool(ok) and bool(int(uof.dwFlags) & 0x0001)
-    except (OSError, AttributeError, ValueError):
-        return False
-
-
-def is_local_desktop_host(
-    environ: Mapping[str, str] | None = None,
-    *,
-    platform_name: str | None = None,
-) -> bool:
-    """Return `True` only inside an interactive local GUI desktop session, never SSH/CI/headless."""
-    env = os.environ if environ is None else environ
-    if any(env.get(ssh_var, "").strip() for ssh_var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
-        return False
-    if env.get("CI", "").strip().lower() in ("1", "true", "yes"):
-        return False
-    target_platform = sys.platform if platform_name is None else platform_name
-    same_os = target_platform == sys.platform
-    if target_platform.startswith("linux"):
-        return _linux_has_real_desktop_session(env, check_filesystem=same_os)
-    if target_platform == "darwin":
-        return _macos_has_graphic_session() if same_os else True
-    if target_platform == "win32":
-        return _windows_has_interactive_desktop() if same_os else True
-    return False
-
-
-def desktop_agy_watch_paths(*, home: Path | None = None) -> tuple[Path, ...]:
-    """Return OS-native Desktop Keychain paths to `os.stat` for live Desktop account changes."""
-    resolved_home = resolve_host_home(home)
-    if (real_host_home := _resolve_live_macos_host_home(resolved_home)) is not None:
-        return _macos_keychain_paths(real_host_home)
-    return ()
-
-
-def desktop_agy_keychain_cache_generation() -> int:
-    """Return the monotonic revision counter incremented when cached macOS Keychain identity changes."""
-    with _DESKTOP_AGY_KEYCHAIN_CACHE_LOCK:
-        return _DESKTOP_AGY_KEYCHAIN_GENERATION
-
-
-def _is_running_on_asyncio_loop() -> bool:
-    """Return `True` when called synchronously inside a running `asyncio` event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
-
-
-def _macos_keychain_paths(real_host_home: Path) -> tuple[Path, ...]:
-    keychains_dir = real_host_home / "Library" / "Keychains"
-    return (keychains_dir / "login.keychain-db", keychains_dir / "login.keychain")
-
-
-def _macos_keychain_stat_sig(real_host_home: Path) -> tuple[tuple[int, int], ...]:
-    pairs: list[tuple[int, int]] = []
-    for kc_path in _macos_keychain_paths(real_host_home):
-        try:
-            st = kc_path.stat()
-            pairs.append((st.st_mtime_ns, st.st_size))
-        except OSError:
-            pairs.append((0, 0))
-    return tuple(pairs)
-
-
-def _desktop_payload_identity_key(
-    status: _MacosKeychainStatus,
-    payload: tuple[bytes, dict[str, object]] | None,
-) -> str:
-    if status != "ok" or payload is None:
-        return status
-    has_oauth, email, access_token, refresh_token = parse_agy_oauth_token_dict(payload[1])
-    if not has_oauth:
-        return "not_found"
-    fp, _ = compute_agy_oauth_digest(email, refresh_token, access_token)
-    return f"ok:{fp}:{email.strip().lower()}"
-
-
 def read_desktop_agy_oauth_payload(
     *,
     home: Path | None = None,
     use_cache: bool = True,
-    allow_subprocess: bool = True,
 ) -> tuple[bytes, dict[str, object]] | None:
     """Read Desktop `Antigravity.app`'s live unified OAuth JSON (`(raw_bytes, parsed_dict)`).
 
     On macOS host runs (`home` resolving to the OS user's real home outside test sandboxes),
     `Antigravity.app` writes account switches directly to the macOS Keychain item
     `(-s gemini, -a antigravity-unified)` with a `go-keyring-base64:` prefix while leaving on-disk
-    `antigravity-oauth-token-unified` untouched. Queries Keychain authoritatively without falling
-    back to a stale on-disk file when locked, signed out, or refreshing asynchronously. Pass
-    `allow_subprocess=False` (or call from a running `asyncio` event loop) to read the lock-free
-    cache and schedule a single-flight background refresh instead of blocking.
+    `antigravity-oauth-token-unified` untouched. Queries Keychain first with a `1.5s` timeout and
+    short in-memory TTL cache (`use_cache=False` forces a fresh read on explicit import/switch),
+    falling back to `<default_dir>/antigravity-oauth-token-unified` when absent or on non-macOS /
+    explicit sandbox `home` paths.
     """
     resolved_home = resolve_host_home(home)
     if (real_host_home := _resolve_live_macos_host_home(resolved_home)) is not None:
-        effective_allow = allow_subprocess and not _is_running_on_asyncio_loop()
-        status, keychain_payload = _read_macos_desktop_agy_keychain(
+        keychain_payload = _read_macos_desktop_agy_keychain(
             real_host_home=real_host_home,
             use_cache=use_cache,
-            allow_subprocess=effective_allow,
         )
-        if status == "ok":
+        if keychain_payload is not None:
             return keychain_payload
-        if status != "unavailable":
-            return None
 
     unified_path = (
         default_harness_config_dir("antigravity", home=resolved_home) / AGY_UNIFIED_TOKEN_FILENAME
@@ -594,42 +367,22 @@ def _resolve_live_macos_host_home(resolved_home: Path) -> Path | None:
     return None
 
 
-def _schedule_macos_keychain_refresh(real_host_home: Path) -> None:
-    """Kick off at most one daemon thread to refresh `real_host_home`'s macOS Keychain cache."""
-    with _DESKTOP_AGY_KEYCHAIN_CACHE_LOCK:
-        if real_host_home in _DESKTOP_AGY_KEYCHAIN_REFRESHING:
-            return
-        _DESKTOP_AGY_KEYCHAIN_REFRESHING.add(real_host_home)
-
-    def _worker() -> None:
-        try:
-            _read_macos_desktop_agy_keychain(
-                real_host_home=real_host_home,
-                use_cache=False,
-                allow_subprocess=True,
-            )
-        finally:
-            with _DESKTOP_AGY_KEYCHAIN_CACHE_LOCK:
-                _DESKTOP_AGY_KEYCHAIN_REFRESHING.discard(real_host_home)
-
-    threading.Thread(
-        target=_worker,
-        name="forersi-macos-keychain-refresh",
-        daemon=True,
-    ).start()
-
-
-def _query_macos_desktop_agy_keychain_subprocess(
+def _read_macos_desktop_agy_keychain(
+    *,
     real_host_home: Path,
-) -> tuple[_MacosKeychainStatus, tuple[bytes, dict[str, object]] | None]:
-    """Run `security find-generic-password` off-loop and classify ok vs signed-out vs locked."""
-    security_bin = (
-        "/usr/bin/security"
-        if Path("/usr/bin/security").is_file()
-        else shutil.which("security")
-    )
-    if not security_bin:
-        return ("unavailable", None)
+    use_cache: bool,
+) -> tuple[bytes, dict[str, object]] | None:
+    """Query macOS `login.keychain-db` (`-s gemini -a antigravity-unified`) under `real_host_home`."""
+    global _DESKTOP_AGY_KEYCHAIN_CACHE
+    now_mono = time.monotonic()
+    if (
+        use_cache
+        and _DESKTOP_AGY_KEYCHAIN_CACHE is not None
+        and (now_mono - _DESKTOP_AGY_KEYCHAIN_CACHE[0]) < _DESKTOP_AGY_KEYCHAIN_TTL_SECONDS
+    ):
+        return _DESKTOP_AGY_KEYCHAIN_CACHE[1]
+
+    security_bin = "/usr/bin/security" if Path("/usr/bin/security").is_file() else "security"
     base_cmd = [
         security_bin,
         "find-generic-password",
@@ -640,16 +393,17 @@ def _query_macos_desktop_agy_keychain_subprocess(
         "-w",
     ]
     commands: list[list[str]] = []
-    for kc_path in _macos_keychain_paths(real_host_home):
+    for kc_name in ("login.keychain-db", "login.keychain"):
+        kc_path = real_host_home / "Library" / "Keychains" / kc_name
         if kc_path.is_file():
             commands.append([*base_cmd, str(kc_path)])
             break
     commands.append(base_cmd)
     security_env = {**os.environ, "HOME": str(real_host_home)}
 
-    saw_not_found = False
+    payload: tuple[bytes, dict[str, object]] | None = None
     for cmd in commands:
-        try:
+        with suppress(OSError, subprocess.SubprocessError):
             result = subprocess.run(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -659,89 +413,12 @@ def _query_macos_desktop_agy_keychain_subprocess(
                 timeout=1.5,
                 check=False,
             )
-        except (OSError, subprocess.SubprocessError):
-            return ("locked_or_error", None)
-        if result.returncode == 0 and (raw_secret := result.stdout.strip()):
-            payload = _decode_agy_keychain_secret(raw_secret)
-            if payload is not None:
-                return ("ok", payload)
-            saw_not_found = True
-            continue
-        stderr_lower = (result.stderr or "").lower()
-        if result.returncode == 44 or "could not be found" in stderr_lower:
-            saw_not_found = True
-            continue
-        return ("locked_or_error", None)
-    return ("not_found" if saw_not_found else "locked_or_error", None)
-
-
-def _read_macos_desktop_agy_keychain(
-    *,
-    real_host_home: Path,
-    use_cache: bool,
-    allow_subprocess: bool = True,
-) -> tuple[str, tuple[bytes, dict[str, object]] | None]:
-    """Query macOS `login.keychain-db` (`-s gemini -a antigravity-unified`) with single-flight caching."""
-    global _DESKTOP_AGY_KEYCHAIN_CACHE, _DESKTOP_AGY_KEYCHAIN_GENERATION
-    kc_sig = _macos_keychain_stat_sig(real_host_home)
-    now_mono = time.monotonic()
-    with _DESKTOP_AGY_KEYCHAIN_CACHE_LOCK:
-        cached = _DESKTOP_AGY_KEYCHAIN_CACHE
-        if (
-            use_cache
-            and cached is not None
-            and cached.host_home == real_host_home
-            and cached.keychain_sig == kc_sig
-            and now_mono < cached.expires_at_mono
-        ):
-            return (cached.status, cached.payload)
-
-    if not allow_subprocess:
-        _schedule_macos_keychain_refresh(real_host_home)
-        if cached is not None and cached.host_home == real_host_home and cached.keychain_sig == kc_sig:
-            return (cached.status, cached.payload)
-        return ("cache_miss_async", None)
-
-    with _DESKTOP_AGY_KEYCHAIN_QUERY_LOCK:
-        kc_sig = _macos_keychain_stat_sig(real_host_home)
-        now_mono = time.monotonic()
-        with _DESKTOP_AGY_KEYCHAIN_CACHE_LOCK:
-            cached = _DESKTOP_AGY_KEYCHAIN_CACHE
-            if (
-                use_cache
-                and cached is not None
-                and cached.host_home == real_host_home
-                and cached.keychain_sig == kc_sig
-                and now_mono < cached.expires_at_mono
-            ):
-                return (cached.status, cached.payload)
-
-        status, payload = _query_macos_desktop_agy_keychain_subprocess(real_host_home)
-        finished_mono = time.monotonic()
-        ttl = (
-            _DESKTOP_AGY_KEYCHAIN_FAILURE_TTL_SECONDS
-            if status == "locked_or_error"
-            else _DESKTOP_AGY_KEYCHAIN_TTL_SECONDS
-        )
-        identity_key = _desktop_payload_identity_key(status, payload)
-        final_sig = _macos_keychain_stat_sig(real_host_home)
-        with _DESKTOP_AGY_KEYCHAIN_CACHE_LOCK:
-            prior = _DESKTOP_AGY_KEYCHAIN_CACHE
-            if (
-                prior is None
-                or prior.identity_key != identity_key
-                or prior.keychain_sig != final_sig
-            ):
-                _DESKTOP_AGY_KEYCHAIN_GENERATION += 1
-            _DESKTOP_AGY_KEYCHAIN_CACHE = _MacosKeychainCacheEntry(
-                host_home=real_host_home,
-                keychain_sig=final_sig,
-                expires_at_mono=finished_mono + ttl,
-                status=status,
-                payload=payload,
-                identity_key=identity_key,
-            )
-        return (status, payload)
+            if result.returncode == 0 and (raw_secret := result.stdout.strip()):
+                payload = _decode_agy_keychain_secret(raw_secret)
+                if payload is not None:
+                    break
+    _DESKTOP_AGY_KEYCHAIN_CACHE = (now_mono, payload)
+    return payload
 
 
 def _decode_agy_keychain_secret(raw_secret: str) -> tuple[bytes, dict[str, object]] | None:
@@ -784,41 +461,6 @@ def compute_agy_oauth_digest(
     digest = sha256(seed.encode()).hexdigest()
     quota_seed = email.lower() if "@" in email else digest
     return (digest, quota_seed)
-
-
-def compute_agy_oauth_match_digests(
-    email: str,
-    refresh_token: str,
-    access_token: str,
-) -> frozenset[str]:
-    """Return non-secret SHA-256 match digests for all available Antigravity OAuth identifiers."""
-    digests: set[str] = set()
-    if "@" in email:
-        digests.add(sha256(f"agy-oauth:{email.lower()}".encode()).hexdigest())
-    if refresh_token:
-        digests.add(sha256(f"agy-oauth-rt:{refresh_token}".encode()).hexdigest())
-    if access_token:
-        digests.add(sha256(f"agy-oauth-at:{access_token}".encode()).hexdigest())
-    return frozenset(digests)
-
-
-def matches_agy_desktop_identity(
-    *,
-    profile_fingerprint: str,
-    profile_label: str,
-    profile_credential_digests: Collection[str],
-    desktop_fingerprint: str,
-    desktop_email_lower: str,
-    desktop_match_digests: frozenset[str],
-) -> bool:
-    """Return `True` when a saved CLI profile matches Desktop's login by fingerprint, email, or token digest."""
-    if desktop_fingerprint and profile_fingerprint and profile_fingerprint == desktop_fingerprint:
-        return True
-    if desktop_email_lower and profile_label.strip().lower() == desktop_email_lower:
-        return True
-    if desktop_match_digests and profile_credential_digests:
-        return not desktop_match_digests.isdisjoint(profile_credential_digests)
-    return False
 
 
 def inspect_profile_directory(
@@ -865,9 +507,8 @@ def inspect_profile_directory(
         identity = email if has_oauth else ("api-key" if file_key and not is_default else "")
         quota_seed = json.dumps([account_id or None, access_token]) if access_token else ""
         digest = sha256(seed.encode()).hexdigest() if seed else ""
-        signed_in = has_oauth or (is_default and has_api_key)
         return ProfileDirectoryInspection(
-            signed_in, has_oauth, has_api_key, identity, digest, quota_seed
+            has_oauth or has_api_key, has_oauth, has_api_key, identity, digest, quota_seed
         )
 
     if normalized == "claude":
@@ -886,12 +527,7 @@ def inspect_profile_directory(
             if has_oauth
             else ""
         )
-        uses_gateway = claude_dir_uses_gateway(
-            config_dir,
-            include_ambient=is_default,
-            ignore_stripped_ambient_oauth_vars=has_oauth,
-            ambient_env=ambient,
-        )
+        uses_gateway = claude_dir_uses_gateway(config_dir, include_ambient=is_default)
         quota_seed = (
             ""
             if not has_oauth or uses_gateway
@@ -906,11 +542,7 @@ def inspect_profile_directory(
     has_ambient_key = bool(
         is_default and any(ambient.get(key, "").strip() for key in PI_AMBIENT_KEY_ENV_VARS)
     )
-    return inspect_pi_auth_credentials(
-        parsed,
-        has_ambient_api_key=has_ambient_key,
-        is_default=is_default,
-    )
+    return inspect_pi_auth_credentials(parsed, has_ambient_api_key=has_ambient_key)
 
 
 def _inspect_agy_profile_directory(
@@ -967,16 +599,10 @@ def _inspect_agy_profile_directory(
             str(ambient.get("AGY_ADC_AUTH") or "").strip().lower() == "true"
             or str(ambient.get("GEMINI_API_KEY") or "").strip()
             or str(ambient.get("GEMINI_API_KEYS") or "").strip()
-            or str(ambient.get("GOOGLE_API_KEY") or "").strip()
         )
     )
     digest, quota_seed = (
         compute_agy_oauth_digest(email, refresh_token, access_token) if has_oauth else ("", "")
-    )
-    match_digests = (
-        compute_agy_oauth_match_digests(email, refresh_token, access_token)
-        if has_oauth
-        else frozenset()
     )
     return ProfileDirectoryInspection(
         has_oauth or has_api_key,
@@ -985,7 +611,6 @@ def _inspect_agy_profile_directory(
         email if has_oauth else "",
         digest,
         quota_seed,
-        match_digests,
     )
 
 
@@ -1045,8 +670,7 @@ def has_local_pi_credentials(environment: Mapping[str, str], *, home: Path | Non
     default_dir = default_harness_config_dir("pi", home=home)
     effective_env = dict(environment) if "PATH" in environment else (os.environ | dict(environment))
     override = effective_env.get("PI_CODING_AGENT_DIR")
-    expanded_override = safe_expanduser(override) if override else None
-    profile_dir = expanded_override.absolute() if expanded_override is not None else default_dir
+    profile_dir = Path(override).expanduser().absolute() if override else default_dir
     is_default = True
     with suppress(OSError):
         is_default = profile_dir.resolve() == default_dir.resolve()
@@ -1148,13 +772,7 @@ def claude_account_file_for_dir(home: Path, *, profile_dir: Path, is_default: bo
     return home / ".claude.json"
 
 
-def claude_dir_uses_gateway(
-    profile_dir: Path,
-    *,
-    include_ambient: bool = True,
-    ignore_stripped_ambient_oauth_vars: bool = False,
-    ambient_env: Mapping[str, str] | None = None,
-) -> bool:
+def claude_dir_uses_gateway(profile_dir: Path, *, include_ambient: bool = True) -> bool:
     """Return whether `profile_dir` routes Claude Code through an API helper or cloud gateway."""
     settings = profile_config(profile_dir / "settings.json")
     if settings is None or any(
@@ -1163,22 +781,14 @@ def claude_dir_uses_gateway(
         return True
     if not isinstance(configured := settings.get("env", {}), dict):
         return True
-    if any(str(configured.get(key) or "").strip() for key in CLAUDE_GATEWAY_VARS) or any(
-        str(configured.get(key) or "").strip().lower() not in ("", "0", "false", "no", "off")
-        for key in CLAUDE_CLOUD_FLAGS
-    ):
-        return True
-    if not include_ambient:
-        return False
-    ambient = os.environ if ambient_env is None else ambient_env
-    ambient_gateway_vars = (
-        ("FORERSI_CLAUDE_EXECUTABLE",)
-        if ignore_stripped_ambient_oauth_vars
-        else CLAUDE_GATEWAY_VARS
-    )
-    return any(str(ambient.get(key) or "").strip() for key in ambient_gateway_vars) or any(
-        str(ambient.get(key) or "").strip().lower() not in ("", "0", "false", "no", "off")
-        for key in CLAUDE_CLOUD_FLAGS
+    environments = (os.environ, configured) if include_ambient else (configured,)
+    return any(
+        any(str(env.get(key) or "").strip() for key in CLAUDE_GATEWAY_VARS)
+        or any(
+            str(env.get(key) or "").strip().lower() not in ("", "0", "false", "no", "off")
+            for key in CLAUDE_CLOUD_FLAGS
+        )
+        for env in environments
     )
 
 
@@ -1186,7 +796,6 @@ def inspect_pi_auth_credentials(
     parsed: Mapping[str, object],
     *,
     has_ambient_api_key: bool,
-    is_default: bool = True,
 ) -> ProfileDirectoryInspection:
     """Summarize Pi `auth.json` providers and compute an OAuth-refresh-invariant account digest.
 
@@ -1254,7 +863,7 @@ def inspect_pi_auth_credentials(
             canonical_entries[provider] = {str(key): value for key, value in raw_cred.items()}
 
     has_api_key = has_file_api_key or has_ambient_api_key
-    signed_in = has_oauth or (is_default and has_api_key)
+    signed_in = has_oauth or has_api_key
     summary = emails[0] if len(emails) == 1 and len(providers) == 1 else ", ".join(providers[:3])
     digest = (
         sha256(json.dumps(canonical_entries, sort_keys=True).encode()).hexdigest()
@@ -1317,23 +926,22 @@ def adapt_pi_google_model_provider(
     environment: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> str | None:
-    """Adapt Pi Google Gemini provider prefix strictly upward from `google/<slug>` to `google-ai-ultra/<slug>`.
+    """Adapt Pi Google Gemini provider prefix strictly between `google-ai-ultra/<slug>` and `google/<slug>`.
 
-    Never silently downgrades a subscription `google-ai-ultra/<slug>` model (or `settings.json`
-    `defaultProvider='google-ai-ultra'`) onto a pay-as-you-go `google/<slug>` API key:
+    Preserves the exact same Gemini model slug (never switching model families or model tiers):
     - When `google-ai-ultra` OAuth is configured in the effective Pi directory, `google-ai-ultra/<slug>`
       is preserved (and `google/<slug>` adapts to `google-ai-ultra/<slug>` if `google` API key is absent).
-    - When `google-ai-ultra` OAuth is absent, `google-ai-ultra/<slug>` stays untouched so Pi never
-      incurs silent pay-as-you-go API billing on an exhausted or unauthenticated subscription pool.
+    - When falling back to an isolated `google` Gemini API Key profile lacking `google-ai-ultra` OAuth,
+      `google-ai-ultra/<slug>` (or `model=None` whose `settings.json` defaults to
+      `google-ai-ultra` + `<defaultModel>`) adapts to `google/<slug>` so Pi runs the exact same Gemini
+      model instead of failing `credentials_not_configured` or degrading to Pi's fallback model.
     """
     if config_dir is not None:
         effective_dir = config_dir.expanduser()
-    elif (
-        environment is not None
-        and (raw_env_dir := str(environment.get("PI_CODING_AGENT_DIR") or "").strip())
-        and (expanded_env_dir := safe_expanduser(raw_env_dir)) is not None
+    elif environment is not None and (
+        raw_env_dir := str(environment.get("PI_CODING_AGENT_DIR") or "").strip()
     ):
-        effective_dir = expanded_env_dir
+        effective_dir = Path(raw_env_dir).expanduser()
     else:
         effective_dir = default_harness_config_dir("pi", home=home)
 
@@ -1347,13 +955,19 @@ def adapt_pi_google_model_provider(
         settings = read_json_object(effective_dir / "settings.json") or {}
         default_provider = str(settings.get("defaultProvider") or "").strip().lower()
         default_model = str(settings.get("defaultModel") or "").strip()
-        if (
-            default_model
-            and default_provider == "google"
-            and "google" not in providers
-            and "google-ai-ultra" in providers
-        ):
-            return f"google-ai-ultra/{default_model}"
+        if default_model:
+            if (
+                default_provider == "google-ai-ultra"
+                and "google-ai-ultra" not in providers
+                and "google" in providers
+            ):
+                return f"google/{default_model}"
+            if (
+                default_provider == "google"
+                and "google" not in providers
+                and "google-ai-ultra" in providers
+            ):
+                return f"google-ai-ultra/{default_model}"
         return None
 
     if "/" not in cleaned:
@@ -1363,6 +977,12 @@ def adapt_pi_google_model_provider(
     clean_slug = slug.strip()
     if not clean_slug:
         return cleaned
+    if (
+        provider_lower == "google-ai-ultra"
+        and "google-ai-ultra" not in providers
+        and "google" in providers
+    ):
+        return f"google/{clean_slug}"
     if provider_lower == "google" and "google" not in providers and "google-ai-ultra" in providers:
         return f"google-ai-ultra/{clean_slug}"
     return cleaned

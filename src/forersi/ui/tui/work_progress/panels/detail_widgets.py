@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, cast
@@ -38,20 +39,8 @@ from textual.widgets import Static
 
 from forersi.config import WorkflowConfig
 from forersi.ui.tui.work_progress.i18n import COLOR_BLUE
-from forersi.ui.tui.work_progress.panels.text_format import (
-    MARKDOWN_EMPH_RE,
-    MARKDOWN_LINK_RE,
-    clean_goal_display,
-    display_cell_len,
-    format_overview_number,
-    normalize_prose_markdown,
-    split_balanced_chunks,
-    split_markdown_h2_sections,
-    strip_markdown_inline,
-    summarize_goal_preview,
-    summarize_lead_text,
-)
 from forersi.utils.math_text import (
+    CODE_SPAN_OR_FENCE_RE,
     clean_inline_latex,
     render_latex_math,
     render_markdown_math,
@@ -62,6 +51,7 @@ __all__ = [
     "FORERSI_ANSI_LIGHT_THEME",
     "PROSE_MAX_WIDTH",
     "TABLE_MAX_WIDTH",
+    "WORK_PROGRESS_APP_CSS",
     "CleanCodeBlock",
     "CleanHeading",
     "CleanMarkdown",
@@ -76,7 +66,6 @@ __all__ = [
     "SplitPanelHost",
     "clean_goal_display",
     "clean_inline_latex",
-    "client_light_marker_signature",
     "display_cell_len",
     "divide_cjk_line",
     "format_action_button",
@@ -100,7 +89,6 @@ __all__ = [
     "summarize_goal_preview",
     "summarize_lead_text",
     "syntax_theme_for_light",
-    "with_forersi_css_variables",
 ]
 
 PROSE_MAX_WIDTH = 108
@@ -135,7 +123,158 @@ CJK_WORD_UNIT_RE = re.compile(
 )
 _TOKEN_BREAK_DELIMS = frozenset("/-_?&=:#+~")
 _CLOSING_PUNCT_CHARS = frozenset(").,:;!?]}`'\"，。、；：！？）》】」』”’…")
+MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
 INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
+
+WORK_PROGRESS_APP_CSS = """
+Screen { background: $background; color: $text; }
+Screen *:disabled, Screen *:disabled:can-focus {
+    opacity: 1 !important;
+    text-opacity: 1 !important;
+}
+Screen > .screen--selection { background: #dbeafe; color: #1e3a8a; }
+Screen * {
+    scrollbar-size: 1 1;
+    scrollbar-background: $background;
+    scrollbar-background-hover: $background;
+    scrollbar-background-active: $background;
+    scrollbar-color: $text-muted;
+    scrollbar-color-hover: #2f6fed;
+    scrollbar-color-active: #2f6fed;
+    link-style: none;
+    link-background: transparent;
+    link-background-hover: transparent;
+    link-color-hover: #2f6fed;
+    link-style-hover: underline;
+}
+Screen Input {
+    scrollbar-size-horizontal: 0;
+}
+Tooltip, Tooltip:ansi, Toast, Toast:ansi {
+    background: $surface;
+    color: $text;
+    border: round #64748b;
+    padding: 0 1;
+}
+ToastRack, ToastRack:ansi {
+    background: transparent;
+}
+#masthead { height: 2; padding: 0 2; }
+#graph-tabs { height: 2; width: auto; }
+#graph-tabs > #tabs-scroll,
+#graph-tabs #tabs-list-bar,
+#graph-tabs #tabs-list { width: auto; min-width: 0; }
+#graph-tabs Underline { width: 100%; }
+#session-status { width: 1fr; min-width: 0; height: 1; padding: 0; content-align: right top; text-wrap: nowrap; text-overflow: ellipsis; }
+#session-status-bar { width: 100%; height: 1; padding: 0 1; content-align: left top; text-wrap: nowrap; text-overflow: ellipsis; }
+#session-cost { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
+#toggle-details,
+#toggle-details:hover,
+#toggle-details.-active,
+#toggle-details:focus,
+#graph-zoom > Button,
+#graph-zoom > Button:hover,
+#graph-zoom > Button:focus,
+#graph-zoom > Button.-active {
+    height: 1;
+    min-height: 1;
+    border: none !important;
+    background: $background !important;
+    tint: transparent;
+    text-style: bold !important;
+}
+#graph-zoom { width: auto; height: 1; padding: 0 1; }
+#graph-zoom > Button { width: 5; min-width: 5; margin-left: 1; padding: 0; color: $text; }
+#graph-zoom > #graph-zoom-reset { width: 8; min-width: 8; color: #2f6fed; }
+#toggle-details { width: auto; min-width: 5; margin-right: 2; padding: 0; color: #2f6fed; }
+#toggle-details:hover, #graph-zoom > Button:hover {
+    background: $background !important;
+    color: #2f6fed !important;
+}
+#graph-zoom > Button:disabled,
+#graph-zoom > Button:disabled:hover,
+#graph-zoom > Button:disabled:focus {
+    height: 1;
+    min-height: 1;
+    border: none !important;
+    background: $background !important;
+    color: $text-disabled !important;
+    tint: transparent;
+    text-style: dim !important;
+}
+#pause-bar {
+    layout: horizontal;
+    height: auto;
+    margin: 0 2 1 2;
+    padding: 0;
+    background: $background;
+    color: $text;
+    align-vertical: middle;
+}
+#pause-bar.-stacked { layout: vertical; }
+#pause-bar-text {
+    width: 1fr;
+    min-width: 0;
+    height: 1;
+    color: $text;
+    content-align: left middle;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#pause-bar.-stacked > #pause-bar-text { width: 100%; }
+#pause-bar-actions { width: auto; height: 1; align-vertical: middle; }
+#pause-bar.-stacked > #pause-bar-actions { width: 100%; align-horizontal: right; }
+#pause-bar-actions > Button,
+#pause-bar-actions > Button:hover,
+#pause-bar-actions > Button:focus,
+#pause-bar-actions > Button.-active {
+    width: auto;
+    min-width: 0;
+    height: 1;
+    min-height: 1;
+    margin-left: 1;
+    padding: 0;
+    border: none !important;
+    tint: transparent;
+    text-style: bold !important;
+}
+#pause-btn-primary { background: #2563eb !important; color: #ffffff !important; }
+#pause-btn-primary:hover, #pause-btn-primary:focus, #pause-btn-primary.-active {
+    background: #1d4ed8 !important;
+    color: #ffffff !important;
+}
+.pause-secondary-btn { background: $background !important; color: $text-muted !important; }
+#pause-btn-details { color: #2f6fed !important; }
+.pause-secondary-btn:hover, .pause-secondary-btn:focus, .pause-secondary-btn.-active,
+#pause-btn-details:hover, #pause-btn-details:focus, #pause-btn-details.-active {
+    background: $background !important;
+    color: #2f6fed !important;
+}
+#progress-panels { height: 1fr; }
+#graphs { height: 1fr; padding: 0 2; overflow: hidden; }
+#details { height: 1fr; }
+#empty { height: 1fr; width: 1fr; content-align: left middle; color: $text-muted; }
+#panel-divider { height: 1; }
+#resize-handle { height: 1; width: 1fr; color: $text-muted; }
+#resize-handle:hover, #resize-handle.-dragging { color: #2f6fed; }
+#detail-bar { height: 2; padding: 0 2; }
+#detail-tabs { height: 2; width: 1fr; }
+#detail-switcher { height: 1fr; }
+.detail-pane { height: 1fr; padding: 1 2; }
+Tab { height: 1; padding: 0 1; background: $background; }
+Tab:hover { color: #2f6fed; background: $background; }
+Tab.-active, #detail-tabs:focus .-active, #graph-tabs:focus .-active {
+    color: #2f6fed;
+    background: $background;
+    text-style: bold;
+}
+#detail-tabs .underline--bar, #detail-tabs:focus .underline--bar,
+#graph-tabs .underline--bar, #graph-tabs:focus .underline--bar {
+    color: #2f6fed;
+    background: $background;
+}
+"""
 
 
 class SelectableBody(Static):
@@ -601,7 +740,6 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
                 "text": "ansi_default",
                 "text-muted": "#94a3b8",
                 "text-disabled": "#64748b",
-                "surface-text": "#f1f5f9",
             },
         )
     )
@@ -614,48 +752,37 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
             error="#be123c",
             success="#047857",
             accent="#059669",
-            foreground="#0f172a",
-            background="#f8fafc",
+            foreground="ansi_default",
+            background="ansi_default",
             surface="#e6ebf2",
             panel="#d8e0ec",
             dark=False,
             variables={
-                "text": "#0f172a",
-                "text-muted": "#475569",
+                "text": "ansi_default",
+                "text-muted": "#64748b",
                 "text-disabled": "#94a3b8",
             },
         )
     )
 
 
-def with_forersi_css_variables(variables: dict[str, str]) -> dict[str, str]:
-    """Provide theme-aware defaults for ForeRSI CSS variables across built-in Textual themes."""
-    variables.setdefault("surface-text", variables.get("text", "ansi_default"))
-    return variables
-
-
-def resolve_tui_theme_config(
-    session_directory: Path | None = None,
-    *,
-    trust_client_light: bool = True,
-) -> tuple[bool, str]:
+def resolve_tui_theme_config(session_directory: Path | None = None) -> tuple[bool, str]:
     """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, live `.client-light`, or `COLORFGBG`."""
     env_theme = (os.environ.get("TEXTUAL_THEME") or "").strip()
     if env_theme:
         mapped = ANSI_THEME_ALIASES.get(env_theme, env_theme)
         return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
-    if trust_client_light:
-        client_light = read_client_light_signal(session_directory)
-        if client_light is not None:
-            return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
+    client_light = read_client_light_signal(session_directory)
+    if client_light is not None:
+        return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
     colorfgbg = (os.environ.get("COLORFGBG") or "").strip()
     if ";" in colorfgbg and colorfgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
         return True, FORERSI_ANSI_LIGHT_THEME
     return True, FORERSI_ANSI_DARK_THEME
 
 
-def _resolve_client_light_marker(session_directory: Path | None) -> Path | None:
-    """Locate `<root_session>/runtime/.client-light` walking upward out of `subworkflows/`."""
+def read_client_light_signal(session_directory: Path | None) -> bool | None:
+    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
     if session_directory is None:
         return None
     current = session_directory.resolve()
@@ -665,34 +792,13 @@ def _resolve_client_light_marker(session_directory: Path | None) -> Path | None:
         candidates.append(current)
     for root_dir in candidates:
         marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
-        with suppress(OSError):
+        with suppress(OSError, UnicodeError):
             if marker.is_file():
-                return marker
-    return None
-
-
-def client_light_marker_signature(session_directory: Path | None) -> tuple[int, int] | None:
-    """Return `(mtime_ns, size)` for `.client-light` so offline viewers detect live writes only."""
-    marker = _resolve_client_light_marker(session_directory)
-    if marker is None:
-        return None
-    with suppress(OSError):
-        st = marker.stat()
-        return (st.st_mtime_ns, st.st_size)
-    return None
-
-
-def read_client_light_signal(session_directory: Path | None) -> bool | None:
-    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
-    marker = _resolve_client_light_marker(session_directory)
-    if marker is None:
-        return None
-    with suppress(OSError, UnicodeError):
-        raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
-        if raw == "1":
-            return True
-        if raw == "0":
-            return False
+                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw == "1":
+                    return True
+                if raw == "0":
+                    return False
     return None
 
 
@@ -729,8 +835,8 @@ def format_inline_disclosure_button(
     action: str,
     color: str = COLOR_BLUE,
 ) -> Text:
-    """Build a unified inline disclosure pill (`[▸ Expand]` collapsed vs `[▾ Collapse]` expanded)."""
-    glyph = "▾" if expanded else "▸"
+    """Build a directional inline disclosure pill (`[▾ Expand]` downward vs `[▴ Collapse]` upward)."""
+    glyph = "▴" if expanded else "▾"
     label = (
         "\u00a0".join(collapse_label.split()) if expanded else "\u00a0".join(expand_label.split())
     )
@@ -831,6 +937,72 @@ def section_heading(title: str, subtitle: str = "") -> Text:
     return heading
 
 
+def display_cell_len(text: str) -> int:
+    """Approximate terminal column width of `text` (2 cells for wide CJK chars, 1 otherwise)."""
+    total = 0
+    for ch in text:
+        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return total
+
+
+def summarize_lead_text(text: str, max_cells: int) -> tuple[str, bool]:
+    """Extract a clean lead clause/sentence up to `max_cells` display columns without mid-word cuts."""
+    single = " ".join(text.split())
+    if display_cell_len(single) <= max_cells:
+        return single, False
+
+    chars: list[str] = []
+    cells = 0
+    best_sentence_cut = -1
+    best_clause_cut = -1
+    best_space_cut = -1
+    min_cut_cells = int(max_cells * 0.52)
+
+    for idx, ch in enumerate(single):
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cells + w > max_cells - 1:
+            break
+        chars.append(ch)
+        cells += w
+        if cells >= min_cut_cells:
+            next_ch = single[idx + 1] if idx + 1 < len(single) else ""
+            if ch in "。！？；" or (ch in ".;" and next_ch == " "):
+                best_sentence_cut = len(chars)
+            elif ch in "：，" or (ch in ":," and next_ch == " "):
+                best_clause_cut = len(chars)
+            elif ch == " ":
+                best_space_cut = len(chars)
+
+    if best_sentence_cut > 0:
+        cut = "".join(chars[:best_sentence_cut]).rstrip(" ；;：:，,")
+        return cut, True
+    if best_clause_cut > 0:
+        cut = "".join(chars[:best_clause_cut]).rstrip(" ；;：:，,") + "…"
+        return cut, True
+    if best_space_cut > 0:
+        cut = "".join(chars[:best_space_cut]).rstrip() + "…"
+        return cut, True
+    return "".join(chars).rstrip() + "…", True
+
+
+def normalize_prose_markdown(text: str) -> str:
+    """Unescape literal `\\n` and `\\\"` sequences outside inline backticks and fenced code blocks."""
+    if not text or ("\\n" not in text and '\\"' not in text):
+        return text
+    parts = CODE_SPAN_OR_FENCE_RE.split(text)
+    normalized: list[str] = []
+    has_escaped_newline = "\\n" in text
+    for idx, chunk in enumerate(parts):
+        if idx % 2 == 1:
+            normalized.append(chunk)
+        else:
+            updated = chunk.replace("\\r\\n", "\n").replace("\\n", "\n")
+            if has_escaped_newline:
+                updated = updated.replace('\\"', '"')
+            normalized.append(updated)
+    return "".join(normalized)
+
+
 def format_inline_code_title(
     title: str,
     *,
@@ -850,6 +1022,46 @@ def format_inline_code_title(
     if pos < len(cleaned):
         out.append(cleaned[pos:], style=base_style)
     return out
+
+
+def strip_markdown_inline(text: str) -> str:
+    """Strip Markdown list/emphasis/link syntax, backticks, and inline LaTeX for clean previews."""
+    expanded = normalize_prose_markdown(text)
+    cleaned = re.sub(r"(?:^|\n)\s*(?:>+|\#{1,6}|[-*+•]|\d+\.)\s+", " ", expanded.strip())
+    cleaned = MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
+    cleaned = clean_inline_latex(cleaned)
+    return " ".join(cleaned.replace("`", "").split())
+
+
+def summarize_goal_preview(goal: str, max_cells: int) -> str:
+    """Build a clean 1–2 line goal preview, stripping verbose parenthetical specs when collapsing."""
+    de_parenthesized = re.sub(r"\s*[（(][^（）()]{14,}[)）]", "", goal)
+    de_parenthesized = " ".join(de_parenthesized.split())
+    candidate = de_parenthesized if len(de_parenthesized) >= 24 else goal
+    snippet, _ = summarize_lead_text(candidate, max_cells)
+    for open_ch, close_ch in (("（", "）"), ("(", ")")):
+        if snippet.count(open_ch) > snippet.count(close_ch):
+            pos = snippet.rfind(open_ch)
+            if pos >= 12:
+                snippet = snippet[:pos].rstrip(" ，,：:；;") + "…"
+    return snippet
+
+
+def split_balanced_chunks(items: list, max_cols: int) -> list[list]:
+    """Split `items` into balanced chunks of at most `max_cols` without 1-column orphans."""
+    total = len(items)
+    if total <= max_cols:
+        return [items]
+    num_chunks = (total + max_cols - 1) // max_cols
+    base_size, remainder = divmod(total, num_chunks)
+    chunks: list[list] = []
+    offset = 0
+    for idx in range(num_chunks):
+        size = base_size + (1 if idx < remainder else 0)
+        chunks.append(items[offset : offset + size])
+        offset += size
+    return chunks
 
 
 def renderable_to_selectable_text(
@@ -911,6 +1123,56 @@ def renderable_to_selectable_text(
             # Keep a 1-space cell on blank spacer rows so Textual's compositor always resolves a line offset.
             output.append(" ")
     return output
+
+
+def split_markdown_h2_sections(source: str) -> tuple[str, list[tuple[str, str]]]:
+    """Split Markdown `source` outside fenced code blocks into `(preamble, [(h2_title, body), ...])`."""
+    normalized = normalize_prose_markdown(source).lstrip("\ufeff").strip()
+    if not normalized:
+        return ("", [])
+    preamble_lines: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    in_fence = False
+    fence_marker = ""
+    for raw_line in normalized.splitlines():
+        stripped = raw_line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif marker == fence_marker:
+                in_fence = False
+                fence_marker = ""
+        if not in_fence and (h2_match := re.match(r"^##[ \t]+(.+)$", raw_line.strip())):
+            sections.append((h2_match.group(1).strip(), []))
+            continue
+        if sections:
+            sections[-1][1].append(raw_line)
+        else:
+            preamble_lines.append(raw_line)
+    return (
+        "\n".join(preamble_lines).strip(),
+        [(title, "\n".join(body_lines).strip()) for title, body_lines in sections],
+    )
+
+
+def clean_goal_display(goal: str) -> str:
+    """Strip parenthesized commit SHAs (`(297e54fd...)`) from `goal` for clean Overview reading."""
+    expanded = normalize_prose_markdown(goal)
+    cleaned = re.sub(
+        r"([0-9A-Za-z])\s*[（(][0-9a-fA-F]{12,40}[)）]\s*(?=[\u4e00-\u9fff])",
+        r"\1 ",
+        expanded,
+    )
+    return re.sub(r"\s*[（(][0-9a-fA-F]{12,40}[)）]", "", cleaned).strip()
+
+
+def format_overview_number(value: float) -> str:
+    """Format a benchmark float concisely (`14723`, `1000`, `28.4`, `0.0125`) without `e+04` noise."""
+    if 1_000 <= abs(value) < 1_000_000 or (abs(value) >= 100 and value == round(value)):
+        return f"{round(value)}"
+    return f"{value:.4g}"
 
 
 def read_document(path: Path, report_directory: Path | None) -> str:

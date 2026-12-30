@@ -83,6 +83,7 @@ from forersi.ui.tui.work_progress.i18n import (
 from forersi.ui.tui.work_progress.panels.detail_widgets import (
     format_action_button,
     format_overview_number,
+    read_client_light_signal,
 )
 from forersi.ui.tui.work_progress.session.resource_status import read_inner_experiment_pulse
 from forersi.ui.tui.work_progress.session.subworkflows import file_stat_signature
@@ -182,7 +183,6 @@ class ProgressChartsView(Static):
             tuple[Path, ComparisonKey, ResolvedXAxis, ChartYMode, ChartKind, bool, float | None]
         ] = set()
         self._render_tasks: set[asyncio.Task[None]] = set()
-        self._render_generation: int = 0
         self._session_context_cache: dict[tuple[object, ...], _SessionChartContext] = {}
         self._meta_cache: dict[tuple[object, ...], ChartSessionMeta] = {}
         self._png_pair_cache: dict[
@@ -197,21 +197,8 @@ class ProgressChartsView(Static):
         """Return the owning `WorkProgressApp` instance."""
         return cast("WorkProgressApp", self.app)
 
-    def _cancel_render_tasks(self) -> None:
-        """Cancel in-flight background Matplotlib render tasks and clear pending keys."""
-        self._render_generation += 1
-        for task in list(self._render_tasks):
-            task.cancel()
-        self._render_tasks.clear()
-        self.rendering_keys.clear()
-
-    def on_unmount(self) -> None:
-        """Cancel any pending background chart renders when the widget unmounts."""
-        self._cancel_render_tasks()
-
     def reset_for_session(self) -> None:
         """Clear session-specific metric and axis selection when switching outer/inner sessions."""
-        self._cancel_render_tasks()
         self.selected_key = None
         self.user_selected_axis = False
         self.ordered_keys = []
@@ -226,9 +213,7 @@ class ProgressChartsView(Static):
 
     def charts_tab_available(self) -> bool:
         """Return `True` when `#charts-graph-tab` is supported by the workflow and Kitty terminal."""
-        return (
-            self.client_kitty_active() and self.progress_app.view.snapshot.supports_progress_charts
-        )
+        return self.client_kitty_active() and self.progress_app.supports_progress_charts
 
     def inline_charts_available(self) -> bool:
         """Return `True` only when the attached terminal supports inline Kitty PNGs and data exists."""
@@ -245,26 +230,24 @@ class ProgressChartsView(Static):
     ]:
         """Return `(session_dir, items, baselines, comparable_groups, delegated_inner_name)`."""
         app = self.progress_app
-        view = app.view
-        snap = view.snapshot
         has_own_numeric = any(
-            snap.baselines.get(key) is not None
+            app.baselines.get(key) is not None
             or any(obs.measurement.value is not None for obs in observations)
-            for key, observations in snap.comparable_groups.items()
+            for key, observations in app.comparable_groups.items()
         )
         if has_own_numeric:
             return (
-                view.session_directory,
-                snap.items,
-                snap.baselines,
-                snap.comparable_groups,
+                app.session_directory,
+                app.items,
+                app.baselines,
+                app.comparable_groups,
                 None,
             )
-        if view.is_root_view:
+        if getattr(app, "is_root_view", True):
             pulse = (
-                snap.inner_experiment_pulse
-                if view.has_polled_snapshot
-                else read_inner_experiment_pulse(view.session_directory)
+                app.inner_experiment_pulse
+                if getattr(app, "inner_experiment_pulse_polled", False)
+                else read_inner_experiment_pulse(app.session_directory)
             )
             if pulse is not None and any(
                 pulse.baselines.get(key) is not None
@@ -279,10 +262,10 @@ class ProgressChartsView(Static):
                     pulse.session_name,
                 )
         return (
-            view.session_directory,
-            snap.items,
-            snap.baselines,
-            snap.comparable_groups,
+            app.session_directory,
+            app.items,
+            app.baselines,
+            app.comparable_groups,
             None,
         )
 
@@ -306,14 +289,14 @@ class ProgressChartsView(Static):
             self.selected_key = self.ordered_keys[0]
         return self.selected_key
 
-    def action_select_metric(self, index: int) -> None:
+    def select_metric_index(self, index: int) -> None:
         """Switch to metric pill `index` and refresh the chart canvas."""
         keys = self.sorted_numeric_keys()
         if 0 <= index < len(keys):
             self.selected_key = keys[index]
             self.refresh()
 
-    def action_cycle_metric(self, delta: int) -> None:
+    def cycle_metric(self, delta: int) -> None:
         """Step backward or forward across available metric pills."""
         keys = self.sorted_numeric_keys()
         if not keys:
@@ -328,7 +311,7 @@ class ProgressChartsView(Static):
             self.chart_kind = cast("ChartKind", kind)
             self.refresh()
 
-    def action_set_axis(self, mode: str) -> None:
+    def set_axis_mode(self, mode: str) -> None:
         """Switch X-axis across `'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`."""
         if mode in VALID_CHART_AXES:
             changed = (not self.user_selected_axis) or (mode != self.x_axis)
@@ -349,11 +332,7 @@ class ProgressChartsView(Static):
         current = self.effective_axis(observations, baseline, meta)
         axis_ids = [opt[0] for opt in CHART_AXIS_OPTIONS]
         idx = axis_ids.index(current) if current in axis_ids else 0
-        self.action_set_axis(axis_ids[(idx + delta) % len(axis_ids)])
-
-    async def action_open_chart_png(self, kind: str) -> None:
-        """Open the active `milestones` or `search` PNG chart in the OS image viewer."""
-        await self.open_chart_png(kind)
+        self.set_axis_mode(axis_ids[(idx + delta) % len(axis_ids)])
 
     def effective_y_mode(
         self,
@@ -436,8 +415,12 @@ class ProgressChartsView(Static):
         return True
 
     def is_dark_theme(self) -> bool:
-        """Resolve dark vs light TUI chart theme from `WorkProgressApp`'s active Textual theme."""
-        return bool(self.progress_app.current_theme.dark)
+        """Resolve dark vs light TUI chart theme from live `runtime/.client-light` or Textual theme."""
+        app = self.progress_app
+        client_light = read_client_light_signal(app.root_session_directory)
+        if client_light is not None:
+            return not client_light
+        return bool(app.current_theme.dark)
 
     def _build_session_context(
         self,
@@ -449,7 +432,7 @@ class ProgressChartsView(Static):
     ) -> _SessionChartContext:
         """Cache session-wide landmarks, ledger, and activity lanes independent of metric or Y-mode."""
         app = self.progress_app
-        usage = None if delegated_inner else app.view.snapshot.usage_summary
+        usage = None if delegated_inner else app.usage_summary
         clock_bucket = int((usage.active_seconds or 0.0) // 15.0) if usage is not None else -1
         ctx_sig = (
             source_dir,
@@ -484,7 +467,7 @@ class ProgressChartsView(Static):
             items=items_list,
             usage=usage,
             active_seconds=active_sec,
-            outer_session_directory=app.view.session_directory if delegated_inner else None,
+            outer_session_directory=app.session_directory if delegated_inner else None,
             is_zh=is_zh,
         )
         resolved_active = (
@@ -578,8 +561,7 @@ class ProgressChartsView(Static):
 
     def hide_overlay(self, *, force: bool = False) -> None:
         """Mark `.charts-overlay.json` hidden so `forersi-terminal` removes Kitty placements."""
-        view = getattr(self.app, "view", None)
-        root_dir = getattr(view, "root_session_directory", None) if view is not None else None
+        root_dir = getattr(self.app, "root_session_directory", None)
         if isinstance(root_dir, Path):
             overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
             payload = hide_charts_overlay(
@@ -614,8 +596,8 @@ class ProgressChartsView(Static):
             active_y_mode == "raw"
             and stem
             and (not delegated_inner)
-            and app.view.snapshot.has_task_report
-            and not app.view.show_live_progress
+            and app.has_task_report
+            and not app.show_live_progress
         ):
             assets_dir = source_dir / REPORT_ASSETS_DIRECTORY
             if axis == "time":
@@ -668,7 +650,7 @@ class ProgressChartsView(Static):
 
     def client_kitty_active(self) -> bool:
         """Return `True` when `forersi-terminal` reports an attached Kitty-graphics client."""
-        root_dir = self.progress_app.view.root_session_directory
+        root_dir = self.progress_app.root_session_directory
         marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_KITTY_FILENAME
         try:
             return marker.is_file() and marker.read_text(encoding="utf-8").strip() == "1"
@@ -702,7 +684,7 @@ class ProgressChartsView(Static):
         inner_rows = max(0, available_height - 2 - footer_rows)
         if inner_cols < 20 or inner_rows < 4:
             return None
-        cell_aspect = _read_client_cell_aspect(self.progress_app.view.root_session_directory)
+        cell_aspect = _read_client_cell_aspect(self.progress_app.root_session_directory)
         raw_aspect = (inner_cols * cell_aspect) / max(1, inner_rows)
         quantized = round(raw_aspect * 20.0) / 20.0
         return min(4.80, max(1.60, quantized))
@@ -711,7 +693,7 @@ class ProgressChartsView(Static):
         """Choose compact DPI when streaming inline Base64 over an SSH PTY, full DPI locally."""
         return (
             SSH_INLINE_CHART_DPI
-            if client_ssh_active(self.progress_app.view.root_session_directory)
+            if client_ssh_active(self.progress_app.root_session_directory)
             else LOCAL_INLINE_CHART_DPI
         )
 
@@ -872,7 +854,6 @@ class ProgressChartsView(Static):
         if job_key in self.rendering_keys:
             return
         self.rendering_keys.add(job_key)
-        generation = self._render_generation
 
         async def worker() -> None:
             try:
@@ -886,8 +867,6 @@ class ProgressChartsView(Static):
                     dark_theme=dark_theme,
                     viewport_aspect=effective_aspect,
                 )
-                if generation != self._render_generation:
-                    return
                 pair_key = (source_dir, key, axis, y_mode, dark_theme, effective_aspect)
                 _, prev_m, prev_s = self._png_pair_cache.get(pair_key, (0, None, None))
                 merged_m = m_out if m_out is not None else prev_m
@@ -896,18 +875,13 @@ class ProgressChartsView(Static):
                     self._png_pair_cache[pair_key] = (id(active_meta), merged_m, merged_s)
             finally:
                 self.rendering_keys.discard(job_key)
-                if (
-                    generation == self._render_generation
-                    and self.is_mounted
-                    and self._is_charts_tab_active()
-                ):
+                if self.is_mounted and self._is_charts_tab_active():
                     self.refresh()
 
             # Stage: once the active chart frame is on screen, prewarm sibling Y-modes for the
             # active metric off-thread so clicking `[提升 %]` or `[倍数 ×]` switches in < 5ms.
             if not (
-                generation == self._render_generation
-                and self.is_mounted
+                self.is_mounted
                 and self._is_charts_tab_active()
                 and getattr(app, "viewer_active", True)
                 and self.selected_key == key
@@ -917,11 +891,7 @@ class ProgressChartsView(Static):
             base = baselines.get(key)
             meta = self.build_meta(key, dark_theme=dark_theme)
             for alt_mode in supported_chart_y_modes(key[3], base, obs):
-                if not (
-                    generation == self._render_generation
-                    and self.is_mounted
-                    and self.selected_key == key
-                ):
+                if not (self.is_mounted and self.selected_key == key):
                     break
                 alt_job = (
                     source_dir,
@@ -957,16 +927,13 @@ class ProgressChartsView(Static):
                         dark_theme=dark_theme,
                         viewport_aspect=effective_aspect,
                     )
-                    if generation != self._render_generation:
-                        return
                     alt_pair_key = (source_dir, key, axis, alt_mode, dark_theme, effective_aspect)
                     _, pm, ps = self._png_pair_cache.get(alt_pair_key, (0, None, None))
                     self._png_pair_cache[alt_pair_key] = (id(meta), alt_m or pm, alt_s or ps)
                 finally:
                     self.rendering_keys.discard(alt_job)
                     if (
-                        generation == self._render_generation
-                        and self.is_mounted
+                        self.is_mounted
                         and self._is_charts_tab_active()
                         and self.selected_key == key
                         and resolve_effective_y_mode(self.y_mode, key[3], base, obs) == alt_mode
@@ -974,9 +941,6 @@ class ProgressChartsView(Static):
                         self.refresh()
 
         def _start_worker() -> None:
-            if generation != self._render_generation or not self.is_mounted:
-                self.rendering_keys.discard(job_key)
-                return
             task = asyncio.create_task(worker())
             self._render_tasks.add(task)
             task.add_done_callback(self._render_tasks.discard)
@@ -1044,7 +1008,7 @@ class ProgressChartsView(Static):
         ):
             self.hide_overlay()
             return
-        root_dir = app.view.root_session_directory
+        root_dir = app.root_session_directory
         overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
         clip_rect = self.effective_viewport_region()
         origin_x = clip_rect.x
@@ -1585,7 +1549,7 @@ class ProgressChartsView(Static):
         short_unit = compact_metric_unit(unit)
         png_btn = format_action_button(
             app.tr("PNG ↗"),
-            action=f"open_chart_png({self.chart_kind!r})",
+            action=f"app.open_chart_png({self.chart_kind!r})",
         )
 
         full_kpi = Text(no_wrap=True)
@@ -1679,7 +1643,7 @@ class ProgressChartsView(Static):
                         color=COLOR_BLUE if active else None,
                         bold=active,
                         dim=not active,
-                        meta={"@click": f"set_axis({axis_val!r})"},
+                        meta={"@click": f"app.set_chart_axis({axis_val!r})"},
                     ),
                 )
             return bar
@@ -1699,9 +1663,9 @@ class ProgressChartsView(Static):
         cycle_style = Style(
             color=COLOR_BLUE,
             bold=True,
-            meta={"@click": f"set_axis({next_axis!r})"},
+            meta={"@click": f"app.set_chart_axis({next_axis!r})"},
         )
-        partner_style = Style(dim=True, meta={"@click": f"set_axis({partner_axis!r})"})
+        partner_style = Style(dim=True, meta={"@click": f"app.set_chart_axis({partner_axis!r})"})
         collapsed_pair = Text.assemble(
             (f"[● {active_lbl} ▾]", cycle_style),
             " ",
@@ -1761,7 +1725,7 @@ class ProgressChartsView(Static):
 
         left = Text(no_wrap=True)
         if start > 0:
-            left.append_text(format_action_button("‹", action="cycle_metric(-1)"))
+            left.append_text(format_action_button("‹", action="app.cycle_chart_metric(-1)"))
             left.append(" ")
         for idx in range(start, end):
             if idx > start:
@@ -1774,12 +1738,12 @@ class ProgressChartsView(Static):
                     color=COLOR_BLUE if is_selected else None,
                     bold=is_selected,
                     dim=not is_selected,
-                    meta={"@click": f"select_metric({idx})"},
+                    meta={"@click": f"app.select_chart_metric({idx})"},
                 ),
             )
         if end < len(pill_labels):
             left.append(" ")
-            left.append_text(format_action_button("›", action="cycle_metric(1)"))
+            left.append_text(format_action_button("›", action="app.cycle_chart_metric(1)"))
 
         if left.cell_len > left_budget:
             left.truncate(left_budget, overflow="ellipsis")
@@ -1908,22 +1872,18 @@ def prune_chart_cache_directory(
 
 def open_file_in_system_viewer(path: Path) -> None:
     """Open `path` non-blockingly in the platform's default desktop viewer."""
-    from forersi.utils.process import reap_detached_popen_in_background
-
     resolved = str(path.resolve())
     if sys.platform == "darwin":
-        proc = subprocess.Popen(
+        subprocess.Popen(
             ["open", resolved],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        reap_detached_popen_in_background(proc)
     elif os.name == "nt":
         os.startfile(resolved)  # type: ignore[attr-defined]
     else:
-        proc = subprocess.Popen(
+        subprocess.Popen(
             ["xdg-open", resolved],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        reap_detached_popen_in_background(proc)

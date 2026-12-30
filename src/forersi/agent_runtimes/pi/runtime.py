@@ -4,11 +4,12 @@
 """Native Pi CLI runtime adapter driving turns over a private authenticated IPC extension."""
 
 import asyncio
-import hashlib
 import json
 import os
 import secrets
 import shutil
+import signal
+import socket
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -29,48 +30,37 @@ from forersi.agent_runtimes.account_profiles import (
     describe_session_auth,
     harness_launch_environment_overrides,
     has_local_pi_credentials,
-    ordered_session_oauth_profiles_for_auth,
     resolve_profile_config_dir,
     session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
-    cached_account_auth_probe,
-    can_open_session_standby,
-    ensure_session_or_interactive_auth,
     run_auth_probe,
     run_interactive_login,
 )
-from forersi.agent_runtimes.base_runtime import AgentRuntime
+from forersi.agent_runtimes.base_runtime import (
+    AgentRuntime,
+    MessageDeliveryMode,
+    resolve_ephemeral_subagent_auth,
+)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
     EphemeralSubagentResult,
     iter_ndjson_objects,
-    resolve_ephemeral_subagent_auth,
     run_headless_cli,
     spawn_headless_tree,
     terminate_ephemeral_tree,
     unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
-from forersi.agent_runtimes.isolation import (
-    stage_isolated_pi_dir,
-    sync_isolated_pi_credentials,
-)
-from forersi.agent_runtimes.pane_state import MessageDeliveryMode
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
+from forersi.agent_runtimes.session_profiles import ordered_session_oauth_profiles_for_auth
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage.pricing import load_pricing_overrides
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
-from forersi.utils.paths import (
-    replace_path,
-    safe_expanduser,
-    stage_runtime_asset,
-    write_private_text,
-)
-from forersi.utils.process import terminate_process_tree
+from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
 
 __all__ = [
@@ -81,13 +71,13 @@ __all__ = [
 
 
 class IpcEndpoint(TypedDict):
-    """Bearer capability token, private token file, and `0700` Unix socket or loopback port file."""
+    """Bearer capability token, private token file, and `0700` Unix socket or loopback port."""
 
     token: str
     token_file: str
     socket_dir: NotRequired[str]
     socket_path: NotRequired[str]
-    port_file: NotRequired[str]
+    port: NotRequired[int]
 
 
 class PiAgentRuntime(AgentRuntime):
@@ -156,7 +146,6 @@ class PiAgentRuntime(AgentRuntime):
         self.remote_idle = True
         self.remote_active_tools = 0
         self.last_editor_change_unix_ms: int | None = None
-        self.last_isolated_pi_dir: Path | None = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.tool_mcp.custom_route("/fold", methods=["POST"])(self.on_fold_tool_output)
         self.session_directory = self.get_agent_file_path("").resolve()
@@ -233,10 +222,10 @@ class PiAgentRuntime(AgentRuntime):
             )
             return ready
 
-        await ensure_session_or_interactive_auth(
-            "pi",
+        await cls._ensure_session_or_interactive_auth(
             executable,
             _probe,
+            harness_key="pi",
             model=model,
             session_dir=session_dir,
             sign_in_fn=lambda env: cls.interactive_sign_in(
@@ -349,8 +338,7 @@ class PiAgentRuntime(AgentRuntime):
             )
             return ready
 
-        return await can_open_session_standby(
-            "pi",
+        return await cls._can_open_session_standby(
             executable,
             _probe,
             model=model,
@@ -361,29 +349,12 @@ class PiAgentRuntime(AgentRuntime):
     # Core member lifecycle (launch command, prompt dispatch, settlement)
     # -------------------------------------------------------------------------
 
-    def _write_instructions_if_unfrozen(self, system_prompt: str | None) -> Path:
-        """Persist `.instructions.md` unless a saved conversation already froze a non-empty file."""
-        instructions = self.get_agent_file_path(".instructions.md")
-        if system_prompt is None:
-            return instructions
-        if self.has_saved_conversation() and instructions.is_file():
-            with suppress(OSError):
-                if instructions.stat().st_size > 0:
-                    return instructions
-        if instructions.is_file():
-            with suppress(OSError, UnicodeDecodeError):
-                if instructions.read_text(encoding="utf-8") == system_prompt:
-                    return instructions
-        write_private_text(instructions, system_prompt)
-        return instructions
-
     def build_launch_command(
         self,
         executable: Path,
         *,
         system_prompt: str | None = None,
         headless: bool = False,
-        effective_env: Mapping[str, str] | None = None,
     ) -> list[str]:
         """Build the replayable `pi` command wiring IPC, terminal state hooks, tools, and prompts.
 
@@ -414,56 +385,39 @@ class PiAgentRuntime(AgentRuntime):
         if "socket_path" in endpoint:
             launch_arguments.extend(["--forersi-ipc-socket", endpoint["socket_path"]])
         else:
-            launch_arguments.extend(
-                [
-                    "--forersi-ipc-port",
-                    "0",
-                    "--forersi-ipc-port-file",
-                    endpoint["port_file"],
-                ]
-            )
+            launch_arguments.extend(["--forersi-ipc-port", str(endpoint["port"])])
         launch_arguments.extend(["--forersi-ipc-token-file", endpoint["token_file"]])
         member_profile_id = self.resolve_member_oauth_profile_id()
-        resolved_env = (
-            effective_env
-            if effective_env is not None
-            else apply_harness_profile_environment(
-                "pi",
-                profile_id=member_profile_id,
-                extra_overrides=self.launch_environment(),
-            )
+        effective_env = apply_harness_profile_environment(
+            "pi",
+            profile_id=member_profile_id,
+            extra_overrides=self.launch_environment(),
         )
         if headless:
             launch_arguments.extend(["--mode", "rpc"])
         else:
-            # Pi deduplicates extensions by path; check the real profile/default dir for the
-            # terminal state hook before falling back to the bundled binary sibling.
+            # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
             hook = (
-                resolve_profile_config_dir("pi", member_profile_id).resolve()
+                Path(
+                    effective_env.get("PI_CODING_AGENT_DIR")
+                    or resolve_profile_config_dir("pi", member_profile_id)
+                ).resolve()
                 / "extensions"
                 / "herdr-agent-state.ts"
             )
-            if not hook.is_file():
-                hook = (
-                    default_harness_config_dir("pi").resolve()
-                    / "extensions"
-                    / "herdr-agent-state.ts"
-                )
             if not hook.is_file():
                 hook = terminal_executable().with_name(hook.name)
             launch_arguments.extend(["--extension", str(hook)])
 
         # Pi's native session picker scans `--session-dir`; isolate each member's directory
-        # and block user-global extensions, prompt templates, skills, and untrusted repo MCP
-        # configs (`--no-approve`, plus `--no-mcp` whenever no ForeRSI tools are attached).
+        # and block user-global extensions, prompt templates, and skills (explicit `--extension`
+        # and `--skill` flags still load ForeRSI's IPC/MCP bridges and mounted session skills).
         launch_arguments.extend(
             [
                 "--session-dir",
                 str(self.session_directory),
                 "--session",
                 str(self.record_file),
-                "--no-approve",
-                *(["--no-mcp"] if not self.tools else []),
                 "--no-extensions",
                 "--no-prompt-templates",
                 "--no-skills",
@@ -474,13 +428,15 @@ class PiAgentRuntime(AgentRuntime):
                 launch_arguments.extend(["--skill", str(skill_dir)])
         effective_model = adapt_pi_google_model_provider(
             self.agent_config.model,
-            environment=resolved_env,
+            environment=effective_env,
         )
         if effective_model is not None:
             launch_arguments.extend(["--model", effective_model])
         if self.agent_config.effort is not None:
             launch_arguments.extend(["--thinking", self.agent_config.effort])
-        instructions = self._write_instructions_if_unfrozen(system_prompt)
+        instructions = self.get_agent_file_path(".instructions.md")
+        if system_prompt is not None:
+            write_private_text(instructions, system_prompt)
         if instructions.is_file():
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         self.acknowledge_profile_reload()
@@ -496,25 +452,17 @@ class PiAgentRuntime(AgentRuntime):
             return True
         await self.stop_headless_process()
         executable = await self.ensure_installed()
-
-        def _prepare_headless_launch() -> tuple[list[str], dict[str, str]]:
-            prompt = self.effective_system_prompt()
-            self.prepare_dormant_identity(system_prompt=prompt)
-            environment = apply_harness_profile_environment(
-                "pi",
-                profile_id=self.resolve_member_oauth_profile_id(),
-                extra_overrides=self.launch_environment(),
-            )
-            command = self.build_launch_command(
-                executable,
-                system_prompt=prompt,
-                headless=True,
-                effective_env=environment,
-            )
-            self.ensure_agent_working_directory()
-            return command, environment
-
-        command, environment = await asyncio.to_thread(_prepare_headless_launch)
+        self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+        command = self.build_launch_command(
+            executable,
+            system_prompt=self.effective_system_prompt(),
+            headless=True,
+        )
+        environment = apply_harness_profile_environment(
+            "pi",
+            profile_id=self.resolve_member_oauth_profile_id(),
+            extra_overrides=self.launch_environment(),
+        )
         self.headless_process, self.headless_job = await spawn_headless_tree(
             command,
             cwd=self.agent_working_directory,
@@ -558,22 +506,23 @@ class PiAgentRuntime(AgentRuntime):
             return
         if process.stdin is not None:
             with suppress(OSError):
-                if not process.stdin.is_closing():
-                    process.stdin.close()
-        await terminate_process_tree(
-            process,
-            timeout=0.5,
-            job=job,
-            assume_pgrp_leader=(os.name != "nt"),
-        )
-        if self.last_isolated_pi_dir is not None:
-            await asyncio.to_thread(sync_isolated_pi_credentials, self.last_isolated_pi_dir)
+                process.stdin.close()
+        if process.returncode is None and os.name != "nt":
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(process.pid, signal.SIGTERM)
+            with suppress(TimeoutError, OSError):
+                async with asyncio.timeout(0.5):
+                    await process.wait()
+        await terminate_ephemeral_tree(process, job)
+        with suppress(BaseException):
+            await process.wait()
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
         self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.session_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        self._write_instructions_if_unfrozen(system_prompt)
+        if system_prompt is not None:
+            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
 
     async def archive_active_conversation(self) -> bool:
         """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
@@ -662,38 +611,19 @@ class PiAgentRuntime(AgentRuntime):
                 await self.finalize_kicked_pane_and_permits()
 
     def on_session_credentials_updated(self) -> None:
-        """Clear cached Pi compaction budget and isolated dir hint when dormant credentials change."""
+        """Clear cached Pi compaction budget when dormant credentials change."""
         self.live_auto_compact_tokens = None
-        self.last_isolated_pi_dir = None
-
-    def profile_config_dir_hint(self) -> Path | None:
-        """Return the active isolated Pi config directory without touching disk or locks."""
-        return self.last_isolated_pi_dir
-
-    def frozen_system_prompt_on_disk(self) -> str | None:
-        """Return the frozen `.instructions.md` system prompt on disk for an active conversation."""
-        if not self.has_saved_conversation():
-            return None
-        instructions = self.get_agent_file_path(".instructions.md")
-        if not instructions.is_file():
-            return None
-        with suppress(OSError, UnicodeDecodeError):
-            body = instructions.read_text(encoding="utf-8", errors="replace").strip()
-            return body or None
-        return None
 
     def refresh_agent_config(self) -> None:
-        """Refresh instructions for fresh conversations; freeze prefix on established ones."""
+        """Refresh instructions and reconnect when the live daemon needs new launch settings."""
         if self.sync_profile_reload_if_needed():
             self.on_session_credentials_updated()
-        has_live_conversation = self.has_saved_conversation()
         instructions = self.get_agent_file_path(".instructions.md")
         prompt = self.effective_system_prompt()
-        if not has_live_conversation and instructions.is_file() and prompt is not None:
+        if instructions.is_file() and prompt is not None:
             write_private_text(instructions, prompt)
-        if not has_live_conversation and (
-            self.launched_skill_directories != self.skill_directories
-            or (self.headless_active and self.launched_system_prompt != prompt)
+        if self.launched_skill_directories != self.skill_directories or (
+            self.headless_active and self.launched_system_prompt != prompt
         ):
             self.config_restart_pending = True
         if self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens:
@@ -701,28 +631,13 @@ class PiAgentRuntime(AgentRuntime):
             self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
-        """Expose a whitelist-projected `PI_CODING_AGENT_DIR`, key overrides, and context scope."""
-        profile_id = self.resolve_member_oauth_profile_id()
-        base_overrides = {
-            **self.agent_config.environment_variables,
-            **harness_launch_environment_overrides("pi", profile_id=profile_id),
-            **self.member_session_key_overrides(),
-        }
-        raw_pi_dir = base_overrides.get("PI_CODING_AGENT_DIR")
-        expanded_pi_dir = safe_expanduser(raw_pi_dir) if raw_pi_dir else None
-        source_pi_dir = (
-            expanded_pi_dir.resolve()
-            if expanded_pi_dir is not None
-            else resolve_profile_config_dir("pi", profile_id, ensure_links=True).resolve()
-        )
-        isolated_pi_dir = stage_isolated_pi_dir(
-            source_pi_dir,
-            self.get_agent_file_path(".isolated-pi"),
-        )
-        self.last_isolated_pi_dir = isolated_pi_dir
+        """Expose `PI_CODING_AGENT_DIR`, session key overrides, context scope, and entry flag."""
         return {
-            **base_overrides,
-            "PI_CODING_AGENT_DIR": str(isolated_pi_dir),
+            **harness_launch_environment_overrides(
+                "pi",
+                profile_id=self.resolve_member_oauth_profile_id(),
+            ),
+            **self.member_session_key_overrides(),
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
         }
@@ -749,8 +664,12 @@ class PiAgentRuntime(AgentRuntime):
         return self.remote_compacting or self.remote_active_tools > 0
 
     async def refresh_foreground_work_state(self) -> None:
-        """Re-poll `GET /state` so post-submission compaction or tool starts defer `/complete-step`."""
-        if self.ipc_endpoint is None or self.closed or self.pending_settled_seq is None:
+        """Re-poll `GET /state` while compaction or foreground tools keep `/complete-step` deferred."""
+        if (
+            not (self.remote_compacting or self.remote_active_tools > 0)
+            or self.ipc_endpoint is None
+            or self.closed
+        ):
             return
         with suppress(OSError, TimeoutError, httpx2.HTTPError, ValueError):
             async with asyncio.timeout(2.0), self.ipc_client() as client:
@@ -814,7 +733,7 @@ class PiAgentRuntime(AgentRuntime):
         the terminal server, so this handshake refreshes `agent` until both channels agree on the
         active `.jsonl` transcript.
         """
-        last_error: BaseException | None = None
+        last_error: RuntimeError | None = None
         try:
             async with asyncio.timeout(self.readiness_timeout_seconds):
                 current = agent
@@ -822,7 +741,7 @@ class PiAgentRuntime(AgentRuntime):
                     try:
                         await self.bind_live_session(current, connect_retries=7)
                         return
-                    except (RuntimeError, OSError, httpx2.HTTPError) as error:
+                    except RuntimeError as error:
                         last_error = error
                         await asyncio.sleep(0.05)
                         refreshed = await self.get_agent()
@@ -831,7 +750,7 @@ class PiAgentRuntime(AgentRuntime):
                         current = refreshed
         except TimeoutError as error:
             if last_error is not None:
-                raise RuntimeError(str(last_error)) from error
+                raise last_error from error
             raise
 
     async def send_message(
@@ -964,8 +883,6 @@ class PiAgentRuntime(AgentRuntime):
             await super().stop_agent_runtime(fast=fast)
         finally:
             self.cleanup_ipc_endpoint()
-            if self.last_isolated_pi_dir is not None:
-                await asyncio.to_thread(sync_isolated_pi_credentials, self.last_isolated_pi_dir)
 
     @classmethod
     def has_saved_member(
@@ -1196,13 +1113,13 @@ class PiAgentRuntime(AgentRuntime):
                 endpoint["socket_path"] = socket_path
                 return endpoint
             shutil.rmtree(socket_dir, ignore_errors=True)
-        port_file = self.get_agent_file_path(f".ipc-port-{secrets.token_hex(6)}")
-        port_file.unlink(missing_ok=True)
-        endpoint["port_file"] = str(port_file)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            endpoint["port"] = listener.getsockname()[1]
         return endpoint
 
     def cleanup_ipc_endpoint(self) -> None:
-        """Remove this member's temporary IPC socket directory, port file, and `.ipc-token` file."""
+        """Remove this member's temporary IPC socket directory and `.ipc-token` file."""
         self.remote_compacting = False
         self.remote_active_tools = 0
         self.remote_idle = True
@@ -1210,26 +1127,10 @@ class PiAgentRuntime(AgentRuntime):
         self.get_agent_file_path(".ipc-token").unlink(missing_ok=True)
         if endpoint is None:
             return
-        if port_file := endpoint.get("port_file"):
-            Path(port_file).unlink(missing_ok=True)
         if socket_path := endpoint.get("socket_path"):
             Path(socket_path).unlink(missing_ok=True)
         if socket_dir := endpoint.get("socket_dir"):
             shutil.rmtree(socket_dir, ignore_errors=True)
-
-    def _resolve_ipc_port(self, endpoint: "IpcEndpoint") -> int:
-        """Read the current ephemeral loopback port published by `ipc.ts` on each connection."""
-        port_file_raw = endpoint.get("port_file")
-        if not port_file_raw:
-            raise ConnectionRefusedError("Pi IPC port file is not configured.")
-        try:
-            raw_port = Path(port_file_raw).read_text(encoding="utf-8").strip()
-            parsed_port = int(raw_port)
-        except (OSError, ValueError) as error:
-            raise ConnectionRefusedError("Pi IPC port file is not ready yet.") from error
-        if not (1 <= parsed_port <= 65535):
-            raise ConnectionRefusedError(f"Pi IPC published invalid port {parsed_port!r}.")
-        return parsed_port
 
     def ipc_client(self, *, connect_retries: int = 0) -> httpx2.AsyncClient:
         """Construct an `httpx2.AsyncClient` authenticated with this member's IPC bearer token."""
@@ -1240,9 +1141,7 @@ class PiAgentRuntime(AgentRuntime):
         transport = httpx2.AsyncHTTPTransport(
             uds=socket_path, retries=connect_retries, trust_env=False
         )
-        base_url = (
-            "http://pi" if socket_path else f"http://127.0.0.1:{self._resolve_ipc_port(endpoint)}"
-        )
+        base_url = "http://pi" if socket_path else f"http://127.0.0.1:{endpoint['port']}"
         return httpx2.AsyncClient(
             base_url=base_url,
             transport=transport,
@@ -1270,57 +1169,8 @@ class PiAgentRuntime(AgentRuntime):
         model: str | None,
         environment: dict[str, str],
     ) -> tuple[bool, str | None]:
-        """Probe offline whether Pi has valid credentials, caching positive checks on disk."""
+        """Probe offline whether Pi has valid credentials, returning `(ready, required_provider)`."""
         model = adapt_pi_google_model_provider(model, environment=environment)
-        raw_pi_dir = (environment.get("PI_CODING_AGENT_DIR") or "").strip()
-        expanded_pi_dir = safe_expanduser(raw_pi_dir) if raw_pi_dir else None
-        pi_dir = (
-            expanded_pi_dir.resolve()
-            if expanded_pi_dir is not None
-            else default_harness_config_dir("pi").resolve()
-        )
-        env_key_digest = hashlib.sha256(
-            "\0".join(
-                f"{name}={hashlib.sha256(val.encode('utf-8')).hexdigest()[:12]}"
-                for name in sorted(PI_AMBIENT_KEY_ENV_VARS)
-                if (val := (environment.get(name) or "").strip())
-            ).encode("utf-8")
-        ).hexdigest()[:12]
-        cache_namespace = f"pi:{pi_dir}:{model or '*'}:{env_key_digest}"
-        watched_paths = (
-            pi_dir / "auth.json",
-            pi_dir / "settings.json",
-            pi_dir / "models.json",
-            pi_dir / "models-store.json",
-        )
-        probe_provider: list[str | None] = [None]
-
-        async def _run_uncached_probe() -> bool:
-            ready, required_provider = await cls._probe_credentials_uncached(
-                executable,
-                model=model,
-                environment=environment,
-            )
-            probe_provider[0] = required_provider
-            return ready
-
-        ready = await cached_account_auth_probe(
-            cache_namespace,
-            executable,
-            watched_paths,
-            _run_uncached_probe,
-        )
-        return ready, (None if ready else probe_provider[0])
-
-    @classmethod
-    async def _probe_credentials_uncached(
-        cls,
-        executable: Path,
-        *,
-        model: str | None,
-        environment: dict[str, str],
-    ) -> tuple[bool, str | None]:
-        """Run Pi's offline Node credential probe without reading `auth_probe_cache.json`."""
         if model is not None:
             _, stdout, stderr = await run_auth_probe(
                 [str(executable), "auth", "check", "--model", model, "--no-refresh", "--json"],
@@ -1423,7 +1273,7 @@ class PiAgentRuntime(AgentRuntime):
     ) -> str | None:
         """Query offline `pi --mode rpc` `get_state` for the authoritative `provider/id` model.
 
-        Called by `run_ephemeral_subagent_with_failover` before launching a
+        Called by `AgentRuntime.run_ephemeral_subagent_with_failover` before launching a
         `--budget`-capped subagent so Pi itself evaluates `settings.json` (`enabledModels`
         wildcards and `defaultProvider`/`defaultModel`), custom `models.json` catalogs, and
         fuzzy `--model` patterns with zero network calls and zero token spend.
@@ -1613,29 +1463,14 @@ class PiAgentRuntime(AgentRuntime):
             max_cost_usd=max_cost_usd,
             pricing_overrides=load_pricing_overrides(),
         )
-        raw_pi_dir = (environment.get("PI_CODING_AGENT_DIR") or "").strip()
-        expanded_pi_dir = safe_expanduser(raw_pi_dir) if raw_pi_dir else None
-        source_pi_dir = (
-            expanded_pi_dir.resolve()
-            if expanded_pi_dir is not None
-            else resolve_profile_config_dir("pi", effective_profile, ensure_links=True).resolve()
+        stdout, stderr, code, timed_out = await run_headless_cli(
+            cmd,
+            cwd=cwd,
+            stdin_text=prompt,
+            env=environment,
+            timeout_seconds=timeout_seconds,
+            stop_on_stdout_line=accumulator.observe_line,
         )
-        with TemporaryDirectory(prefix="forersi-pi-iso-") as isolated_root:
-            isolated_pi_dir = await asyncio.to_thread(
-                stage_isolated_pi_dir, source_pi_dir, Path(isolated_root)
-            )
-            isolated_env = {**environment, "PI_CODING_AGENT_DIR": str(isolated_pi_dir)}
-            try:
-                stdout, stderr, code, timed_out = await run_headless_cli(
-                    cmd,
-                    cwd=cwd,
-                    stdin_text=prompt,
-                    env=isolated_env,
-                    timeout_seconds=timeout_seconds,
-                    stop_on_stdout_line=accumulator.observe_line,
-                )
-            finally:
-                await asyncio.to_thread(sync_isolated_pi_credentials, isolated_pi_dir)
         if accumulator.unpriced_model is not None and max_cost_usd is not None:
             raise unpriced_budget_model_error(repr(accumulator.unpriced_model))
         parsed = accumulator.build_result(stdout)

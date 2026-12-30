@@ -118,9 +118,11 @@
         <text x="37" y="482" class="mono" font-size="11.5" fill="#0f172a">knowledge-1</text>
         <text x="202" y="482" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">3 篇</text>
     <line x1="0" y1="664" x2="216" y2="664" stroke="#e2e8f0"/>
-    <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">✓ 已完成 · 61.9h</text>
-    <rect x="10" y="691" width="196" height="22" rx="4" fill="#f0fdf4" stroke="#86efac"/>
-    <text x="108" y="706" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#15803d">▶ 恢复运行</text>
+    <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">● 已完成 · 61.9h</text>
+    <rect x="10" y="691" width="94" height="22" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="57" y="706" text-anchor="middle" class="sans" font-size="11" fill="#334155">⏸ 暂停</text>
+    <rect x="112" y="691" width="94" height="22" rx="4" fill="#fff5f5" stroke="#fecaca"/>
+    <text x="159" y="706" text-anchor="middle" class="sans" font-size="11" fill="#dc2626">■ 终止</text>
     <text x="12" y="730" class="mono" font-size="10.8" fill="#64748b">后台</text>
     <text x="82" y="730" class="mono" font-size="10.8" fill="#2563eb">EN/中</text>
     <text x="140" y="730" class="mono" font-size="10.8" fill="#64748b">菜单</text>
@@ -197,9 +199,11 @@
         <text x="37" y="482" class="mono" font-size="11.5" fill="#0f172a">knowledge-1</text>
         <text x="202" y="482" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">3 篇</text>
     <line x1="0" y1="664" x2="216" y2="664" stroke="#e2e8f0"/>
-    <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">✓ 已完成 · 61.9h</text>
-    <rect x="10" y="691" width="196" height="22" rx="4" fill="#f0fdf4" stroke="#86efac"/>
-    <text x="108" y="706" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#15803d">▶ 恢复运行</text>
+    <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">● 已完成 · 61.9h</text>
+    <rect x="10" y="691" width="94" height="22" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="57" y="706" text-anchor="middle" class="sans" font-size="11" fill="#334155">⏸ 暂停</text>
+    <rect x="112" y="691" width="94" height="22" rx="4" fill="#fff5f5" stroke="#fecaca"/>
+    <text x="159" y="706" text-anchor="middle" class="sans" font-size="11" fill="#dc2626">■ 终止</text>
     <text x="12" y="730" class="mono" font-size="10.8" fill="#64748b">后台</text>
     <text x="82" y="730" class="mono" font-size="10.8" fill="#2563eb">EN/中</text>
     <text x="140" y="730" class="mono" font-size="10.8" fill="#64748b">菜单</text>
@@ -399,9 +403,11 @@
         <text x="37" y="482" class="mono" font-size="11.5" fill="#0f172a">knowledge-1</text>
         <text x="202" y="482" text-anchor="end" class="mono" font-size="10.2" fill="#64748b">3 篇</text>
     <line x1="0" y1="664" x2="216" y2="664" stroke="#e2e8f0"/>
-    <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">✓ 已完成 · 61.9h</text>
-    <rect x="10" y="691" width="196" height="22" rx="4" fill="#f0fdf4" stroke="#86efac"/>
-    <text x="108" y="706" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#15803d">▶ 恢复运行</text>
+    <text x="14" y="682" class="mono" font-size="11.2" font-weight="600" fill="#15803d">● 已完成 · 61.9h</text>
+    <rect x="10" y="691" width="94" height="22" rx="4" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="57" y="706" text-anchor="middle" class="sans" font-size="11" fill="#334155">⏸ 暂停</text>
+    <rect x="112" y="691" width="94" height="22" rx="4" fill="#fff5f5" stroke="#fecaca"/>
+    <text x="159" y="706" text-anchor="middle" class="sans" font-size="11" fill="#dc2626">■ 终止</text>
     <text x="12" y="730" class="mono" font-size="10.8" fill="#64748b">后台</text>
     <text x="82" y="730" class="mono" font-size="10.8" fill="#2563eb">EN/中</text>
     <text x="140" y="730" class="mono" font-size="10.8" fill="#64748b">菜单</text>

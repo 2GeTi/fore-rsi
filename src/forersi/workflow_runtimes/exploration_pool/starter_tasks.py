@@ -17,8 +17,6 @@ from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
-from forersi.utils.paths import safe_expanduser
-
 __all__ = [
     "available_builtin_task_names",
     "builtin_task_data_dir",
@@ -98,17 +96,15 @@ def resolve_task_path(task: Path | str) -> Path | None:
     """Resolve a `--task` value to an existing local Markdown file or a built-in starter task.
 
     Called by `cli.validation.validate_config`, `sessions.host`, and
-    `session_config.conflicting_new_session_options`. Existing local files always take precedence
+    `WorkflowRunner.conflicting_new_session_options`. Existing local files always take precedence
     over built-in starter task names. Returns `None` when no local file or built-in starter matches.
     """
     raw_text = str(task).strip()
     if not raw_text:
         return None
-    expanded = safe_expanduser(raw_text)
-    if expanded is not None:
-        with suppress(OSError):
-            if expanded.is_file():
-                return expanded.resolve()
+    expanded = Path(raw_text).expanduser()
+    if expanded.is_file():
+        return expanded.resolve()
     return discover_builtin_tasks().get(raw_text)
 
 
@@ -128,12 +124,11 @@ def builtin_task_name_for_path(path_or_raw: Path | str) -> str | None:
         return raw_text
 
     builtin_tasks = discover_builtin_tasks()
-    local_candidate = safe_expanduser(raw_text)
+    local_candidate = Path(raw_text).expanduser()
     exists_locally = False
-    if local_candidate is not None:
-        with suppress(OSError):
-            exists_locally = local_candidate.is_file()
-    if exists_locally and local_candidate is not None:
+    with suppress(OSError):
+        exists_locally = local_candidate.is_file()
+    if exists_locally:
         with suppress(OSError):
             resolved_candidate = local_candidate.resolve()
             for task_name, builtin_path in builtin_tasks.items():

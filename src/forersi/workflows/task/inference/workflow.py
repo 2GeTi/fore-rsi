@@ -46,7 +46,6 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     """
 
     workflow_name = "task-inference"
-    default_requires_warm_state_hygiene: ClassVar[bool] = True
     skills: ClassVar[tuple[str | Path, ...]] = ("inference",)
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, DEFAULT_PROMPTS_DIR)
     knowledge: ClassVar[tuple[str | Path, ...]] = ("general", "inference")

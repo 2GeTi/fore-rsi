@@ -43,13 +43,13 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
     normalize_path_key,
 )
 from forersi.config import AgentConfig
-from forersi.utils.paths import replace_path, safe_expanduser, write_private_text
+from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import collect_workspace_code_footprint
 from forersi.workflow_runtimes.handoffs.briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
 )
-from forersi.workflow_runtimes.handoffs.register_projection import match_sensitive_principle_paths
+from forersi.workflow_runtimes.handoffs.register import match_sensitive_principle_paths
 
 __all__ = [
     "compute_touched_file_line_deltas",
@@ -323,7 +323,8 @@ def extract_planned_register_paths(register_text: str) -> list[str]:
 def resolve_host_cli_transcript(resolved_root: Path) -> HostTranscriptBinding:
     """Resolve the active host CLI transcript via explicit env vars or exact `cwd` header match (zero `ps`)."""
     mcp_addr = os.environ.get("FORERSI_MCP_ADDRESS_FILE", "").strip()
-    if mcp_addr and (mcp_path := safe_expanduser(mcp_addr)) is not None:
+    if mcp_addr:
+        mcp_path = Path(mcp_addr).expanduser()
         decoded = decode_member_entry(mcp_path.name)
         if decoded is not None and len(mcp_path.parents) >= 3:
             session_dir = mcp_path.parents[2]
@@ -343,9 +344,9 @@ def resolve_host_cli_transcript(resolved_root: Path) -> HostTranscriptBinding:
     agy_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     if agy_cid:
         app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
-        if app_data and (app_data_path := safe_expanduser(app_data)) is not None:
+        if app_data:
             explicit_agy = (
-                app_data_path
+                Path(app_data).expanduser()
                 / "brain"
                 / agy_cid
                 / ".system_generated"
@@ -369,20 +370,19 @@ def resolve_host_cli_transcript(resolved_root: Path) -> HostTranscriptBinding:
             )
 
     pi_env = os.environ.get("PI_SESSION_FILE", "").strip()
-    if pi_env and (pi_path := safe_expanduser(pi_env)) is not None and pi_path.is_file():
+    if pi_env and Path(pi_env).expanduser().is_file():
         return HostTranscriptBinding(
             status="bound",
             harness="pi",
-            transcript_path=pi_path.resolve(),
+            transcript_path=Path(pi_env).expanduser().resolve(),
             detail="env=PI_SESSION_FILE",
         )
 
     claude_sid = os.environ.get("CLAUDE_SESSION_ID", "").strip()
     if claude_sid:
-        claude_base = (
-            safe_expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "")
-            or (Path.home() / ".claude")
-        )
+        claude_base = Path(
+            os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")
+        ).expanduser()
         projects_dir = claude_base / "projects"
         if projects_dir.is_dir():
             for cand in sorted(projects_dir.rglob(f"{claude_sid}.jsonl")):
@@ -396,10 +396,7 @@ def resolve_host_cli_transcript(resolved_root: Path) -> HostTranscriptBinding:
 
     codex_tid = os.environ.get("CODEX_THREAD_ID", "").strip()
     if codex_tid:
-        codex_base = (
-            safe_expanduser(os.environ.get("CODEX_HOME") or "")
-            or (Path.home() / ".codex")
-        )
+        codex_base = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
         sessions_dir = codex_base / "sessions"
         if sessions_dir.is_dir():
             matches = sorted(
@@ -428,16 +425,12 @@ def match_host_transcript_by_exact_cwd(resolved_root: Path) -> HostTranscriptBin
     def norm_cwd(raw_value: object) -> str:
         if not isinstance(raw_value, str) or not raw_value.strip():
             return ""
-        if (expanded := safe_expanduser(raw_value)) is not None:
-            with suppress(OSError):
-                return os.path.normcase(str(expanded.resolve()))
+        with suppress(OSError):
+            return os.path.normcase(str(Path(raw_value).expanduser().resolve()))
         return os.path.normcase(raw_value.strip())
 
     claude_projects = (
-        (
-            safe_expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "")
-            or (Path.home() / ".claude")
-        )
+        Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")).expanduser()
         / "projects"
     )
     if claude_projects.is_dir():
@@ -467,8 +460,7 @@ def match_host_transcript_by_exact_cwd(resolved_root: Path) -> HostTranscriptBin
                                     break
 
     codex_sessions = (
-        (safe_expanduser(os.environ.get("CODEX_HOME") or "") or (Path.home() / ".codex"))
-        / "sessions"
+        Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser() / "sessions"
     )
     if codex_sessions.is_dir():
         for jf in codex_sessions.rglob("rollout-*.jsonl"):
@@ -491,10 +483,7 @@ def match_host_transcript_by_exact_cwd(resolved_root: Path) -> HostTranscriptBin
                             matched.append((st.st_mtime, "codex", jf.resolve()))
 
     pi_sessions = (
-        (
-            safe_expanduser(os.environ.get("PI_CODING_AGENT_DIR") or "")
-            or (Path.home() / ".pi" / "agent")
-        )
+        Path(os.environ.get("PI_CODING_AGENT_DIR") or (Path.home() / ".pi" / "agent")).expanduser()
         / "sessions"
     )
     if pi_sessions.is_dir():

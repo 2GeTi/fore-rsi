@@ -1,44 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Pure Textual-free layout and card builders for `sidecar-{knowledge,checker,watchdog}` graphs.
+"""Layout and pre-baked card builders for `sidecar-{knowledge,checker,watchdog}` upper graphs.
 
-Computes deterministic `SidecarGraphLayout` placements (`RenderedCard`s, swimlane banners, and
-canvas bounds) and routes orthogonal wires onto `DagWireGrid` with zero Textual or `WorkProgressApp`
-dependencies:
-- `_layout_knowledge_graph`: category swimlanes + cycle-safe Section-8 `.md` cross-link wires
-  routed through conflict-free interval-colored gutters + runnable `<slug>/` script badges.
-- `_layout_checker_graph`: parent-child verification verdict DAG (`Approved`,
-  `Not passed`, `Reviewing`, and `Knowledge verified`) with model pairings and `review_durations.jsonl`
-  durations (plus truthful unlinked cards on narrow `375px` panes).
-- `_layout_watchdog_graph`: chronological supervision waves with real `#review_number`s,
+Renders `SidecarViewProjection` domain nodes onto `ExplorationGraph`'s `VirtualizedCardCanvas`
+buffers (`cards`, `node_boxes`, `node_regions`, `edge_bits`, and directional arrowheads):
+- `_render_knowledge_sidecar_graph`: category swimlanes + cycle-safe Section-8 `.md` cross-link
+  wires routed through conflict-free interval-colored gutters + runnable `<slug>/` script badges.
+- `_render_checker_sidecar_graph`: parent-child verification verdict DAG (`Adopted`,
+  `Stepping stone`, `Not passed`, `Reviewing`, and `Knowledge verified`) with model pairings and
+  `review_durations.jsonl` review durations (plus truthful unlinked cards on narrow `375px` panes).
+- `_render_watchdog_sidecar_graph`: chronological supervision waves with real `#review_number`s,
   intervention action semantics, and `★ Strategic reflection` milestone cards.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from rich.text import Text
+from textual.geometry import Region
 
-from forersi.config import UiLanguage
-from forersi.reporting import BASELINE_ID, ComparisonKey, MeasuredBaseline
-from forersi.ui.tui.work_progress.graphs.canvas_geometry import (
-    ARROWHEAD,
+from forersi.reporting import BASELINE_ID
+from forersi.ui.tui.work_progress.graphs.canvas_view import (
     LINE_DOWN,
     LINE_LEFT,
     LINE_RIGHT,
     LINE_UP,
-    NARROW_VIEWPORT_THRESHOLD,
     node_midpoint,
 )
 from forersi.ui.tui.work_progress.graphs.dag_layout import (
     CANVAS_PAD_X,
     CANVAS_PAD_Y,
+    CARD_HEIGHT,
+    GUTTER_WIDTH,
     ROW_GAP,
-    GraphNode,
     RenderedCard,
     cell_width,
     format_parent_lineage_tag,
@@ -48,16 +46,7 @@ from forersi.ui.tui.work_progress.graphs.dag_layout import (
     nodes_equal,
     wrap_card_title,
 )
-from forersi.ui.tui.work_progress.graphs.dag_wire_grid import (
-    ARROWHEAD_DOWN,
-    ARROWHEAD_LEFT,
-    DagWireGrid,
-)
-from forersi.ui.tui.work_progress.graphs.exploration_card_projection import (
-    ZoomMetrics,
-    build_card_metric_or_stage_rows,
-)
-from forersi.ui.tui.work_progress.graphs.sidecar_models import (
+from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CheckerVerdictNode,
     KnowledgeCardNode,
     SidecarViewProjection,
@@ -68,74 +57,50 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
+    COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
     compact_author_badge,
     compact_model_badge,
     localize_knowledge_category,
-    translate,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, format_minute_duration
+from forersi.workflow_runtimes.exploration_pool import format_minute_duration
+
+if TYPE_CHECKING:
+    from forersi.ui.tui.work_progress.graphs.dag_layout import GraphNode
+    from forersi.ui.tui.work_progress.graphs.exploration_graph import ExplorationGraph
 
 __all__ = [
-    "SidecarGraphLayout",
-    "build_sidecar_graph_layout",
+    "ARROWHEAD_DOWN",
+    "ARROWHEAD_LEFT",
+    "render_sidecar_exploration_graph",
 ]
 
-
-@dataclass(frozen=True, slots=True)
-class SidecarGraphLayout:
-    """Pure positioned cards, 1-row swimlane banners, and canvas dimensions for a sidecar graph."""
-
-    cards: tuple[RenderedCard, ...] = ()
-    banners: tuple[tuple[int, int, int, Text], ...] = ()
-    canvas_width: int = 0
-    canvas_height: int = 0
+ARROWHEAD_LEFT = "◄"
+ARROWHEAD_DOWN = "▼"
+_NARROW_GRAPH_THRESHOLD = 86
 
 
-def build_sidecar_graph_layout(
+def render_sidecar_exploration_graph(
+    graph: ExplorationGraph,
     projection: SidecarViewProjection,
     *,
-    wires: DagWireGrid,
     selected: GraphNode | None,
-    zoom: ZoomMetrics,
-    viewport_width: int,
-    language: UiLanguage,
-    live: bool,
-    effective_baselines: Mapping[ComparisonKey, MeasuredBaseline],
-    effective_items_by_id: Mapping[str, ExplorationItem],
-    inactive_label_for: Callable[[ExplorationItem], str | None],
-) -> SidecarGraphLayout:
-    """Dispatch `projection` to its family layout builder, writing orthogonal wires onto `wires`."""
+) -> tuple[int, int]:
+    """Dispatch `projection` to its family-specific layout and return `(canvas_width, canvas_height)`."""
     if projection.family == "knowledge":
-        return _layout_knowledge_graph(
-            projection.knowledge_nodes,
-            wires=wires,
-            selected=selected,
-            zoom=zoom,
-            viewport_width=viewport_width,
-            language=language,
-        )
+        return _render_knowledge_sidecar_graph(graph, projection.knowledge_nodes, selected=selected)
     if projection.family == "checker":
-        return _layout_checker_graph(
-            projection.checker_nodes,
-            wires=wires,
-            selected=selected,
-            zoom=zoom,
-            viewport_width=viewport_width,
-            language=language,
-            live=live,
-            effective_baselines=effective_baselines,
-            effective_items_by_id=effective_items_by_id,
-            inactive_label_for=inactive_label_for,
-        )
-    return _layout_watchdog_graph(
-        projection.watchdog_nodes,
-        wires=wires,
-        selected=selected,
-        zoom=zoom,
-        viewport_width=viewport_width,
-        language=language,
+        return _render_checker_sidecar_graph(graph, projection.checker_nodes, selected=selected)
+    return _render_watchdog_sidecar_graph(graph, projection.watchdog_nodes, selected=selected)
+
+
+def _viewport_cols(graph: ExplorationGraph) -> int:
+    """Return usable viewport width in terminal columns (`0` before initial layout)."""
+    return (
+        graph.scrollable_content_region.width
+        or graph.size.width
+        or getattr(graph.app.size, "width", 0)
     )
 
 
@@ -144,18 +109,21 @@ def build_sidecar_graph_layout(
 # ----------------------------------------------------------------------
 
 
-def _layout_knowledge_graph(
+def _render_knowledge_sidecar_graph(
+    graph: ExplorationGraph,
     nodes: Sequence[KnowledgeCardNode],
     *,
-    wires: DagWireGrid,
     selected: GraphNode | None,
-    zoom: ZoomMetrics,
-    viewport_width: int,
-    language: UiLanguage,
-) -> SidecarGraphLayout:
-    """Place 9-section knowledge cards in category swimlanes and route Section-8 cross-links."""
+) -> tuple[int, int]:
+    """Render 9-section knowledge cards in category swimlanes with Section-8 association wires."""
     if not nodes:
-        return SidecarGraphLayout()
+        return (0, 0)
+
+    lang = graph.app.language
+    scale = graph.zoom_percent / 100
+    is_mini = graph.zoom_percent <= 50
+    is_compact = graph.zoom_percent < 100
+    view_w = _viewport_cols(graph)
 
     by_rel = {n.entry.relative_path: n for n in nodes}
     by_cat: dict[str, list[KnowledgeCardNode]] = defaultdict(list)
@@ -183,34 +151,29 @@ def _layout_knowledge_graph(
     )
     undirected_count = len({frozenset((u, v)) for u, v in directed_edges})
 
-    is_narrow = 0 < viewport_width < NARROW_VIEWPORT_THRESHOLD
+    is_narrow = 0 < view_w < _NARROW_GRAPH_THRESHOLD
     pad_x = 2 if is_narrow else CANVAS_PAD_X
     if is_narrow or len(ordered_cats) <= 1:
         grid_cols = 1
         est_lanes = min(max(1, undirected_count), 4 if is_narrow else 6) if directed_edges else 0
         bus_margin = (2 + est_lanes) if directed_edges else 0
         col_w = (
-            min(46, max(24, (viewport_width or 42) - pad_x - bus_margin - 1))
+            min(46, max(24, (view_w or 42) - pad_x - bus_margin - 1))
             if is_narrow
-            else min(52, max(38, round(46 * zoom.scale)))
+            else min(52, max(38, round(46 * scale)))
         )
         gutter_w = max(8, 5 + est_lanes)
     else:
-        grid_cols = 3 if (len(ordered_cats) >= 6 and viewport_width >= 166) else 2
+        grid_cols = 3 if (len(ordered_cats) >= 6 and view_w >= 166) else 2
         est_lanes = min(max(2, undirected_count), 8)
-        gutter_w = max(9 if zoom.is_mini else 13, 6 + est_lanes)
-        avail = max(76, (viewport_width or 148) - 2 * pad_x - (grid_cols - 1) * gutter_w)
-        col_w = max(
-            28 if zoom.is_mini else 36,
-            min(52, round((avail // grid_cols) * min(1.15, zoom.scale))),
-        )
+        gutter_w = max(9 if is_mini else 13, 6 + est_lanes)
+        avail = max(76, (view_w or 148) - 2 * pad_x - (grid_cols - 1) * gutter_w)
+        col_w = max(28 if is_mini else 36, min(52, round((avail // grid_cols) * min(1.15, scale))))
 
     col_xs = [pad_x + c * (col_w + gutter_w) for c in range(grid_cols)]
     card_col_by_key: dict[str, int] = {}
     card_rect_by_key: dict[str, tuple[int, int, int, int]] = {}
     swimlane_gap_rows: list[int] = []
-    cards: list[RenderedCard] = []
-    banners: list[tuple[int, int, int, Text]] = []
 
     num_grid_rows = (len(ordered_cats) + grid_cols - 1) // grid_cols
     cur_y = CANVAS_PAD_Y
@@ -221,29 +184,34 @@ def _layout_knowledge_graph(
             cx = col_xs[g_col]
             cy = cur_y
             cat_nodes = by_cat[cat_slug]
-            cat_label = localize_knowledge_category(cat_titles[cat_slug], language)
+            cat_label = localize_knowledge_category(cat_titles[cat_slug], lang)
             count_tag = (
                 f"{len(cat_nodes)} 篇"
-                if language == "zh"
+                if lang == "zh"
                 else (
                     f"{len(cat_nodes)} card" if len(cat_nodes) == 1 else f"{len(cat_nodes)} cards"
                 )
             )
-            banners.append((cx, cy, col_w, _build_swimlane_header(cat_label, count_tag, width=col_w)))
+            banner = _build_swimlane_header(cat_label, count_tag, width=col_w)
+            graph.node_boxes[cx, cy] = (col_w, banner)
             cy += 1
 
             for node in cat_nodes:
                 card = _build_knowledge_card(
+                    graph,
                     node,
                     x=cx,
                     y=cy,
                     width=col_w,
                     link_count=len(link_neighbors.get(node.node_key, ())),
                     selected=nodes_equal(node, selected),
-                    zoom=zoom,
-                    language=language,
+                    is_mini=is_mini,
+                    is_compact=is_compact,
                 )
-                cards.append(card)
+                graph.cards.append(card)
+                graph.paint_card(card)
+                region = Region(cx, cy, col_w, card.height)
+                graph.node_regions[region] = node
                 card_col_by_key[node.node_key] = g_col
                 card_rect_by_key[node.node_key] = (cx, cy, col_w, card.height)
                 cy += card.height + ROW_GAP
@@ -257,7 +225,7 @@ def _layout_knowledge_graph(
             cur_y = row_bottom
 
     max_wire_x = _route_knowledge_links(
-        wires,
+        graph,
         directed_edges=directed_edges,
         card_col_by_key=card_col_by_key,
         card_rect_by_key=card_rect_by_key,
@@ -270,12 +238,7 @@ def _layout_knowledge_graph(
 
     used_cols = min(len(ordered_cats), grid_cols)
     right_edge = max(col_xs[used_cols - 1] + col_w, max_wire_x + 1)
-    return SidecarGraphLayout(
-        cards=tuple(cards),
-        banners=tuple(banners),
-        canvas_width=right_edge + (1 if is_narrow else CANVAS_PAD_X),
-        canvas_height=cur_y + CANVAS_PAD_Y,
-    )
+    return (right_edge + (1 if is_narrow else CANVAS_PAD_X), cur_y + CANVAS_PAD_Y)
 
 
 def _build_swimlane_header(title: str, right_tag: str, *, width: int) -> Text:
@@ -294,6 +257,7 @@ def _build_swimlane_header(title: str, right_tag: str, *, width: int) -> Text:
 
 
 def _build_knowledge_card(
+    graph: ExplorationGraph,
     node: KnowledgeCardNode,
     *,
     x: int,
@@ -301,8 +265,8 @@ def _build_knowledge_card(
     width: int,
     link_count: int,
     selected: bool,
-    zoom: ZoomMetrics,
-    language: UiLanguage,
+    is_mini: bool,
+    is_compact: bool,
 ) -> RenderedCard:
     """Build a `RenderedCard` for one 9-section `KnowledgeCardNode`."""
     origin_key = {
@@ -310,7 +274,7 @@ def _build_knowledge_card(
         "distill": "Distilled",
         "survey": "Survey prior",
     }.get(node.origin_kind, "Empirical")
-    origin_label = translate(origin_key, language)
+    origin_label = graph.app.tr(origin_key)
     if node.empirical_node_ids:
         ids_txt = ",".join(f"#{nid}" for nid in node.empirical_node_ids[:2])
         header_left = f"{origin_label} {ids_txt}"
@@ -318,14 +282,14 @@ def _build_knowledge_card(
         header_left = origin_label
 
     if node.script_count > 0:
-        header_right = translate("+{count} scripts", language).format(count=node.script_count)
+        header_right = graph.app.tr("+{count} scripts").format(count=node.script_count)
         header_right_style = COLOR_GREEN
     else:
         header_right = node.entry.slug[:14]
         header_right_style = "dim"
 
     inner_w = max(10, width - 4)
-    if zoom.is_mini:
+    if is_mini:
         return RenderedCard(
             node=node,
             x=x,
@@ -350,18 +314,16 @@ def _build_knowledge_card(
         )
 
     title_lines = wrap_card_title(node.entry.title, inner_w, max_lines=2)
-    lineage_tag = (
-        translate("{count} linked", language).format(count=link_count) if link_count > 0 else ""
-    )
+    lineage_tag = graph.app.tr("{count} linked").format(count=link_count) if link_count > 0 else ""
     if node.curation_turn > 0:
-        full_status = translate("Turn {turn} verified", language).format(turn=node.curation_turn)
-        short_status = translate("Verified T{turn}", language).format(turn=node.curation_turn)
+        full_status = graph.app.tr("Turn {turn} verified").format(turn=node.curation_turn)
+        short_status = graph.app.tr("Verified T{turn}").format(turn=node.curation_turn)
         needed = cell_width(f"✓ {full_status}") + (
             cell_width(lineage_tag) + 2 if lineage_tag else 0
         )
         status_label = full_status if needed <= inner_w else short_status
     else:
-        status_label = translate("Checker verified", language)
+        status_label = graph.app.tr("Checker verified")
 
     body_rows: list[Text] = []
     if node.script_names:
@@ -371,7 +333,7 @@ def _build_knowledge_card(
         script_row = Text(f"⚙ {scripts_joined}", style=COLOR_SKY, no_wrap=True)
         script_row.truncate(inner_w, overflow="ellipsis")
         body_rows.append(script_row)
-    if not zoom.is_compact and node.entry.summary:
+    if not is_compact and node.entry.summary:
         clean_sum = " ".join(node.entry.summary.replace("`", "").replace("**", "").split())
         sum_row = Text(clean_sum, style="dim", no_wrap=True)
         sum_row.truncate(inner_w, overflow="ellipsis")
@@ -428,7 +390,7 @@ def _allocate_interval_lane(
 
 
 def _route_knowledge_links(
-    wires: DagWireGrid,
+    graph: ExplorationGraph,
     *,
     directed_edges: set[tuple[str, str]],
     card_col_by_key: dict[str, int],
@@ -487,15 +449,15 @@ def _route_knowledge_links(
         if y0 == y1:
             lo, hi = (x0, x1) if x0 <= x1 else (x1, x0)
             for wx in range(lo, hi):
-                wires.add_bits(wx, y0, LINE_RIGHT, pairs)
-                wires.add_bits(wx + 1, y0, LINE_LEFT, pairs)
+                graph.add_edge_bits(wx, y0, LINE_RIGHT, pairs)
+                graph.add_edge_bits(wx + 1, y0, LINE_LEFT, pairs)
         elif x0 == x1:
             step = 1 if y1 > y0 else -1
             out_b = LINE_DOWN if step > 0 else LINE_UP
             in_b = LINE_UP if step > 0 else LINE_DOWN
             for wy in range(y0, y1, step):
-                wires.add_bits(x0, wy, out_b, pairs)
-                wires.add_bits(x0, wy + step, in_b, pairs)
+                graph.add_edge_bits(x0, wy, out_b, pairs)
+                graph.add_edge_bits(x0, wy + step, in_b, pairs)
 
     def _attach_card_to_track(
         card_x: int,
@@ -513,14 +475,15 @@ def _route_knowledge_links(
             if has_incoming_arrow:
                 arrow_pos = border_x + 1
                 stem_x = arrow_pos + 1
-                wires.set_arrow(arrow_pos, port_y, ARROWHEAD_LEFT, pairs)
+                graph.edge_arrows_left.add((arrow_pos, port_y))
+                graph.record_cell_lineages(arrow_pos, port_y, pairs)
                 # Explicitly set `LINE_LEFT` on `stem_x` so `stem_x == track_x` still forms `╮/╯/┤`.
-                wires.add_bits(stem_x, port_y, LINE_LEFT, pairs)
+                graph.add_edge_bits(stem_x, port_y, LINE_LEFT, pairs)
                 max_wire_x = max(max_wire_x, arrow_pos, stem_x, track_x)
                 if track_x > stem_x:
                     _connect_segment((stem_x, port_y), (track_x, port_y), pairs)
             else:
-                wires.add_bits(border_x, port_y, LINE_LEFT, pairs)
+                graph.add_edge_bits(border_x, port_y, LINE_LEFT, pairs)
                 max_wire_x = max(max_wire_x, border_x, track_x)
                 _connect_segment((border_x, port_y), (track_x, port_y), pairs)
         else:
@@ -528,14 +491,15 @@ def _route_knowledge_links(
             if has_incoming_arrow:
                 arrow_pos = card_x - 2
                 stem_x = arrow_pos - 1
-                wires.set_arrow(arrow_pos, port_y, ARROWHEAD, pairs)
+                graph.edge_arrows.add((arrow_pos, port_y))
+                graph.record_cell_lineages(arrow_pos, port_y, pairs)
                 # Explicitly set `LINE_RIGHT` on `stem_x` so `stem_x == track_x` still forms `╭/╰/├`.
-                wires.add_bits(stem_x, port_y, LINE_RIGHT, pairs)
+                graph.add_edge_bits(stem_x, port_y, LINE_RIGHT, pairs)
                 max_wire_x = max(max_wire_x, arrow_pos, stem_x, track_x)
                 if track_x < stem_x:
                     _connect_segment((track_x, port_y), (stem_x, port_y), pairs)
             else:
-                wires.add_bits(border_x, port_y, LINE_RIGHT, pairs)
+                graph.add_edge_bits(border_x, port_y, LINE_RIGHT, pairs)
                 max_wire_x = max(max_wire_x, border_x, track_x)
                 _connect_segment((track_x, port_y), (border_x, port_y), pairs)
 
@@ -557,15 +521,27 @@ def _route_knowledge_links(
             lane = _allocate_interval_lane(gutter_lanes[0], ya, yb, max_lanes=4)
             track_x = xa + wa + 2 + lane
             _attach_card_to_track(
-                xa, wa, ya, "R", track_x=track_x, pairs=pairs, has_incoming_arrow=b_to_a
+                xa,
+                wa,
+                ya,
+                "R",
+                track_x=track_x,
+                pairs=pairs,
+                has_incoming_arrow=b_to_a,
             )
             _attach_card_to_track(
-                xb, wb, yb, "R", track_x=track_x, pairs=pairs, has_incoming_arrow=a_to_b
+                xb,
+                wb,
+                yb,
+                "R",
+                track_x=track_x,
+                pairs=pairs,
+                has_incoming_arrow=a_to_b,
             )
             if ya != yb:
-                wires.add_junction(track_x, ya)
+                graph.junction_cells.add((track_x, ya))
                 _connect_segment((track_x, ya), (track_x, yb), pairs)
-                wires.add_junction(track_x, yb)
+                graph.junction_cells.add((track_x, yb))
             continue
 
         if abs(col_b - col_a) <= 1:
@@ -585,15 +561,27 @@ def _route_knowledge_links(
             track_x = bus_left + 2 + lane
 
             _attach_card_to_track(
-                xa, wa, ya, side_a, track_x=track_x, pairs=pairs, has_incoming_arrow=b_to_a
+                xa,
+                wa,
+                ya,
+                side_a,
+                track_x=track_x,
+                pairs=pairs,
+                has_incoming_arrow=b_to_a,
             )
             _attach_card_to_track(
-                xb, wb, yb, side_b, track_x=track_x, pairs=pairs, has_incoming_arrow=a_to_b
+                xb,
+                wb,
+                yb,
+                side_b,
+                track_x=track_x,
+                pairs=pairs,
+                has_incoming_arrow=a_to_b,
             )
             if ya != yb:
-                wires.add_junction(track_x, ya)
+                graph.junction_cells.add((track_x, ya))
                 _connect_segment((track_x, ya), (track_x, yb), pairs)
-                wires.add_junction(track_x, yb)
+                graph.junction_cells.add((track_x, yb))
         elif swimlane_gap_rows:
             ya = _allocate_port_y(k_a, "R")
             yb = _allocate_port_y(k_b, "L")
@@ -604,17 +592,29 @@ def _route_knowledge_links(
             t0 = col_xs[0] + col_w + 2 + lane_0
             t1 = col_xs[1] + col_w + 2 + lane_1
             _attach_card_to_track(
-                xa, wa, ya, "R", track_x=t0, pairs=pairs, has_incoming_arrow=b_to_a
+                xa,
+                wa,
+                ya,
+                "R",
+                track_x=t0,
+                pairs=pairs,
+                has_incoming_arrow=b_to_a,
             )
-            wires.add_junction(t0, ya)
+            graph.junction_cells.add((t0, ya))
             _connect_segment((t0, ya), (t0, gap_y), pairs)
-            wires.add_junction(t0, gap_y)
+            graph.junction_cells.add((t0, gap_y))
             _connect_segment((t0, gap_y), (t1, gap_y), pairs)
-            wires.add_junction(t1, gap_y)
+            graph.junction_cells.add((t1, gap_y))
             _connect_segment((t1, gap_y), (t1, yb), pairs)
-            wires.add_junction(t1, yb)
+            graph.junction_cells.add((t1, yb))
             _attach_card_to_track(
-                xb, wb, yb, "L", track_x=t1, pairs=pairs, has_incoming_arrow=a_to_b
+                xb,
+                wb,
+                yb,
+                "L",
+                track_x=t1,
+                pairs=pairs,
+                has_incoming_arrow=a_to_b,
             )
 
     return max_wire_x
@@ -625,78 +625,68 @@ def _route_knowledge_links(
 # ----------------------------------------------------------------------
 
 
-def _layout_checker_graph(
+def _render_checker_sidecar_graph(
+    graph: ExplorationGraph,
     nodes: Sequence[CheckerVerdictNode],
     *,
-    wires: DagWireGrid,
     selected: GraphNode | None,
-    zoom: ZoomMetrics,
-    viewport_width: int,
-    language: UiLanguage,
-    live: bool,
-    effective_baselines: Mapping[ComparisonKey, MeasuredBaseline],
-    effective_items_by_id: Mapping[str, ExplorationItem],
-    inactive_label_for: Callable[[ExplorationItem], str | None],
-) -> SidecarGraphLayout:
-    """Lay out parent-child verification verdict DAG (`Approved`, `Not passed`, `Reviewing`)."""
+) -> tuple[int, int]:
+    """Render parent-child verification verdict DAG (`Adopted`, `Stepping stone`, `Not passed`, `Reviewing`)."""
     if not nodes:
-        return SidecarGraphLayout()
+        return (0, 0)
 
-    if 0 < viewport_width < NARROW_VIEWPORT_THRESHOLD:
-        return _layout_narrow_checker_stream(
+    view_w = _viewport_cols(graph)
+    scale = graph.zoom_percent / 100
+    is_mini = graph.zoom_percent <= 50
+    is_compact = graph.zoom_percent < 100
+    live = graph.app.show_live_progress
+
+    if 0 < view_w < _NARROW_GRAPH_THRESHOLD:
+        return _render_narrow_checker_stream(
+            graph,
             nodes,
             selected=selected,
-            zoom=zoom,
-            viewport_width=viewport_width,
-            language=language,
+            view_w=view_w,
             live=live,
-            effective_baselines=effective_baselines,
-            effective_items_by_id=effective_items_by_id,
-            inactive_label_for=inactive_label_for,
+            is_mini=is_mini,
+            is_compact=is_compact,
         )
 
-    min_box_w = zoom.min_box_width
-    max_box_w = zoom.max_box_width
-    gutter_w = zoom.gutter_width
-    card_h = zoom.card_height
-    row_gap = zoom.row_gap
+    min_box_w = graph.box_width
+    max_box_w = graph.max_box_width
+    gutter_w = 7 if is_mini else (9 if is_compact else max(7, round(GUTTER_WIDTH * scale)))
+    card_h = 3 if is_mini else (4 if is_compact else max(4, round(CARD_HEIGHT * scale)))
+    row_gap = 1 if scale <= 1 else max(1, round(ROW_GAP * scale))
 
     by_key = {n.node_key: n for n in nodes}
     parents_map = {n.node_key: n.parent_keys for n in nodes}
     _, _, _, _, topo_depths, _ = layout_parent_dag(
         parents_map,
-        column_step=zoom.column_step,
+        column_step=min_box_w + gutter_w,
         card_height=card_h,
         row_gap=row_gap,
     )
 
     column_widths: dict[int, int] = defaultdict(lambda: min_box_w)
     for node in nodes:
-        spec = _checker_node_visual_spec(
-            node,
-            live=live,
-            language=language,
-            max_rail_cells=max_box_w - 12,
-        )
+        spec = _checker_node_visual_spec(graph, node, live=live, max_rail_cells=max_box_w - 12)
         depth = topo_depths.get(node.node_key, 0)
-        if zoom.is_mini or min_box_w >= max_box_w:
+        if is_mini or min_box_w >= max_box_w:
             column_widths[depth] = max(column_widths[depth], min_box_w)
             continue
         _, glyph, status_lbl, dur_lbl, hdr_left, hdr_right, _, _, _ = spec
         parent_ids = [p.removeprefix("chk:") for p in node.parent_keys if p.startswith("chk:")]
         lineage_tag = (
-            format_parent_lineage_tag(parent_ids, max_cells=18, language=language)
+            format_parent_lineage_tag(parent_ids, max_cells=18, language=graph.app.language)
             if parent_ids
             else ""
         )
         preview_rows = _checker_card_body_rows(
+            graph,
             node,
             box_width=max_box_w,
-            zoom=zoom,
-            language=language,
-            effective_baselines=effective_baselines,
-            effective_items_by_id=effective_items_by_id,
-            inactive_label_for=inactive_label_for,
+            is_mini=is_mini,
+            is_compact=is_compact,
         )
         nat_w = measure_card_natural_width(
             id_prefix="",
@@ -718,16 +708,14 @@ def _layout_checker_graph(
     for node in nodes:
         col_w = column_widths[topo_depths.get(node.node_key, 0)]
         b_rows = _checker_card_body_rows(
+            graph,
             node,
             box_width=col_w,
-            zoom=zoom,
-            language=language,
-            effective_baselines=effective_baselines,
-            effective_items_by_id=effective_items_by_id,
-            inactive_label_for=inactive_label_for,
+            is_mini=is_mini,
+            is_compact=is_compact,
         )
         body_rows_by_key[node.node_key] = b_rows
-        if zoom.is_mini:
+        if is_mini:
             t_lines = (node.title,)
             row_counts[node.node_key] = 0
         else:
@@ -738,12 +726,12 @@ def _layout_checker_graph(
     base_positions, edges, heights, _, depths, edge_lineages = layout_parent_dag(
         parents_map,
         body_row_counts=row_counts,
-        column_step=zoom.column_step,
+        column_step=min_box_w + gutter_w,
         card_height=card_h,
         row_gap=row_gap,
     )
     if not base_positions:
-        return SidecarGraphLayout()
+        return (0, 0)
 
     max_depth = max(depths.values())
     column_x: dict[int, int] = {}
@@ -753,7 +741,7 @@ def _layout_checker_graph(
         column_x[d] = cursor_x
         cursor_x += cw + gutter_w
     positions = {k: (column_x[depths[k]], y) for k, (_, y) in base_positions.items()}
-    wires.draw_routed_dag_wires(
+    graph.draw_routed_dag_wires(
         positions=positions,
         edges=edges,
         heights=heights,
@@ -764,173 +752,155 @@ def _layout_checker_graph(
         bridge_label_prefix_strip="chk:",
     )
 
-    cards: list[RenderedCard] = []
     for key, (x, y) in positions.items():
         if not isinstance(key, str) or key not in by_key:
             continue
         node = by_key[key]
+        h = heights[key]
         cw = column_widths[depths[key]]
+        graph.node_regions[Region(x, y, cw, h)] = node
         hdr_left_probe = (
-            f"#{node.exploration_id}" if node.exploration_id else translate("Knowledge", language)
+            f"#{node.exploration_id}" if node.exploration_id else graph.app.tr("Knowledge")
         )
-        cards.append(
-            _build_checker_card(
+        color, glyph, status_lbl, dur_lbl, hdr_left, hdr_right, hdr_r_style, muted, working = (
+            _checker_node_visual_spec(
+                graph,
                 node,
-                x=x,
-                y=y,
-                width=cw,
-                height=heights[key],
-                selected=nodes_equal(node, selected),
-                zoom=zoom,
-                language=language,
                 live=live,
                 max_rail_cells=max(6, cw - cell_width(hdr_left_probe) - 9),
-                lineage_margin=3,
-                mini_compact_rails=True,
-                body_rows=body_rows_by_key.get(key, ()),
-                title_lines=title_lines_by_key.get(key, (node.title,)),
             )
         )
+        parent_ids = [p.removeprefix("chk:") for p in node.parent_keys if p.startswith("chk:")]
+        left_cells = cell_width(f"{glyph} {status_lbl}  {dur_lbl}".strip())
+        lineage_tag = (
+            format_parent_lineage_tag(
+                parent_ids,
+                max_cells=max(4, cw - 4 - left_cells - 3),
+                language=graph.app.language,
+            )
+            if (parent_ids and not is_mini)
+            else ""
+        )
+        card = RenderedCard(
+            node=node,
+            x=x,
+            y=y,
+            height=h,
+            selected=nodes_equal(node, selected),
+            color=color,
+            muted=muted,
+            id_prefix="",
+            title=node.title,
+            status_label=status_lbl,
+            status_total_label=dur_lbl,
+            status_glyph=glyph,
+            lineage_tag=lineage_tag,
+            lineage_style="dim",
+            body_rows=body_rows_by_key.get(key, ()),
+            working=working,
+            width=cw,
+            mini=is_mini,
+            header_left=f"{hdr_left} {glyph}".strip() if is_mini else hdr_left,
+            header_right=status_lbl if is_mini else hdr_right,
+            header_right_style=hdr_r_style,
+            title_lines=title_lines_by_key.get(key, (node.title,)),
+        )
+        graph.cards.append(card)
+        if working:
+            graph.active_nodes.append(card)
+        graph.paint_card(card)
 
     dag_w = max(
         (x + column_widths[depths[k]] + CANVAS_PAD_X for k, (x, _) in positions.items()),
         default=0,
     )
     dag_h = max((y + heights[k] for k, (_, y) in positions.items()), default=0) + CANVAS_PAD_Y
-    return SidecarGraphLayout(cards=tuple(cards), canvas_width=dag_w, canvas_height=dag_h)
+    return (dag_w, dag_h)
 
 
-def _layout_narrow_checker_stream(
+def _render_narrow_checker_stream(
+    graph: ExplorationGraph,
     nodes: Sequence[CheckerVerdictNode],
     *,
     selected: GraphNode | None,
-    zoom: ZoomMetrics,
-    viewport_width: int,
-    language: UiLanguage,
+    view_w: int,
     live: bool,
-    effective_baselines: Mapping[ComparisonKey, MeasuredBaseline],
-    effective_items_by_id: Mapping[str, ExplorationItem],
-    inactive_label_for: Callable[[ExplorationItem], str | None],
-) -> SidecarGraphLayout:
+    is_mini: bool,
+    is_compact: bool,
+) -> tuple[int, int]:
     """Stack verdict cards cleanly on narrow (`375px`) viewports without fabricating sibling edges."""
     pad_x = 2
-    cw = min(44, max(24, (viewport_width or 42) - 2 * pad_x))
+    cw = min(44, max(24, (view_w or 42) - 2 * pad_x))
     cur_y = CANVAS_PAD_Y
-    cards: list[RenderedCard] = []
     for idx, node in enumerate(nodes):
         if idx > 0:
             cur_y += ROW_GAP
-        b_rows = _checker_card_body_rows(
-            node,
-            box_width=cw,
-            zoom=zoom,
-            language=language,
-            effective_baselines=effective_baselines,
-            effective_items_by_id=effective_items_by_id,
-            inactive_label_for=inactive_label_for,
-        )
-        t_lines = (
-            (node.title,)
-            if zoom.is_mini
-            else wrap_card_title(node.title, max(8, cw - 4), max_lines=2)
-        )
-        h = 3 if zoom.is_mini else (2 + len(t_lines) + 1 + len(b_rows))
-        cards.append(
-            _build_checker_card(
+
+        color, glyph, status_lbl, dur_lbl, hdr_left, hdr_right, hdr_r_style, muted, working = (
+            _checker_node_visual_spec(
+                graph,
                 node,
-                x=pad_x,
-                y=cur_y,
-                width=cw,
-                height=h,
-                selected=nodes_equal(node, selected),
-                zoom=zoom,
-                language=language,
                 live=live,
                 max_rail_cells=max(6, cw - 14),
-                lineage_margin=2,
-                mini_compact_rails=False,
-                body_rows=b_rows,
-                title_lines=t_lines,
             )
         )
+        b_rows = _checker_card_body_rows(
+            graph, node, box_width=cw, is_mini=is_mini, is_compact=is_compact
+        )
+        t_lines = (
+            (node.title,) if is_mini else wrap_card_title(node.title, max(8, cw - 4), max_lines=2)
+        )
+        h = 3 if is_mini else (2 + len(t_lines) + 1 + len(b_rows))
+        parent_ids = [p.removeprefix("chk:") for p in node.parent_keys if p.startswith("chk:")]
+        left_cells = cell_width(f"{glyph} {status_lbl}  {dur_lbl}".strip())
+        lineage_tag = (
+            format_parent_lineage_tag(
+                parent_ids,
+                max_cells=max(4, cw - 4 - left_cells - 2),
+                language=graph.app.language,
+            )
+            if (parent_ids and not is_mini)
+            else ""
+        )
+        card = RenderedCard(
+            node=node,
+            x=pad_x,
+            y=cur_y,
+            height=h,
+            selected=nodes_equal(node, selected),
+            color=color,
+            muted=muted,
+            id_prefix="",
+            title=node.title,
+            status_label=status_lbl,
+            status_total_label=dur_lbl,
+            status_glyph=glyph,
+            lineage_tag=lineage_tag,
+            lineage_style="dim",
+            body_rows=b_rows,
+            working=working,
+            width=cw,
+            mini=is_mini,
+            header_left=hdr_left,
+            header_right=hdr_right,
+            header_right_style=hdr_r_style,
+            title_lines=t_lines,
+        )
+        graph.cards.append(card)
+        if working:
+            graph.active_nodes.append(card)
+        graph.paint_card(card)
+        graph.node_regions[Region(pad_x, cur_y, cw, h)] = node
         cur_y += h
 
-    return SidecarGraphLayout(
-        cards=tuple(cards),
-        canvas_width=pad_x * 2 + cw,
-        canvas_height=cur_y + CANVAS_PAD_Y,
-    )
-
-
-def _build_checker_card(
-    node: CheckerVerdictNode,
-    *,
-    x: int,
-    y: int,
-    width: int,
-    height: int,
-    selected: bool,
-    zoom: ZoomMetrics,
-    language: UiLanguage,
-    live: bool,
-    max_rail_cells: int,
-    lineage_margin: int,
-    mini_compact_rails: bool,
-    body_rows: tuple[Text, ...],
-    title_lines: tuple[str, ...],
-) -> RenderedCard:
-    """Build one `RenderedCard` for a `CheckerVerdictNode` shared by wide DAG and narrow streams."""
-    color, glyph, status_lbl, dur_lbl, hdr_left, hdr_right, hdr_r_style, muted, working = (
-        _checker_node_visual_spec(
-            node,
-            live=live,
-            language=language,
-            max_rail_cells=max_rail_cells,
-        )
-    )
-    parent_ids = [p.removeprefix("chk:") for p in node.parent_keys if p.startswith("chk:")]
-    left_cells = cell_width(f"{glyph} {status_lbl}  {dur_lbl}".strip())
-    lineage_tag = (
-        format_parent_lineage_tag(
-            parent_ids,
-            max_cells=max(4, width - 4 - left_cells - lineage_margin),
-            language=language,
-        )
-        if (parent_ids and not zoom.is_mini)
-        else ""
-    )
-    use_mini_rails = zoom.is_mini and mini_compact_rails
-    return RenderedCard(
-        node=node,
-        x=x,
-        y=y,
-        height=height,
-        selected=selected,
-        color=color,
-        muted=muted,
-        id_prefix="",
-        title=node.title,
-        status_label=status_lbl,
-        status_total_label=dur_lbl,
-        status_glyph=glyph,
-        lineage_tag=lineage_tag,
-        lineage_style="dim",
-        body_rows=body_rows,
-        working=working,
-        width=width,
-        mini=zoom.is_mini,
-        header_left=f"{hdr_left} {glyph}".strip() if use_mini_rails else hdr_left,
-        header_right=status_lbl if use_mini_rails else hdr_right,
-        header_right_style=hdr_r_style,
-        title_lines=title_lines,
-    )
+    return (pad_x * 2 + cw, cur_y + CANVAS_PAD_Y)
 
 
 def _checker_node_visual_spec(
+    graph: ExplorationGraph,
     node: CheckerVerdictNode,
     *,
     live: bool,
-    language: UiLanguage,
     max_rail_cells: int,
 ) -> tuple[str, str, str, str, str, str, str, bool, bool]:
     """Return `(color, glyph, status_label, duration_label, header_left, header_right, right_style, muted, working)`."""
@@ -944,7 +914,7 @@ def _checker_node_visual_spec(
             False,
             False,
         )
-        hdr_left = translate("Knowledge", language)
+        hdr_left = graph.app.tr("Knowledge")
     elif node.verdict == "reviewing":
         color, glyph, status_key, muted, working = (
             COLOR_SKY,
@@ -953,7 +923,16 @@ def _checker_node_visual_spec(
             False,
             live,
         )
-        hdr_left = f"#{eid}" if eid else translate("Review", language)
+        hdr_left = f"#{eid}" if eid else graph.app.tr("Review")
+    elif node.verdict == "stepping_stone":
+        color, glyph, status_key, muted, working = (
+            COLOR_LIME,
+            "✓",
+            "Stepping stone",
+            False,
+            False,
+        )
+        hdr_left = f"#{eid}" if eid else f"#{node.review_number or 1}"
     elif node.verdict == "rejected":
         color, glyph, status_key, muted, working = (
             COLOR_ROSE,
@@ -966,7 +945,7 @@ def _checker_node_visual_spec(
     else:
         color = "default" if is_baseline else COLOR_GREEN
         glyph = "✓"
-        status_key = "Baseline" if is_baseline else "Approved"
+        status_key = "Baseline" if is_baseline else "Adopted"
         muted = False
         working = False
         hdr_left = f"#{eid}" if eid else f"#{node.review_number or 1}"
@@ -1000,7 +979,7 @@ def _checker_node_visual_spec(
     return (
         color,
         glyph,
-        translate(status_key, language),
+        graph.app.tr(status_key),
         dur_lbl,
         hdr_left,
         hdr_right,
@@ -1011,20 +990,18 @@ def _checker_node_visual_spec(
 
 
 def _checker_card_body_rows(
+    graph: ExplorationGraph,
     node: CheckerVerdictNode,
     *,
     box_width: int,
-    zoom: ZoomMetrics,
-    language: UiLanguage,
-    effective_baselines: Mapping[ComparisonKey, MeasuredBaseline],
-    effective_items_by_id: Mapping[str, ExplorationItem],
-    inactive_label_for: Callable[[ExplorationItem], str | None],
+    is_mini: bool,
+    is_compact: bool,
 ) -> tuple[Text, ...]:
     """Build 1–2 concise attribution and verified-metric body rows for a `CheckerVerdictNode`."""
-    if zoom.is_mini:
+    if is_mini:
         return ()
     inner_w = max(10, box_width - 4)
-    is_zh = language == "zh"
+    is_zh = graph.app.language == "zh"
     rows: list[Text] = []
 
     if node.verdict == "knowledge_verified":
@@ -1044,8 +1021,19 @@ def _checker_card_body_rows(
     pair_txt = f"{a_ag} → {c_ag}" if (a_ag and c_ag) else (c_ag or a_ag)
     if node.exploration_id == BASELINE_ID:
         scope_txt = "基准真值锚点" if is_zh else "ground-truth anchor"
-    elif node.verdict == "approved":
-        scope_txt = "独立盲审通过" if is_zh else "blind review approved"
+    elif node.verdict == "adopted":
+        n_cond = len(node.adopted_conditions)
+        scope_txt = (
+            (f"采纳 {n_cond} 工况" if n_cond > 0 else "独立盲审通过")
+            if is_zh
+            else (f"{n_cond} cond adopted" if n_cond > 0 else "blind review approved")
+        )
+    elif node.verdict == "stepping_stone":
+        scope_txt = (
+            "正交机制垫脚石"
+            if is_zh
+            else ("stepping stone" if inner_w < 38 else "orthogonal stepping stone")
+        )
     elif node.verdict == "reviewing":
         scope_txt = "独立盲审中" if is_zh else "blind review active"
     else:
@@ -1060,16 +1048,13 @@ def _checker_card_body_rows(
     meta_row.truncate(inner_w, overflow="ellipsis")
     rows.append(meta_row)
 
-    if not zoom.is_compact:
+    if not is_compact:
         if node.item is not None and node.item.measurements:
             metric_rows = layout_card_rows(
-                build_card_metric_or_stage_rows(
+                graph.card_metric_or_stage_rows(
                     node.item,
                     node.item.status,
-                    baselines=effective_baselines,
-                    items_by_id=effective_items_by_id,
-                    language=language,
-                    inactive_label=inactive_label_for(node.item),
+                    language=graph.app.language,
                 )[:1],
                 inner_width=inner_w,
             )
@@ -1087,32 +1072,33 @@ def _checker_card_body_rows(
 # ----------------------------------------------------------------------
 
 
-def _layout_watchdog_graph(
+def _render_watchdog_sidecar_graph(
+    graph: ExplorationGraph,
     nodes: Sequence[WatchdogAuditNode],
     *,
-    wires: DagWireGrid,
     selected: GraphNode | None,
-    zoom: ZoomMetrics,
-    viewport_width: int,
-    language: UiLanguage,
-) -> SidecarGraphLayout:
-    """Lay out chronological Watchdog check-ins and `★ Strategic reflection` milestone waves."""
+) -> tuple[int, int]:
+    """Render chronological Watchdog check-ins and `★ Strategic reflection` milestone waves."""
     if not nodes:
-        return SidecarGraphLayout()
+        return (0, 0)
 
-    is_narrow = 0 < viewport_width < NARROW_VIEWPORT_THRESHOLD
+    view_w = _viewport_cols(graph)
+    scale = graph.zoom_percent / 100
+    is_mini = graph.zoom_percent <= 50
+    is_compact = graph.zoom_percent < 100
+    is_narrow = 0 < view_w < _NARROW_GRAPH_THRESHOLD
 
     if is_narrow:
         wd_cols = 1
-        box_w = min(44, max(24, (viewport_width or 42) - 2 * CANVAS_PAD_X - 2))
+        box_w = min(44, max(24, (view_w or 42) - 2 * CANVAS_PAD_X - 2))
         gutter_w = 0
         wd_x0 = CANVAS_PAD_X
     else:
-        box_w = 28 if zoom.is_mini else (34 if zoom.is_compact else max(38, round(40 * zoom.scale)))
-        gutter_w = 5 if zoom.is_mini else 6
+        box_w = 28 if is_mini else (34 if is_compact else max(38, round(40 * scale)))
+        gutter_w = 5 if is_mini else 6
         wd_x0 = CANVAS_PAD_X + 3
         wd_step = box_w + gutter_w
-        usable_w = max(box_w, (viewport_width or 148) - wd_x0 - CANVAS_PAD_X - 3)
+        usable_w = max(box_w, (view_w or 148) - wd_x0 - CANVAS_PAD_X - 3)
         wd_cols = max(2, min(4, (usable_w + gutter_w) // wd_step))
 
     prepared: list[
@@ -1120,14 +1106,14 @@ def _layout_watchdog_graph(
     ] = []
     for node in nodes:
         color, glyph, status_lbl, hdr_right, hdr_r_style, target_tag = _watchdog_node_visual_spec(
+            graph,
             node,
             box_width=box_w,
-            is_mini=zoom.is_mini,
-            language=language,
+            is_mini=is_mini,
         )
         t_lines = (
             (node.headline,)
-            if zoom.is_mini
+            if is_mini
             else wrap_card_title(node.headline, max(8, box_w - 4), max_lines=2)
         )
         prepared.append(
@@ -1149,11 +1135,10 @@ def _layout_watchdog_graph(
     prev_row_wire_y = 0
     prev_row_right_x = 0
     prev_row_bottom = 0
-    cards: list[RenderedCard] = []
 
     for r_idx in range(num_rows):
         row_slice = prepared[r_idx * wd_cols : (r_idx + 1) * wd_cols]
-        row_card_h = 3 if zoom.is_mini else max(2 + len(entry[1]) + 1 for entry in row_slice)
+        row_card_h = 3 if is_mini else max(2 + len(entry[1]) + 1 for entry in row_slice)
         wire_y = node_midpoint(cur_y, row_card_h)
 
         for c_idx, (
@@ -1169,31 +1154,32 @@ def _layout_watchdog_graph(
         ) in enumerate(row_slice):
             global_idx = r_idx * wd_cols + c_idx
             x = wd_x0 + c_idx * (box_w + gutter_w)
-            cards.append(
-                RenderedCard(
-                    node=node,
-                    x=x,
-                    y=cur_y,
-                    height=row_card_h,
-                    selected=nodes_equal(node, selected),
-                    color=color,
-                    muted=not node.is_intervention and not node.is_reflection,
-                    id_prefix="",
-                    title=node.headline,
-                    status_label=status_lbl,
-                    status_glyph=glyph,
-                    lineage_tag=target_tag,
-                    lineage_style=COLOR_LAVENDER if node.is_reflection else "dim",
-                    body_rows=(),
-                    working=False,
-                    width=box_w,
-                    mini=zoom.is_mini,
-                    header_left=f"{hdr_left} {glyph}".strip() if zoom.is_mini else hdr_left,
-                    header_right=hdr_right,
-                    header_right_style=hdr_r_style,
-                    title_lines=t_lines,
-                )
+            card = RenderedCard(
+                node=node,
+                x=x,
+                y=cur_y,
+                height=row_card_h,
+                selected=nodes_equal(node, selected),
+                color=color,
+                muted=not node.is_intervention and not node.is_reflection,
+                id_prefix="",
+                title=node.headline,
+                status_label=status_lbl,
+                status_glyph=glyph,
+                lineage_tag=target_tag,
+                lineage_style=COLOR_LAVENDER if node.is_reflection else "dim",
+                body_rows=(),
+                working=False,
+                width=box_w,
+                mini=is_mini,
+                header_left=f"{hdr_left} {glyph}".strip() if is_mini else hdr_left,
+                header_right=hdr_right,
+                header_right_style=hdr_r_style,
+                title_lines=t_lines,
             )
+            graph.cards.append(card)
+            graph.paint_card(card)
+            graph.node_regions[Region(x, cur_y, box_w, row_card_h)] = node
 
             if global_idx == 0:
                 continue
@@ -1202,25 +1188,41 @@ def _layout_watchdog_graph(
 
             if wd_cols == 1:
                 cx = wd_x0 + box_w // 2
-                wires.add_bits(cx, cur_y - 2, LINE_UP | LINE_DOWN, pair)
-                wires.set_arrow(cx, cur_y - 1, ARROWHEAD_DOWN, pair)
+                graph.add_edge_bits(cx, cur_y - 2, LINE_UP | LINE_DOWN, pair)
+                graph.edge_arrows_down.add((cx, cur_y - 1))
+                graph.record_cell_lineages(cx, cur_y - 1, pair)
             elif c_idx > 0:
                 prev_end = x - gutter_w
                 arrow_x = x - 2
-                wires.set_arrow(arrow_x, wire_y, ARROWHEAD, pair)
-                wires.draw_routed_edge(
+                graph.edge_arrows.add((arrow_x, wire_y))
+                graph.record_cell_lineages(arrow_x, wire_y, pair)
+                graph.draw_routed_edge(
                     (prev_end, wire_y), (arrow_x - 1, wire_y), prev_end + 2, pair
                 )
             else:
-                wires.draw_wrapped_chain_turn(
-                    prev_right_x=prev_row_right_x,
-                    prev_wire_y=prev_row_wire_y,
-                    gap_y=prev_row_bottom,
-                    turn_left_x=wd_x0 - 3,
-                    wire_y=wire_y,
-                    arrow_x=x - 2,
-                    pairs=pair,
-                )
+                gap_y = prev_row_bottom
+                turn_right_x = prev_row_right_x + 1
+                turn_left_x = wd_x0 - 3
+                arrow_x = x - 2
+                graph.add_edge_bits(prev_row_right_x, prev_row_wire_y, LINE_LEFT | LINE_RIGHT, pair)
+                graph.add_edge_bits(turn_right_x, prev_row_wire_y, LINE_LEFT | LINE_DOWN, pair)
+                graph.junction_cells.add((turn_right_x, prev_row_wire_y))
+                for wy in range(prev_row_wire_y + 1, gap_y):
+                    graph.add_edge_bits(turn_right_x, wy, LINE_UP | LINE_DOWN, pair)
+                graph.add_edge_bits(turn_right_x, gap_y, LINE_LEFT | LINE_UP, pair)
+                graph.junction_cells.add((turn_right_x, gap_y))
+                for wx in range(turn_left_x + 1, turn_right_x):
+                    graph.add_edge_bits(wx, gap_y, LINE_LEFT | LINE_RIGHT, pair)
+                graph.add_edge_bits(turn_left_x, gap_y, LINE_RIGHT | LINE_DOWN, pair)
+                graph.junction_cells.add((turn_left_x, gap_y))
+                for wy in range(gap_y + 1, wire_y):
+                    graph.add_edge_bits(turn_left_x, wy, LINE_UP | LINE_DOWN, pair)
+                graph.add_edge_bits(turn_left_x, wire_y, LINE_RIGHT | LINE_UP, pair)
+                graph.junction_cells.add((turn_left_x, wire_y))
+                for wx in range(turn_left_x + 1, arrow_x):
+                    graph.add_edge_bits(wx, wire_y, LINE_LEFT | LINE_RIGHT, pair)
+                graph.edge_arrows.add((arrow_x, wire_y))
+                graph.record_cell_lineages(arrow_x, wire_y, pair)
 
         prev_row_wire_y = wire_y
         prev_row_right_x = wd_x0 + (len(row_slice) - 1) * (box_w + gutter_w) + box_w
@@ -1231,15 +1233,15 @@ def _layout_watchdog_graph(
     wrap_pad = 2 if (wd_cols > 1 and num_rows > 1) else 0
     total_w = wd_x0 + (used_cols - 1) * (box_w + gutter_w) + box_w + wrap_pad + CANVAS_PAD_X
     total_h = max(0, cur_y - 2) + CANVAS_PAD_Y
-    return SidecarGraphLayout(cards=tuple(cards), canvas_width=total_w, canvas_height=total_h)
+    return (total_w, total_h)
 
 
 def _watchdog_node_visual_spec(
+    graph: ExplorationGraph,
     node: WatchdogAuditNode,
     *,
     box_width: int,
     is_mini: bool,
-    language: UiLanguage,
 ) -> tuple[str, str, str, str, str, str]:
     """Resolve `(color, glyph, status_label, header_right, header_right_style, target_tag)`."""
     action_map: dict[str, tuple[str, str, str]] = {
@@ -1255,22 +1257,20 @@ def _watchdog_node_visual_spec(
         node.action,
         ("●", "Oversight pulse", COLOR_SKY),
     )
-    action_lbl = translate(action_key, language)
+    action_lbl = graph.app.tr(action_key)
 
     if node.is_reflection:
         color = COLOR_ROSE if base_color == COLOR_ROSE else COLOR_LAVENDER
         glyph = "★"
-        refl_lbl = translate("Strategic reflection", language)
+        refl_lbl = graph.app.tr("Strategic reflection")
         full_refl = f"{refl_lbl}  {action_lbl}"
-        short_refl = f"Reflection  {action_lbl}" if language == "en" else full_refl
+        short_refl = f"Reflection  {action_lbl}" if graph.app.language == "en" else full_refl
         status_lbl = (
             refl_lbl
             if (is_mini or box_width < 32)
             else (full_refl if cell_width(full_refl) + 6 <= box_width else short_refl)
         )
-        hdr_right = translate("★ Reflection #{cycle}", language).format(
-            cycle=node.reflection_cycle or 1
-        )
+        hdr_right = graph.app.tr("★ Reflection #{cycle}").format(cycle=node.reflection_cycle or 1)
         hdr_r_style = f"bold {COLOR_LAVENDER}"
     else:
         color = base_color

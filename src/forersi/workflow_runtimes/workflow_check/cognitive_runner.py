@@ -16,13 +16,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import default_harness_model
-from forersi.agent_runtimes.ephemeral import (
-    EphemeralSubagentResult,
-    run_ephemeral_subagent_with_failover,
-)
+from forersi.agent_runtimes.ephemeral import EphemeralSubagentResult
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost
 from forersi.config import AgentConfig, CanonicalHarness, Config
-from forersi.workflow_runtimes.runtime.agent_scheduler import infer_model_family
+from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 
 from .cross_sections import collect_check_context_documents
 from .models import (
@@ -124,8 +121,7 @@ async def run_workflow_cognitive_check(
         lock_readonly_sandbox_tree(agent_workdir)
         effective_effort = effective_config.workflow.entry_effort or "low"
         try:
-            ephem = await run_ephemeral_subagent_with_failover(
-                runtime_cls,
+            ephem = await runtime_cls.run_ephemeral_subagent_with_failover(
                 binary,
                 prompt=prompt,
                 cwd=agent_workdir,
@@ -164,7 +160,7 @@ async def resolve_check_harness(
 
     if config.workflow.harness is not None:
         harness = canonical_harness_name(config.workflow.harness)
-        if not await get_agent_runtime_class(harness).can_open_standby(model=clean_model):
+        if not await get_agent_runtime_class(harness).ensure_ephemeral_standby(model=clean_model):
             raise RuntimeError(f"Harness {harness!r} is not installed or signed in on this host.")
         return harness
 
@@ -182,7 +178,10 @@ async def resolve_check_harness(
                 _append(token.lower())
 
     if clean_model:
-        if "/" in clean_model:
+        low_model = clean_model.lower()
+        if low_model.startswith(
+            ("google-ai-ultra/", "google-gemini-cli/", "openai-codex/", "github-copilot/")
+        ):
             _append("pi")
         family = infer_model_family("", clean_model)
         if family == "google":
@@ -202,7 +201,7 @@ async def resolve_check_harness(
         runtime_cls = get_agent_runtime_class(candidate)
         if not runtime_cls.supports_ephemeral_subagent:
             continue
-        if await runtime_cls.can_open_standby(model=clean_model):
+        if await runtime_cls.ensure_ephemeral_standby(model=clean_model):
             return candidate
 
     raise RuntimeError(
@@ -247,12 +246,10 @@ def build_source_walkthrough_prompt(
                 "# Pre-Flight Workflow Source & Prompt Walkthrough Charter\n\n"
                 "You are an independent pre-flight systems reviewer answering solely to the operator "
                 "about to spend multi-hour compute and token quota running this ForeRSI workflow. "
-                "Layer-1 static checks already verified Python/Jinja2 syntax, template inheritance and "
-                "rendered cross-sections, StateGraph reachability/liveness/exit-tool parity, and "
-                "FastMCP tool schemas. Your job is to read the real mounted Python + Jinja2 "
-                "implementation firsthand and catch behavioral, concurrency/async-blocking, "
-                "state-latch, state-ownership, task/reference-mismatch, and long-horizon efficiency "
-                "bugs before launch."
+                "Layer-1 static checks already verified Jinja2 AST syntax, call-site variable bindings, "
+                "FastMCP tool parity, state-latch closure, and async blocking call-graphs. Your job is "
+                "to read the real mounted Python + Jinja2 implementation firsthand and catch behavioral, "
+                "state-ownership, task/reference-mismatch, and long-horizon efficiency bugs before launch."
             ),
             (
                 f"## Read-Only Mounted Source Tree (`{mount_posix}`)\n\n"
@@ -304,13 +301,13 @@ def build_source_walkthrough_prompt(
             (
                 "## Required Output Structure\n\n"
                 "1. Start immediately with the three-row Markdown gate table:\n\n"
-                "| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |\n"
+                "| Pillar | Verdict | Primary Source Evidence & Consequence (`path.py:line`) |\n"
                 "| --- | --- | --- |\n"
                 "| Pillar 1 (Goal & Deliverable Integrity) | READY / RISK / BLOCKED | ... |\n"
                 "| Pillar 2 (Concurrency, Pacing & Runtime Liveness) | READY / RISK / BLOCKED | ... |\n"
                 "| Pillar 3 (Context, Handoff & Tool Contract Hygiene) | READY / RISK / BLOCKED | ... |\n\n"
                 "2. `## Lifecycle Trace Ledger`: concise causal findings for Stages 1-5 citing exact "
-                "`path:line` read from the mount.\n"
+                "`path.py:line` read from the mount.\n"
                 "3. `## Actionable Code Fixes` (whenever any pillar is `RISK` or `BLOCKED`)."
             ),
             "---\n\n" + bundle.navigation_index_markdown.strip(),
@@ -359,7 +356,7 @@ def _verify_mounted_source_citations(
         return ()
 
     errors: list[str] = []
-    valid_source_citations = 0
+    valid_py_citations = 0
     for match in _CITATION_RE.finditer(markdown_text):
         raw_path, start_no = match.group(1), int(match.group(2))
         end_no = int(match.group(3)) if match.group(3) else start_no
@@ -374,13 +371,18 @@ def _verify_mounted_source_citations(
             errors.append(
                 f"Cited out-of-range line `{rel_path}:{hi_no}` (file has {max_line} lines)."
             )
-        else:
-            valid_source_citations += 1
+        elif rel_path.endswith(".py"):
+            valid_py_citations += 1
 
     non_ready = [v for v in verdicts if v.status in ("RISK", "BLOCKED")]
-    if non_ready and valid_source_citations == 0 and not errors:
+    allows_context_only = (
+        len(non_ready) == 1
+        and non_ready[0].number == 2
+        and bool(any(k.startswith("context/") for k in mounted_line_counts))
+    )
+    if non_ready and valid_py_citations == 0 and not allows_context_only and not errors:
         errors.append(
-            "Report marked a pillar RISK/BLOCKED without citing any mounted `path:line` evidence."
+            "Report marked a pillar RISK/BLOCKED without citing any mounted Python `path.py:line` evidence."
         )
     return tuple(dict.fromkeys(errors))
 

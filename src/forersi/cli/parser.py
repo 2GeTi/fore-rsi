@@ -47,7 +47,6 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     import forersi.config as config_module
 
     config_module.Positional = tyro.conf.Positional  # type: ignore[attr-defined]
-    config_module.Suppress = tyro.conf.Suppress  # type: ignore[attr-defined]
     config_module.arg = tyro.conf.arg  # type: ignore[attr-defined]
 
     @dataclass
@@ -116,7 +115,6 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             "--cache-dir",
             "--timeout",
             "--budget",
-            "--pause-after-cost",
         ):
             return None
         if has_eq:
@@ -144,14 +142,9 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
                 config.timeout = float(value)
             except ValueError:
                 return None
-        elif normalized == "--budget":
-            try:
-                config.budget = float(value)
-            except ValueError:
-                return None
         else:
             try:
-                config.workflow.pause_after_cost = float(value)
+                config.budget = float(value)
             except ValueError:
                 return None
     return config

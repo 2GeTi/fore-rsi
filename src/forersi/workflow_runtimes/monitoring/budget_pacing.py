@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -24,18 +23,16 @@ from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
     collect_session_usage,
-    extract_summary_knowledge_review_usage,
     format_token_count,
     format_usd,
     read_saved_session_usage,
-    sum_checker_role_usage,
 )
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import (
     is_foreign_os_path,
     read_session_workflow_record,
 )
-from forersi.utils.paths import safe_expanduser, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     TASK_DIR_NAME,
@@ -87,13 +84,10 @@ __all__ = [
     "parent_outer_session_path",
     "read_checkpoint_json",
     "read_parent_outer_session_dir",
-    "read_persisted_elapsed_seconds",
-    "redact_worker_budget_figures",
     "resolve_effective_session_budget_and_usage",
     "resolve_session_proportional_pacing",
     "resolve_session_reference_directory",
     "resolve_session_workflow_and_external_refs",
-    "select_richer_session_usage",
     "write_parent_outer_session_pointer",
 ]
 
@@ -158,15 +152,8 @@ class ProportionalPacingSnapshot:
     proactive_knowledge_scout_allowed: bool
     knowledge_scope_max_cards: int
     default_knowledge_curation_interval: int
-
-    def resolve_outer_check_horizon_seconds(self, configured_check_seconds: int) -> float:
-        """Compute smoothly monotonic outer check-in horizon with bounded overhead dilation."""
-        extra_ratio = 1.0 - (1.0 / max(1.0, self.outer_overhead_dilation))
-        verif_target = max(1.0, float(self.outer_verification_horizon_seconds))
-        cfg = max(0.0, float(configured_check_seconds))
-        bounded_base = (cfg * verif_target) / (cfg + verif_target)
-        dilated = cfg + bounded_base * extra_ratio
-        return float(max(round(self.outer_min_review_gap_seconds), round(dilated)))
+    primary_study_target_sources: int
+    primary_study_target_leads: int
 
     def is_proactive_infra_amortized(
         self,
@@ -328,19 +315,12 @@ def compute_proportional_pacing(
             min(600, round(valid_budget * (0.45 - 0.15 * h_scale))),
         )
 
-    team_cycle = est_cycle / math.sqrt(max(1, int(explorer_slots)))
-    routine_floor = 60.0 + 120.0 * h_scale
-    gap_scale = max(routine_floor, float(base_default) * 0.25)
-    raw_cycle_gap = team_cycle * (0.75 + 0.25 * h_scale)
-    excess_cycle = max(0.0, raw_cycle_gap - routine_floor)
-    outer_base_gap = routine_floor + gap_scale * (excess_cycle / (excess_cycle + gap_scale))
-    smooth_outer_dilation = 2.0 - (1.0 / max(1.0, outer_dilation))
-    outer_min_gap = min(float(base_default), outer_base_gap * smooth_outer_dilation)
+    outer_base_gap = max(est_cycle, 180.0 + 420.0 * h_scale)
+    outer_min_gap = outer_base_gap * outer_dilation
     if valid_budget is not None:
-        outer_min_gap = min(outer_min_gap, max(60.0, valid_budget * 0.45))
+        outer_min_gap = min(outer_min_gap, max(120.0, valid_budget * 0.55))
 
-    verif_floor = 120.0 + 180.0 * h_scale
-    outer_verif_horizon = round(min(float(base_default), max(team_cycle * 1.25, verif_floor)))
+    outer_verif_horizon = round(max(est_cycle * 1.25, 180.0 + 300.0 * h_scale))
     if valid_budget is not None:
         outer_verif_horizon = min(outer_verif_horizon, max(120, round(valid_budget * 0.5)))
 
@@ -358,6 +338,8 @@ def compute_proportional_pacing(
         2,
         round(1.5 + (long_kb_interval - 1.5) * (h_scale**1.25)),
     )
+    study_sources = max(1, round(1.0 + 13.0 * h_scale))
+    study_leads = max(3, round(3.0 + 27.0 * h_scale))
 
     return ProportionalPacingSnapshot(
         horizon_scale=round(h_scale, 4),
@@ -388,6 +370,8 @@ def compute_proportional_pacing(
         proactive_knowledge_scout_allowed=proactive_kb_allowed,
         knowledge_scope_max_cards=kb_max_cards,
         default_knowledge_curation_interval=default_kb_interval,
+        primary_study_target_sources=study_sources,
+        primary_study_target_leads=study_leads,
     )
 
 
@@ -407,13 +391,11 @@ def resolve_session_proportional_pacing(
         resolved,
         own_usage=usage,
         active_seconds=active_seconds,
-        companion_session_directory=companion_session_directory,
     )
     split = compute_oversight_spend_breakdown(
         resolved,
         eff.own_usage,
         companion_session_directory=companion_session_directory,
-        effective_budget=eff,
     )
     combined_total = eff.combined_usage.total
     outer_total = eff.own_usage.total if eff.is_outer_session else split.outer_total_usage
@@ -427,13 +409,6 @@ def resolve_session_proportional_pacing(
     else:
         outer_share = 0.0
 
-    slot_source_dir = (
-        companion_session_directory.expanduser().resolve()
-        if eff.is_outer_session
-        and companion_session_directory is not None
-        and companion_session_directory.expanduser().is_dir()
-        else resolved
-    )
     return compute_proportional_pacing(
         time_budget_seconds=eff.budgets.time_budget,
         elapsed_seconds=eff.effective_elapsed_seconds,
@@ -445,7 +420,7 @@ def resolve_session_proportional_pacing(
         is_coupled_rsi=eff.is_coupled,
         eval_duration_p50_seconds=eval_duration_p50_seconds,
         node_duration_p50_seconds=node_duration_p50_seconds,
-        explorer_slots=max(1, count_active_or_configured_explorer_slots(slot_source_dir)),
+        explorer_slots=max(1, count_active_or_configured_explorer_slots(resolved)),
         configured_watchdog_default=configured_watchdog_default,
     )
 
@@ -455,33 +430,26 @@ def compute_oversight_spend_breakdown(
     usage: SessionUsageSummary,
     *,
     companion_session_directory: Path | None = None,
-    effective_budget: EffectiveSessionBudgetSnapshot | None = None,
 ) -> OversightSpendBreakdown:
     """Split cumulative session (+ paired outer/inner RSI session) spend into workers vs oversight."""
-    if effective_budget is not None:
-        outer_session = effective_budget.is_outer_session
-        outer_match = None if outer_session else effective_budget.companion_usage
-        inner_match = effective_budget.companion_usage if outer_session else None
-        is_coupled = effective_budget.is_coupled
-    else:
-        outer_session = is_outer_supervising_session(session_dir, usage)
-        outer_match = (
-            None
-            if outer_session
-            else find_outer_supervisor_usage(
-                session_dir,
-                companion_outer_directory=companion_session_directory,
-            )
+    outer_session = is_outer_supervising_session(session_dir, usage)
+    outer_match = (
+        None
+        if outer_session
+        else find_outer_supervisor_usage(
+            session_dir,
+            companion_outer_directory=companion_session_directory,
         )
-        inner_match = (
-            find_managed_inner_usage(
-                session_dir,
-                companion_inner_directory=companion_session_directory,
-            )
-            if outer_session
-            else None
+    )
+    inner_match = (
+        find_managed_inner_usage(
+            session_dir,
+            companion_inner_directory=companion_session_directory,
         )
-        is_coupled = outer_session or (outer_match is not None)
+        if outer_session
+        else None
+    )
+    is_coupled = outer_session or (outer_match is not None)
 
     worker_usage = TokenUsage()
     oversight_usage = TokenUsage()
@@ -619,22 +587,6 @@ def format_oversight_split_clause(spend_split: OversightSpendBreakdown) -> str:
     )
 
 
-def select_richer_session_usage(
-    first: SessionUsageSummary,
-    second: SessionUsageSummary | None,
-) -> SessionUsageSummary:
-    """Return whichever summary reports higher total tokens (breaking ties by higher USD cost)."""
-    if second is not None and (
-        second.total.total_tokens > first.total.total_tokens
-        or (
-            second.total.total_tokens == first.total.total_tokens
-            and second.total.cost_usd > first.total.cost_usd
-        )
-    ):
-        return second
-    return first
-
-
 def collect_richer_session_usage(
     session_dir: Path,
     *,
@@ -643,7 +595,15 @@ def collect_richer_session_usage(
     """Collect live transcript usage for `session_dir`, preferring saved `usage.json` only if richer."""
     live = collect_session_usage(session_dir, items=items)
     saved = read_saved_session_usage(session_dir)
-    return select_richer_session_usage(live, saved)
+    if saved is not None and (
+        saved.total.total_tokens > live.total.total_tokens
+        or (
+            saved.total.total_tokens == live.total.total_tokens
+            and saved.total.cost_usd > live.total.cost_usd
+        )
+    ):
+        return saved
+    return live
 
 
 def is_outer_supervising_session(session_dir: Path, usage: SessionUsageSummary) -> bool:
@@ -678,35 +638,6 @@ def canonicalize_oversight_role_label(role_name: str, *, layer_prefix: str = "")
     else:
         base_label = role_name.strip()
     return f"{layer_prefix} {base_label}".strip()
-
-
-def _clamp_token_usage(usage: TokenUsage, ceiling: TokenUsage) -> TokenUsage:
-    """Bound `usage` component-wise by `ceiling` so reclassifications preserve exact totals."""
-    if (usage.total_tokens <= 0 and usage.cost_usd <= 0.0) or (
-        ceiling.total_tokens <= 0 and ceiling.cost_usd <= 0.0
-    ):
-        return TokenUsage()
-    input_tokens = min(usage.input_tokens, ceiling.input_tokens)
-    cache_read_tokens = min(usage.cache_read_tokens, ceiling.cache_read_tokens)
-    cache_write_tokens = min(usage.cache_write_tokens, ceiling.cache_write_tokens)
-    output_tokens = min(usage.output_tokens, ceiling.output_tokens)
-    clamped_total = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
-    priced_tokens = min(usage.priced_tokens, ceiling.priced_tokens, clamped_total)
-    unpriced_tokens = min(
-        usage.unpriced_tokens,
-        ceiling.unpriced_tokens,
-        max(0, clamped_total - priced_tokens),
-    )
-    return TokenUsage(
-        turns=min(usage.turns, ceiling.turns),
-        input_tokens=input_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-        output_tokens=output_tokens,
-        cost_usd=min(usage.cost_usd, ceiling.cost_usd),
-        priced_tokens=priced_tokens,
-        unpriced_tokens=unpriced_tokens,
-    )
 
 
 def accumulate_role_spend_buckets(
@@ -744,17 +675,6 @@ def accumulate_role_spend_buckets(
                 ).add(role_usage)
             else:
                 worker_usage = worker_usage.add(role_usage)
-        kb_review = _clamp_token_usage(
-            extract_summary_knowledge_review_usage(summary),
-            sum_checker_role_usage(summary),
-        )
-        if kb_review.total_tokens > 0 or kb_review.cost_usd > 0.0:
-            oversight_usage = oversight_usage.subtract(kb_review)
-            checker_label = canonicalize_oversight_role_label("checker", layer_prefix=layer_prefix)
-            if checker_label in role_buckets:
-                role_buckets[checker_label] = role_buckets[checker_label].subtract(kb_review)
-            kb_label = canonicalize_oversight_role_label("knowledge", layer_prefix=layer_prefix)
-            role_buckets[kb_label] = role_buckets.get(kb_label, TokenUsage()).add(kb_review)
     elif layer_is_outer:
         oversight_usage = oversight_usage.add(summary.total)
         fallback_label = canonicalize_oversight_role_label(
@@ -784,7 +704,6 @@ class EffectiveSessionBudgetSnapshot:
     effective_elapsed_seconds: float
     outer_session_directory: Path | None = None
     managed_inner_directories: tuple[Path, ...] = ()
-    companion_usage: tuple[str, SessionUsageSummary] | None = None
 
 
 def parent_outer_session_path(session_dir: Path) -> Path:
@@ -856,8 +775,8 @@ def find_managed_inner_directories(
     if not raw_refs:
         return ()
 
+    parent_dir = outer_session_dir.parent
     outer_resolved = outer_session_dir.resolve()
-    parent_dir = outer_resolved.parent
     resolved_dirs: list[Path] = []
     seen_resolved: set[Path] = set()
     for ref in raw_refs:
@@ -870,22 +789,15 @@ def find_managed_inner_directories(
 
 
 def _merge_usage_summaries(summaries: Sequence[SessionUsageSummary]) -> SessionUsageSummary:
-    """Sum `total`, `by_role`, `by_harness`, and `knowledge_review_usage` across coupled RSI sessions."""
+    """Sum `total`, `by_role`, and `by_harness` across coupled outer and managed inner sessions."""
     merged_total = TokenUsage()
     merged_by_role: dict[str, TokenUsage] = {}
     merged_by_harness: dict[str, TokenUsage] = {}
-    merged_kb_review = TokenUsage()
     max_active_seconds = 0.0
     total_exp_seconds = 0
     total_unit_seconds = 0
     for item in summaries:
         merged_total = merged_total.add(item.total)
-        merged_kb_review = merged_kb_review.add(
-            _clamp_token_usage(
-                extract_summary_knowledge_review_usage(item),
-                sum_checker_role_usage(item),
-            )
-        )
         for role_name, role_usage in item.by_role.items():
             merged_by_role[role_name] = merged_by_role.get(role_name, TokenUsage()).add(role_usage)
         for harness_name, harness_usage in item.by_harness.items():
@@ -900,7 +812,6 @@ def _merge_usage_summaries(summaries: Sequence[SessionUsageSummary]) -> SessionU
         total=merged_total,
         by_role=merged_by_role,
         by_harness=merged_by_harness,
-        knowledge_review_usage=merged_kb_review,
         active_seconds=max_active_seconds,
         experiment_seconds=total_exp_seconds,
         experiment_unit_seconds=total_unit_seconds,
@@ -1001,13 +912,8 @@ def find_outer_supervisor_usage(
     return outer_dir.name, collect_richer_session_usage(outer_dir)
 
 
-def read_persisted_elapsed_seconds(session_dir: Path) -> float:
-    """Read `<session>/runtime/task/elapsed.json` without instantiating a mutable `Task` clock.
-
-    Called by coupled budget resolvers, team-queueing collectors, and read-only telemetry
-    snapshot loaders. Returns elapsed active seconds (`>= 0.0`) with zero disk mutations;
-    falls back to `0.0` when the persisted file is missing, unreadable, or malformed.
-    """
+def _read_persisted_elapsed_seconds(session_dir: Path) -> float:
+    """Read `<session>/runtime/task/elapsed.json` without instantiating a mutable `Task` clock."""
     elapsed_path = (
         session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_ELAPSED_FILENAME
     )
@@ -1027,7 +933,6 @@ def resolve_effective_session_budget_and_usage(
     *,
     own_usage: SessionUsageSummary | None = None,
     active_seconds: float | None = None,
-    companion_session_directory: Path | None = None,
 ) -> EffectiveSessionBudgetSnapshot:
     """Resolve authoritative `TaskBudgets` and merged real-time spend across coupled outer/inner RSI sessions.
 
@@ -1038,26 +943,17 @@ def resolve_effective_session_budget_and_usage(
     """
     resolved_session = session_dir.resolve()
     local_usage = (
-        select_richer_session_usage(own_usage, read_saved_session_usage(resolved_session))
-        if own_usage is not None
-        else collect_richer_session_usage(resolved_session)
+        own_usage if own_usage is not None else collect_richer_session_usage(resolved_session)
     )
     is_outer = is_outer_supervising_session(resolved_session, local_usage)
-    outer_dir = (
-        resolved_session
-        if is_outer
-        else find_outer_supervisor_directory(
-            resolved_session,
-            companion_outer_directory=companion_session_directory,
-        )
-    )
+    outer_dir = resolved_session if is_outer else find_outer_supervisor_directory(resolved_session)
 
     if outer_dir is None:
         elapsed = (
             float(active_seconds)
             if active_seconds is not None
             else float(
-                local_usage.active_seconds or read_persisted_elapsed_seconds(resolved_session)
+                local_usage.active_seconds or _read_persisted_elapsed_seconds(resolved_session)
             )
         )
         return EffectiveSessionBudgetSnapshot(
@@ -1071,41 +967,25 @@ def resolve_effective_session_budget_and_usage(
             effective_elapsed_seconds=elapsed,
             outer_session_directory=None,
             managed_inner_directories=(),
-            companion_usage=None,
         )
 
     inner_dirs = list(
         find_managed_inner_directories(
             outer_dir,
-            companion_inner_directory=(
-                companion_session_directory if is_outer else resolved_session
-            ),
+            companion_inner_directory=None if is_outer else resolved_session,
         )
     )
     if not is_outer and resolved_session not in inner_dirs:
         inner_dirs.append(resolved_session)
 
     outer_usage = local_usage if is_outer else collect_richer_session_usage(outer_dir)
-    inner_summaries: list[SessionUsageSummary] = []
+    component_summaries: list[SessionUsageSummary] = [outer_usage]
     for inner_dir in inner_dirs:
         if inner_dir == resolved_session and not is_outer:
-            inner_summaries.append(local_usage)
+            component_summaries.append(local_usage)
         else:
-            inner_summaries.append(collect_richer_session_usage(inner_dir))
-    combined_usage = _merge_usage_summaries([outer_usage, *inner_summaries])
-    companion_usage: tuple[str, SessionUsageSummary] | None
-    if is_outer:
-        if inner_dirs:
-            inner_label = (
-                inner_dirs[0].name
-                if len(inner_dirs) == 1
-                else f"{inner_dirs[0].name} (+{len(inner_dirs) - 1})"
-            )
-            companion_usage = (inner_label, _merge_usage_summaries(inner_summaries))
-        else:
-            companion_usage = None
-    else:
-        companion_usage = (outer_dir.name, outer_usage)
+            component_summaries.append(collect_richer_session_usage(inner_dir))
+    combined_usage = _merge_usage_summaries(component_summaries)
 
     outer_budgets = read_task_budgets(outer_dir)
     if (
@@ -1117,11 +997,11 @@ def resolve_effective_session_budget_and_usage(
     ):
         outer_budgets = read_task_budgets(resolved_session)
 
-    outer_elapsed = float(outer_usage.active_seconds or read_persisted_elapsed_seconds(outer_dir))
+    outer_elapsed = float(outer_usage.active_seconds or _read_persisted_elapsed_seconds(outer_dir))
     local_elapsed = (
         float(active_seconds)
         if active_seconds is not None
-        else float(local_usage.active_seconds or read_persisted_elapsed_seconds(resolved_session))
+        else float(local_usage.active_seconds or _read_persisted_elapsed_seconds(resolved_session))
     )
     effective_elapsed = max(outer_elapsed, local_elapsed)
 
@@ -1136,7 +1016,6 @@ def resolve_effective_session_budget_and_usage(
         effective_elapsed_seconds=effective_elapsed,
         outer_session_directory=outer_dir,
         managed_inner_directories=tuple(inner_dirs),
-        companion_usage=companion_usage,
     )
 
 
@@ -1151,12 +1030,8 @@ def resolve_session_reference_directory(
     normalized = cleaned.replace("\\", "/").rstrip("/")
     foreign_path = is_foreign_os_path(cleaned)
     if not foreign_path:
-        direct_candidate = safe_expanduser(cleaned)
-        if (
-            direct_candidate is not None
-            and ("/" in normalized or direct_candidate.is_absolute())
-            and direct_candidate.is_dir()
-        ):
+        direct_candidate = Path(cleaned).expanduser()
+        if ("/" in normalized or direct_candidate.is_absolute()) and direct_candidate.is_dir():
             return direct_candidate.resolve()
     leaf_name = normalized.rsplit("/", 1)[-1].strip()
     if not leaf_name or leaf_name in {".", ".."}:
@@ -1222,21 +1097,3 @@ def resolve_session_workflow_and_external_refs(
         ):
             clean_wf = "rsi-default"
     return clean_wf, ext_refs
-
-
-def redact_worker_budget_figures(text: str) -> str:
-    """Strip explicit USD dollar figures from worker-visible `branch_stop_reason` strings.
-
-    Called by workflow stop and retirement paths (`BaseWorkflow`, `TaskPoolWorkflow`,
-    `LeadCheckerPoolWorkflow`, `TaskDefaultWorkflow`, and `lease_teardown`) so global spend
-    dollars remain confined to supervisory/orchestration layers.
-    """
-    if not text or ("$" not in text and "USD" not in text):
-        return text
-    without_parens = re.sub(r"\s*\([^()\n]*(?:\$\d|\bUSD\b)[^()\n]*\)", "", text)
-    redacted = re.sub(
-        r"(?:<=|>=|<|>|~)?\$\d[\d,]*(?:\.\d+)?(?:\s*USD)?|\b\d[\d,]*(?:\.\d+)?\s*USD\b",
-        "configured budget",
-        without_parens,
-    )
-    return " ".join(redacted.split()).strip()

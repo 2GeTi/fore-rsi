@@ -6,7 +6,7 @@
 Owns `ChartScale` across physical raw values (`"raw"`), `#0`-normalized percentage gains
 (`"gain_pct"`), and `#0`-normalized improvement multiples (`"multiple"`), plus deterministic series
 reduction (`select_milestone_chain`, `compute_search_frontier`, `resolve_milestone_coordinates`,
-`resolve_search_coordinates`) consumed by `chart_models.py`, `progress_charts.py`, and `ProgressChartsView`.
+`resolve_search_coordinates`) consumed by `progress_charts.py` and `ProgressChartsView`.
 """
 
 from __future__ import annotations
@@ -234,9 +234,6 @@ class ChartPalette:
     grid: str = "#eaecf0"
     curve_blue: str = "#1668dc"
     curve_glow: str = "#38bdf8"
-    peak_ring_cyan: str = "#0ea5e9"
-    baseline_coral: str = "#e05263"
-    positive_green: str = "#16a34a"
     ref_indigo: str = "#6366f1"
     ref_text: str = "#4f46e5"
     rail_bg: str = "#f1f5f9"
@@ -518,7 +515,7 @@ def build_chart_scale(
 ) -> ChartScale:
     """Construct `ChartScale` for `y_mode` with unambiguous directional Y-axis labeling.
 
-    Called by `progress_charts._render_chart_pair` and `ProgressChartsView`. Pure constructor with
+    Called by `progress_charts.render_chart_pair` and `ProgressChartsView`. Pure constructor with
     automatic safe fallback to `'raw'` if `y_mode` is unsupported on `(direction, baseline)`.
     """
     effective_mode = resolve_effective_y_mode(y_mode, direction, baseline, observations)
@@ -744,15 +741,15 @@ def select_milestone_chain(
         return cand_raw < ref_raw - 1e-9
 
     def is_non_regressing_consolidation(row: Observation, cand_raw: float, ref_raw: float) -> bool:
-        if not row.is_mature or len(row.parent_ids) < 2:
+        if not row.adopted or len(row.parent_ids) < 2:
             return False
         tol = abs(ref_raw) * 0.002
         if scale.direction == "higher":
             return cand_raw >= ref_raw - tol
         return cand_raw <= ref_raw + tol
 
-    has_mature_gain = any(
-        row.is_mature
+    has_adopted_gain = any(
+        row.adopted
         and row.measurement.value is not None
         and (current_best_raw is None or is_better(float(row.measurement.value), current_best_raw))
         for row in valid
@@ -765,15 +762,15 @@ def select_milestone_chain(
         if scale.transform(cand_raw) is None:
             continue
         if current_best_raw is None:
-            accept = not has_mature_gain or row.is_mature
+            accept = not has_adopted_gain or row.adopted
         elif is_better(cand_raw, current_best_raw):
             accept = (
-                row.is_mature
-                or not has_mature_gain
+                row.adopted
+                or not has_adopted_gain
                 or all(
                     not is_better(float(later.measurement.value), cand_raw)
                     and not (
-                        later.is_mature and abs(float(later.measurement.value) - cand_raw) <= 1e-6
+                        later.adopted and abs(float(later.measurement.value) - cand_raw) <= 1e-6
                     )
                     for later in valid[pos + 1 :]
                     if later.measurement.value is not None

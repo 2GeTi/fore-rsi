@@ -68,7 +68,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MEMBER_USAGE_CACHE",
-    "SUBWORKFLOW_KB_REVIEW_WATERMARK_PREFIX",
     "MemberUsage",
     "ModelPricing",
     "PricingTier",
@@ -79,29 +78,21 @@ __all__ = [
     "collect_single_member_usage",
     "encode_member_stem",
     "estimate_call_cost",
-    "extract_summary_knowledge_review_usage",
     "format_model_rate",
     "format_token_count",
     "format_usd",
     "latest_member_prompt_tokens",
-    "monotonic_max_token_usage",
     "normalize_harness_usage_map",
     "normalize_short_harness",
     "read_active_elapsed_seconds",
     "read_fast_initial_session_usage",
     "read_saved_session_usage",
     "resolve_model_pricing",
-    "resolve_subworkflow_knowledge_review_usage",
     "save_session_usage",
     "session_overhead_usage",
     "sort_usage_map",
-    "sum_checker_role_usage",
     "usage_record_path",
 ]
-
-SUBWORKFLOW_KB_REVIEW_WATERMARK_PREFIX = "subworkflow_kb_review/"
-_KNOWLEDGE_SIDECAR_PREFIX = "sidecar-knowledge-"
-_CHECKER_ROLE_NAMES: frozenset[str] = frozenset({"checker", "verifier"})
 
 
 @dataclass(frozen=True)
@@ -114,7 +105,6 @@ class SessionUsageSummary:
     by_harness: dict[str, TokenUsage] = field(default_factory=dict)
     by_node: dict[str, TokenUsage] = field(default_factory=dict)
     member_watermarks: dict[str, TokenUsage] = field(default_factory=dict)
-    knowledge_review_usage: TokenUsage = field(default_factory=TokenUsage)
     members: tuple[MemberUsage, ...] = ()
     unpriced_models: tuple[str, ...] = ()
     active_seconds: float | None = None
@@ -153,12 +143,6 @@ class SessionUsageSummary:
             payload["member_watermarks"] = {
                 key: usage.to_dict() for key, usage in self.member_watermarks.items()
             }
-        if (
-            self.knowledge_review_usage.turns > 0
-            or self.knowledge_review_usage.total_tokens > 0
-            or self.knowledge_review_usage.cost_usd > 0.0
-        ):
-            payload["knowledge_review_usage"] = self.knowledge_review_usage.to_dict()
         return payload
 
     @classmethod
@@ -196,12 +180,6 @@ class SessionUsageSummary:
             parsed_by_harness = sort_usage_map(agg_harness)
         else:
             parsed_by_harness = {}
-        raw_kb_review = raw.get("knowledge_review_usage")
-        kb_review = (
-            TokenUsage.from_dict(raw_kb_review)
-            if isinstance(raw_kb_review, Mapping)
-            else TokenUsage()
-        )
         return cls(
             total=total,
             by_role=parse_usage_map(raw.get("by_role")),
@@ -209,7 +187,6 @@ class SessionUsageSummary:
             by_harness=parsed_by_harness,
             by_node=parse_usage_map(raw.get("by_node")),
             member_watermarks=parse_usage_map(raw.get("member_watermarks")),
-            knowledge_review_usage=kb_review,
             members=members,
             unpriced_models=unpriced,
             active_seconds=active_seconds,
@@ -227,7 +204,6 @@ def collect_session_usage(
     custom_pricing: Mapping[str, ModelPricing] | None = None,
     by_node: Mapping[str, TokenUsage] | None = None,
     member_watermarks: Mapping[str, TokenUsage] | None = None,
-    knowledge_review_usage: TokenUsage | None = None,
 ) -> SessionUsageSummary:
     """Scan all harness member transcripts under `session_directory` and aggregate usage and cost.
 
@@ -317,7 +293,7 @@ def collect_session_usage(
 
         if (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
             with suppress(OSError, sqlite3.Error, ValueError):
-                own_items, _ = ExplorationPool(session_dir, read_only=True).read_progress()
+                own_items = ExplorationPool(session_dir, read_only=True).list()
     exp_seconds, exp_unit_seconds = sum_experiment_compute(own_items, None)
     resolved_by_node = (
         dict(by_node) if by_node is not None else (dict(saved.by_node) if saved is not None else {})
@@ -327,12 +303,7 @@ def collect_session_usage(
         if member_watermarks is not None
         else (dict(saved.member_watermarks) if saved is not None else {})
     )
-    resolved_kb_review = (
-        knowledge_review_usage
-        if knowledge_review_usage is not None
-        else (saved.knowledge_review_usage if saved is not None else TokenUsage())
-    )
-    from forersi.workflow_runtimes.runtime.subworkflows import (
+    from forersi.workflow_runtimes.subworkflows import (
         discover_session_subworkflows,
         subworkflows_directory,
         subworkflows_record_path,
@@ -353,14 +324,6 @@ def collect_session_usage(
             )
             exp_seconds += sub_summary.experiment_seconds
             exp_unit_seconds += sub_summary.experiment_unit_seconds
-            sub_kb = resolve_subworkflow_knowledge_review_usage(binding.name, sub_summary)
-            if sub_kb.total_tokens > 0 or sub_kb.cost_usd > 0.0:
-                kb_wm_key = f"{SUBWORKFLOW_KB_REVIEW_WATERMARK_PREFIX}{binding.name}"
-                prior_kb_wm = resolved_watermarks.get(kb_wm_key, TokenUsage())
-                kb_delta = sub_kb.subtract(prior_kb_wm)
-                if kb_delta.total_tokens > 0 or kb_delta.cost_usd > 0.0:
-                    resolved_kb_review = resolved_kb_review.add(kb_delta)
-                    resolved_watermarks[kb_wm_key] = monotonic_max_token_usage(prior_kb_wm, sub_kb)
             for sub_member in sub_summary.members:
                 prefixed_wg = f"{binding.name}/{sub_member.workgroup}"
                 sub_key = (prefixed_wg, sub_member.agent, sub_member.harness)
@@ -394,7 +357,6 @@ def collect_session_usage(
         merged_members,
         by_node=resolved_by_node,
         member_watermarks=resolved_watermarks,
-        knowledge_review_usage=resolved_kb_review,
         active_seconds=resolved_active,
         experiment_seconds=exp_seconds,
         experiment_unit_seconds=exp_unit_seconds,
@@ -412,7 +374,7 @@ def collect_single_member_usage(
 ) -> MemberUsage | None:
     """Collect cumulative token usage and USD cost for one `(workgroup, agent, harness)` in O(1).
 
-    Called by `BaseWorkflow.record_member_turn_usage_async` at the end of each agent turn so large
+    Called by `BaseWorkflow.record_member_turn_usage` at the end of each agent turn so large
     sessions avoid scanning sibling transcripts on every settled turn while summing active and
     archived transcripts across `reset_conversation()` rotations.
     """
@@ -476,7 +438,6 @@ def build_session_usage_summary(
     *,
     by_node: Mapping[str, TokenUsage] | None = None,
     member_watermarks: Mapping[str, TokenUsage] | None = None,
-    knowledge_review_usage: TokenUsage | None = None,
     active_seconds: float | None = None,
     experiment_seconds: int = 0,
     experiment_unit_seconds: int = 0,
@@ -530,69 +491,12 @@ def build_session_usage_summary(
         by_harness=sort_usage_map(by_harness),
         by_node=sort_usage_map(dict(by_node or {})),
         member_watermarks=dict(member_watermarks or {}),
-        knowledge_review_usage=knowledge_review_usage or TokenUsage(),
         members=tuple(ordered_members),
         unpriced_models=tuple(sorted(unpriced_models)),
         active_seconds=active_seconds,
         experiment_seconds=experiment_seconds,
         experiment_unit_seconds=experiment_unit_seconds,
     )
-
-
-def monotonic_max_token_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
-    """Return component-wise monotonic maximum across two `TokenUsage` watermarks."""
-    input_tokens = max(left.input_tokens, right.input_tokens)
-    cache_read_tokens = max(left.cache_read_tokens, right.cache_read_tokens)
-    cache_write_tokens = max(left.cache_write_tokens, right.cache_write_tokens)
-    output_tokens = max(left.output_tokens, right.output_tokens)
-    total_tokens = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
-    priced_tokens = min(total_tokens, max(left.priced_tokens, right.priced_tokens))
-    unpriced_tokens = min(
-        max(left.unpriced_tokens, right.unpriced_tokens),
-        max(0, total_tokens - priced_tokens),
-    )
-    return TokenUsage(
-        turns=max(left.turns, right.turns),
-        input_tokens=input_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-        output_tokens=output_tokens,
-        cost_usd=round(max(left.cost_usd, right.cost_usd), 6),
-        priced_tokens=priced_tokens,
-        unpriced_tokens=unpriced_tokens,
-    )
-
-
-def sum_checker_role_usage(summary: SessionUsageSummary) -> TokenUsage:
-    """Return total `Checker` / `Verifier` role usage recorded in `summary.by_role`."""
-    checker_usage = TokenUsage()
-    for role_name, role_usage in summary.by_role.items():
-        if role_name.strip().lower() in _CHECKER_ROLE_NAMES:
-            checker_usage = checker_usage.add(role_usage)
-    return checker_usage
-
-
-def resolve_subworkflow_knowledge_review_usage(
-    subworkflow_name: str,
-    sub_summary: SessionUsageSummary,
-) -> TokenUsage:
-    """Return `check_knowledge` spend for a child subworkflow (including owned `sidecar-knowledge-*` checkers)."""
-    kb_usage = sub_summary.knowledge_review_usage
-    if subworkflow_name.strip().lower().startswith(_KNOWLEDGE_SIDECAR_PREFIX):
-        kb_usage = kb_usage.merge_max(sum_checker_role_usage(sub_summary))
-    return kb_usage
-
-
-def extract_summary_knowledge_review_usage(summary: SessionUsageSummary) -> TokenUsage:
-    """Return `check_knowledge` spend in `summary`, including owned `sidecar-knowledge-*` checkers."""
-    owned_kb_checker = TokenUsage()
-    for member in summary.members:
-        if (
-            member.role.strip().lower() in _CHECKER_ROLE_NAMES
-            and _KNOWLEDGE_SIDECAR_PREFIX in member.workgroup.lower()
-        ):
-            owned_kb_checker = owned_kb_checker.add(member.usage)
-    return summary.knowledge_review_usage.merge_max(owned_kb_checker)
 
 
 def session_overhead_usage(summary: SessionUsageSummary) -> TokenUsage:

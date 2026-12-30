@@ -168,7 +168,7 @@ def apply_agy_status_snapshot(
         runtime.background_wait_deadline = None
         runtime.background_wait_started_wall = 0.0
         runtime.background_wait_started_mono = 0.0
-        runtime.subagents.clear_pending_spawns()
+        runtime.subagents.pending_step_spawns = 0
         runtime.active_turn = False
         runtime.workflow_turn_active = False
         runtime.sync_owned_conversations()
@@ -196,14 +196,10 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
 
         if event_name == "PreInvocation":
             runtime.acknowledge_turn_start()
-            runtime.subagents.clear_pending_spawns()
+            runtime.subagents.pending_step_spawns = 0
             runtime.record_stream_activity(assistant_output=False)
             if runtime.headless_active:
                 runtime.headless_awaiting_background = False
-                runtime.headless_in_flight_steps.clear()
-                runtime.headless_stop_settled_at = None
-                runtime.headless_stop_fully_idle = False
-                runtime.headless_stop_event.clear()
                 injected: list[dict[str, object]] = []
                 if (
                     not runtime.completed_step_cancelled
@@ -258,18 +254,28 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                             ),
                         }
                     )
+                _, active_on_disk, _ = runtime.subagents.inspect(
+                    runtime.conversation_files(),
+                    id_file=runtime.id_file,
+                    include_child_mtime=False,
+                )
+                if (
+                    runtime.subagents.latest_planner_step_index
+                    != runtime.subagents.pending_step_anchor
+                ):
+                    runtime.subagents.pending_step_spawns = 0
+                    runtime.subagents.pending_step_anchor = (
+                        runtime.subagents.latest_planner_step_index
+                    )
                 ephemeral_active = (
                     runtime.ephemeral_subagent_count()
                     if runtime.ephemeral_subagent_count is not None
                     else 0
                 )
-                reserved, active_total = runtime.subagents.try_reserve_subagent_spawn(
-                    runtime.conversation_files(),
-                    id_file=runtime.id_file,
-                    max_subagents=max_sub,
-                    ephemeral_active=ephemeral_active,
+                active_total = (
+                    active_on_disk + runtime.subagents.pending_step_spawns + ephemeral_active
                 )
-                if not reserved:
+                if active_total >= max_sub:
                     return JSONResponse(
                         {
                             "decision": "deny",
@@ -280,6 +286,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                             ),
                         }
                     )
+                runtime.subagents.pending_step_spawns += 1
                 if runtime.on_model_selection_changed is not None:
                     runtime.on_model_selection_changed()
                 return JSONResponse({"decision": "allow"})
@@ -318,7 +325,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 )
                 and reason == "USER_CANCELED"
             )
-            runtime.subagents.clear_pending_spawns()
+            runtime.subagents.pending_step_spawns = 0
             runtime.record_stream_activity(assistant_output=True)
             if runtime.headless_active:
                 # Stage: `Stop` marks the end of the foreground model invocation (any remaining
@@ -348,15 +355,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     and not runtime.completed_step_cancelled
                     and not runtime.headless_steer_preempted
                 )
-                if (
-                    accepted
-                    and runtime.step_completed
-                    and not runtime.completed_step_cancelled
-                    and not runtime.headless_steer_preempted
-                ):
-                    runtime.headless_stop_settled_at = time.monotonic()
-                    runtime.headless_stop_fully_idle = fully_idle
-                    runtime.headless_stop_event.set()
                 if (
                     not accepted
                     and not runtime.headless_steer_preempted

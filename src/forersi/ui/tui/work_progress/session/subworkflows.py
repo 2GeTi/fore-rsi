@@ -34,11 +34,11 @@ from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
     resolve_session_knowledge_directory,
 )
-from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
-from forersi.workflow_runtimes.runtime.subworkflows import (
+from forersi.workflow_runtimes.subworkflows import (
     SubworkflowBinding,
     discover_session_subworkflows,
 )
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "RSI_CHECKPOINT_KEYS",
@@ -837,7 +837,7 @@ def inspect_child_stats(
 
 
 def read_observed_workflow_session(target_dir: Path) -> dict[str, Any] | None:
-    """Read live-reconciled session metadata via `read_workflow_session`."""
+    """Read live-reconciled session metadata via `WorkflowRunner.read_workflow_session`."""
     with suppress(OSError, ValueError, TypeError, KeyError):
-        return read_workflow_session(target_dir)
+        return WorkflowRunner.read_workflow_session(target_dir)
     return None

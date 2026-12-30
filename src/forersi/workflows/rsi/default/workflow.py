@@ -1,26 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-layer `RsiDefaultWorkflow` orchestrating inner task supervision and live `.workflow-switch` evolution.
-
-Owns the `RsiDefaultWorkflow` lifecycle, checkpoint bindings, combined budget enforcement, and
-Watchdog/Coordinator/Knowledge hooks. Inner-session bootstrap/cascades live in `inner_sessions.py`,
-telemetry/wake-filtering/rollback recovery live in `inner_telemetry.py`, and candidate overlay
-validation/graduation handoff live in `candidate_overlay.py`.
-"""
+"""Workflow-layer `RsiDefaultWorkflow` supervising and live-evolving inner task workflows."""
 
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
-import hashlib
 import json
-import sqlite3
+import re
 import sys
 from asyncio import CancelledError
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from typing import Any, ClassVar, Literal, cast
@@ -30,51 +21,69 @@ from loguru import logger
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
+    collect_session_usage,
     normalize_harness_usage_map,
+    read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.sessions.location import resolve_local_workflow_spec_dir
-from forersi.utils.paths import prune_covered_directories, remove_directory_tree, safe_expanduser
-from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
-    EXPLORATION_DB_FILENAME,
-    EXPLORATIONS_DIR_NAME,
-    ExplorationItem,
-    ExplorationPool,
+from forersi.sessions.location import read_session_workflow_record
+from forersi.sessions.manager import stop_session
+from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.workflow_runtimes._run_settlement import (
+    drain_tasks_uncancelled,
+    run_teardown_sequence,
 )
-from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import load_pool_checkpoint
+from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
+    load_pool_checkpoint,
 )
-from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
-from forersi.workflow_runtimes.exploration_pool.task import Task, TaskRevision
+from forersi.workflow_runtimes.exploration_pool.task import Task, TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+    bump_operator_intent_revision,
+    enqueue_coordinator_event,
+    is_task_charter_intent_source,
+    operator_intent_file_path,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    DEFAULT_IMPASSE_RESTUDY_STREAK,
+    DEFAULT_MAX_INFLIGHT_SYNTHESES,
+    DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     ExplorationCadencePolicy,
     enqueue_knowledge_curation_request,
     is_cadence_override_superseded,
     read_declared_knowledge_curation_interval,
+    read_latest_task_revision,
     read_latest_task_revision_with_number,
     read_task_cadence_revisions,
     read_task_revision_by_number,
+    read_task_stop,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.exploration_pool.team_quotas import (
-    apply_watchdog_cadence_overrides,
-    sync_checkpoint_cadence_overrides,
+from forersi.workflow_runtimes.handoffs.briefing import (
+    KickDirective,
+    Turn1Briefing,
 )
-from forersi.workflow_runtimes.handoffs.briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.handoffs.quota_recovery import (
     effective_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
     spawn_detached_session_resume,
+    stop_detached_recovery_helpers,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import first_recoverable_fault
+from forersi.workflow_runtimes.knowledge.shared_docs import split_operator_intent_document
+from forersi.workflow_runtimes.loader import (
+    canonicalize_workflow_spec,
+    collect_workflow_files,
+    discover_builtin_workflows,
+    load_workflow_class,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
-    EffectiveSessionBudgetSnapshot,
-    collect_richer_session_usage,
-    select_richer_session_usage,
+    OVERSIGHT_ROLE_NAMES,
+    SIDECAR_KNOWLEDGE_ROLE_NAMES,
     write_parent_outer_session_pointer,
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
@@ -82,54 +91,21 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
-from forersi.workflow_runtimes.runtime.run_settlement import (
-    drain_tasks_uncancelled,
-    run_teardown_sequence,
-)
-from forersi.workflow_runtimes.runtime.session_records import read_workflow_session
+from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
-from forersi.workflows.sidecar.knowledge.live.attach import (
-    ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME,
-    AttachedKnowledgeLiveSidecar,
-)
-from forersi.workflows.sidecar.knowledge.staging import (
-    STAGING_STATE_FILENAME,
-    read_staged_knowledge_state,
-)
+from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
-from forersi.workflows.task.default.overlay import (
-    ACTIVE_WORKFLOW_STATE_NAME,
-    WORKFLOW_SWITCH_REQUEST_NAME,
-    effective_active_workflow_dir,
-    parse_workflow_switch_request,
-)
 
 from . import KNOWLEDGE_DIR, PROMPTS_DIR
-from .candidate_overlay import write_upstream_graduation_handoff
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
+    DEFAULT_OUTER_WAKE_EVENTS,
+    MIN_OUTER_WAKE_EVENTS,
     SUPERVISORS_WORKGROUP_NAME,
     RsiCheckpoint,
-)
-from .inner_sessions import (
-    cleanup_managed_inner_sessions,
-    default_outer_wave_events,
-    extract_reference_session_directories,
-    finalize_paused_managed_inner_sessions,
-    resolve_coupled_inner_workflow_spec,
-    resolve_existing_inner_directories,
-    resume_paused_managed_inner_sessions,
-    stop_managed_inner_sessions,
-    sync_outer_cadence_to_managed_inner,
-    sync_outer_inner_roles_to_managed_inners,
-    sync_outer_operator_intent_to_inner,
-)
-from .inner_telemetry import (
-    collect_managed_inner_usages,
-    collect_managed_inner_usages_from_refs,
-    combined_spend_telemetry,
 )
 from .supervision_loop import run_supervision_subflow
 from .tools import CheckerAgent, CoordinatorAgent, SupervisorAgent
@@ -141,6 +117,18 @@ __all__ = [
     "RsiCheckpoint",
     "RsiDefaultWorkflow",
 ]
+
+
+def _same_task_charter_submission(left: TaskSubmission, right: TaskSubmission) -> bool:
+    """Return whether two `TaskSubmission` objects carry identical active task-charter clauses."""
+    left_comments = [" ".join(c.split()) for c in left.task_comments if c and c.strip()]
+    right_comments = [" ".join(c.split()) for c in right.task_comments if c and c.strip()]
+    return (
+        " ".join(left.goal.split()) == " ".join(right.goal.split())
+        and left_comments == right_comments
+        and list(left.constraints.stop_conditions) == list(right.constraints.stop_conditions)
+        and dict(left.constraints.common_constraints) == dict(right.constraints.common_constraints)
+    )
 
 
 class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent, CheckerAgent]):
@@ -182,164 +170,54 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.inner_bootstrap_in_progress = False
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
-        self._budget_refresh_in_progress = False
-        self._cached_inner_usage: tuple[TokenUsage, dict[str, TokenUsage]] | None = None
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
         self._cadence_synced_inners: set[Path] = set()
         self._pending_inner_roles_sync: dict[str, list[Any]] | None = None
         self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(self)
-        self._knowledge_sidecar_task: asyncio.Task[None] | None = None
-        self._lead_subflow_active: bool = False
-        self._running_loop: asyncio.AbstractEventLoop | None = None
-
-    def _outer_knowledge_sidecar_workflow_runtime_dir(self) -> Path:
-        """Return `<outer>/subworkflows/sidecar-knowledge-live/runtime/workflow`."""
-        return (
-            self.session_directory
-            / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-            / ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        )
-
-    def _cleanup_legacy_outer_knowledge_staging_dirs(self) -> None:
-        """Remove legacy pre-#460 `pending_draft/` and `pending_review/` directory residue."""
-        wf_rt = self._outer_knowledge_sidecar_workflow_runtime_dir()
-        if not wf_rt.is_dir():
-            return
-        for legacy_name in ("pending_draft", "pending_review"):
-            legacy_dir = wf_rt / legacy_name
-            if legacy_dir.exists() or legacy_dir.is_symlink():
-                remove_directory_tree(legacy_dir, ignore_errors=True)
-
-    def _has_persisted_outer_knowledge_sidecar_state(self) -> bool:
-        """Return `True` when `<outer>/subworkflows/sidecar-knowledge-live/` holds prior work or staged state."""
-        wf_rt = self._outer_knowledge_sidecar_workflow_runtime_dir()
-        if not wf_rt.is_dir():
-            return False
-        staged_state = read_staged_knowledge_state(wf_rt / STAGING_STATE_FILENAME)
-        if staged_state is not None and staged_state.status in ("drafting", "pending_review"):
-            return True
-        ckpt_file = wf_rt / "checkpoint.json"
-        if ckpt_file.is_file():
-            with suppress(OSError, ValueError, TypeError):
-                raw = json.loads(ckpt_file.read_text(encoding="utf-8"))
-                if isinstance(raw, Mapping) and (
-                    int(raw.get("curation_turn_number") or 0) > 0
-                    or bool(raw.get("pending_scout_focuses"))
-                    or bool((raw.get("pending_feedback") or "").strip())
-                ):
-                    return True
-        return False
-
-    def _should_start_outer_knowledge_sidecar(self) -> bool:
-        """Return `True` only when outer `rsi-default` has genuine outer knowledge work to curate."""
-        return (
-            self._has_unprocessed_outer_empirical_nodes()
-            or self._has_persisted_outer_knowledge_sidecar_state()
-        )
-
-    def _ensure_outer_knowledge_sidecar_running(self) -> None:
-        """Lazily spawn `self.knowledge_live_sidecar.run()` only when outer knowledge work exists."""
-        if (
-            self.shutting_down
-            or not self._lead_subflow_active
-            or self.stop_requested.is_set()
-            or self.task.should_stop
-        ):
-            return
-        if self._knowledge_sidecar_task is not None and not self._knowledge_sidecar_task.done():
-            return
-        with suppress(RuntimeError):
-            loop = asyncio.get_running_loop()
-            self._knowledge_sidecar_task = loop.create_task(self.knowledge_live_sidecar.run())
-
-    def notify_knowledge_curation_progress(self) -> None:
-        """Lazily start outer `knowledge_live_sidecar` once outer empirical candidates settle."""
-        if self._has_unprocessed_outer_empirical_nodes():
-            self._ensure_outer_knowledge_sidecar_running()
-        super().notify_knowledge_curation_progress()
 
     # ------------------------------------------------------------------
     # Primary lifecycle entry and teardown
     # ------------------------------------------------------------------
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Drive `RSI_STATE_GRAPH` concurrently with attached `Watchdog` and lazy `Knowledge` sidecar.
-
-        Lifecycle flow:
-            [resume] --> resume_paused_managed_inner_sessions
-            --> spawn Watchdog sidecar (+ lazy Knowledge sidecar only when outer empirical work exists)
-            --> `run_supervision_subflow`
-            --> [finally]: latch primary exit + drain spawned sidecars uncancelled
-        """
-        self._running_loop = asyncio.get_running_loop()
+        """Drive `RSI_STATE_GRAPH` concurrently with attached `Watchdog` and `Knowledge` sidecars."""
         self.lead_subflow_concluded = False
-        if self.checkpoint.managed_inner_sessions:
-            await self.refresh_combined_budget_usage_async(force=True)
-        else:
-            self.poll_pause_at_cost_limit()
-        if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
-            return
-        resumed_inners: list[str] = []
-        if self.resume and not self.standby:
-            resumed_inners = await resume_paused_managed_inner_sessions(self)
-        self._lead_subflow_active = True
+        if (
+            self.resume
+            and not self.standby
+            and not self.shutting_down
+            and not self.stop_requested.is_set()
+            and not self.task.should_stop
+        ):
+            await self.resume_paused_managed_inner_sessions()
         watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
-        await asyncio.to_thread(self._cleanup_legacy_outer_knowledge_staging_dirs)
-        if self._should_start_outer_knowledge_sidecar():
-            self._ensure_outer_knowledge_sidecar_running()
+        knowledge_task = asyncio.create_task(self.knowledge_live_sidecar.run())
         try:
-            self.lead_subflow_concluded = await run_supervision_subflow(
-                self,
-                workspace_id,
-                resumed_inner_sessions=resumed_inners,
-            )
+            self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
         finally:
-            self._lead_subflow_active = False
             active_exc = sys.exc_info()[1]
             self._latch_lead_primary_exit(active_exc)
             concluding_completed = self.lead_subflow_concluded or self.is_concluding_as_completed()
             if active_exc is not None and not concluding_completed:
                 self.pausing_on_shutdown = True
-            sidecar_tasks: list[asyncio.Task[Any]] = [watchdog_task]
-            if self._knowledge_sidecar_task is not None:
-                sidecar_tasks.append(self._knowledge_sidecar_task)
-            knowledge_started = (
-                self._knowledge_sidecar_task is not None
-                or self.knowledge_live_sidecar.subworkflow is not None
-            )
             await run_teardown_sequence(
-                lambda: drain_tasks_uncancelled(tuple(sidecar_tasks), cancel=True),
-                *(
-                    (lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),)
-                    if knowledge_started
-                    else ()
-                ),
+                lambda: drain_tasks_uncancelled((watchdog_task, knowledge_task), cancel=True),
+                lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
             )
-            self._knowledge_sidecar_task = None
 
     async def close_workflow(self) -> None:
-        """Wake and close attached `Watchdog` and any started `Knowledge` sidecar before releasing resources."""
+        """Wake and close attached `Watchdog` and `Knowledge` sidecars before releasing workflow resources."""
         self.watchdog_wake.set()
         concluding_completed = self.lead_subflow_concluded or self.is_concluding_as_completed()
-        knowledge_started = (
-            self._knowledge_sidecar_task is not None
-            or self.knowledge_live_sidecar.subworkflow is not None
-        )
         await run_teardown_sequence(
-            *(
-                (lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),)
-                if knowledge_started
-                else ()
-            ),
+            lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
             super().close_workflow,
         )
 
     async def after_lead_subflow(self) -> None:
         """Pause or stop managed detached inner sessions on exit and write graduation handoff."""
         active_exc = sys.exc_info()[1]
-        settled_kind = self.run_settlement.kind
+        settled_kind = self._run_settlement.kind
         is_recoverable_fault = (
             active_exc is not None and first_recoverable_fault(active_exc) is not None
         )
@@ -360,9 +238,84 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             and (recorded_stop is None or recorded_stop.is_budget_limit)
         )
         if self.lead_subflow_concluded or self.task.should_stop or self.stop_requested.is_set():
-            await stop_managed_inner_sessions(self, pause_only=is_resumable_pause)
+            await self.stop_managed_inner_sessions(pause_only=is_resumable_pause)
         if not self.storage_abandoned and not self.exploration_pool.is_empty():
-            await asyncio.to_thread(write_upstream_graduation_handoff, self)
+            await asyncio.to_thread(self.write_upstream_graduation_handoff)
+
+    @classmethod
+    def _extract_reference_session_directories(
+        cls,
+        session_directory: Path,
+        extra_refs: Sequence[Path] = (),
+    ) -> frozenset[Path]:
+        """Return resolved read-only `--reference` directories from `workflow.json` plus `extra_refs`."""
+        resolved_outer = session_directory.resolve()
+        resolved_refs: set[Path] = {path.resolve() for path in extra_refs}
+        outer_record = read_session_workflow_record(resolved_outer)
+        raw_refs = outer_record.get("references") if isinstance(outer_record, Mapping) else None
+        if isinstance(raw_refs, list):
+            output_root = resolved_outer.parent
+            for entry in raw_refs:
+                if isinstance(entry, str) and entry.strip():
+                    with suppress(OSError, ValueError):
+                        _, _, ref_dir = resolve_monitored_session_target(output_root, entry)
+                        resolved_refs.add(ref_dir.resolve())
+                    continue
+                raw_dir = entry.get("directory") if isinstance(entry, Mapping) else None
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    with suppress(OSError):
+                        resolved_refs.add(Path(raw_dir).expanduser().resolve())
+        return frozenset(resolved_refs)
+
+    @classmethod
+    def _resolve_existing_inner_directories(
+        cls,
+        session_directory: Path,
+        raw_refs: Sequence[str],
+        *,
+        readonly_refs: frozenset[Path] = frozenset(),
+    ) -> tuple[Path, ...]:
+        """Resolve unique on-disk inner session directories outside `session_directory` and `readonly_refs`."""
+        resolved_outer = session_directory.resolve()
+        output_root = resolved_outer.parent
+        found: list[Path] = []
+        for raw_ref in raw_refs:
+            cleaned = raw_ref.strip()
+            if not cleaned:
+                continue
+            with suppress(OSError, ValueError, RuntimeError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, cleaned)
+                resolved_inner = inner_dir.resolve()
+                if (
+                    resolved_inner.is_dir()
+                    and resolved_inner != resolved_outer
+                    and resolved_inner not in readonly_refs
+                    and resolved_inner not in found
+                ):
+                    found.append(resolved_inner)
+        return tuple(found)
+
+    @classmethod
+    def _iter_saved_managed_inner_directories(
+        cls,
+        session_directory: Path,
+        saved_checkpoint: RsiCheckpoint | None = None,
+    ) -> tuple[Path, ...]:
+        """Resolve non-reference `managed_inner_sessions` directories recorded on `session_directory`."""
+        checkpoint = saved_checkpoint
+        if checkpoint is None:
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                checkpoint = cast(
+                    "RsiCheckpoint",
+                    load_pool_checkpoint(session_directory, cls.checkpoint_cls),
+                )
+        if checkpoint is None or not checkpoint.managed_inner_sessions:
+            return ()
+        return cls._resolve_existing_inner_directories(
+            session_directory,
+            checkpoint.managed_inner_sessions,
+            readonly_refs=cls._extract_reference_session_directories(session_directory),
+        )
 
     @classmethod
     async def cleanup_stopped_session_resources(
@@ -378,16 +331,54 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             reason=reason,
             retire=retire,
         )
-        await cleanup_managed_inner_sessions(
-            cls,
-            session_directory,
-            reason=reason,
-            retire=retire,
-        )
+        for resolved_inner in cls._iter_saved_managed_inner_directories(session_directory):
+            stop_detached_recovery_helpers(resolved_inner)
+            inner_session = WorkflowRunner.read_workflow_session(resolved_inner)
+            if inner_session is None:
+                continue
+            inner_state = str(inner_session.get("state") or "").strip().lower()
+            if inner_state == WorkflowState.COMPLETED.value:
+                continue
+            if inner_state == WorkflowState.RUNNING.value or bool(
+                inner_session.get("standby_live")
+            ):
+                stopped_via_manager = False
+                with suppress(OSError, ValueError, RuntimeError):
+                    await stop_session(
+                        resolved_inner.name,
+                        resolved_inner.parent,
+                        honor_binding=False,
+                    )
+                    stopped_via_manager = True
+                if not stopped_via_manager:
+                    with suppress(OSError, ValueError, RuntimeError):
+                        await WorkflowRunner.stop_workflow_session(
+                            resolved_inner.name,
+                            resolved_inner.parent,
+                            best_effort=True,
+                            teardown_leases=False,
+                        )
+            inner_cls = WorkflowRunner.resolve_saved_workflow_class(resolved_inner, inner_session)
+            target_cls = BaseWorkflow if issubclass(inner_cls, RsiDefaultWorkflow) else inner_cls
+            await target_cls.cleanup_stopped_session_resources(
+                resolved_inner,
+                reason=reason,
+                retire=retire,
+            )
 
     @classmethod
     async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
-        """Finalize a paused `rsi-default` session offline and cascade terminal stop to managed inner sessions."""
+        """Finalize a paused `rsi-default` session offline and cascade terminal stop to managed paused inner sessions.
+
+        Cascade flow:
+            load saved `RsiCheckpoint` (`managed_inner_sessions`)
+                --> `await super().finalize_paused_session_stop` on outer session
+                --> for each managed inner session:
+                    +-- stop detached quota/guardian recovery helpers
+                    +-- live or standby inner host --> write `finish` to `<inner>/runtime/.stop-request`
+                    +-- paused non-completed inner session without terminal `TaskStop`
+                        --> resolve inner workflow class --> `await inner_cls.finalize_paused_session_stop`
+        """
         saved_checkpoint: RsiCheckpoint | None = None
         with suppress(OSError, ValueError, KeyError, TypeError):
             saved_checkpoint = cast(
@@ -395,12 +386,37 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 load_pool_checkpoint(session_directory, cls.checkpoint_cls),
             )
         await super().finalize_paused_session_stop(session_directory, reason)
-        await finalize_paused_managed_inner_sessions(
-            cls,
-            session_directory,
-            reason,
-            saved_checkpoint=saved_checkpoint,
-        )
+        for resolved_inner in cls._iter_saved_managed_inner_directories(
+            session_directory, saved_checkpoint
+        ):
+            with suppress(OSError, ValueError, RuntimeError):
+                stop_detached_recovery_helpers(resolved_inner)
+                inner_session = WorkflowRunner.read_workflow_session(resolved_inner)
+                if inner_session is None:
+                    continue
+                inner_state = str(inner_session.get("state") or "").strip().lower()
+                if inner_state == WorkflowState.COMPLETED.value:
+                    continue
+                if inner_state == WorkflowState.RUNNING.value or bool(
+                    inner_session.get("standby_live")
+                ):
+                    write_private_text(
+                        WorkflowRunner.stop_request_path(resolved_inner),
+                        "finish\n",
+                    )
+                    continue
+                existing_stop = read_task_stop(resolved_inner)
+                if existing_stop is not None and not existing_stop.is_budget_limit:
+                    WorkflowRunner.stop_request_path(resolved_inner).unlink(missing_ok=True)
+                    continue
+                inner_cls = WorkflowRunner.resolve_saved_workflow_class(
+                    resolved_inner, inner_session
+                )
+                if issubclass(inner_cls, RsiDefaultWorkflow):
+                    await BaseWorkflow.finalize_paused_session_stop(resolved_inner, reason)
+                else:
+                    await inner_cls.finalize_paused_session_stop(resolved_inner, reason)
+                WorkflowRunner.stop_request_path(resolved_inner).unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # Read-only session, inner-target, directory, and spend queries
@@ -413,26 +429,97 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         task_text: str = "",
         reference_workflow_specs: Sequence[str] = (),
     ) -> str | None:
-        """Resolve the coupled inner Task-layer workflow spec for pre-flight `forersi check` verification."""
-        return resolve_coupled_inner_workflow_spec(
-            outer_workflow_name=cls.workflow_name,
-            outer_workflow_cls=cls,
-            task_text=task_text,
-            reference_workflow_specs=reference_workflow_specs,
-        )
+        """Resolve the coupled inner Task-layer workflow spec for pre-flight `forersi check` verification.
 
-    def default_outer_wave_events(
-        self,
-        inner_dir: Path | None = None,
-        *,
-        node_duration_p50_seconds: float | None = None,
-    ) -> int:
-        """Compute default macro wave wakeup size scaled from inner slots and node duration p50."""
-        return default_outer_wave_events(
-            self,
-            inner_dir,
-            node_duration_p50_seconds=node_duration_p50_seconds,
-        )
+        Priority order:
+            1. First non-`rsi-default` (and non-`sidecar-*`) workflow in `reference_workflow_specs`.
+            2. Explicit inner workflow (`--workflow <spec>`, `source_workflow=...`, `task-inference`,
+               or custom workflow path) declared in `task_text`.
+            3. Default Task-layer workflow `'task-default'`.
+        """
+        builtins = discover_builtin_workflows()
+
+        def accept_candidate_spec(raw_candidate: str) -> str | None:
+            cleaned = raw_candidate.strip().strip("\"'`").rstrip(".,;:)")
+            if not cleaned or cleaned == cls.workflow_name or cleaned.startswith("sidecar-"):
+                return None
+            if cleaned in builtins:
+                return cleaned
+            with suppress(Exception):
+                canonical = canonicalize_workflow_spec(cleaned)
+                if canonical == cls.workflow_name or canonical.startswith("sidecar-"):
+                    return None
+                loaded_cls = load_workflow_class(canonical)
+                if (
+                    issubclass(loaded_cls, RsiDefaultWorkflow)
+                    or loaded_cls.workflow_name == cls.workflow_name
+                    or loaded_cls.workflow_name.startswith("sidecar-")
+                ):
+                    return None
+                return canonical
+            return None
+
+        for raw_ref_spec in reference_workflow_specs:
+            if (matched := accept_candidate_spec(raw_ref_spec)) is not None:
+                return matched
+
+        if task_text:
+            for flag_match in re.finditer(
+                r"(?:--workflow|source_workflow)\s*(?:=|:|\s)\s*[\"'`]?([^\s\"'`,;)]+)",
+                task_text,
+            ):
+                if (matched := accept_candidate_spec(flag_match.group(1))) is not None:
+                    return matched
+            for quoted_match in re.finditer(r"[`\"']([^`\"'\n]+)[`\"']", task_text):
+                token = quoted_match.group(1).strip()
+                if ("/" in token or "\\" in token or ":" in token) and (
+                    matched := accept_candidate_spec(token)
+                ) is not None:
+                    return matched
+            if re.search(r"\btask-inference\b", task_text):
+                return "task-inference"
+            if re.search(r"\btask-default\b", task_text):
+                return "task-default"
+
+        return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+
+    def default_outer_wave_events(self, inner_dir: Path | None = None) -> int:
+        """Compute default macro wave wakeup size (`max(active_explorer_slots, 6)`) from inner session slots."""
+        target_dir = inner_dir or self.resolve_active_inner_directory()
+        explorer_slots = 0
+        if target_dir is not None and target_dir.is_dir():
+            states_file = WorkflowRunner.runtime_directory(target_dir) / "agent_states.json"
+            if states_file.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    payload = json.loads(states_file.read_text(encoding="utf-8"))
+                    members = payload.get("members") if isinstance(payload, dict) else None
+                    if isinstance(members, list):
+                        explorer_slots = sum(
+                            1
+                            for entry in members
+                            if isinstance(entry, dict)
+                            and entry.get("role") == "Explorer"
+                            and entry.get("state") not in ("retired", "failed")
+                        )
+            if explorer_slots <= 0:
+                revision = read_latest_task_revision(target_dir)
+                if isinstance(revision, Mapping):
+                    submission = revision.get("task_submission", revision)
+                    roles = (
+                        submission.get("agent_team", {}).get("roles", {})
+                        if isinstance(submission, Mapping)
+                        and isinstance(submission.get("agent_team"), Mapping)
+                        else {}
+                    )
+                    if isinstance(roles, Mapping):
+                        raw_explorers = roles.get("Explorer")
+                        if isinstance(raw_explorers, list):
+                            for alloc in raw_explorers:
+                                if isinstance(alloc, Mapping):
+                                    quota = alloc.get("quota")
+                                    if isinstance(quota, int) and not isinstance(quota, bool):
+                                        explorer_slots += max(0, quota)
+        return max(DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, explorer_slots)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
@@ -477,7 +564,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     def has_live_running_inner_session(self) -> bool:
         """Return `True` when the active or any managed inner session is currently `RUNNING`."""
         for resolved in self.list_existing_managed_inner_directories(exclude_references=False):
-            session = read_workflow_session(resolved)
+            session = WorkflowRunner.read_workflow_session(resolved)
             if (
                 session is not None
                 and str(session.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
@@ -512,121 +599,128 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self,
     ) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
         """Collect `TokenUsage` totals across detached managed inner sessions."""
-        return collect_managed_inner_usages(self)
+        if not self.checkpoint.managed_inner_sessions:
+            return TokenUsage(), {}, {}
+        subworkflow_dirs = {
+            b.directory.resolve() for b in discover_session_subworkflows(self.session_directory)
+        }
+        usage_by_dir: dict[Path, SessionUsageSummary] = {}
+        extra_total = TokenUsage()
+        extra_by_harness: dict[str, TokenUsage] = {}
+        for resolved in self.list_existing_managed_inner_directories(
+            exclude_references=False,
+            include_active=False,
+        ):
+            if resolved in subworkflow_dirs:
+                continue
+            live = collect_session_usage(resolved)
+            saved = read_saved_session_usage(resolved)
+            chosen = (
+                saved
+                if saved is not None and saved.total.total_tokens > live.total.total_tokens
+                else live
+            )
+            usage_by_dir[resolved] = chosen
+            extra_total = extra_total.add(chosen.total)
+            for hk, hu in normalize_harness_usage_map(chosen.by_harness).items():
+                extra_by_harness[hk] = extra_by_harness.get(hk, TokenUsage()).add(hu)
+        return extra_total, extra_by_harness, usage_by_dir
 
     def combined_spend_telemetry(self) -> dict[str, object]:
         """Return outer, managed-inner, combined, and workers-vs-oversight/knowledge spend telemetry."""
-        return combined_spend_telemetry(self)
+        outer = self.cached_usage_summary or self.collect_usage()
+        inner_total, _, inner_by_dir = self.collect_managed_inner_usages()
+        worker_usage = TokenUsage()
+        oversight_usage = TokenUsage()
+        knowledge_usage = TokenUsage()
+        for summary in (outer, *inner_by_dir.values()):
+            if summary.by_role:
+                for role_name, role_usage in summary.by_role.items():
+                    role_low = role_name.strip().lower()
+                    if role_low in OVERSIGHT_ROLE_NAMES:
+                        oversight_usage = oversight_usage.add(role_usage)
+                    elif role_low in SIDECAR_KNOWLEDGE_ROLE_NAMES:
+                        knowledge_usage = knowledge_usage.add(role_usage)
+                    else:
+                        worker_usage = worker_usage.add(role_usage)
+            elif summary is outer:
+                oversight_usage = oversight_usage.add(summary.total)
+            else:
+                worker_usage = worker_usage.add(summary.total)
 
-    def reference_session_directories(self) -> frozenset[Path]:
-        """Return resolved read-only `--reference` source directories attached to this session."""
-        return extract_reference_session_directories(
-            self.session_directory,
-            extra_refs=tuple(ref.directory for ref in self.reference_sessions),
+        combined_cost = outer.total.cost_usd + inner_total.cost_usd
+        combined_tokens = outer.total.total_tokens + inner_total.total_tokens
+        denom_cost = worker_usage.cost_usd + oversight_usage.cost_usd + knowledge_usage.cost_usd
+        denom_tok = (
+            worker_usage.total_tokens + oversight_usage.total_tokens + knowledge_usage.total_tokens
         )
+        if denom_cost > 0.0:
+            workers_pct = round(worker_usage.cost_usd / denom_cost * 100.0, 1)
+            oversight_pct = round(oversight_usage.cost_usd / denom_cost * 100.0, 1)
+            knowledge_pct = round(knowledge_usage.cost_usd / denom_cost * 100.0, 1)
+            outer_pct = (
+                round(outer.total.cost_usd / combined_cost * 100.0, 1)
+                if combined_cost > 0.0
+                else 0.0
+            )
+        elif denom_tok > 0:
+            workers_pct = round(worker_usage.total_tokens / denom_tok * 100.0, 1)
+            oversight_pct = round(oversight_usage.total_tokens / denom_tok * 100.0, 1)
+            knowledge_pct = round(knowledge_usage.total_tokens / denom_tok * 100.0, 1)
+            outer_pct = (
+                round(outer.total.total_tokens / combined_tokens * 100.0, 1)
+                if combined_tokens > 0
+                else 0.0
+            )
+        else:
+            workers_pct = 0.0
+            oversight_pct = 0.0
+            knowledge_pct = 0.0
+            outer_pct = 0.0
 
-    def list_existing_managed_inner_directories(
-        self,
-        *,
-        exclude_references: bool = True,
-        include_active: bool = True,
-    ) -> tuple[Path, ...]:
-        """Return deduplicated on-disk directories for active and managed inner sessions."""
-        raw_refs = (
-            (self.checkpoint.active_inner_session or "", *self.checkpoint.managed_inner_sessions)
-            if include_active
-            else tuple(self.checkpoint.managed_inner_sessions)
+        rev = self.task.current_task
+        cost_budget = (
+            float(rev.task_submission.constraints.cost_budget)
+            if rev is not None and rev.task_submission.constraints.cost_budget is not None
+            else None
         )
-        return resolve_existing_inner_directories(
-            self.session_directory,
-            raw_refs,
-            readonly_refs=self.reference_session_directories()
-            if exclude_references
-            else frozenset(),
+        time_budget = (
+            float(rev.task_submission.constraints.time_budget)
+            if rev is not None and rev.task_submission.constraints.time_budget is not None
+            else None
         )
+        return {
+            "outer_active_seconds": round(self.task.elapsed_seconds, 1),
+            "outer_turns": outer.total.turns,
+            "outer_tokens": outer.total.total_tokens,
+            "outer_cost_usd": round(outer.total.cost_usd, 4),
+            "outer_share_pct": outer_pct,
+            "managed_inner_tokens": inner_total.total_tokens,
+            "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
+            "combined_tokens": combined_tokens,
+            "combined_cost_usd": round(combined_cost, 4),
+            "cost_budget_usd": cost_budget,
+            "time_budget_seconds": time_budget,
+            "workers_tokens": worker_usage.total_tokens,
+            "workers_cost_usd": round(worker_usage.cost_usd, 4),
+            "workers_share_pct": workers_pct,
+            "oversight_tokens": oversight_usage.total_tokens,
+            "oversight_cost_usd": round(oversight_usage.cost_usd, 4),
+            "oversight_share_pct": oversight_pct,
+            "knowledge_tokens": knowledge_usage.total_tokens,
+            "knowledge_cost_usd": round(knowledge_usage.cost_usd, 4),
+            "knowledge_share_pct": knowledge_pct,
+            "non_execution_share_pct": round(oversight_pct + knowledge_pct, 1),
+        }
 
     # ------------------------------------------------------------------
-    # State mutations, inner bindings, cadence sync, and budget polling
+    # State mutations, inner-session bindings, graduation handoff, and budget polling
     # ------------------------------------------------------------------
 
     def after_checkpoint_restored(self) -> None:
         """Restore resident Coordinator state and refresh combined outer + inner budget accounting."""
         super().after_checkpoint_restored()
-        self.refresh_combined_budget_usage(force=True)
-
-    def live_protected_workspace_ids(self) -> set[str]:
-        """Protect active/observed outer candidates AND any outer workspaces still referenced by managed inner sessions."""
-        protected = super().live_protected_workspace_ids()
-        if self.checkpoint.blind_check_candidate_id:
-            protected.add(self.checkpoint.blind_check_candidate_id.strip())
-        referenced_dirs: set[Path] = set()
-        if (
-            self.checkpoint.first_lap_hypothesis is not None
-            and self.checkpoint.first_lap_hypothesis.switched_workflow_dir.strip()
-            and (
-                expanded_switched := safe_expanduser(
-                    self.checkpoint.first_lap_hypothesis.switched_workflow_dir
-                )
-            )
-            is not None
-        ):
-            with suppress(OSError):
-                referenced_dirs.add(expanded_switched.resolve())
-        for inner_dir in self.list_existing_managed_inner_directories(exclude_references=True):
-            runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
-            rec_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
-            if rec_path.is_file():
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    rec_payload = json.loads(rec_path.read_text(encoding="utf-8"))
-                    if isinstance(rec_payload, Mapping):
-                        spec_dir = resolve_local_workflow_spec_dir(
-                            str(rec_payload.get("workflow_spec") or "")
-                        )
-                        if spec_dir is not None:
-                            referenced_dirs.add(spec_dir.resolve())
-            active_wf_path = runtime_dir / ACTIVE_WORKFLOW_STATE_NAME
-            if active_wf_path.is_file():
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    payload = json.loads(active_wf_path.read_text(encoding="utf-8"))
-                    if isinstance(payload, Mapping):
-                        eff_dir = effective_active_workflow_dir(payload)
-                        if eff_dir is not None:
-                            referenced_dirs.add(eff_dir)
-                        prev_raw = str(payload.get("previous_workflow_dir") or "").strip()
-                        if (
-                            str(payload.get("status") or "").strip().lower() == "active"
-                            and prev_raw
-                            and (expanded_prev := safe_expanduser(prev_raw)) is not None
-                        ):
-                            referenced_dirs.add(expanded_prev.resolve())
-            switch_path = runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME
-            if switch_path.is_file():
-                with suppress(OSError):
-                    req = parse_workflow_switch_request(
-                        switch_path.read_text(encoding="utf-8", errors="replace")
-                    )
-                    if req is not None:
-                        referenced_dirs.add(req.workflow_dir.resolve())
-            db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-            if db_file.is_file():
-                with suppress(OSError, sqlite3.Error, ValueError):
-                    for inner_item in ExplorationPool(inner_dir, read_only=True).list():
-                        if inner_item.status not in ACTIVE_EXPLORATION_STATUSES:
-                            continue
-                        raw_src = (inner_item.workflow_source or "").strip()
-                        if raw_src and (src_path := safe_expanduser(raw_src)) is not None:
-                            if src_path.name == "workflow.py":
-                                src_path = src_path.parent
-                            if src_path.exists():
-                                referenced_dirs.add(src_path.resolve())
-        if referenced_dirs:
-            for item in self.exploration_pool.list():
-                if item.exploration_id and item.code_workspace_path:
-                    with suppress(OSError):
-                        ws_resolved = Path(item.code_workspace_path).resolve()
-                        if ws_resolved in referenced_dirs:
-                            protected.add(item.exploration_id)
-        return protected
+        self.refresh_combined_budget_usage()
 
     def extra_retire_cleanup(self) -> None:
         """Clear `observing_candidate_id` when retiring active candidates."""
@@ -708,8 +802,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         current: TaskRevision | None = None,
     ) -> None:
         """Yield outer Watchdog cadence overrides to explicit outer `TaskRevision` edits and sync managed inner tasks."""
-        rev = sync_checkpoint_cadence_overrides(
-            self,
+        rev = self._sync_checkpoint_cadence_overrides(
             ("knowledge_curation_interval", "watchdog_reflection_interval"),
             previous=previous,
             current=current,
@@ -770,9 +863,54 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         inner_dir: Path | None = None,
     ) -> list[Path]:
         """Propagate validated outer `inner_roles` updates onto already-running managed inner sessions."""
-        return sync_outer_inner_roles_to_managed_inners(self, inner_roles, inner_dir=inner_dir)
+        if not inner_roles:
+            return []
+        from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 
-    def flush_pending_inner_knowledge_requests(self, inner_dir: Path) -> None:
+        validated: dict[str, list[AgentAllocation]] = {}
+        for role_name, allocs in inner_roles.items():
+            clean_role = str(role_name).strip()
+            if not clean_role:
+                continue
+            parsed = [
+                a if isinstance(a, AgentAllocation) else AgentAllocation.model_validate(a)
+                for a in allocs
+            ]
+            if parsed:
+                validated[clean_role] = parsed
+        if not validated:
+            return []
+        readonly_refs = self.reference_session_directories()
+        targets = (
+            (inner_dir.resolve(),)
+            if inner_dir is not None
+            else self.list_existing_managed_inner_directories()
+        )
+        updated_dirs: list[Path] = []
+        for target_inner in targets:
+            if (
+                not target_inner.is_dir()
+                or target_inner == self.session_directory.resolve()
+                or target_inner in readonly_refs
+            ):
+                continue
+            try:
+                inner_task = Task(target_inner, auto_start_clock=False)
+                prior_rev = inner_task.current_task
+                if prior_rev is None:
+                    continue
+                next_rev = inner_task.update_runtime_preferences(team_roles=validated)
+                if next_rev is not None and next_rev.revision_number != prior_rev.revision_number:
+                    updated_dirs.append(target_inner)
+            except (OSError, ValueError, RuntimeError) as error:
+                logger.warning(
+                    "Could not propagate outer inner_roles to {}: {}",
+                    target_inner,
+                    error,
+                )
+        return updated_dirs
+
+    def _flush_pending_inner_knowledge_requests(self, inner_dir: Path) -> None:
         """Deliver any queued `pending_inner_*` knowledge curation/scouting requests to `inner_dir`."""
         if (
             not self.checkpoint.pending_inner_knowledge_flush
@@ -805,11 +943,91 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     def sync_outer_cadence_to_managed_inner(self, inner_dir: Path) -> None:
         """Propagate authoritative outer cadence settings onto a newly attached managed inner session."""
-        sync_outer_cadence_to_managed_inner(self, inner_dir)
-
-    def sync_outer_operator_intent_to_inner(self, inner_dir: Path | None = None) -> None:
-        """Mirror non-conflicting outer `operator_intent.md` notes into managed inner sessions."""
-        sync_outer_operator_intent_to_inner(self, inner_dir)
+        resolved_inner = inner_dir.resolve()
+        if (
+            not resolved_inner.is_dir()
+            or resolved_inner == self.session_directory.resolve()
+            or resolved_inner in self.reference_session_directories()
+        ):
+            return
+        self._flush_pending_inner_knowledge_requests(resolved_inner)
+        try:
+            inner_task = Task(resolved_inner, auto_start_clock=False)
+            inner_rev = inner_task.current_task
+            if inner_rev is None:
+                return
+            self._cadence_synced_inners.add(resolved_inner)
+            if inner_rev.revision_number != 1:
+                return
+            outer_rev_num, outer_rev_payload = read_latest_task_revision_with_number(
+                self.session_directory
+            )
+            outer_pol = resolve_exploration_cadence_policy(
+                self.session_directory,
+                revision_payload=outer_rev_payload,
+                revision_number=outer_rev_num if outer_rev_num > 0 else None,
+                checkpoint_data=self.checkpoint.model_dump(mode="json"),
+            )
+            inner_c = inner_rev.task_submission.constraints
+            outer_customized = outer_rev_num > 1 or outer_pol.has_overrides
+            upd_max = (
+                outer_pol.max_inflight_syntheses
+                if (
+                    outer_pol.max_inflight_syntheses != DEFAULT_MAX_INFLIGHT_SYNTHESES
+                    or outer_customized
+                )
+                and inner_c.max_inflight_syntheses != outer_pol.max_inflight_syntheses
+                else None
+            )
+            upd_gap = (
+                outer_pol.min_non_merge_nodes_between_syntheses
+                if (
+                    outer_pol.min_non_merge_nodes_between_syntheses
+                    != DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
+                    or outer_customized
+                )
+                and inner_c.min_non_merge_nodes_between_syntheses
+                != outer_pol.min_non_merge_nodes_between_syntheses
+                else None
+            )
+            upd_streak = (
+                outer_pol.impasse_restudy_streak
+                if (
+                    outer_pol.impasse_restudy_streak != DEFAULT_IMPASSE_RESTUDY_STREAK
+                    or outer_customized
+                )
+                and inner_c.impasse_restudy_streak != outer_pol.impasse_restudy_streak
+                else None
+            )
+            explicit_outer_kb = self.explicit_outer_knowledge_curation_interval(
+                revision_number=outer_rev_num if outer_rev_num > 0 else None,
+                revision_payload=outer_rev_payload,
+            )
+            upd_kb = (
+                explicit_outer_kb
+                if explicit_outer_kb is not None
+                and inner_c.knowledge_curation_interval != explicit_outer_kb
+                else None
+            )
+            upd_wd = (
+                outer_pol.watchdog_reflection_interval
+                if inner_c.watchdog_reflection_interval != outer_pol.watchdog_reflection_interval
+                else None
+            )
+            if any(val is not None for val in (upd_max, upd_gap, upd_streak, upd_kb, upd_wd)):
+                inner_task.update_runtime_preferences(
+                    max_inflight_syntheses=upd_max,
+                    min_non_merge_nodes_between_syntheses=upd_gap,
+                    impasse_restudy_streak=upd_streak,
+                    knowledge_curation_interval=upd_kb,
+                    watchdog_reflection_interval=upd_wd,
+                )
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning(
+                "Could not sync outer cadence policy to managed inner session {}: {}",
+                resolved_inner,
+                error,
+            )
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Expose outer intent paths and active exploration cadence policy across `rsi-default` prompts."""
@@ -826,22 +1044,251 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "watchdog_reflection_interval": policy.watchdog_reflection_interval,
         }
 
+    def reference_session_directories(self) -> frozenset[Path]:
+        """Return resolved read-only `--reference` source directories attached to this session."""
+        return self._extract_reference_session_directories(
+            self.session_directory,
+            extra_refs=tuple(ref.directory for ref in self.reference_sessions),
+        )
+
+    def list_existing_managed_inner_directories(
+        self,
+        *,
+        exclude_references: bool = True,
+        include_active: bool = True,
+    ) -> tuple[Path, ...]:
+        """Return deduplicated on-disk directories for active and managed inner sessions."""
+        raw_refs = (
+            (self.checkpoint.active_inner_session or "", *self.checkpoint.managed_inner_sessions)
+            if include_active
+            else tuple(self.checkpoint.managed_inner_sessions)
+        )
+        return self._resolve_existing_inner_directories(
+            self.session_directory,
+            raw_refs,
+            readonly_refs=self.reference_session_directories()
+            if exclude_references
+            else frozenset(),
+        )
+
+    def _inner_owns_independent_task_charter(self, target_inner: Path) -> bool:
+        """Return `True` when `target_inner` owns an independent benchmark task charter distinct from outer RSI."""
+        from .tools import detect_distinct_inner_task_file
+
+        if detect_distinct_inner_task_file(self) is not None:
+            return True
+
+        inner_source_task = (
+            WorkflowRunner.runtime_directory(target_inner) / "task" / "source_task.md"
+        )
+        if inner_source_task.is_file():
+            outer_source_candidates = [
+                WorkflowRunner.runtime_directory(self.session_directory)
+                / "task"
+                / "source_task.md",
+                *([self.config.task.expanduser()] if self.config.task is not None else []),
+            ]
+            outer_source = next((p for p in outer_source_candidates if p.is_file()), None)
+            if outer_source is None:
+                return True
+            try:
+                inner_src_norm = " ".join(
+                    inner_source_task.read_text(encoding="utf-8", errors="replace").split()
+                )
+                outer_src_norm = " ".join(
+                    outer_source.read_text(encoding="utf-8", errors="replace").split()
+                )
+                if inner_src_norm and inner_src_norm != outer_src_norm:
+                    return True
+            except (OSError, UnicodeDecodeError) as error:
+                logger.warning(
+                    "Could not compare task source files ({} vs {}) while checking inner charter ownership; preserving inner charter: {}",
+                    inner_source_task,
+                    outer_source,
+                    error,
+                )
+                return True
+
+        inner_rev: TaskRevision | None = None
+        try:
+            inner_task = Task(target_inner, auto_start_clock=False)
+            inner_rev = inner_task.current_task
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning(
+                "Could not load inner task revisions from {} while checking charter ownership; preserving inner charter: {}",
+                target_inner,
+                error,
+            )
+        if inner_rev is None:
+            return True
+
+        outer_revisions = tuple(self.task.task_revisions)
+        if not outer_revisions:
+            return True
+        return not any(
+            _same_task_charter_submission(inner_rev.task_submission, outer_rev.task_submission)
+            for outer_rev in outer_revisions
+        )
+
+    def sync_outer_operator_intent_to_inner(self, inner_dir: Path | None = None) -> None:
+        """Mirror non-conflicting outer `operator_intent.md` notes into managed inner sessions without overwriting independent inner benchmark charters."""
+        outer_intent_path = operator_intent_file_path(self.session_directory)
+        if not outer_intent_path.is_file():
+            return
+        try:
+            outer_text = outer_intent_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if not outer_text:
+            return
+
+        readonly_refs = self.reference_session_directories()
+        targets = (
+            (inner_dir.resolve(),)
+            if inner_dir is not None
+            else self.list_existing_managed_inner_directories()
+        )
+        outer_preamble, outer_parsed = split_operator_intent_document(outer_text)
+        outer_non_charter = [
+            (full_blk, src, body)
+            for full_blk, src, body in outer_parsed
+            if not is_task_charter_intent_source(src)
+        ]
+        raw_outer_charter = next(
+            (
+                (full_blk, src, body)
+                for full_blk, src, body in reversed(outer_parsed)
+                if is_task_charter_intent_source(src)
+            ),
+            None,
+        )
+        for target_inner in targets:
+            if (
+                not target_inner.is_dir()
+                or target_inner == self.session_directory.resolve()
+                or target_inner in readonly_refs
+            ):
+                continue
+            independent_inner_charter = self._inner_owns_independent_task_charter(target_inner)
+            outer_charter_block = None if independent_inner_charter else raw_outer_charter
+            inner_intent_path = operator_intent_file_path(target_inner)
+            inner_record_exists = (
+                WorkflowRunner.runtime_directory(target_inner) / WorkflowConfig.SESSION_RECORD_NAME
+            ).is_file()
+            try:
+                if not inner_intent_path.is_file():
+                    if independent_inner_charter:
+                        if not outer_non_charter:
+                            continue
+                        seed_blocks = [blk for blk, _, _ in outer_non_charter]
+                        rendered_seed = (
+                            "\n\n".join(
+                                [outer_preamble, *seed_blocks] if outer_preamble else seed_blocks
+                            ).rstrip()
+                            + "\n"
+                        )
+                    else:
+                        rendered_seed = outer_text + "\n"
+                    inner_intent_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    write_private_text(inner_intent_path, rendered_seed)
+                    bump_operator_intent_revision(target_inner)
+                    if inner_record_exists:
+                        latest_preview = (
+                            outer_non_charter[-1][0][:600]
+                            if independent_inner_charter and outer_non_charter
+                            else (outer_parsed[-1][0][:600] if outer_parsed else outer_text[:600])
+                        )
+                        enqueue_coordinator_event(
+                            target_inner,
+                            kind="intent_notice",
+                            source="outer-rsi/coordinator",
+                            summary=(
+                                f"Outer task requirements synced into `{inner_intent_path.resolve()}`:\n"
+                                f"{latest_preview}"
+                            ),
+                            coalesce_key="outer_operator_intent_sync",
+                            relay_to_team=False,
+                        )
+                    continue
+                existing_inner = inner_intent_path.read_text(encoding="utf-8")
+                inner_preamble, inner_parsed = split_operator_intent_document(existing_inner)
+                merged_entries: list[str] = []
+                charter_changed = False
+                replaced_charter = False
+                for full_blk, inner_src, inner_body in inner_parsed:
+                    if outer_charter_block is not None and is_task_charter_intent_source(inner_src):
+                        if not replaced_charter:
+                            merged_entries.append(outer_charter_block[0])
+                            replaced_charter = True
+                            if " ".join(inner_body.split()) != " ".join(
+                                outer_charter_block[2].split()
+                            ):
+                                charter_changed = True
+                        else:
+                            charter_changed = True
+                        continue
+                    merged_entries.append(full_blk)
+                if outer_charter_block is not None and not replaced_charter:
+                    merged_entries.insert(0, outer_charter_block[0])
+                    charter_changed = True
+
+                existing_bodies = {
+                    " ".join(blk.split("\n", 1)[-1].split()) for blk in merged_entries
+                }
+                missing_blocks: list[str] = []
+                for full_block, _, outer_body in outer_non_charter:
+                    norm_body = " ".join(outer_body.split())
+                    if norm_body in existing_bodies:
+                        continue
+                    missing_blocks.append(full_block)
+                    existing_bodies.add(norm_body)
+                if charter_changed or missing_blocks:
+                    preamble = inner_preamble or outer_preamble
+                    all_blocks = [*merged_entries, *missing_blocks]
+                    merged = (
+                        "\n\n".join([preamble, *all_blocks] if preamble else all_blocks).rstrip()
+                        + "\n"
+                    )
+                    write_private_text(inner_intent_path, merged)
+                    bump_operator_intent_revision(target_inner)
+                    preview_blocks = (
+                        missing_blocks
+                        if missing_blocks
+                        else ([outer_charter_block[0]] if outer_charter_block is not None else [])
+                    )
+                    latest_preview = "\n\n".join(preview_blocks)[-900:]
+                    enqueue_coordinator_event(
+                        target_inner,
+                        kind="intent_notice",
+                        source="outer-rsi/coordinator",
+                        summary=(
+                            f"Outer task requirements updated in `{inner_intent_path.resolve()}`:\n"
+                            f"{latest_preview}"
+                        ),
+                        coalesce_key="outer_operator_intent_sync",
+                        relay_to_team=False,
+                    )
+            except OSError as error:
+                logger.warning(
+                    "Could not mirror outer operator intent into {}: {}",
+                    inner_intent_path,
+                    error,
+                )
+
     async def deliver_lead_steering(
         self,
         note: str,
         *,
         interpreted_intent: str | None = None,
         expanded_checks: Sequence[str] | None = None,
-        urgent: bool = False,
     ) -> None:
         """Persist steering to outer `shared/operator_intent.md`, mirror + notify inner `Coordinator`, and wake `Supervisor`."""
         await super().deliver_lead_steering(
             note,
             interpreted_intent=interpreted_intent,
             expanded_checks=list(expanded_checks) if expanded_checks is not None else None,
-            urgent=urgent,
         )
-        sync_outer_operator_intent_to_inner(self)
+        self.sync_outer_operator_intent_to_inner()
 
     async def notify_task_revision_updated(
         self,
@@ -852,7 +1299,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Sync outer cadence overrides + task requirements to managed inner sessions and wake `Supervisor` on requirement deltas."""
         self.sync_exploration_policy_from_revision(previous=previous, current=revision)
         if previous is None or not self.same_task_requirements(previous, revision):
-            sync_outer_operator_intent_to_inner(self)
+            self.sync_outer_operator_intent_to_inner()
         await super().notify_task_revision_updated(revision, previous=previous)
 
     def _resolve_writable_inner_target(
@@ -889,11 +1336,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return
         canonical, inner_dir = resolved
         self.checkpoint.active_inner_session = canonical
-        self.budget_guard.mark_coupled_dirty()
         if inner_dir is not None:
             write_parent_outer_session_pointer(inner_dir, self.session_directory)
-            sync_outer_operator_intent_to_inner(self, inner_dir)
-            self.flush_pending_inner_knowledge_requests(inner_dir)
+            self.sync_outer_operator_intent_to_inner(inner_dir)
+            self._flush_pending_inner_knowledge_requests(inner_dir)
 
     def register_managed_inner_session(self, session_ref: str, *, make_active: bool = True) -> None:
         """Register `session_ref` in `managed_inner_sessions`, write `parent_outer_session.json`, and sync intent."""
@@ -907,9 +1353,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             self.checkpoint.managed_inner_sessions.append(canonical)
         if make_active:
             self.checkpoint.active_inner_session = canonical
-        self.budget_guard.mark_coupled_dirty()
         if inner_dir is not None:
-            from forersi.agent_runtimes.account_profiles import seed_child_session_oauth_profiles
+            from forersi.agent_runtimes.session_profiles import (
+                seed_child_session_oauth_profiles,
+            )
 
             write_parent_outer_session_pointer(inner_dir, self.session_directory)
             seed_child_session_oauth_profiles(
@@ -918,8 +1365,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 fallback_specs=self.config.account_profiles,
                 default_harness=self.config.harness_or_default,
             )
-            sync_outer_operator_intent_to_inner(self, inner_dir)
-            sync_outer_cadence_to_managed_inner(self, inner_dir)
+            self.sync_outer_operator_intent_to_inner(inner_dir)
+            self.sync_outer_cadence_to_managed_inner(inner_dir)
 
     def record_candidate_inner_session(
         self,
@@ -943,258 +1390,83 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self,
         gaps: Sequence[Mapping[str, str]],
         *,
-        candidate_id: str | None = None,
         flush_handoff: bool = True,
     ) -> None:
-        """Persist verified host read-only layer `file:line` gaps and recompute `upstream_graduation.md`."""
-        clean_cid = (candidate_id or "").strip().lstrip("#") or None
-        existing_by_loc = {
-            str(e.get("host_file_line") or "").strip(): idx
-            for idx, e in enumerate(self.checkpoint.upstream_host_gaps)
-            if str(e.get("host_file_line") or "").strip()
+        """Persist verified host read-only layer `file:line` gaps and update `upstream_graduation.md`."""
+        existing = {
+            str(e.get("host_file_line") or "").strip() for e in self.checkpoint.upstream_host_gaps
         }
         for raw_gap in gaps:
             loc = str(raw_gap.get("host_file_line") or "").strip()
             summary = str(raw_gap.get("summary") or "").strip()
-            if not loc or not summary:
-                continue
-            entry: dict[str, str] = {
-                "host_file_line": loc,
-                "evidence_path": str(raw_gap.get("evidence_path") or "").strip(),
-                "summary": summary,
-                "status": "open",
-            }
-            if clean_cid:
-                entry["candidate_id"] = clean_cid
-            if loc in existing_by_loc:
-                self.checkpoint.upstream_host_gaps[existing_by_loc[loc]] = entry
-            else:
-                existing_by_loc[loc] = len(self.checkpoint.upstream_host_gaps)
-                self.checkpoint.upstream_host_gaps.append(entry)
+            if loc and summary and loc not in existing:
+                self.checkpoint.upstream_host_gaps.append(
+                    {
+                        "host_file_line": loc,
+                        "evidence_path": str(raw_gap.get("evidence_path") or "").strip(),
+                        "summary": summary,
+                    }
+                )
+                existing.add(loc)
         self.save_checkpoint()
         if flush_handoff:
-            write_upstream_graduation_handoff(self)
-
-    def reconcile_upstream_host_gaps(
-        self,
-        *,
-        resolved_or_falsified_locs: Sequence[str] = (),
-        invalidated_candidate_id: str | None = None,
-        flush_handoff: bool = True,
-    ) -> int:
-        """Remove falsified/resolved host gaps from `checkpoint.upstream_host_gaps` and recompute graduation."""
-        drop_locs = {loc.strip() for loc in resolved_or_falsified_locs if loc and loc.strip()}
-        drop_cid = (invalidated_candidate_id or "").strip().lstrip("#") or None
-        if not drop_locs and not drop_cid:
-            return 0
-        kept: list[dict[str, str]] = []
-        removed = 0
-        for entry in self.checkpoint.upstream_host_gaps:
-            loc = str(entry.get("host_file_line") or "").strip()
-            entry_cid = str(entry.get("candidate_id") or "").strip().lstrip("#")
-            if (loc and loc in drop_locs) or (drop_cid and entry_cid == drop_cid):
-                removed += 1
-                continue
-            kept.append(entry)
-        if removed:
-            self.checkpoint.upstream_host_gaps = kept
-            self.save_checkpoint()
-        if flush_handoff and (removed or drop_cid):
-            write_upstream_graduation_handoff(self)
-        return removed
-
-    def _stage_upstream_graduation_note_on_loop(
-        self,
-        note: str,
-        *,
-        source: str,
-        review_number: int | None,
-        inspected_paths: Sequence[str],
-    ) -> tuple[Path, str]:
-        """Persist a deduplicated outer Watchdog graduation note on the event-loop thread."""
-        cleaned = note.strip()
-        handoff_path = (self.shared_directory / "upstream_graduation.md").resolve()
-        if not cleaned:
-            return handoff_path, ""
-        norm_note = " ".join(cleaned.split())
-        existing_notes = {
-            " ".join(str(entry.get("note") or "").split())
-            for entry in self.checkpoint.watchdog_graduation_notes
-            if isinstance(entry, Mapping)
-        }
-        if norm_note not in existing_notes:
-            entry: dict[str, object] = {
-                "timestamp": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ"),
-                "source": source,
-                "note": cleaned,
-                "inspected_paths": [
-                    str(p).strip() for p in list(inspected_paths)[:6] if str(p).strip()
-                ],
-            }
-            if review_number is not None:
-                entry["review_number"] = int(review_number)
-            self.checkpoint.watchdog_graduation_notes.append(entry)
-            self.save_checkpoint()
-        return handoff_path, cleaned
-
-    def _notify_upstream_graduation_note_on_loop(
-        self,
-        handoff_path: Path,
-        cleaned: str,
-        source: str,
-    ) -> None:
-        """Emit the Coordinator graduation intent notice strictly on the event-loop thread."""
-        if not cleaned or self.shutting_down:
-            return
-        norm_note = " ".join(cleaned.split())
-        digest = hashlib.sha256(norm_note.encode("utf-8")).hexdigest()[:12]
-        self.emit_coordinator_event(
-            kind="intent_notice",
-            source=source,
-            summary=f"Recorded upstream graduation note in `{handoff_path}`: {cleaned}",
-            coalesce_key=f"upstream_graduation:{digest}",
-            relay_to_team=False,
-        )
-
-    async def record_upstream_graduation_note_async(
-        self,
-        note: str,
-        *,
-        source: str = "sidecar-watchdog",
-        review_number: int | None = None,
-        inspected_paths: Sequence[str] = (),
-    ) -> Path:
-        """Persist Watchdog graduation note on the event loop and project `upstream_graduation.md` off-loop."""
-        handoff_path, cleaned = self._stage_upstream_graduation_note_on_loop(
-            note,
-            source=source,
-            review_number=review_number,
-            inspected_paths=inspected_paths,
-        )
-        if not cleaned:
-            return handoff_path
-        handoff_path = await asyncio.to_thread(write_upstream_graduation_handoff, self)
-        self._notify_upstream_graduation_note_on_loop(handoff_path, cleaned, source=source)
-        return handoff_path
-
-    def record_upstream_graduation_note(
-        self,
-        note: str,
-        *,
-        source: str = "sidecar-watchdog",
-        review_number: int | None = None,
-        inspected_paths: Sequence[str] = (),
-    ) -> Path:
-        """Persist outer Watchdog graduation notes in `RsiCheckpoint` and project `upstream_graduation.md`.
-
-        Marshals checkpoint writes and Coordinator wakeups onto the workflow event loop if invoked
-        from a worker thread (`asyncio.to_thread`).
-        """
-        current_loop: asyncio.AbstractEventLoop | None = None
-        with suppress(RuntimeError):
-            current_loop = asyncio.get_running_loop()
-        target_loop = self._running_loop
-        if current_loop is None and target_loop is not None and not target_loop.is_closed():
-            stage_fut: concurrent.futures.Future[tuple[Path, str]] = concurrent.futures.Future()
-
-            def _run_stage() -> None:
-                if stage_fut.cancelled():
-                    return
-                try:
-                    stage_fut.set_result(
-                        self._stage_upstream_graduation_note_on_loop(
-                            note,
-                            source=source,
-                            review_number=review_number,
-                            inspected_paths=inspected_paths,
-                        )
-                    )
-                except BaseException as exc:
-                    stage_fut.set_exception(exc)
-
-            target_loop.call_soon_threadsafe(_run_stage)
-            handoff_path, cleaned = stage_fut.result(timeout=15.0)
-            if not cleaned:
-                return handoff_path
-            handoff_path = write_upstream_graduation_handoff(self)
-            if not target_loop.is_closed():
-                target_loop.call_soon_threadsafe(
-                    self._notify_upstream_graduation_note_on_loop,
-                    handoff_path,
-                    cleaned,
-                    source,
-                )
-            return handoff_path
-
-        handoff_path, cleaned = self._stage_upstream_graduation_note_on_loop(
-            note,
-            source=source,
-            review_number=review_number,
-            inspected_paths=inspected_paths,
-        )
-        if not cleaned:
-            return handoff_path
-        handoff_path = write_upstream_graduation_handoff(self)
-        self._notify_upstream_graduation_note_on_loop(handoff_path, cleaned, source=source)
-        return handoff_path
+            self.write_upstream_graduation_handoff()
 
     def write_upstream_graduation_handoff(self) -> Path:
         """Publish `<session>/shared/upstream_graduation.md` for Infrastructure-layer graduation."""
-        return write_upstream_graduation_handoff(self)
+        handoff_path = (self.session_directory / "shared" / "upstream_graduation.md").resolve()
+        handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pool_items = self.exploration_pool.list()
+        mature = [
+            it
+            for it in pool_items
+            if it.status == "mature"
+            and (it.exploration_id != BASELINE_ID or self.checkpoint.cold_start_baseline)
+        ]
+        baseline_dir = self.baseline_workspace_path()
+        baseline_files = (
+            collect_workflow_files(baseline_dir)
+            if baseline_dir is not None and baseline_dir.is_dir()
+            else {}
+        )
+        changed_labels: list[str] = []
+        for item in mature:
+            if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
+                continue
+            cand_dir = Path(item.code_workspace_path).resolve()
+            for rel_path, content in sorted(collect_workflow_files(cand_dir).items()):
+                if baseline_files.get(rel_path) != content:
+                    changed_labels.append(
+                        f"- `#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
+                    )
 
-    def on_coupled_budget_snapshot(
-        self,
-        eff: EffectiveSessionBudgetSnapshot | None,
-    ) -> EffectiveSessionBudgetSnapshot | None:
-        """Apply off-loop outer+inner spend snapshots across all stages, including active supervision."""
-        raw_inner_total: TokenUsage | None = None
-        raw_inner_by_harness: dict[str, TokenUsage] = {}
-        if eff is not None and eff.is_coupled:
-            # Extract inner spend from the unprojected snapshot before `super()` projects live outer
-            # deltas into `combined_usage.total.input_tokens` (leaving `cache_read` and `by_harness` unshifted).
-            raw_inner_total = eff.combined_usage.total.subtract(eff.own_usage.total)
-            raw_own_by_harness = normalize_harness_usage_map(eff.own_usage.by_harness)
-            raw_combined_by_harness = normalize_harness_usage_map(eff.combined_usage.by_harness)
-            raw_inner_by_harness = {
-                hk: delta
-                for hk, hu in raw_combined_by_harness.items()
-                if (delta := hu.subtract(raw_own_by_harness.get(hk, TokenUsage()))).total_tokens > 0
-                or delta.cost_usd > 0.0
-            }
-        applied = super().on_coupled_budget_snapshot(eff)
-        if (
-            applied is not None
-            and applied.is_coupled
-            and raw_inner_total is not None
-            and not self.shutting_down
-        ):
-            self._cached_inner_usage = (raw_inner_total, raw_inner_by_harness)
-            merged_total = applied.own_usage.total.add(raw_inner_total)
-            merged_by_harness = normalize_harness_usage_map(applied.own_usage.by_harness)
-            for hk, hu in raw_inner_by_harness.items():
-                merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
-            self.task.record_usage(
-                total_tokens=max(
-                    merged_total.total_tokens, applied.combined_usage.total.total_tokens
-                ),
-                cost_usd=max(merged_total.cost_usd, applied.combined_usage.total.cost_usd),
-                by_harness=merged_by_harness,
-                priced_tokens=max(
-                    merged_total.priced_tokens, applied.combined_usage.total.priced_tokens
-                ),
-                unpriced_tokens=max(
-                    merged_total.unpriced_tokens, applied.combined_usage.total.unpriced_tokens
-                ),
-            )
-            if self.task.should_stop:
-                self.operator_interrupt.set()
-            else:
-                for hk, reason in self.task.exhausted_harness_budgets().items():
-                    if hk not in self.agent_scheduler.exhausted_harnesses:
-                        self.subflow_tasks.create_task(
-                            self.handle_harness_budget_exhausted(hk, reason)
-                        )
-        return applied
+        spend = self.combined_spend_telemetry()
+        latest_review_path = (self.session_directory / "shared" / "latest_rsi_review.md").resolve()
+        lines = [
+            "# Upstream Graduation Handoff",
+            "",
+            f"- Outer RSI session: `{self.session_directory.resolve()}`",
+            f"- Latest principle & raw-evidence diagnosis: `{latest_review_path}`",
+            f"- Active inner session: `{self.checkpoint.active_inner_session or 'none'}`",
+            f"- Combined usage: {spend['combined_tokens']} tokens (${spend['combined_cost_usd']})",
+            "",
+            "## Re-Read Principles & Raw Primary-Content Verification Contract",
+            "- Before graduating or editing code, re-read `workflow_runtimes/standards/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/target_profile.md` and `knowledge/` articles, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
+            "",
+            "## Verified Mature Delta Files",
+            *(changed_labels or ["- None promoted beyond baseline #0 yet."]),
+            "",
+            "## Verified Host Read-Only Layer Gaps",
+            *(
+                [
+                    f"- `{g.get('host_file_line')}`: {g.get('summary')} (`{g.get('evidence_path')}`)"
+                    for g in self.checkpoint.upstream_host_gaps
+                ]
+                or ["- None recorded."]
+            ),
+        ]
+        write_private_text(handoff_path, "\n".join(lines).rstrip() + "\n")
+        return handoff_path
 
     def on_usage_updated(
         self,
@@ -1205,321 +1477,208 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Enforce outer `token_budget` / `cost_budget` against outer plus managed inner spend."""
         if self.shutting_down:
             return
-        if precomputed_inner is not None:
-            self._cached_inner_usage = precomputed_inner
-            inner_total, inner_by_harness = precomputed_inner
-        elif not self.checkpoint.managed_inner_sessions:
-            inner_total, inner_by_harness = TokenUsage(), {}
-        elif self.budget_guard.coupled_watcher_active and self.active_event.is_set():
-            self.budget_guard.mark_coupled_dirty()
-            inner_total, inner_by_harness = (
-                self._cached_inner_usage
-                if self._cached_inner_usage is not None
-                else (TokenUsage(), {})
-            )
-        else:
-            inner_total, inner_by_harness = collect_managed_inner_usages(self)[:2]
-            self._cached_inner_usage = (inner_total, inner_by_harness)
+        inner_total, inner_by_harness = (
+            precomputed_inner
+            if precomputed_inner is not None
+            else self.collect_managed_inner_usages()[:2]
+        )
         merged_by_harness = normalize_harness_usage_map(summary.by_harness)
         for hk, hu in inner_by_harness.items():
             merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
-        combined_tokens = summary.total.total_tokens + inner_total.total_tokens
-        combined_cost = summary.total.cost_usd + inner_total.cost_usd
-        combined_priced = summary.total.priced_tokens + inner_total.priced_tokens
-        combined_unpriced = summary.total.unpriced_tokens + inner_total.unpriced_tokens
-        coupled_eff: EffectiveSessionBudgetSnapshot | None = None
-        latest_coupled = self.budget_guard.latest_coupled_snapshot
-        if (
-            self.checkpoint.managed_inner_sessions
-            and latest_coupled is not None
-            and latest_coupled.is_coupled
-        ):
-            coupled_eff = self.budget_guard.merge_coupled_snapshot_monotonically(
-                latest_coupled,
-                own_override=summary,
-            )
-            combined_tokens = max(combined_tokens, coupled_eff.combined_usage.total.total_tokens)
-            combined_cost = max(combined_cost, coupled_eff.combined_usage.total.cost_usd)
-            combined_priced = max(combined_priced, coupled_eff.combined_usage.total.priced_tokens)
-            combined_unpriced = max(
-                combined_unpriced, coupled_eff.combined_usage.total.unpriced_tokens
-            )
-            for hk, hu in normalize_harness_usage_map(
-                coupled_eff.combined_usage.by_harness
-            ).items():
-                prev_h = merged_by_harness.get(hk)
-                merged_by_harness[hk] = hu if prev_h is None else prev_h.merge_max(hu)
         self.task.record_usage(
-            total_tokens=combined_tokens,
-            cost_usd=combined_cost,
+            total_tokens=summary.total.total_tokens + inner_total.total_tokens,
+            cost_usd=summary.total.cost_usd + inner_total.cost_usd,
             by_harness=merged_by_harness,
-            priced_tokens=combined_priced,
-            unpriced_tokens=combined_unpriced,
+            priced_tokens=summary.total.priced_tokens + inner_total.priced_tokens,
+            unpriced_tokens=summary.total.unpriced_tokens + inner_total.unpriced_tokens,
         )
-        if self.task.should_stop or self.budget_guard.check_pause_at_cost_limit(
-            max(self.task.used_cost_usd, combined_cost),
-            coupled_snapshot=coupled_eff,
-        ):
-            return
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
                 self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
 
-    def poll_pause_at_cost_limit(
-        self,
-        *,
-        coupled_snapshot: EffectiveSessionBudgetSnapshot | None = None,
-    ) -> None:
-        """Poll merged outer+inner spend against `pause_at_cost_usd` during active supervision."""
-        if self.pause_at_cost_usd is None or self.shutting_down:
-            return
-        own_cost = (
-            self.cached_usage_summary.total.cost_usd
-            if self.cached_usage_summary is not None
-            else 0.0
-        )
-        inner_cost = (
-            self._cached_inner_usage[0].cost_usd if self._cached_inner_usage is not None else 0.0
-        )
-        fallback_cost = max(self.task.used_cost_usd, own_cost + inner_cost)
-        if coupled_snapshot is not None and coupled_snapshot.is_coupled:
-            projected = self.budget_guard.merge_coupled_snapshot_monotonically(
-                coupled_snapshot,
-                own_override=self.cached_usage_summary,
-            )
-            effective_cost = max(fallback_cost, projected.combined_usage.total.cost_usd)
-            if self.budget_guard.check_pause_at_cost_limit(
-                effective_cost,
-                coupled_snapshot=projected,
-            ):
-                self.operator_interrupt.set()
-            return
-        if self.checkpoint.managed_inner_sessions:
-            if self.budget_guard.coupled_watcher_active and self.active_event.is_set():
-                cached_eff = self.budget_guard.latest_coupled_snapshot
-                if cached_eff is not None and cached_eff.is_coupled:
-                    projected = self.budget_guard.merge_coupled_snapshot_monotonically(
-                        cached_eff,
-                        own_override=self.cached_usage_summary,
-                    )
-                    effective_cost = max(fallback_cost, projected.combined_usage.total.cost_usd)
-                    if self.budget_guard.check_pause_at_cost_limit(
-                        effective_cost,
-                        coupled_snapshot=projected,
-                    ):
-                        self.operator_interrupt.set()
-                    return
-                self.budget_guard.mark_coupled_dirty()
-                if self.budget_guard.check_pause_at_cost_limit(fallback_cost):
-                    self.operator_interrupt.set()
-                return
-            self.refresh_combined_budget_usage()
-        else:
-            super().poll_pause_at_cost_limit(coupled_snapshot=coupled_snapshot)
-
-    @staticmethod
-    def _collect_combined_budget_poll_snapshot_readonly(
-        session_directory: Path,
-        *,
-        active_inner_ref: str,
-        managed_inner_refs: tuple[str, ...],
-        extra_reference_dirs: tuple[Path, ...],
-        cadence_synced_inners: frozenset[Path],
-        cached_outer_usage: SessionUsageSummary | None,
-    ) -> tuple[SessionUsageSummary, TokenUsage, dict[str, TokenUsage], tuple[Path, ...]]:
-        """Perform pure read-only outer+inner usage collection and unsynced-inner discovery off-loop."""
-        readonly_refs = extract_reference_session_directories(
-            session_directory,
-            extra_refs=extra_reference_dirs,
-        )
-        writable_inners = resolve_existing_inner_directories(
-            session_directory,
-            (active_inner_ref, *managed_inner_refs),
-            readonly_refs=readonly_refs,
-        )
-        unsynced_inners = tuple(
-            inner_dir for inner_dir in writable_inners if inner_dir not in cadence_synced_inners
-        )
-        inner_total, inner_by_harness, _ = collect_managed_inner_usages_from_refs(
-            session_directory,
-            managed_inner_refs,
-        )
-        disk_outer = collect_richer_session_usage(session_directory)
-        summary = select_richer_session_usage(disk_outer, cached_outer_usage)
-        return summary, inner_total, inner_by_harness, unsynced_inners
-
-    @staticmethod
-    def _find_due_inner_quota_resume_readonly(
-        session_directory: Path,
-        *,
-        inner_monitor: SessionMonitor,
-        config_auto_resume: bool,
-        managed_inner_refs: tuple[str, ...],
-        active_inner_ref: str | None,
-        auto_resumed_signatures: frozenset[tuple[str, tuple[int, int]]],
-    ) -> tuple[str, tuple[int, int], Path] | None:
-        """Inspect managed inner sessions read-only and return a due quota-resume target, if any."""
-        outer_auto_resume = bool(
-            config_auto_resume or effective_quota_auto_resume_enabled(session_directory)
-        )
-        for ref in managed_inner_refs:
-            with suppress(OSError, ValueError, RuntimeError):
-                snap = inner_monitor.snapshot(ref)
-                if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
-                    return None
-        if not active_inner_ref:
-            return None
-        with suppress(OSError, ValueError, RuntimeError):
-            snap = inner_monitor.snapshot(active_inner_ref)
-            if snap is None or not snap.exists or snap.state != WorkflowState.STOPPED.value:
-                return None
-            inner_dir = Path(snap.session_directory).resolve()
-            due_sig = quota_auto_resume_due_signature(inner_dir, fallback_enabled=outer_auto_resume)
-            if due_sig is not None and (snap.session_name, due_sig) not in auto_resumed_signatures:
-                return snap.session_name, due_sig, inner_dir.parent
-        return None
-
-    def _apply_combined_budget_poll_on_loop(
-        self,
-        summary: SessionUsageSummary,
-        inner_total: TokenUsage,
-        inner_by_harness: dict[str, TokenUsage],
-        unsynced_inners: Sequence[Path],
-    ) -> bool:
-        """Apply cadence syncs and merged usage on the event loop; return `True` if polling may continue."""
-        if self.shutting_down:
-            return False
-        for inner_dir in unsynced_inners:
-            if inner_dir not in self._cadence_synced_inners:
-                sync_outer_cadence_to_managed_inner(self, inner_dir)
-        richest_outer = select_richer_session_usage(summary, self.cached_usage_summary)
-        self.on_usage_updated(richest_outer, precomputed_inner=(inner_total, inner_by_harness))
-        if self.task.should_stop or self.shutting_down or self.stop_requested.is_set():
-            self.operator_interrupt.set()
-            return False
-        return True
-
-    def refresh_combined_budget_usage(self, *, force: bool = False) -> None:
-        """Poll managed inner `usage.json` synchronously for non-async callers."""
+    def refresh_combined_budget_usage(self) -> None:
+        """Poll managed inner `usage.json` during zero-token monitor sleeps."""
         if self.shutting_down or not self.checkpoint.managed_inner_sessions:
             return
         now = monotonic()
-        if not force and (now - self.last_combined_budget_refresh_at) < 2.5:
+        if (now - self.last_combined_budget_refresh_at) < 2.5:
             return
         self.last_combined_budget_refresh_at = now
-        summary, inner_total, inner_by_harness, unsynced_inners = (
-            self._collect_combined_budget_poll_snapshot_readonly(
-                self.session_directory,
-                active_inner_ref=self.checkpoint.active_inner_session or "",
-                managed_inner_refs=tuple(self.checkpoint.managed_inner_sessions),
-                extra_reference_dirs=tuple(ref.directory for ref in self.reference_sessions),
-                cadence_synced_inners=frozenset(self._cadence_synced_inners),
-                cached_outer_usage=self.cached_usage_summary,
-            )
+        for inner_dir in self.list_existing_managed_inner_directories():
+            if inner_dir not in self._cadence_synced_inners:
+                self.sync_outer_cadence_to_managed_inner(inner_dir)
+        inner_total, inner_by_harness, _ = self.collect_managed_inner_usages()
+        summary = self.cached_usage_summary or self.collect_usage()
+        self.on_usage_updated(summary, precomputed_inner=(inner_total, inner_by_harness))
+        if self.task.should_stop:
+            self.operator_interrupt.set()
+            return
+
+        outer_auto_resume = bool(
+            self.config.auto_resume_on_quota_reset
+            or effective_quota_auto_resume_enabled(self.session_directory)
         )
-        if not self._apply_combined_budget_poll_on_loop(
-            summary, inner_total, inner_by_harness, unsynced_inners
+        for ref in tuple(self.checkpoint.managed_inner_sessions):
+            with suppress(OSError, ValueError, RuntimeError):
+                snap = self.inner_monitor.snapshot(ref)
+                if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
+                    return
+        for ref in (
+            (self.checkpoint.active_inner_session,) if self.checkpoint.active_inner_session else ()
         ):
-            return
-        due_resume = self._find_due_inner_quota_resume_readonly(
-            self.session_directory,
-            inner_monitor=self.inner_monitor,
-            config_auto_resume=bool(self.config.auto_resume_on_quota_reset),
-            managed_inner_refs=tuple(self.checkpoint.managed_inner_sessions),
-            active_inner_ref=self.checkpoint.active_inner_session,
-            auto_resumed_signatures=frozenset(self.auto_resumed_inner_quota_signatures),
-        )
-        if due_resume is None:
-            return
-        session_name, due_sig, output_parent = due_resume
-        resume_key = (session_name, due_sig)
-        if resume_key not in self.auto_resumed_inner_quota_signatures:
-            self.auto_resumed_inner_quota_signatures.add(resume_key)
-            try:
-                spawn_detached_session_resume(
-                    session_name,
-                    output_parent,
-                    preserve_pause_at_cost=True,
+            with suppress(OSError, ValueError, RuntimeError):
+                snap = self.inner_monitor.snapshot(ref)
+                if snap is None or not snap.exists or snap.state != WorkflowState.STOPPED.value:
+                    continue
+                inner_dir = Path(snap.session_directory).resolve()
+                due_sig = quota_auto_resume_due_signature(
+                    inner_dir, fallback_enabled=outer_auto_resume
                 )
-            except (OSError, ValueError, RuntimeError):
-                self.auto_resumed_inner_quota_signatures.discard(resume_key)
-
-    async def refresh_combined_budget_usage_async(self, *, force: bool = False) -> None:
-        """Poll managed inner `usage.json` and quota auto-resume off-loop with event-loop-only mutations."""
-        if (
-            self.shutting_down
-            or not self.checkpoint.managed_inner_sessions
-            or (not force and self._budget_refresh_in_progress)
-        ):
-            return
-        now = monotonic()
-        if not force and (now - self.last_combined_budget_refresh_at) < 2.5:
-            return
-        self.last_combined_budget_refresh_at = now
-        self._budget_refresh_in_progress = True
-        try:
-            active_ref = self.checkpoint.active_inner_session or ""
-            managed_refs = tuple(self.checkpoint.managed_inner_sessions)
-            extra_ref_dirs = tuple(ref.directory for ref in self.reference_sessions)
-            synced_inners = frozenset(self._cadence_synced_inners)
-            cached_outer = self.cached_usage_summary
-
-            summary, inner_total, inner_by_harness, unsynced_inners = await asyncio.to_thread(
-                self._collect_combined_budget_poll_snapshot_readonly,
-                self.session_directory,
-                active_inner_ref=active_ref,
-                managed_inner_refs=managed_refs,
-                extra_reference_dirs=extra_ref_dirs,
-                cadence_synced_inners=synced_inners,
-                cached_outer_usage=cached_outer,
-            )
-            if not self._apply_combined_budget_poll_on_loop(
-                summary, inner_total, inner_by_harness, unsynced_inners
-            ):
-                return
-
-            due_resume = await asyncio.to_thread(
-                self._find_due_inner_quota_resume_readonly,
-                self.session_directory,
-                inner_monitor=self.inner_monitor,
-                config_auto_resume=bool(self.config.auto_resume_on_quota_reset),
-                managed_inner_refs=tuple(self.checkpoint.managed_inner_sessions),
-                active_inner_ref=self.checkpoint.active_inner_session,
-                auto_resumed_signatures=frozenset(self.auto_resumed_inner_quota_signatures),
-            )
-            if (
-                due_resume is None
-                or self.shutting_down
-                or self.task.should_stop
-                or self.stop_requested.is_set()
-            ):
-                return
-            session_name, due_sig, output_parent = due_resume
-            resume_key = (session_name, due_sig)
-            if resume_key not in self.auto_resumed_inner_quota_signatures:
-                self.auto_resumed_inner_quota_signatures.add(resume_key)
-                try:
-                    await asyncio.to_thread(
-                        spawn_detached_session_resume,
-                        session_name,
-                        output_parent,
-                        preserve_pause_at_cost=True,
-                    )
-                except (OSError, ValueError, RuntimeError):
-                    self.auto_resumed_inner_quota_signatures.discard(resume_key)
-        finally:
-            self._budget_refresh_in_progress = False
+                if (
+                    due_sig is not None
+                    and (snap.session_name, due_sig) not in self.auto_resumed_inner_quota_signatures
+                ):
+                    self.auto_resumed_inner_quota_signatures.add((snap.session_name, due_sig))
+                    spawn_detached_session_resume(snap.session_name, inner_dir.parent)
 
     async def resume_paused_managed_inner_sessions(self) -> list[str]:
         """Symmetrically resume paused managed inner sessions when `forersi resume --session <outer>` runs."""
-        return await resume_paused_managed_inner_sessions(self)
+        if not self.checkpoint.managed_inner_sessions:
+            return []
+        managed_keys = {
+            key
+            for ref in self.checkpoint.managed_inner_sessions
+            if (key := self.canonical_inner_session_key(ref)) is not None
+        }
+        active_key = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
+        candidates = (
+            (active_key,)
+            if active_key is not None and active_key in managed_keys
+            else tuple(
+                key
+                for ref in self.checkpoint.managed_inner_sessions
+                if (key := self.canonical_inner_session_key(ref)) is not None
+            )
+        )
+        resumed: list[str] = []
+        output_root = self.session_directory.parent.resolve()
+        for ref in candidates:
+            with suppress(OSError, ValueError, RuntimeError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, ref)
+                resolved_inner = inner_dir.resolve()
+                if (
+                    resolved_inner == self.session_directory.resolve()
+                    or not resolved_inner.is_dir()
+                ):
+                    continue
+                inner_record = WorkflowRunner.read_workflow_session(resolved_inner)
+                if inner_record is None:
+                    continue
+                if (
+                    WorkflowRunner.infer_saved_workflow_name(resolved_inner, inner_record)
+                    == self.workflow_name
+                ):
+                    continue
+                inner_state = str(inner_record.get("state") or "").strip().lower()
+                if inner_state not in (
+                    WorkflowState.STOPPED.value,
+                    WorkflowState.INTERRUPTED.value,
+                ):
+                    continue
+                existing_stop = read_task_stop(resolved_inner)
+                if existing_stop is not None and not existing_stop.is_budget_limit:
+                    continue
+                write_parent_outer_session_pointer(resolved_inner, self.session_directory)
+                self.sync_outer_operator_intent_to_inner(resolved_inner)
+                inner_task = Task(resolved_inner, auto_start_clock=False)
+                outer_rev = self.task.current_task
+                inner_rev = inner_task.current_task
+                if outer_rev is not None and inner_rev is not None:
+                    outer_c = outer_rev.task_submission.constraints
+                    inner_c = inner_rev.task_submission.constraints
+                    budget_updates: dict[str, object] = {}
+                    if inner_c.cost_budget is not None:
+                        budget_updates["cost_budget"] = outer_c.cost_budget
+                    if inner_c.token_budget is not None:
+                        budget_updates["token_budget"] = outer_c.token_budget
+                    if inner_c.time_budget is not None:
+                        budget_updates["time_budget"] = outer_c.time_budget
+                    if inner_c.harness_budgets:
+                        budget_updates["harness_budgets"] = outer_c.harness_budgets
+                    if budget_updates:
+                        inner_task.publish_task(
+                            inner_rev.task_submission.model_copy(
+                                update={"constraints": inner_c.model_copy(update=budget_updates)}
+                            ),
+                            allow_clear_stop=True,
+                        )
+                    elif existing_stop is not None and existing_stop.is_budget_limit:
+                        inner_task.clear_stop()
+                elif existing_stop is not None and existing_stop.is_budget_limit:
+                    inner_task.clear_stop()
+                if bool(inner_record.get("standby_live")) or bool(
+                    inner_record.get("remote_ssh_target")
+                ):
+                    write_private_text(
+                        WorkflowRunner.resume_request_path(resolved_inner),
+                        "resume\n",
+                    )
+                    resumed.append(resolved_inner.name)
+                elif await asyncio.to_thread(
+                    spawn_detached_session_resume,
+                    resolved_inner.name,
+                    resolved_inner.parent,
+                ):
+                    resumed.append(resolved_inner.name)
+        return resumed
 
     async def stop_managed_inner_sessions(self, *, pause_only: bool = False) -> None:
         """Pause (`pause_only=True`) or terminally stop detached managed inner sessions."""
-        await stop_managed_inner_sessions(self, pause_only=pause_only)
+        readonly_refs = self.reference_session_directories()
+        for ref in tuple(self.checkpoint.managed_inner_sessions):
+            with suppress(OSError, ValueError, RuntimeError):
+                snap = self.inner_monitor.snapshot(ref)
+                if snap is None or not snap.exists:
+                    continue
+                inner_dir = Path(snap.session_directory).resolve()
+                if inner_dir == self.session_directory.resolve() or inner_dir in readonly_refs:
+                    continue
+                if pause_only:
+                    if snap.state != WorkflowState.RUNNING.value:
+                        continue
+                    write_private_text(WorkflowRunner.stop_request_path(inner_dir), "pause\n")
+                    deadline = monotonic() + 15.0
+                    while monotonic() < deadline:
+                        current = WorkflowRunner.read_workflow_session(inner_dir)
+                        if (
+                            current is None
+                            or str(current.get("state") or "").strip().lower()
+                            != WorkflowState.RUNNING.value
+                        ):
+                            break
+                        await asyncio.sleep(0.15)
+                    else:
+                        await WorkflowRunner.stop_workflow_session(
+                            snap.session_name,
+                            inner_dir.parent,
+                            best_effort=True,
+                            teardown_leases=False,
+                        )
+                    continue
+                if snap.state == WorkflowState.RUNNING.value:
+                    await stop_session(snap.session_name, inner_dir.parent)
+                elif snap.state != WorkflowState.COMPLETED.value:
+                    inner_cls = WorkflowRunner.resolve_saved_workflow_class(inner_dir)
+                    target_cls = (
+                        BaseWorkflow if issubclass(inner_cls, RsiDefaultWorkflow) else inner_cls
+                    )
+                    await target_cls.cleanup_stopped_session_resources(
+                        inner_dir,
+                        reason=f"Outer RSI session {self.session_directory.name!r} concluded",
+                    )
 
     # ------------------------------------------------------------------
-    # Optional Layer-2 `sidecar-watchdog` and `Knowledge` coordination hooks
+    # Optional Layer-2 `sidecar-watchdog` host coordination hooks
     # ------------------------------------------------------------------
 
     async def execute_watchdog_kick(
@@ -1534,8 +1693,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Supervisor` and reset the outer loop to `DIAGNOSE_INNER`."""
         _ = requires_restudy, preserve_node
-        if self.is_member_in_blind_check(target_member):
-            return False
         group, member, saved_short = self._resolve_lead_watchdog_kick_target(target_member)
         if member is None:
             if saved_short is None:
@@ -1553,7 +1710,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             )
             return True
         kicked = await member.kick_and_respawn(
-            KickDirective(reason=reason, sender=sender, briefing=briefing)
+            KickDirective(
+                reason=reason,
+                sender=sender,
+                briefing=briefing,
+            )
         )
         if kicked:
             self.checkpoint.pending_feedback = (
@@ -1575,16 +1736,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         reason: str,
     ) -> dict[str, object]:
         """Invalidate flawed outer workflow measurements, demote bad `mature` candidates, or update quotas."""
-        result = await self._execute_lead_watchdog_pool_repair(
+        return await self._execute_lead_watchdog_pool_repair(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             role_quotas=role_quotas,
             reason=reason,
             active_id_attr="observing_candidate_id",
         )
-        if result.get("demoted") or result.get("invalidated"):
-            await asyncio.to_thread(write_upstream_graduation_handoff, self)
-        return result
 
     def apply_watchdog_exploration_policy(
         self,
@@ -1596,8 +1754,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
         """Apply Watchdog cadence overrides locally and forward inner-task cadence updates."""
-        applied = apply_watchdog_cadence_overrides(
-            self,
+        applied = self._apply_watchdog_cadence_overrides(
             max_inflight_syntheses=max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
             impasse_restudy_streak=impasse_restudy_streak,
@@ -1655,7 +1812,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         live_dirs = [
             cand
             for cand in managed
-            if isinstance(rec := read_workflow_session(cand), Mapping)
+            if isinstance(rec := WorkflowRunner.read_workflow_session(cand), Mapping)
             and rec.get("state") == WorkflowState.RUNNING.value
         ]
         return tuple(live_dirs) if live_dirs else (managed[-1],)
@@ -1695,7 +1852,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         flush_unsettled_batch: bool = True,
         target_layer: Literal["auto", "inner", "outer"] = "auto",
     ) -> None:
-        """Persistently route knowledge flushes and `scout_focus` to managed inner task sessions."""
+        """Persistently route knowledge flushes and `scout_focus` to managed inner task sessions, queuing when inner is not yet on disk."""
         if self.shutting_down:
             return
         clean_focus = " ".join((scout_focus or "").split()) or None
@@ -1703,7 +1860,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return
 
         if target_layer == "outer":
-            self._ensure_outer_knowledge_sidecar_running()
             if flush_unsettled_batch:
                 self.knowledge_live_sidecar.request_flush(scout_focus=clean_focus)
             elif clean_focus is not None:
@@ -1725,10 +1881,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 and clean_focus is None
                 and self._has_unprocessed_outer_empirical_nodes()
             ):
-                self._ensure_outer_knowledge_sidecar_running()
                 self.knowledge_live_sidecar.request_flush()
             return
 
+        # Managed inner session directory is not on disk yet (`PARSE_TASK` or `BOOTSTRAP_BASELINE`):
+        # buffer inner requests on `RsiCheckpoint` so `_flush_pending_inner_knowledge_requests`
+        # delivers them as soon as the managed inner session is prepared or attached.
         changed = False
         if flush_unsettled_batch:
             if (
@@ -1736,7 +1894,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 and clean_focus is None
                 and self._has_unprocessed_outer_empirical_nodes()
             ):
-                self._ensure_outer_knowledge_sidecar_running()
                 self.knowledge_live_sidecar.request_flush()
             if not self.checkpoint.pending_inner_knowledge_flush:
                 self.checkpoint.pending_inner_knowledge_flush = True

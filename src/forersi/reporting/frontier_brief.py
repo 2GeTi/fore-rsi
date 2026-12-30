@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,18 +22,15 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
-    CHECKER_FOLLOWUP_NOTES_HEADER,
     EXPLORATION_RECORD_FILENAME,
     ExplorationItem,
     ExplorationItemStatus,
     ExplorationPool,
     collect_workspace_code_footprint,
-    extract_checker_followup_notes,
-    find_unabsorbed_frontier_nodes,
+    find_unabsorbed_adoptable_nodes,
     format_item_execution_efficiency,
     format_seconds,
     format_synthesis_cadence_summary,
-    has_canonical_valid_measurements,
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -49,7 +47,7 @@ from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.monitoring.frontier_ledger import extract_dead_end_triples
+from forersi.workflow_runtimes.monitoring.status_header import extract_dead_end_triples
 from forersi.workflow_runtimes.workspaces.provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,
@@ -75,6 +73,7 @@ from .frontier_lineage import (
     FrontierMetricSummary,
     format_mature_brief_metrics,
     is_foundation_milestone,
+    is_stepping_stone_mature,
     rank_mature_frontier_nodes,
     render_frontier_lineage_graph,
     summarize_frontier_metrics,
@@ -93,7 +92,6 @@ MAX_FRONTIER_UNMERGED_LEAVES = 16
 MAX_FRONTIER_REFERENCE_LEADERS = 12
 MAX_FRONTIER_SYNTHESIS_ATTEMPTS = 16
 MAX_FRONTIER_KNOWLEDGE_ENTRIES = 16
-MAX_FRONTIER_COMPACT_KNOWLEDGE_ENTRIES = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,29 +174,17 @@ def write_frontier_brief(
         for item in mature_items
         if item.exploration_id is not None
     }
-    ranked_non_base = rank_mature_frontier_nodes(
-        resolved_items,
-        metrics=metrics,
-        include_baseline=False,
-        footprint_cache=mature_footprints,
-    )
-    selected_mature = [*baseline_nodes, *ranked_non_base]
+    selected_mature = [
+        *baseline_nodes,
+        *rank_mature_frontier_nodes(
+            resolved_items,
+            metrics=metrics,
+            include_baseline=False,
+            footprint_cache=mature_footprints,
+        ),
+    ]
     ranked_mature_ids = tuple(
         item.exploration_id for item in selected_mature if item.exploration_id is not None
-    )
-    scored_mature = [
-        item
-        for item in ranked_non_base
-        if item.exploration_id is not None and has_canonical_valid_measurements(item)
-    ]
-    primary_leader_id = (
-        scored_mature[0].exploration_id
-        if scored_mature and scored_mature[0].exploration_id
-        else (
-            ranked_non_base[0].exploration_id
-            if ranked_non_base and ranked_non_base[0].exploration_id
-            else BASELINE_ID
-        )
     )
 
     active_items = [item for item in resolved_items if item.status in ACTIVE_EXPLORATION_STATUSES]
@@ -225,8 +211,7 @@ def write_frontier_brief(
     resolved_kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
     synthesis_lines = render_synthesis_reference_lines(
         resolved_items,
-        mature_items=selected_mature,
-        primary_leader_id=primary_leader_id,
+        mature_items=mature_items,
         leader_ids=valid_leader_ids,
         reference_leader_ids=reference_leader_ids,
         ancestors_by_id=ancestors_by_id,
@@ -259,8 +244,6 @@ def write_frontier_brief(
                 resolved_items,
                 items_by_id=items_by_id,
                 session_directory=directory,
-                primary_leader_id=primary_leader_id,
-                knowledge_store=resolved_kb,
                 is_zh=is_zh,
             )
         )
@@ -343,16 +326,9 @@ def write_frontier_brief(
             break
 
     if len(rendered_text.encode("utf-8")) > MAX_FRONTIER_BRIEF_BYTES:
-        compact_kb_lines = render_knowledge_index_lines(
-            resolved_kb,
-            session_directory=directory,
-            is_zh=is_zh,
-            max_entries=0,
-        )
         rendered_text = trim_brief_to_byte_budget(
             rendered_text,
             is_zh=is_zh,
-            reserved_tail_lines=compact_kb_lines,
         )
 
     write_private_text(brief_path, rendered_text)
@@ -374,7 +350,7 @@ def build_brief_budget_profiles() -> tuple[BriefBudgetProfile, ...]:
             MAX_FRONTIER_CATALOG_ITEMS,
             max(MAX_FRONTIER_GRAPH_LINES, 80),
             180,
-            320,
+            180,
             max(MAX_FRONTIER_ACTIVE_ITEMS, 16),
             150,
             180,
@@ -383,7 +359,7 @@ def build_brief_budget_profiles() -> tuple[BriefBudgetProfile, ...]:
             MAX_FRONTIER_KNOWLEDGE_ENTRIES,
             None,
         ),
-        (20, 48, 130, 220, 12, 110, 130, True, True, 8, None),
+        (20, 48, 130, 130, 12, 110, 130, True, True, 8, None),
         (16, 32, 95, 100, 8, 90, 95, True, False, 4, None),
         (12, 20, 70, 80, 6, 70, 70, False, False, 0, 500),
         (8, 12, 55, 65, 4, 55, 55, False, False, 0, 300),
@@ -395,29 +371,19 @@ def trim_brief_to_byte_budget(
     rendered_text: str,
     *,
     is_zh: bool,
-    reserved_tail_lines: Sequence[str] = (),
 ) -> str:
-    """Trim an oversized brief cleanly on line boundaries while always retaining `reserved_tail_lines`."""
+    """Trim an oversized brief cleanly on line boundaries without leaving open ```text fences."""
     footer = (
         "\n（完整记录详见 `report.md` 与 `explorations/lineage.sqlite3`。）\n"
         if is_zh
         else "\n(See `report.md` and `explorations/lineage.sqlite3` for full history.)\n"
     )
-    reserved_tail = "\n".join(reserved_tail_lines).strip()
-    tail_block = f"\n\n{reserved_tail}{footer}" if reserved_tail else footer
-    tail_bytes = len(tail_block.encode("utf-8"))
-    if tail_bytes > MAX_FRONTIER_BRIEF_BYTES - 512:
-        tail_block = footer
-        tail_bytes = len(tail_block.encode("utf-8"))
-        reserved_tail = ""
 
-    max_body_bytes = max(256, MAX_FRONTIER_BRIEF_BYTES - tail_bytes)
+    footer_bytes = len(footer.encode("utf-8"))
+    max_body_bytes = max(256, MAX_FRONTIER_BRIEF_BYTES - footer_bytes)
     trimmed_lines: list[str] = []
     used_bytes = 0
-    kb_heading = "## 知识索引" if is_zh else "## Knowledge Index"
     for line in rendered_text.splitlines():
-        if reserved_tail and line.strip() == kb_heading:
-            break
         line_bytes = len((line + "\n").encode("utf-8"))
         if used_bytes + line_bytes > max_body_bytes:
             break
@@ -428,12 +394,11 @@ def trim_brief_to_byte_budget(
             trimmed_lines.pop()
         if trimmed_lines and trimmed_lines[-1] == "```text":
             trimmed_lines.pop()
-    result = "\n".join(trimmed_lines).rstrip() + tail_block
+    result = "\n".join(trimmed_lines).rstrip() + footer
     if len(result.encode("utf-8")) > MAX_FRONTIER_BRIEF_BYTES:
-        head_budget = max(0, MAX_FRONTIER_BRIEF_BYTES - tail_bytes)
+        head_budget = max(0, MAX_FRONTIER_BRIEF_BYTES - footer_bytes)
         result = (
-            result.encode("utf-8")[:head_budget].decode("utf-8", errors="ignore").rstrip()
-            + tail_block
+            result.encode("utf-8")[:head_budget].decode("utf-8", errors="ignore").rstrip() + footer
         )
     return result
 
@@ -494,8 +459,6 @@ def render_brief_hot_index_lines(
     *,
     items_by_id: dict[str, ExplorationItem],
     session_directory: Path,
-    primary_leader_id: str | None = None,
-    knowledge_store: KnowledgeStore | None = None,
     is_zh: bool,
 ) -> list[str]:
     """Render a compact Screen-1 Hot Index above the full frontier catalog and history."""
@@ -507,52 +470,21 @@ def render_brief_hot_index_lines(
             if is_zh
             else f"- Top unclosed bottleneck share (`shared/target_profile.md`): {top_sink}"
         )
-    if knowledge_store is not None and (kb_highlights := knowledge_store.session_card_highlights(limit=4)):
-        hot_rows.append(
-            "- 本场已过盲审知识卡与可运行探针（优先于同名挂载旧卡）："
-            if is_zh
-            else "- Newly published blind-verified session knowledge cards & probes (supersede matching mounted cards):"
-        )
-        for card in kb_highlights:
-            card_path = card["path"]
-            assert isinstance(card_path, Path)
-            rel_card = relative_posix_path(card_path, session_directory)
-            title = str(card["title"])
-            summary = compact_report_cell(str(card["summary"]), max_chars=120)
-            probe_path = card["probe_path"]
-            probe_note = (
-                (
-                    f" | 探针：`{relative_posix_path(probe_path, session_directory)}`"
-                    if is_zh
-                    else f" | probe: `{relative_posix_path(probe_path, session_directory)}`"
-                )
-                if isinstance(probe_path, Path)
-                else ""
-            )
-            overrides = card["overrides_packages"]
-            override_note = (
-                (
-                    f" [覆盖挂载旧卡: {', '.join(overrides)}]"
-                    if is_zh
-                    else f" [overrides mounted: {', '.join(overrides)}]"
-                )
-                if isinstance(overrides, tuple) and overrides
-                else ""
-            )
-            hot_rows.append(
-                f"  - `{rel_card}` ({title}){override_note}{probe_note}: {summary}"
-            )
-    unabsorbed = find_unabsorbed_frontier_nodes(
-        resolved_items,
-        primary_leader_id=primary_leader_id,
-    )
+    unabsorbed = find_unabsorbed_adoptable_nodes(resolved_items)
     if unabsorbed.has_any:
         bits: list[str] = []
-        if unabsorbed.unabsorbed_mature:
+        if unabsorbed.stepping_stones:
             tags = ", ".join(
-                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.unabsorbed_mature[:6]
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.stepping_stones[:4]
             )
-            bits.append(f"未合流成熟分支: {tags}" if is_zh else f"unabsorbed mature: {tags}")
+            bits.append(
+                f"垫脚石 `adopted=[]`: {tags}" if is_zh else f"stepping stones `adopted=[]`: {tags}"
+            )
+        if unabsorbed.orthogonal_mature:
+            tags = ", ".join(
+                f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.orthogonal_mature[:4]
+            )
+            bits.append(f"未合流正交分支: {tags}" if is_zh else f"orthogonal mature: {tags}")
         if unabsorbed.reusable_retired:
             tags = ", ".join(
                 f"`#{it.exploration_id}` ({it.name})" for it in unabsorbed.reusable_retired[:4]
@@ -560,9 +492,9 @@ def render_brief_hot_index_lines(
             bits.append(f"带可复用资产旧节点: {tags}" if is_zh else f"reusable retired: {tags}")
         if bits:
             hot_rows.append(
-                f"- 待合流成熟分支与可复用资产（尚未并入主干 `#{unabsorbed.primary_leader_id}`）：{'; '.join(bits)}"
+                f"- 待合流垫脚石与可复用资产（尚未并入主干 `#{unabsorbed.primary_leader_id}`）：{'; '.join(bits)}"
                 if is_zh
-                else f"- Unabsorbed mature branches & reusable assets (not yet in `#{unabsorbed.primary_leader_id}`): {'; '.join(bits)}"
+                else f"- Unabsorbed stepping stones & reusable assets (not yet in `#{unabsorbed.primary_leader_id}`): {'; '.join(bits)}"
             )
     if (sh_root / CODEBASE_HOTSPOTS_FILENAME).is_file():
         hot_rows.append(
@@ -882,15 +814,16 @@ def format_mature_node_bullet(
     badges: list[str] = []
     if eid in metrics.pareto_ids:
         badges.append("Pareto")
-    if is_foundation_milestone(item):
-        has_ref_only = any(
-            m.status == "reference" and m.value is not None for m in item.measurements
-        )
+    if item.adopted_conditions:
         badges.append(
-            ("仅快筛" if is_zh else "screen-only")
-            if has_ref_only
-            else ("里程碑" if is_zh else "milestone")
+            f"已采纳: {', '.join(item.adopted_conditions)}"
+            if is_zh
+            else f"adopted: {', '.join(item.adopted_conditions)}"
         )
+    elif is_foundation_milestone(item):
+        badges.append("里程碑" if is_zh else "milestone")
+    elif is_stepping_stone_mature(item):
+        badges.append("垫脚石: adopted=[]" if is_zh else "stepping-stone: adopted=[]")
     if eff_tag := format_item_execution_efficiency(item, is_zh=is_zh):
         badges.append(eff_tag)
     badge_str = f" [{' | '.join(badges)}]" if badges else ""
@@ -898,11 +831,6 @@ def format_mature_node_bullet(
     brief_desc = compact_report_cell(
         item.analysis_summary or item.description,
         max_chars=max_desc_chars,
-    )
-    followup_clause = _format_checker_followup_clause(
-        item.causal_notes,
-        max_chars=max_desc_chars,
-        is_zh=is_zh,
     )
     reusable_clause = _format_reusable_clause(
         item.reusable_contributions,
@@ -918,8 +846,7 @@ def format_mature_node_bullet(
     )
     return (
         f"- `#{eid}` {item.name} ({parent_lbl}){badge_str}: "
-        f"{compact_report_cell(metrics_text, max_chars=max_metrics_chars)}; {brief_desc}"
-        f"{followup_clause}{reusable_clause} "
+        f"{compact_report_cell(metrics_text, max_chars=max_metrics_chars)}; {brief_desc}{reusable_clause} "
         f"[record: `{rel_record}`{ws_label}]"
     )
 
@@ -933,28 +860,6 @@ def _format_settled_node_summary(item: ExplorationItem) -> str:
             return f"{causal_note} ({exp_note})"
         return causal_note
     return exp_note or item.description
-
-
-def _format_checker_followup_clause(
-    causal_notes: str | None,
-    *,
-    max_chars: int,
-    is_zh: bool,
-) -> str:
-    """Format ` | checker followup: ...` / ` | 盲审备注: ...` when blind Checker logged caveats."""
-    block = extract_checker_followup_notes(causal_notes)
-    if not block:
-        return ""
-    notes = [
-        line.lstrip("- ").strip()
-        for line in block.splitlines()
-        if line.strip() and line.strip() != CHECKER_FOLLOWUP_NOTES_HEADER
-    ]
-    if not notes:
-        return ""
-    prefix = "盲审备注: " if is_zh else "checker followup: "
-    joined = "; ".join(notes)
-    return f" | {compact_report_cell(f'{prefix}{joined}', max_chars=max(64, max_chars))}"
 
 
 def _format_reusable_clause(
@@ -1087,7 +992,6 @@ def render_synthesis_reference_lines(
     resolved_items: Sequence[ExplorationItem],
     *,
     mature_items: Sequence[ExplorationItem],
-    primary_leader_id: str | None = None,
     leader_ids: AbstractSet[str] = frozenset(),
     reference_leader_ids: AbstractSet[str] = frozenset(),
     ancestors_by_id: dict[str, frozenset[str]],
@@ -1130,27 +1034,25 @@ def render_synthesis_reference_lines(
         and item.status != "rejected"
         and len(item.parent_exploration_ids) >= 2
     ]
-    resolved_leader_id = primary_leader_id
-    if not resolved_leader_id:
-        non_base_mature = [
-            it for it in mature_items if it.exploration_id not in (None, BASELINE_ID)
-        ]
-        scored_mature = [it for it in non_base_mature if has_canonical_valid_measurements(it)]
-        resolved_leader_id = (
-            scored_mature[0].exploration_id
-            if scored_mature and scored_mature[0].exploration_id
-            else (
-                non_base_mature[0].exploration_id
-                if non_base_mature and non_base_mature[0].exploration_id
-                else BASELINE_ID
-            )
+    scored_mature = [
+        it
+        for it in mature_items
+        if it.exploration_id not in (None, BASELINE_ID) and it.adopted_conditions
+    ]
+    primary_leader_id = (
+        scored_mature[0].exploration_id
+        if scored_mature and scored_mature[0].exploration_id
+        else (
+            mature_items[0].exploration_id
+            if mature_items and mature_items[0].exploration_id
+            else BASELINE_ID
         )
-    primary_leader_id = resolved_leader_id
-    unabsorbed = find_unabsorbed_frontier_nodes(
+    )
+    unabsorbed = find_unabsorbed_adoptable_nodes(
         resolved_items,
         primary_leader_id=primary_leader_id,
     )
-    unabsorbed_mature_nodes = list(unabsorbed.unabsorbed_mature)
+    unabsorbed_mature_nodes = [*unabsorbed.stepping_stones, *unabsorbed.orthogonal_mature]
     unabsorbed_reusable_retired = list(unabsorbed.reusable_retired)
     if pool is not None and unabsorbed_reusable_retired:
         from forersi.workflow_runtimes.workspaces.reclamation import resolve_parent_checkout_source
@@ -1177,14 +1079,9 @@ def render_synthesis_reference_lines(
     def leaf_source_tag(leaf: ExplorationItem) -> str:
         parts: list[str] = []
         if is_foundation_milestone(leaf):
-            has_ref_only = any(
-                m.status == "reference" and m.value is not None for m in leaf.measurements
-            )
-            parts.append(
-                ("仅快筛" if is_zh else "screen-only")
-                if has_ref_only
-                else ("里程碑" if is_zh else "milestone")
-            )
+            parts.append("里程碑" if is_zh else "milestone")
+        elif is_stepping_stone_mature(leaf):
+            parts.append("垫脚石" if is_zh else "stepping-stone")
         if is_populated_checkout_directory(leaf.code_workspace_path):
             parts.append("代码可用" if is_zh else "live checkout")
         elif pool is not None and leaf.exploration_id is not None:
@@ -1240,11 +1137,11 @@ def render_synthesis_reference_lines(
         )
         if is_zh:
             out.append(
-                f"- 尚未并入{leader_ref_zh}的成熟分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
+                f"- 尚未并入{leader_ref_zh}的成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
             )
         else:
             out.append(
-                f"- Unabsorbed mature branches (not yet merged into {leader_ref_en}): {unabs_tags}. "
+                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet merged into {leader_ref_en}): {unabs_tags}. "
                 "Pass directly in `parent_exploration_ids` to absorb (placing your chosen starting checkout base first) or branch from them directly."
             )
     elif len(unmerged_leaves) >= 2:
@@ -1498,6 +1395,42 @@ def render_shared_infrastructure_lines(
     return out
 
 
+def _find_pending_knowledge_review_summary(
+    session_directory: Path,
+) -> tuple[Path, list[str], str] | None:
+    """Return `(pending_dir, changed_files, interrupted_reason)` when precheck-passed cards await blind review."""
+    from forersi.config import WorkflowConfig
+
+    candidates = (
+        session_directory
+        / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        / "sidecar-knowledge-live"
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "pending_review"
+        / "manifest.json",
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "pending_review"
+        / "manifest.json",
+    )
+    for manifest_path in candidates:
+        if not manifest_path.is_file():
+            continue
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        changed = [str(item).strip() for item in (raw.get("changed_files") or ()) if str(item).strip()]
+        if changed:
+            reason = str(raw.get("interrupted_reason") or "").strip()
+            return manifest_path.parent, changed, reason
+    return None
+
+
 def render_knowledge_index_lines(
     knowledge_store: KnowledgeStore,
     *,
@@ -1505,66 +1438,39 @@ def render_knowledge_index_lines(
     is_zh: bool,
     max_entries: int = MAX_FRONTIER_KNOWLEDGE_ENTRIES,
 ) -> list[str]:
-    """Render a path-and-title index of published session `knowledge/` and unshadowed mounted entries.
-
-    Orders published session cards by newest file modification time descending (never alphabetical
-    tail truncation) and guarantees a compact one-line-per-card session directory index even under
-    tight budget profiles (`max_entries <= 0`) so published knowledge is never collapsed away.
-    """
-    session_entries = knowledge_store.list_session_recent()
-    mounted_entries = knowledge_store.list_packages(include_shadowed=False)
-    shadowed_map = knowledge_store.shadowed_package_map()
-    if not (session_entries or mounted_entries):
+    """Render a compact path-and-title index of session `knowledge/` and mounted knowledge entries."""
+    session_entries = knowledge_store.list_session()
+    mounted_entries = knowledge_store.list_packages()
+    pending_review = _find_pending_knowledge_review_summary(session_directory)
+    if not (session_entries or mounted_entries or pending_review):
         return []
+    if max_entries <= 0:
+        total_entries = len(session_entries) + len(mounted_entries)
+        return [
+            (
+                f"（知识索引共 {total_entries} 条记录已折叠，详见 `knowledge/`。）"
+                if is_zh
+                else f"(Knowledge index of {total_entries} entries omitted to stay compact; inspect `knowledge/` directly.)"
+            ),
+            "",
+        ]
 
     out: list[str] = [
         "## 知识索引" if is_zh else "## Knowledge Index",
         "",
     ]
     if session_entries:
-        detailed_count = max(0, max_entries)
-        compact_cap = max(detailed_count, MAX_FRONTIER_COMPACT_KNOWLEDGE_ENTRIES)
-        shown = session_entries[:compact_cap]
+        shown = session_entries[-max_entries:]
         tag = "本场知识" if is_zh else "session"
-        for idx, entry in enumerate(shown):
+        for entry in shown:
             rel_entry = relative_posix_path(entry.path, session_directory)
-            probe_asset = next(
-                (asset for asset in entry.companion_assets if asset.path.name == "verify_probe.py"),
-                None,
-            )
-            if idx < detailed_count:
-                meta_bits: list[str] = []
-                if overridden_pkgs := shadowed_map.get(entry.relative_path):
-                    meta_bits.append(
-                        f"覆盖挂载旧卡：{', '.join(overridden_pkgs)}"
-                        if is_zh
-                        else f"overrides mounted: {', '.join(overridden_pkgs)}"
-                    )
-                if probe_asset is not None:
-                    rel_probe = relative_posix_path(probe_asset.path, session_directory)
-                    meta_bits.append(f"探针：`{rel_probe}`" if is_zh else f"probe: `{rel_probe}`")
-                if entry.companion_assets:
-                    rel_assets = relative_posix_path(entry.assets_directory, session_directory)
-                    meta_bits.append(
-                        f"配套代码：`{rel_assets}/`" if is_zh else f"code: `{rel_assets}/`"
-                    )
-                sep = "；" if is_zh else "; "
-                meta_suffix = f"{sep}{sep.join(meta_bits)}" if meta_bits else ""
-                summary_snippet = compact_report_cell(entry.summary, max_chars=130)
-                detail = f": {summary_snippet}" if summary_snippet else ""
-                out.append(f"- [{tag}] `{rel_entry}` ({entry.title}{meta_suffix}){detail}")
-            else:
-                compact_title = compact_report_cell(entry.title, max_chars=96)
-                probe_suffix = (
-                    f" [探针: `{relative_posix_path(probe_asset.path, session_directory)}`]"
-                    if is_zh and probe_asset is not None
-                    else (
-                        f" [probe: `{relative_posix_path(probe_asset.path, session_directory)}`]"
-                        if probe_asset is not None
-                        else ""
-                    )
-                )
-                out.append(f"- [{tag}] `{rel_entry}` ({compact_title}){probe_suffix}")
+            code_hint = ""
+            if entry.companion_assets:
+                rel_assets = relative_posix_path(entry.assets_directory, session_directory)
+                code_hint = f"；配套代码：`{rel_assets}/`" if is_zh else f"; code: `{rel_assets}/`"
+            summary_snippet = compact_report_cell(entry.summary, max_chars=130)
+            detail = f": {summary_snippet}" if summary_snippet else ""
+            out.append(f"- [{tag}] `{rel_entry}` ({entry.title}{code_hint}){detail}")
         if len(session_entries) > len(shown):
             omitted = len(session_entries) - len(shown)
             idx_rel = relative_posix_path(
@@ -1572,9 +1478,36 @@ def render_knowledge_index_lines(
                 session_directory,
             )
             out.append(
-                f"- （其余 {omitted} 条详见 `{idx_rel}`）"
+                f"- （其余 {omitted} 条已折叠，详见 `{idx_rel}`）"
                 if is_zh
-                else f"- ({omitted} more entries in `{idx_rel}`)"
+                else f"- ({omitted} earlier entries omitted; see `{idx_rel}`)"
+            )
+
+    if pending_review is not None:
+        pending_dir, changed_files, _ = pending_review
+        rel_pending = relative_posix_path(pending_dir / "candidate_files", session_directory)
+        cards = [f for f in changed_files if f.endswith(".md") and not f.endswith("/code_refs.md")]
+        preview_list = ", ".join(f"`{f}`" for f in (cards or changed_files)[:4])
+        extra_n = max(0, len(cards or changed_files) - 4)
+        if is_zh:
+            extra_txt = (
+                f" 等 {len(changed_files)} 个文件"
+                if (extra_n > 0 or len(changed_files) > len(cards))
+                else ""
+            )
+        elif extra_n > 0:
+            extra_txt = f" (+{extra_n} more; {len(changed_files)} files total)"
+        elif len(changed_files) > len(cards):
+            extra_txt = f" ({len(changed_files)} files total)"
+        else:
+            extra_txt = ""
+        if is_zh:
+            out.append(
+                f"- [待盲审暂存] 已过确定性预检但盲审中途遇停机保留于 `{rel_pending}/`（未计入正式已审卡，`forersi resume` 自动零重写续审）：{preview_list}{extra_txt}"
+            )
+        else:
+            out.append(
+                f"- [pending blind review] Precheck-passed candidate staged at `{rel_pending}/` after interruption before Checker verdict (not promoted into approved `knowledge/`; `forersi resume` completes blind review at 0 re-authoring tokens): {preview_list}{extra_txt}"
             )
 
     if mounted_entries:
@@ -1587,23 +1520,13 @@ def render_knowledge_index_lines(
             f"`{relative_posix_path(p, session_directory)}`"
             for p in knowledge_store.active_package_index_paths()
         )
-        shadowed_count = len(shadowed_map)
-        shadowed_clause = (
-            (
-                f"；已从挂载快照移除 {shadowed_count} 张被本场新卡覆盖的旧卡"
-                if is_zh
-                else f"; {shadowed_count} older card(s) pruned and superseded by session `knowledge/`"
-            )
-            if shadowed_count > 0
-            else ""
-        )
         if is_zh:
             out.append(
-                f"- [挂载知识包] 共 {len(mounted_entries)} 条有效卡片（{cat_summary}{shadowed_clause}），索引：{idx_paths}"
+                f"- [挂载知识包] 共 {len(mounted_entries)} 条（{cat_summary}），索引：{idx_paths}"
             )
         else:
             out.append(
-                f"- [mounted knowledge] {len(mounted_entries)} active entries ({cat_summary}{shadowed_clause}), index: {idx_paths}"
+                f"- [mounted knowledge] {len(mounted_entries)} entries ({cat_summary}), index: {idx_paths}"
             )
     out.append("")
     return out

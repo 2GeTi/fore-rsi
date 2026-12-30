@@ -40,28 +40,19 @@ from typing import Literal
 
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
-from forersi.utils.paths import (
-    exclusive_file_lock,
-    remove_directory_tree,
-    safe_expanduser,
-    write_private_text,
-)
-from forersi.workflow_runtimes.knowledge.publication import (
-    copy_knowledge_tree,
-    prune_shadowed_mounted_knowledge,
-    validate_companion_overlay_tree,
-    validate_knowledge_tree,
-)
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeEntry,
+    copy_knowledge_tree,
     is_companion_overlay_only_dir,
     locate_public_knowledge_anchor,
     read_snapshot_package_provenance,
-    read_snapshot_shadowed_cards,
     resolve_sibling_local_overlay_dir,
+    validate_companion_overlay_tree,
+    validate_knowledge_tree,
 )
 
 __all__ = [
@@ -73,13 +64,9 @@ __all__ = [
     "KnowledgeOrigin",
     "KnowledgeOutputScope",
     "ResolvedKnowledge",
-    "SessionKnowledgeAssembly",
     "SnapshottedKnowledge",
     "candidate_knowledge_roots",
     "discover_available_knowledge",
-    "discover_unmounted_session_knowledge",
-    "inherit_reference_session_knowledge",
-    "initialize_session_knowledge",
     "is_knowledge_package_dir",
     "load_snapshotted_session_knowledge",
     "packaged_builtin_knowledge_roots",
@@ -140,7 +127,6 @@ class ResolvedKnowledge:
     subtopic: str | None = None
     overlay_directories: tuple[Path, ...] = ()
     local_overlay_files: tuple[str, ...] = ()
-    shadowed_cards: tuple[str, ...] = ()
 
     @property
     def total_count(self) -> int:
@@ -172,7 +158,6 @@ class SnapshottedKnowledge:
     origin: KnowledgeOrigin
     source_directory: str = ""
     local_overlay_files: tuple[str, ...] = ()
-    shadowed_cards: tuple[str, ...] = ()
 
     @property
     def total_count(self) -> int:
@@ -183,15 +168,6 @@ class SnapshottedKnowledge:
     def index_path(self) -> Path:
         """Return `<directory>/index.md` inside the session snapshot."""
         return self.directory / INDEX_FILENAME
-
-    def shadowed_categories(self) -> tuple[str, ...]:
-        """Return sorted category names previously present here before session overrides shadowed them."""
-        cats: list[str] = []
-        for rel in self.shadowed_cards:
-            cat = rel.split("/", 1)[0].strip()
-            if cat and _CATEGORY_SEGMENT_RE.match(cat) and cat not in cats:
-                cats.append(cat)
-        return tuple(sorted(cats))
 
     def available_categories(self) -> tuple[str, ...]:
         """Return sorted category directory names available inside `self.directory`."""
@@ -222,16 +198,6 @@ class SnapshottedKnowledge:
                 f"(available categories: {list(self.available_categories())})."
             )
         return target
-
-
-@dataclass(frozen=True, slots=True)
-class SessionKnowledgeAssembly:
-    """Resolved session knowledge snapshots plus custom knowledge directories for one workflow."""
-
-    snapshots: tuple[SnapshottedKnowledge, ...]
-    snapshots_root: Path
-    custom_dirs: tuple[Path, ...]
-    unsnapshotted_custom_dirs: tuple[Path, ...]
 
 
 def session_knowledge_snapshots_root(session_directory: Path) -> Path:
@@ -428,11 +394,6 @@ def resolve_knowledge_specs(
             if is_existing_snapshot:
                 assert snap_origin is not None
                 origin = snap_origin
-            snap_shadowed = (
-                tuple(sorted(read_snapshot_shadowed_cards(canonical_dir)))
-                if is_existing_snapshot
-                else ()
-            )
             clean_name = (
                 preferred_name or snap_name or canonical_dir.name
             ).strip() or canonical_dir.name
@@ -469,7 +430,6 @@ def resolve_knowledge_specs(
                     subtopic=subtopic,
                     overlay_directories=overlay_dirs,
                     local_overlay_files=tuple(sorted(snap_overlays)),
-                    shadowed_cards=snap_shadowed,
                 )
             )
     return tuple(resolved_items)
@@ -703,9 +663,7 @@ def resolve_knowledge_output_target(
             ),
         )
 
-    expanded = safe_expanduser(raw)
-    if expanded is None:
-        raise ValueError(f"Invalid knowledge output target {raw!r}.")
+    expanded = Path(raw).expanduser()
     is_win_drive_or_unc = _is_windows_drive_or_unc(raw)
     if is_win_drive_or_unc and (os.name != "nt" or not expanded.is_absolute()):
         raise ValueError(f"Invalid knowledge output target {raw!r}.")
@@ -714,7 +672,9 @@ def resolve_knowledge_output_target(
     if output_scope == "session":
         if sess_kb is None:
             raise ValueError("Cannot resolve `output_scope='session'` without a session directory.")
-        cand_raw = expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
+        cand_raw = (
+            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
+        )
         if cand_raw == sess_kb:
             return ("session", sess_kb)
         raise ValueError(
@@ -759,7 +719,9 @@ def resolve_knowledge_output_target(
 
     # Auto-detect scope (`output_scope is None`).
     if sess_kb is not None:
-        cand_raw = expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
+        cand_raw = (
+            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
+        )
         if cand_raw == sess_kb:
             return ("session", sess_kb)
 
@@ -832,131 +794,111 @@ def snapshot_session_knowledge(
     additive: bool = True,
 ) -> tuple[SnapshottedKnowledge, ...]:
     """Copy resolved knowledge packages into `<session>/runtime/knowledge/<slug>/` + `manifest.json`."""
-    root = session_knowledge_snapshots_root(session_directory)
-    if not packages and (not additive or not root.is_dir()):
+    existing = load_snapshotted_session_knowledge(session_directory) if additive else ()
+    if not packages and not existing:
         return ()
 
+    root = session_knowledge_snapshots_root(session_directory)
     root.mkdir(mode=0o755, parents=True, exist_ok=True)
-    with exclusive_file_lock(root / ".manifest.lock"):
-        existing = load_snapshotted_session_knowledge(session_directory) if additive else ()
-        if not packages and not existing:
-            return ()
+    if not additive:
+        for child in list(root.iterdir()):
+            if child.name == KNOWLEDGE_MANIFEST_FILENAME:
+                child.unlink(missing_ok=True)
+            elif child.is_dir() and not child.is_symlink():
+                remove_directory_tree(child)
 
-        if not additive:
-            for child in list(root.iterdir()):
-                if child.name == KNOWLEDGE_MANIFEST_FILENAME:
-                    child.unlink(missing_ok=True)
-                elif child.is_dir() and not child.is_symlink():
-                    remove_directory_tree(child)
+    by_slug: dict[str, SnapshottedKnowledge] = {item.slug: item for item in existing}
+    by_source: dict[str, str] = {
+        item.source_directory: item.slug for item in by_slug.values() if item.source_directory
+    }
+    by_name: dict[str, str] = {item.name.lower(): item.slug for item in by_slug.values()}
 
-        by_slug: dict[str, SnapshottedKnowledge] = {item.slug: item for item in existing}
-        by_source: dict[str, str] = {
-            item.source_directory: item.slug for item in by_slug.values() if item.source_directory
-        }
-        by_name: dict[str, str] = {item.name.lower(): item.slug for item in by_slug.values()}
+    for kb in packages:
+        src_str = str(kb.source_directory.resolve())
+        if kb.source_directory.resolve().parent == root.resolve() and kb.slug in by_slug:
+            continue
+        existing_slug_for_src = by_source.get(src_str)
+        if existing_slug_for_src and existing_slug_for_src in by_slug:
+            target_slug = existing_slug_for_src
+        elif kb.name.lower() in by_name and kb.origin != "explicit":
+            target_slug = by_name[kb.name.lower()]
+        else:
+            base_slug = kb.slug
+            target_slug = base_slug
+            suffix = 2
+            while target_slug in by_slug:
+                target_slug = f"{base_slug}-{suffix}"
+                suffix += 1
 
-        for kb in packages:
-            src_str = str(kb.source_directory.resolve())
-            if kb.source_directory.resolve().parent == root.resolve() and kb.slug in by_slug:
+        dest_dir = (root / target_slug).resolve()
+        prior_snap = by_slug.get(target_slug)
+        if additive and prior_snap is not None and kb.source_directory.resolve() != dest_dir:
+            prior_rank = _ORIGIN_PRIORITY_RANK.get(prior_snap.origin, 4)
+            new_rank = _ORIGIN_PRIORITY_RANK.get(kb.origin, 4)
+            if new_rank > prior_rank or (
+                new_rank == prior_rank
+                and bool(prior_snap.local_overlay_files)
+                and not kb.overlay_directories
+                and not kb.local_overlay_files
+            ):
                 continue
-            existing_slug_for_src = by_source.get(src_str)
-            if existing_slug_for_src and existing_slug_for_src in by_slug:
-                target_slug = existing_slug_for_src
-            elif kb.name.lower() in by_name and kb.origin != "explicit":
-                target_slug = by_name[kb.name.lower()]
-            else:
-                base_slug = kb.slug
-                target_slug = base_slug
-                suffix = 2
-                while target_slug in by_slug:
-                    target_slug = f"{base_slug}-{suffix}"
-                    suffix += 1
-
-            dest_dir = (root / target_slug).resolve()
-            prior_snap = by_slug.get(target_slug)
-            if additive and prior_snap is not None and kb.source_directory.resolve() != dest_dir:
-                prior_rank = _ORIGIN_PRIORITY_RANK.get(prior_snap.origin, 4)
-                new_rank = _ORIGIN_PRIORITY_RANK.get(kb.origin, 4)
-                if new_rank > prior_rank or (
-                    new_rank == prior_rank
-                    and bool(prior_snap.local_overlay_files)
-                    and not kb.overlay_directories
-                    and not kb.local_overlay_files
-                ):
-                    continue
-            in_place_reuse = kb.source_directory.resolve() == dest_dir
-            overlay_relpaths: set[str] = set(kb.local_overlay_files)
-            if prior_snap is not None and in_place_reuse:
-                overlay_relpaths.update(prior_snap.local_overlay_files)
-            if not in_place_reuse:
-                copy_knowledge_tree(kb.source_directory, dest_dir)
-                for overlay_dir in kb.overlay_directories:
-                    overlay_relpaths.update(
-                        _copy_companion_overlay_into_snapshot(overlay_dir, dest_dir)
-                    )
-            verified_overlay_relpaths = tuple(
-                sorted(
-                    rel
-                    for rel in overlay_relpaths
-                    if (dest_dir / rel).is_file() and not (dest_dir / rel).is_symlink()
+        overlay_relpaths: set[str] = set(kb.local_overlay_files)
+        if prior_snap is not None and kb.source_directory.resolve() == dest_dir:
+            overlay_relpaths.update(prior_snap.local_overlay_files)
+        if kb.source_directory.resolve() != dest_dir:
+            copy_knowledge_tree(kb.source_directory, dest_dir)
+            for overlay_dir in kb.overlay_directories:
+                overlay_relpaths.update(
+                    _copy_companion_overlay_into_snapshot(overlay_dir, dest_dir)
                 )
+        verified_overlay_relpaths = tuple(
+            sorted(
+                rel
+                for rel in overlay_relpaths
+                if (dest_dir / rel).is_file() and not (dest_dir / rel).is_symlink()
             )
-            shadowed_relpaths: set[str] = set(kb.shadowed_cards)
-            if prior_snap is not None and in_place_reuse:
-                shadowed_relpaths.update(prior_snap.shadowed_cards)
-            verified_shadowed_cards = tuple(
-                sorted(rel for rel in shadowed_relpaths if rel and not (dest_dir / rel).exists())
-            )
-            snap = SnapshottedKnowledge(
-                slug=target_slug,
-                name=kb.name,
-                description=kb.description,
-                entry_count=kb.entry_count,
-                directory=dest_dir,
-                origin=kb.origin,
-                source_directory=src_str,
-                local_overlay_files=verified_overlay_relpaths,
-                shadowed_cards=verified_shadowed_cards,
-            )
-            by_slug[target_slug] = snap
-            by_source[src_str] = target_slug
-            by_name[kb.name.lower()] = target_slug
+        )
+        snap = SnapshottedKnowledge(
+            slug=target_slug,
+            name=kb.name,
+            description=kb.description,
+            entry_count=kb.entry_count,
+            directory=dest_dir,
+            origin=kb.origin,
+            source_directory=src_str,
+            local_overlay_files=verified_overlay_relpaths,
+        )
+        by_slug[target_slug] = snap
+        by_source[src_str] = target_slug
+        by_name[kb.name.lower()] = target_slug
 
-        ordered = tuple(by_slug.values())
-        manifest_payload = {
-            "knowledge": [
-                {
-                    "slug": item.slug,
-                    "name": item.name,
-                    "description": item.description,
-                    "entry_count": item.entry_count,
-                    "origin": item.origin,
-                    "source_directory": item.source_directory,
-                    **(
-                        {"local_overlay_files": list(item.local_overlay_files)}
-                        if item.local_overlay_files
-                        else {}
-                    ),
-                    **(
-                        {"shadowed_cards": list(item.shadowed_cards)} if item.shadowed_cards else {}
-                    ),
-                }
-                for item in ordered
-            ]
-        }
-        manifest_path = root / KNOWLEDGE_MANIFEST_FILENAME
-        write_private_text(
-            manifest_path,
-            json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
-        )
-        with suppress(OSError):
-            manifest_path.chmod(0o644)
-        session_kb_index = (
-            session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME / INDEX_FILENAME
-        )
-        if session_kb_index.is_file() and prune_shadowed_mounted_knowledge(session_directory):
-            return load_snapshotted_session_knowledge(session_directory)
-        return ordered
+    ordered = tuple(by_slug.values())
+    manifest_payload = {
+        "knowledge": [
+            {
+                "slug": item.slug,
+                "name": item.name,
+                "description": item.description,
+                "entry_count": item.entry_count,
+                "origin": item.origin,
+                "source_directory": item.source_directory,
+                **(
+                    {"local_overlay_files": list(item.local_overlay_files)}
+                    if item.local_overlay_files
+                    else {}
+                ),
+            }
+            for item in ordered
+        ]
+    }
+    manifest_path = root / KNOWLEDGE_MANIFEST_FILENAME
+    write_private_text(
+        manifest_path,
+        json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+    )
+    with suppress(OSError):
+        manifest_path.chmod(0o644)
+    return ordered
 
 
 def load_snapshotted_session_knowledge(
@@ -1012,20 +954,6 @@ def load_snapshotted_session_knowledge(
                     if isinstance(raw_overlays, list)
                     else ()
                 )
-                raw_shadowed = entry.get("shadowed_cards")
-                shadowed_cards = (
-                    tuple(
-                        sorted(
-                            {
-                                str(rel).strip().strip("/")
-                                for rel in raw_shadowed
-                                if isinstance(rel, str) and str(rel).strip()
-                            }
-                        )
-                    )
-                    if isinstance(raw_shadowed, list)
-                    else ()
-                )
                 seen_slugs.add(slug)
                 loaded.append(
                     SnapshottedKnowledge(
@@ -1037,7 +965,6 @@ def load_snapshotted_session_knowledge(
                         origin=origin,
                         source_directory=str(entry.get("source_directory") or "").strip(),
                         local_overlay_files=overlay_files,
-                        shadowed_cards=shadowed_cards,
                     )
                 )
 
@@ -1064,195 +991,6 @@ def load_snapshotted_session_knowledge(
             )
         )
     return tuple(loaded)
-
-
-def initialize_session_knowledge(
-    session_directory: Path,
-    *,
-    declared_knowledge: Sequence[str | Path],
-    declared_knowledge_dirs: Sequence[Path],
-    config_knowledge: Sequence[str | Path],
-    working_directory: Path,
-    workflow_base_dir: Path,
-) -> SessionKnowledgeAssembly:
-    """Resolve workflow declarations, custom directories, and CLI `--knowledge` into session snapshots.
-
-    Called by `BaseWorkflow.__init__`. Keeps existing resumed snapshots additive and preserves
-    any non-package custom directories in `unsnapshotted_custom_dirs`.
-    """
-    existing_snapshots = load_snapshotted_session_knowledge(session_directory)
-    has_existing = bool(existing_snapshots)
-    existing_names = {
-        *(snap.slug.lower() for snap in existing_snapshots),
-        *(snap.name.lower() for snap in existing_snapshots),
-    }
-    existing_sources = {
-        str(expanded_src.resolve())
-        for snap in existing_snapshots
-        if snap.source_directory
-        and (expanded_src := safe_expanduser(snap.source_directory)) is not None
-    }
-
-    declared_specs_resolved: list[ResolvedKnowledge] = []
-    for spec in declared_knowledge:
-        declared_specs_resolved.extend(
-            _resolve_declared_knowledge_spec(
-                spec,
-                working_directory=working_directory,
-                workflow_base_dir=workflow_base_dir,
-            )
-        )
-    default_builtin_dirs = {
-        resolve_builtin_knowledge_dir(item.name).resolve() for item in declared_specs_resolved
-    } | {item.source_directory.resolve() for item in declared_specs_resolved}
-
-    custom_dirs: list[Path] = []
-    custom_resolved: list[ResolvedKnowledge] = []
-    unsnapshotted_custom: list[Path] = []
-    for raw_dir in declared_knowledge_dirs:
-        resolved_dir = Path(raw_dir).expanduser().resolve()
-        if resolved_dir in default_builtin_dirs or resolved_dir in custom_dirs:
-            continue
-        custom_dirs.append(resolved_dir)
-        if has_existing and (
-            resolved_dir.name.lower() in existing_names or str(resolved_dir) in existing_sources
-        ):
-            continue
-        if is_knowledge_package_dir(resolved_dir):
-            try:
-                custom_resolved.extend(
-                    resolve_knowledge_specs((resolved_dir,), working_directory=workflow_base_dir)
-                )
-            except ValueError:
-                unsnapshotted_custom.append(resolved_dir)
-        elif resolved_dir.is_dir():
-            unsnapshotted_custom.append(resolved_dir)
-
-    default_to_snapshot = [
-        item
-        for item in (*custom_resolved, *declared_specs_resolved)
-        if not has_existing
-        or (
-            item.slug.lower() not in existing_names
-            and item.name.lower() not in existing_names
-            and str(item.source_directory.resolve()) not in existing_sources
-        )
-    ]
-
-    cli_resolved: list[ResolvedKnowledge] = []
-    if config_knowledge:
-        cli_resolved.extend(
-            resolve_knowledge_specs(
-                config_knowledge,
-                working_directory=Path.cwd().resolve(),
-            )
-        )
-
-    resolved_list = [*default_to_snapshot, *cli_resolved]
-    snapshots_root = session_knowledge_snapshots_root(session_directory)
-    if resolved_list:
-        snapshots = snapshot_session_knowledge(
-            session_directory,
-            resolved_list,
-            additive=has_existing,
-        )
-    elif has_existing:
-        session_kb_index = (
-            session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME / INDEX_FILENAME
-        )
-        if session_kb_index.is_file() and snapshots_root.is_dir():
-            with exclusive_file_lock(snapshots_root / ".manifest.lock"):
-                prune_shadowed_mounted_knowledge(session_directory)
-                snapshots = load_snapshotted_session_knowledge(session_directory)
-        else:
-            snapshots = existing_snapshots
-    else:
-        snapshots = ()
-    return SessionKnowledgeAssembly(
-        snapshots=snapshots,
-        snapshots_root=snapshots_root,
-        custom_dirs=tuple(custom_dirs),
-        unsnapshotted_custom_dirs=tuple(unsnapshotted_custom),
-    )
-
-
-def discover_unmounted_session_knowledge(
-    working_directory: Path,
-    mounted_knowledge: Sequence[SnapshottedKnowledge],
-    *,
-    excluded_builtin_slugs: frozenset[str] = frozenset({"workflows"}),
-) -> tuple[ResolvedKnowledge, ...]:
-    """Return valid optional knowledge packages in `local/knowledge/` and `knowledge/` not yet mounted."""
-    mounted_keys = {
-        *(kb.slug.lower() for kb in mounted_knowledge),
-        *(kb.name.lower() for kb in mounted_knowledge),
-        *(
-            str(Path(kb.source_directory).resolve())
-            for kb in mounted_knowledge
-            if kb.source_directory
-        ),
-    }
-    discovered = discover_available_knowledge(working_directory=working_directory)
-    return tuple(
-        item
-        for item in discovered
-        if not (item.origin == "builtin" and item.slug.lower() in excluded_builtin_slugs)
-        and item.slug.lower() not in mounted_keys
-        and item.name.lower() not in mounted_keys
-        and str(item.source_directory.resolve()) not in mounted_keys
-    )
-
-
-def inherit_reference_session_knowledge(
-    session_directory: Path,
-    reference_directories: Sequence[Path],
-    mounted_knowledge: Sequence[SnapshottedKnowledge],
-) -> tuple[SnapshottedKnowledge, ...] | None:
-    """Additively snapshot knowledge packages from `--reference` sessions not already mounted.
-
-    Returns the updated `SnapshottedKnowledge` tuple when new reference packages were snapshotted,
-    or `None` when nothing changed or snapshot resolution failed safely.
-    """
-    existing_kb_keys = {
-        *(kb.slug.lower() for kb in mounted_knowledge),
-        *(kb.name.lower() for kb in mounted_knowledge),
-        *(
-            str(Path(kb.source_directory).resolve())
-            for kb in mounted_knowledge
-            if kb.source_directory
-        ),
-    }
-    inherited_kbs: list[ResolvedKnowledge] = []
-    for ref_dir in reference_directories:
-        for snap_kb in load_snapshotted_session_knowledge(ref_dir):
-            if (
-                is_knowledge_package_dir(snap_kb.directory)
-                and snap_kb.slug.lower() not in existing_kb_keys
-                and snap_kb.name.lower() not in existing_kb_keys
-            ):
-                existing_kb_keys.add(snap_kb.slug.lower())
-                existing_kb_keys.add(snap_kb.name.lower())
-                inherited_kbs.append(
-                    ResolvedKnowledge(
-                        slug=snap_kb.slug,
-                        name=snap_kb.name,
-                        description=snap_kb.description,
-                        entry_count=snap_kb.entry_count,
-                        source_directory=snap_kb.directory,
-                        origin=snap_kb.origin,
-                        local_overlay_files=snap_kb.local_overlay_files,
-                        shadowed_cards=snap_kb.shadowed_cards,
-                    )
-                )
-    if not inherited_kbs:
-        return None
-    with suppress(OSError, ValueError):
-        return snapshot_session_knowledge(
-            session_directory,
-            inherited_kbs,
-            additive=True,
-        )
-    return None
 
 
 # ------------------------------------------------------------------
@@ -1359,9 +1097,7 @@ def _resolve_single_spec(
     roots: Sequence[tuple[KnowledgeOrigin, Path]],
 ) -> list[tuple[KnowledgeOrigin, Path, str | None, str | None]]:
     raw = raw_spec.strip()
-    expanded_path = safe_expanduser(raw)
-    if expanded_path is None:
-        raise ValueError(f"Knowledge path does not exist: {raw_spec!r}.")
+    expanded_path = Path(raw).expanduser()
     looks_explicit = (
         expanded_path.is_absolute()
         or raw.startswith((".", "~", "/", "\\"))
@@ -1675,21 +1411,3 @@ def _copy_companion_overlay_into_snapshot(overlay_dir: Path, snapshot_pkg_dir: P
 
 def _slugify_name(raw: str) -> str:
     return _SLUG_CLEAN_RE.sub("-", raw.strip().lower()).strip("-_")
-
-
-def _resolve_declared_knowledge_spec(
-    spec: str | Path,
-    *,
-    working_directory: Path,
-    workflow_base_dir: Path,
-) -> tuple[ResolvedKnowledge, ...]:
-    """Resolve a `cls.knowledge` spec against `working_directory`, falling back to `workflow_base_dir`."""
-    raw = str(spec).strip()
-    if raw.startswith("."):
-        return resolve_knowledge_specs((spec,), working_directory=workflow_base_dir)
-    try:
-        return resolve_knowledge_specs((spec,), working_directory=working_directory)
-    except ValueError:
-        if workflow_base_dir != working_directory:
-            return resolve_knowledge_specs((spec,), working_directory=workflow_base_dir)
-        raise

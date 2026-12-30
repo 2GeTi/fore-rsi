@@ -22,13 +22,13 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
-from forersi.ui.tui.work_progress.graphs.sidecar_models import (
+from forersi.ui.tui.work_progress.graphs.dag_layout import ProvisionalNode
+from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CheckerVerdictNode,
     KnowledgeCardNode,
     WatchdogAuditNode,
     extract_watchdog_review_number,
 )
-from forersi.ui.tui.work_progress.graphs.team_cards import describe_member_activity
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -63,16 +63,14 @@ from forersi.ui.tui.work_progress.panels.node_tabs import (
     render_proposal_view,
     render_provisional_proposal_view,
 )
-from forersi.ui.tui.work_progress.panels.overview_model import (
+from forersi.ui.tui.work_progress.panels.overview_tab import (
     OVERVIEW_NOTE_CELLS,
-    BenchmarkSkeletonModel,
-    build_overview_render_context,
+    active_prenode_activities,
+    render_overview_view,
 )
-from forersi.ui.tui.work_progress.panels.overview_tab import render_overview_view
-from forersi.ui.tui.work_progress.session.node_projection import ProvisionalNode
 from forersi.ui.tui.work_progress.session.node_timing import provisional_timing_signature
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.knowledge.markdown import HTML_COMMENT_RE
+from forersi.workflow_runtimes.knowledge.store import HTML_COMMENT_RE
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
@@ -175,7 +173,7 @@ class ProgressDetails(Vertical):
         self.overview_static_cache: (
             tuple[object, list[RenderableType], list[RenderableType]] | None
         ) = None
-        self.overview_benchmark_cache: tuple[object, BenchmarkSkeletonModel] | None = None
+        self.overview_benchmark_cache: tuple[object, object] | None = None
         self._next_render_token: int = 1
         self.last_resize_width: int = -1
         self.read_error = ""
@@ -205,44 +203,11 @@ class ProgressDetails(Vertical):
                 pane = DetailScroll(id=pane_id, classes="detail-pane")
                 pane.can_focus = False
                 with pane:
-                    yield DetailBody(id=body_id)
+                    yield SelectableBody(id=body_id)
 
     # ------------------------------------------------------------------
     # Tab synchronization, selection dispatch, and tab events
     # ------------------------------------------------------------------
-
-    def reset_for_session(self) -> None:
-        """Clear session-scoped render caches and node disclosures when switching sessions."""
-        self.pane_signatures.clear()
-        self.pane_render_history.clear()
-        self.disclosed_lines_cache.clear()
-        self.overview_static_cache = None
-        self.overview_benchmark_cache = None
-        self.reset_node_state()
-
-    async def refresh_for_theme(self) -> None:
-        """Clear theme-sensitive syntax/render caches and repaint after a dark/light switch."""
-        self.file_cache.clear()
-        self.pane_signatures.clear()
-        self.pane_render_history.clear()
-        self.overview_static_cache = None
-        self.overview_benchmark_cache = None
-        await self.refresh_file()
-        self.show_selection()
-
-    def reveal_knowledge_entry(self, entry: KnowledgeEntry) -> None:
-        """Expand `entry` and its enclosing category sections when selected on the knowledge graph."""
-        self.expanded_knowledge_keys.add(entry.unique_key)
-        cat_label = localize_knowledge_category(entry.category_title, self.app.language)
-        for sec_key in (
-            "kb:all",
-            "kb:session",
-            "kb:mounted",
-            f"kb:all:cat:{cat_label}",
-            f"kb:session:cat:{cat_label}",
-            f"kb:mounted:cat:{cat_label}",
-        ):
-            self.section_states[sec_key] = True
 
     def reset_node_state(self) -> None:
         """Collapse node-scoped disclosures and clear file errors when switching graph nodes."""
@@ -331,17 +296,15 @@ class ProgressDetails(Vertical):
     def sync_tabs_for_selection(self, *, node_clicked: bool = False) -> None:
         """Update visible tabs and active tab selection to match `self.app.selected`."""
         selected = self.app.selected
-        view = self.app.view
-        snap = view.snapshot
-        is_watchdog = view.selected_watchdog_report(selected) is not None
+        is_watchdog = self.app.selected_watchdog_report is not None
         is_provisional = isinstance(selected, ProvisionalNode)
-        has_item = view.selected_exploration_item(selected) is not None
+        has_item = self.app.selected_exploration_item is not None
         has_proposal = has_item or is_provisional
         is_knowledge_node = isinstance(selected, KnowledgeCardNode) or (
             isinstance(selected, CheckerVerdictNode) and selected.verdict == "knowledge_verified"
         )
-        has_shared = bool(snap.shared_entries)
-        has_knowledge = bool(snap.knowledge_entries)
+        has_shared = bool(self.app.shared_entries)
+        has_knowledge = bool(self.app.knowledge_entries)
 
         self.query_one("#overview-tab", Tab).display = True
         self.query_one("#cost-tab", Tab).display = True
@@ -379,7 +342,7 @@ class ProgressDetails(Vertical):
             pass
         elif (not is_watchdog and not has_proposal) or (
             self.pinned_session_tab
-            and (bool(snap.task_goal) or snap.has_task_report or not has_proposal)
+            and (bool(self.app.task_goal) or self.app.has_task_report or not has_proposal)
         ):
             if (
                 self.tab not in ("overview-tab", "cost-tab")
@@ -428,55 +391,86 @@ class ProgressDetails(Vertical):
         """Switch `#detail-switcher` to the active tab and refresh its body only if changed."""
         self.sync_tabs_for_selection()
         selected = self.app.selected
-        view = self.app.view
-        snap = view.snapshot
         lang = self.app.language
         pane_id, body_id = TAB_PANES[self.tab]
         switcher = self.query_one("#detail-switcher", ContentSwitcher)
         if switcher.current != pane_id:
             switcher.current = pane_id
 
-        is_root = view.is_root_view
-        session_scope = (view.session_directory, is_root)
+        is_root = self.app.is_root_view
+        session_scope = (self.app.session_directory, is_root)
         section_sig = tuple(sorted(self.section_states.items()))
+        charts_view = getattr(self.app, "charts_view", None)
+        active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
+        active_y_mode = getattr(charts_view, "y_mode", "raw")
+        pause_target = self.app.resolve_pause_alerts().active_bar_target
+        pause_sig = (
+            pause_target.diagnostic
+            if pause_target is not None
+            else self.app.current_pause_diagnostic()
+        )
+
         # Mode 1a: Leftmost session-wide `Overview` (concise goal, highlights, metrics, branches).
         if self.tab == "overview-tab":
-            overview_ctx = build_overview_render_context(
-                self,
-                describe_member=lambda member, state: describe_member_activity(
-                    member,
-                    state,
-                    snapshot=snap.team_snapshot,
-                    language=lang,
-                    effective_items_by_id=view.effective_items_by_id,
+            baseline_sig = tuple(
+                (key, base.value, base.source.exploration_id)
+                for key, base in sorted(self.app.baselines.items())
+            )
+            avail_width = self.available_content_width()
+            prenode_sig = tuple(active_prenode_activities(self))
+            active_timing_sig = self.app.active_nodes_timing_signature(include_minutes=True)
+            acct_sig = (
+                self.app.team_snapshot.oauth_pools,
+                tuple(
+                    (m.workgroup, m.agent, m.account_profile, m.account_label)
+                    for m in self.app.team_snapshot.members
                 ),
             )
-            sig = overview_ctx.pane_signature
+            sig = (
+                session_scope,
+                lang,
+                avail_width,
+                self.app.task_goal,
+                self.app.workflow_state,
+                self.app.stop_reason,
+                self.app.task_stop,
+                self.app.show_live_progress,
+                round(self.app.usage_summary.active_seconds or 0.0) // 60,
+                pause_sig,
+                self.app.has_task_report,
+                tuple(self.app.report_paths),
+                self.app.session_progress,
+                prenode_sig,
+                active_timing_sig,
+                tuple(self.app.items),
+                self.app.root_inner_sessions if is_root else (),
+                getattr(self.app, "inner_experiment_pulse", None) if is_root else None,
+                getattr(self.app, "resource_telemetry", None),
+                baseline_sig,
+                acct_sig,
+                active_chart_kind,
+                active_y_mode,
+                section_sig,
+            )
             if self.pane_signatures.get(pane_id) != sig:
                 hit = self._lookup_cached_pane_render(pane_id, sig)
                 self.update_pane_if_changed(
                     pane_id,
                     body_id,
                     sig,
-                    hit[1] if hit is not None else render_overview_view(self, context=overview_ctx),
+                    hit[1] if hit is not None else render_overview_view(self),
                 )
             return
 
         # Mode 1b: Session-wide `Cost & usage` breakdown (`<session>/runtime/usage.json`).
         if self.tab == "cost-tab":
-            pause_target = snap.pause_alerts.active_bar_target
-            pause_sig = (
-                pause_target.diagnostic
-                if pause_target is not None
-                else view.current_pause_diagnostic()
-            )
-            usage = snap.usage_summary
-            hb_sig = tuple(sorted(snap.task_budgets.harness_budgets.items()))
+            usage = self.app.usage_summary
+            hb_sig = tuple(sorted(self.app.task_budgets.harness_budgets.items()))
             members_sig = tuple(
                 (m.workgroup, m.agent, m.role, m.harness, m.models, m.usage) for m in usage.members
             )
             node_titles_sig = tuple(
-                (it.exploration_id, it.name, it.reused_from) for it in snap.items
+                (it.exploration_id, it.name, it.reused_from) for it in self.app.items
             )
             sig = (
                 session_scope,
@@ -486,20 +480,18 @@ class ProgressDetails(Vertical):
                 tuple(usage.by_harness.items()),
                 tuple(usage.by_role.items()),
                 tuple(usage.by_model.items()),
-                snap.task_budgets.time_budget,
-                snap.task_budgets.token_budget,
-                snap.task_budgets.cost_budget,
-                snap.pause_at_cost_usd,
-                snap.pause_effective_spent_usd,
+                self.app.task_budgets.time_budget,
+                self.app.task_budgets.token_budget,
+                self.app.task_budgets.cost_budget,
                 hb_sig,
-                snap.team_snapshot.quota_notices,
-                snap.team_snapshot.oauth_pools,
+                self.app.team_snapshot.quota_notices,
+                self.app.team_snapshot.oauth_pools,
                 tuple(
                     (m.workgroup, m.agent, m.account_profile, m.account_label)
-                    for m in snap.team_snapshot.members
+                    for m in self.app.team_snapshot.members
                 ),
-                snap.workflow_state,
-                snap.stop_reason,
+                self.app.workflow_state,
+                self.app.stop_reason,
                 pause_sig,
                 usage.experiment_seconds,
                 usage.experiment_unit_seconds,
@@ -508,8 +500,8 @@ class ProgressDetails(Vertical):
                 tuple(usage.by_node.items()),
                 node_titles_sig,
                 usage.unpriced_models,
-                view.resource_telemetry,
-                view.active_nodes_timing_signature(include_minutes=True),
+                getattr(self.app, "resource_telemetry", None),
+                self.app.active_nodes_timing_signature(include_minutes=True),
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -520,13 +512,13 @@ class ProgressDetails(Vertical):
         if self.tab == "shared-tab":
             expanded_sigs = tuple(
                 (entry.key, self.file_cache.get(entry.path, (0, 0))[0])
-                for entry in snap.shared_entries
+                for entry in self.app.shared_entries
                 if self.is_shared_entry_expanded(entry)
             )
             sig = (
                 session_scope,
                 lang,
-                snap.shared_entries,
+                tuple(self.app.shared_entries),
                 frozenset(self.expanded_shared_keys),
                 frozenset(self.toggled_shared_keys),
                 expanded_sigs,
@@ -555,13 +547,13 @@ class ProgressDetails(Vertical):
                         for asset_key in (_companion_asset_key(key, asset.relative_path),)
                     ),
                 )
-                for entry in snap.knowledge_entries
+                for entry in self.app.knowledge_entries
                 if (key := entry.unique_key) in self.expanded_knowledge_keys
             )
             sig = (
                 session_scope,
                 lang,
-                snap.knowledge_entries,
+                tuple(self.app.knowledge_entries),
                 frozenset(self.expanded_knowledge_keys),
                 frozenset(self.expanded_knowledge_asset_keys),
                 expanded_sigs,
@@ -572,12 +564,13 @@ class ProgressDetails(Vertical):
             return
 
         # Mode 2: Watchdog or standalone Checker Markdown review selected from `ExplorationGraph`.
-        selected_report = view.selected_watchdog_report(selected)
-        selected_item = view.selected_exploration_item(selected)
-        if selected_report is not None and (self.tab == "watchdog-tab" or selected_item is None):
+        selected_report = self.app.selected_watchdog_report
+        if selected_report is not None and (
+            self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
+        ):
             fallback_idx = (
-                snap.report_paths.index(selected_report) + 1
-                if selected_report in snap.report_paths
+                self.app.report_paths.index(selected_report) + 1
+                if selected_report in self.app.report_paths
                 else 1
             )
             number = (
@@ -592,9 +585,11 @@ class ProgressDetails(Vertical):
                     else extract_watchdog_review_number(selected_report, fallback=fallback_idx)
                 )
             )
-            report_title_key = "Review report" if view.is_checker_report_view else "Watchdog report"
+            report_title_key = (
+                "Review report" if self.app.is_checker_report_view else "Watchdog report"
+            )
             cached = self.file_cache.get(selected_report)
-            stamp_subtitle = snap.report_timestamps.get(selected_report, "")
+            stamp_subtitle = self.app.report_timestamps.get(selected_report, "")
             sig = (
                 session_scope,
                 lang,
@@ -602,7 +597,7 @@ class ProgressDetails(Vertical):
                 number,
                 report_title_key,
                 stamp_subtitle,
-                snap.report_paths,
+                tuple(self.app.report_paths),
                 cached[:2] if cached else None,
                 self.read_error,
                 section_sig,
@@ -630,11 +625,11 @@ class ProgressDetails(Vertical):
 
         # Mode 2b: Provisional pre-node authoring seat selected from `ExplorationGraph`.
         if isinstance(selected, ProvisionalNode):
-            elapsed_s, has_elapsed = view.resolve_provisional_timing(selected)
+            elapsed_s, has_elapsed = self.app.resolve_provisional_timing(selected)
             member_usage = next(
                 (
                     m
-                    for m in snap.usage_summary.members
+                    for m in self.app.usage_summary.members
                     if m.agent == selected.agent
                     and (not selected.workgroup or m.workgroup == selected.workgroup)
                 ),
@@ -645,8 +640,8 @@ class ProgressDetails(Vertical):
                 lang,
                 self.available_content_width(),
                 selected,
-                view.show_live_progress,
-                view.is_completed_session,
+                self.app.show_live_progress,
+                self.app.is_completed_session,
                 provisional_timing_signature(elapsed_s, has_elapsed=has_elapsed),
                 member_usage.usage if member_usage is not None else None,
                 section_sig,
@@ -666,22 +661,22 @@ class ProgressDetails(Vertical):
             return
 
         # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
-        item = selected_item
+        item = self.app.selected_exploration_item
         if item is None:
             self.update_pane_if_changed(pane_id, body_id, (session_scope, lang, None), Text(""))
             return
 
-        vis = view.node_visual(item)
+        vis = self.app.node_visual(item)
         status_label = vis.label
         blocker = vis.blocker
-        timings_sig = view.resolve_item_phase_timings(
+        timings_sig = self.app.resolve_item_phase_timings(
             item,
             status=vis.status,
             subphase=vis.subphase,
         ).display_signature()
         avail_width = self.available_content_width()
-        eff_baselines = view.effective_baselines
-        eff_items_by_id = view.effective_items_by_id
+        eff_baselines = self.app.effective_baselines
+        eff_items_by_id = self.app.effective_items_by_id
         baseline_sig = tuple(
             (key, base.value, base.source.exploration_id)
             for key, base in sorted(eff_baselines.items())
@@ -689,16 +684,16 @@ class ProgressDetails(Vertical):
         parent_id_set = set(item.parent_exploration_ids) | {BASELINE_ID}
         parent_items_sig = tuple(it for eid, it in eff_items_by_id.items() if eid in parent_id_set)
         node_usage_sig = (
-            snap.usage_summary.by_node.get(item.exploration_id)
+            self.app.usage_summary.by_node.get(item.exploration_id)
             if item.exploration_id is not None
             else None
         )
-        node_sessions_sig = snap.node_inner_sessions.get(item.exploration_id or "", ())
+        node_sessions_sig = self.app.node_inner_sessions.get(item.exploration_id or "", ())
         acct_sig = (
-            snap.team_snapshot.oauth_pools,
+            self.app.team_snapshot.oauth_pools,
             tuple(
                 (m.workgroup, m.agent, m.account_profile, m.account_label)
-                for m in snap.team_snapshot.members
+                for m in self.app.team_snapshot.members
             ),
         )
         if self.tab == "experiment":
@@ -735,7 +730,7 @@ class ProgressDetails(Vertical):
             timings_sig,
             baseline_sig,
             parent_items_sig,
-            snap.team_snapshot.members,
+            self.app.team_snapshot.members,
             node_usage_sig,
             node_sessions_sig,
             record_cached[:2] if record_cached else None,
@@ -763,7 +758,7 @@ class ProgressDetails(Vertical):
 
     def render_knowledge_view(self) -> RenderableType:
         """Render expandable session `knowledge/` and mounted knowledge package articles."""
-        knowledge_entries = self.app.view.snapshot.knowledge_entries
+        knowledge_entries: list[KnowledgeEntry] = self.app.knowledge_entries
         if not knowledge_entries:
             return Text(self.app.tr("No knowledge entries yet"), style="dim")
 
@@ -871,7 +866,7 @@ class ProgressDetails(Vertical):
                 self.collapsible_header(
                     entry.title,
                     expanded=expanded,
-                    action=f"toggle_knowledge_entry({entry_key!r})",
+                    action=f"app.toggle_knowledge_entry({entry_key!r})",
                     badge=badge,
                     indent=indent,
                 )
@@ -903,7 +898,7 @@ class ProgressDetails(Vertical):
                             self.render_companion_asset_header(
                                 asset.relative_path,
                                 expanded=asset_expanded,
-                                action=f"toggle_knowledge_asset({asset_key!r})",
+                                action=f"app.toggle_knowledge_asset({asset_key!r})",
                                 origin_label=origin_lbl,
                                 is_local=(asset.origin == "local"),
                                 stats_label=stats_lbl,
@@ -956,7 +951,7 @@ class ProgressDetails(Vertical):
                                 expanded=True,
                                 expand_label=self.app.tr("Expand"),
                                 collapse_label=self.app.tr("Collapse file"),
-                                action=f"collapse_knowledge_asset({asset_key!r})",
+                                action=f"app.collapse_knowledge_asset({asset_key!r})",
                             )
                             expanded_blocks.append(
                                 OverviewNoteBlock(
@@ -981,7 +976,7 @@ class ProgressDetails(Vertical):
                         expanded=True,
                         expand_label=self.app.tr("Expand"),
                         collapse_label=self.app.tr("Collapse entry"),
-                        action=f"collapse_knowledge_entry({entry_key!r})",
+                        action=f"app.collapse_knowledge_entry({entry_key!r})",
                     )
                 )
                 parts.append(
@@ -1080,7 +1075,7 @@ class ProgressDetails(Vertical):
 
     def render_shared_view(self) -> RenderableType:
         """Render expandable cross-workgroup messages and files from `<session>/shared/`."""
-        entries = self.app.view.snapshot.shared_entries
+        entries: list[SharedDocEntry] = self.app.shared_entries
         if not entries:
             return Text(self.app.tr("No messages in message space yet"), style="dim")
 
@@ -1150,7 +1145,7 @@ class ProgressDetails(Vertical):
                     self.collapsible_header(
                         display_title,
                         expanded=expanded,
-                        action=f"toggle_shared_entry({entry.key!r})",
+                        action=f"app.toggle_shared_entry({entry.key!r})",
                         badge=format_shared_entry_badge(self, entry),
                         indent="  ",
                     )
@@ -1316,7 +1311,7 @@ class ProgressDetails(Vertical):
         resolved_action = (
             action
             if action is not None
-            else f"toggle_section({section_key!r}, {default_expanded!r})"
+            else f"app.toggle_section({section_key!r}, {default_expanded!r})"
         )
         icon = "▾" if expanded else "▸"
         clean_title = clean_inline_latex(title.replace("`", ""))
@@ -1371,7 +1366,7 @@ class ProgressDetails(Vertical):
 
     def item_record_path(self, item: ExplorationItem) -> Path | None:
         """Return `<session>/explorations/<id>-<name>/record.md` for `item`, or `None`."""
-        resolved = self.app.view.resolve_item_record_path(item)
+        resolved = self.app.resolve_item_record_path(item)
         return resolved[0] if resolved is not None else None
 
     def cached_markdown(self, source: str) -> Markdown:
@@ -1496,21 +1491,22 @@ class ProgressDetails(Vertical):
         if self.tab == "knowledge-tab":
             await self.refresh_expanded_knowledge_files()
             return
-        view = self.app.view
-        selected_report = view.selected_watchdog_report(self.app.selected)
-        selected_item = view.selected_exploration_item(self.app.selected)
-        if selected_report is not None and (self.tab == "watchdog-tab" or selected_item is None):
+        selected_report = self.app.selected_watchdog_report
+        if selected_report is not None and (
+            self.tab == "watchdog-tab" or self.app.selected_exploration_item is None
+        ):
             changed, error = await self.cache_markdown_file(
-                selected_report, self.app.watchdog_reports_directory
+                selected_report, self.app.watchdog_reports.directory
             )
-            if view.selected_watchdog_report(self.app.selected) != selected_report:
+            if self.app.selected_watchdog_report != selected_report:
                 return
             if changed or error != self.read_error:
                 self.read_error = error
                 self.show_selection()
             return
+        selected_item = self.app.selected_exploration_item
         if selected_item is not None and self.tab == "proposal-tab":
-            resolved_rec = view.resolve_item_record_path(selected_item)
+            resolved_rec = self.app.resolve_item_record_path(selected_item)
             if resolved_rec is not None:
                 record_path, record_root = resolved_rec
                 changed, _ = await self.cache_markdown_file(
@@ -1520,7 +1516,7 @@ class ProgressDetails(Vertical):
                 )
                 if (
                     changed
-                    and view.selected_exploration_item(self.app.selected) == selected_item
+                    and self.app.selected_exploration_item == selected_item
                     and self.tab == "proposal-tab"
                 ):
                     self.show_selection()
@@ -1528,7 +1524,7 @@ class ProgressDetails(Vertical):
     async def refresh_expanded_shared_files(self) -> None:
         """Load and cache any expanded `Message space` documents or files when changed."""
         updated = False
-        for entry in self.app.view.snapshot.shared_entries:
+        for entry in self.app.shared_entries:
             if not self.is_shared_entry_expanded(entry):
                 continue
             changed, _ = await self.cache_markdown_file(entry.path, entry.root)
@@ -1539,7 +1535,7 @@ class ProgressDetails(Vertical):
     async def refresh_expanded_knowledge_files(self) -> None:
         """Load and cache expanded knowledge Markdown articles and only explicitly expanded companion files."""
         updated = False
-        for entry in self.app.view.snapshot.knowledge_entries:
+        for entry in self.app.knowledge_entries:
             entry_key = entry.unique_key
             if entry_key not in self.expanded_knowledge_keys:
                 continue
@@ -1558,113 +1554,6 @@ class ProgressDetails(Vertical):
                 updated = updated or asset_changed
         if updated and self.tab == "knowledge-tab":
             self.show_selection()
-
-
-class DetailBody(SelectableBody):
-    """Selectable detail surface handling local section, shared, and knowledge disclosure clicks."""
-
-    @property
-    def _details(self) -> ProgressDetails:
-        """Return the enclosing `ProgressDetails` owner."""
-        return cast("WorkProgressApp", self.app).details
-
-    async def action_toggle_knowledge_entry(self, entry_key: str) -> None:
-        """Expand or collapse one knowledge article inside `ProgressDetails`."""
-        details = self._details
-        if entry_key in details.expanded_knowledge_keys:
-            details.expanded_knowledge_keys.remove(entry_key)
-            details.discard_entry_companion_keys(entry_key)
-            details.show_selection()
-            return
-        details.expanded_knowledge_keys.add(entry_key)
-        await details.refresh_file()
-        details.show_selection()
-
-    def action_collapse_knowledge_entry(self, entry_key: str) -> None:
-        """Collapse `entry_key` from its bottom pill and keep its header smoothly in view."""
-        details = self._details
-        if entry_key not in details.expanded_knowledge_keys:
-            return
-        before_y = details.query_one("#knowledge-pane", VerticalScroll).scroll_y
-        details.expanded_knowledge_keys.discard(entry_key)
-        details.discard_entry_companion_keys(entry_key)
-        details.show_selection()
-        details.scroll_anchor_if_above(
-            "knowledge-pane",
-            "knowledge-body",
-            f"toggle_knowledge_entry({entry_key!r})",
-            before_scroll_y=before_y,
-        )
-
-    async def action_toggle_knowledge_asset(self, asset_key: str) -> None:
-        """Expand or collapse one companion file inside an expanded knowledge card."""
-        details = self._details
-        if asset_key in details.expanded_knowledge_asset_keys:
-            details.expanded_knowledge_asset_keys.discard(asset_key)
-            details.show_selection()
-            return
-        details.expanded_knowledge_asset_keys.add(asset_key)
-        await details.refresh_file()
-        details.show_selection()
-
-    def action_collapse_knowledge_asset(self, asset_key: str) -> None:
-        """Collapse `asset_key` from its bottom pill and keep its header smoothly in view."""
-        details = self._details
-        if asset_key not in details.expanded_knowledge_asset_keys:
-            return
-        before_y = details.query_one("#knowledge-pane", VerticalScroll).scroll_y
-        details.expanded_knowledge_asset_keys.discard(asset_key)
-        details.show_selection()
-        details.scroll_anchor_if_above(
-            "knowledge-pane",
-            "knowledge-body",
-            f"toggle_knowledge_asset({asset_key!r})",
-            before_scroll_y=before_y,
-        )
-
-    async def action_toggle_shared_entry(self, entry_key: str) -> None:
-        """Expand or collapse one shared profile, runbook, or benchmark script."""
-        details = self._details
-        entry = next(
-            (e for e in details.app.view.snapshot.shared_entries if e.key == entry_key),
-            None,
-        )
-        currently_open = (
-            details.is_shared_entry_expanded(entry)
-            if entry is not None
-            else (entry_key in details.expanded_shared_keys)
-        )
-        details.toggled_shared_keys.add(entry_key)
-        if currently_open:
-            details.expanded_shared_keys.discard(entry_key)
-            details.show_selection()
-            return
-        details.expanded_shared_keys.add(entry_key)
-        await details.refresh_file()
-        details.show_selection()
-
-    def action_toggle_section(self, section_key: str, default_expanded: bool = True) -> None:
-        """Expand or collapse any section across `Overview`, `Cost`, `Proposal`, or `Experiments`."""
-        details = self._details
-        was_expanded = details.is_section_expanded(section_key, default=default_expanded)
-        overview_anchor = {
-            "overview:goal_full": "toggle_section('overview:goal', True)",
-            "overview:pause_diag_full": "toggle_section('overview:pause_diag', True)",
-        }.get(section_key)
-        before_y = (
-            details.query_one("#overview-pane", VerticalScroll).scroll_y
-            if (was_expanded and overview_anchor is not None)
-            else 0.0
-        )
-        details.toggle_section(section_key, default=default_expanded)
-        details.show_selection()
-        if was_expanded and overview_anchor is not None:
-            details.scroll_anchor_if_above(
-                "overview-pane",
-                "overview-body",
-                overview_anchor,
-                before_scroll_y=before_y,
-            )
 
 
 class DetailScroll(VerticalScroll):

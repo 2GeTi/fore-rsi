@@ -75,7 +75,7 @@ class Workgroup:
         return member
 
     def members_of_role[AgentT: BaseAgent](self, role: type[AgentT]) -> list[AgentT]:
-        """Return members of `role` currently registered in this workgroup."""
+        """Return active and dormant members of `role` currently registered in this workgroup."""
         return [agent for agent in tuple(self.agents.values()) if isinstance(agent, role)]
 
     def is_member_retired(self, agent_name: str) -> bool:
@@ -89,12 +89,18 @@ class Workgroup:
             or target in self.retired_records
         )
 
-    def active_member_names(self) -> tuple[str, ...]:
+    def active_member_names(
+        self,
+        *,
+        dormant_agents: Collection[BaseAgent] = (),
+    ) -> tuple[str, ...]:
         """Return live and reserved non-retired member names in logical `(seat, generation)` order."""
+        dormant_set = set(dormant_agents)
         candidates: list[str] = [
             name
             for name, agent in tuple(self.agents.items())
-            if not agent.state.is_terminal and not self.is_member_retired(name)
+            if (not agent.state.is_terminal or agent in dormant_set)
+            and not self.is_member_retired(name)
         ]
         for saved_name in (*self.saved_member_names, *self.saved_agent_names.values()):
             if saved_name and not self.is_member_retired(saved_name):
@@ -263,21 +269,6 @@ class Workgroup:
             messages_directory=self.messages_directory,
         )
 
-    def peek_saved_inbox(
-        self,
-        agent_name: str,
-        *,
-        role_prefix: str | None = None,
-        extra_reserved_names: Sequence[str] = (),
-    ) -> list[InboxMessage]:
-        """Return eligible unread notices for `agent_name` without consuming `saved_inboxes`."""
-        return self._collect_saved_inbox(
-            agent_name,
-            role_prefix=role_prefix,
-            extra_reserved_names=extra_reserved_names,
-            consume=False,
-        )
-
     def has_saved_inbox_for(
         self,
         agent_name: str,
@@ -287,10 +278,11 @@ class Workgroup:
     ) -> bool:
         """Return whether `saved_inboxes` holds at least one eligible unread notice for `agent_name`."""
         return bool(
-            self.peek_saved_inbox(
+            self._collect_saved_inbox(
                 agent_name,
                 role_prefix=role_prefix,
                 extra_reserved_names=extra_reserved_names,
+                consume=False,
             )
         )
 
@@ -493,17 +485,22 @@ class Workgroup:
         )
 
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
-        """Discard retired or closed members and wake quota-recovered `is_paused_like` members in place."""
+        """Reactivate dormant `RETIRED` or quota-recovered `is_paused_like` members in place."""
         await self.discard_failed_members(
             external_slot_ownership=workflow.owns_workgroup_member_names_externally(
                 self.workgroup_name
             )
         )
         for agent in tuple(self.agents.values()):
-            if agent.agent_runtime.closed or agent.state == AgentState.RETIRED:
+            if agent.agent_runtime.closed:
                 await self.discard_member(agent)
                 continue
-            if agent.state.is_paused_like and not workflow.standby:
+            if (
+                agent.state == AgentState.RETIRED
+                and not await workflow.agent_scheduler.reactivate_agent(agent)
+            ):
+                await self.discard_member(agent)
+            elif agent.state.is_paused_like and not workflow.standby:
                 cfg = agent.agent_runtime.agent_config
                 if not workflow.agent_scheduler.is_pair_exhausted(
                     canonical_harness_name(cfg.harness),
@@ -525,53 +522,12 @@ class Workgroup:
             if isinstance(result, BaseException):
                 raise result
 
-    def same_seat_peer_state(
-        self,
-        agent_name: str,
-        *,
-        exclude: BaseAgent | None = None,
-    ) -> tuple[set[str], tuple[str, ...]]:
-        """Return `(live_peer_harnesses, non_retired_saved_peer_names)` sharing `agent_name`'s base seat."""
-        from forersi.agent_runtimes.account_profiles import normalize_member_base_seat
-        from forersi.workflow_runtimes.exploration_pool.task_state import (
-            normalize_budget_harness_key,
-        )
-
-        clean_agent = agent_name.strip()
-        _, _, _, target_base_seat = normalize_member_base_seat(self.workgroup_name, clean_agent)
-        live_harnesses: set[str] = set()
-        for peer in tuple(self.agents.values()):
-            if peer is exclude or peer.agent_runtime.closed or peer.state.is_terminal:
-                continue
-            if (
-                normalize_member_base_seat(self.workgroup_name, peer.agent_name)[3]
-                == target_base_seat
-            ):
-                live_harnesses.add(normalize_budget_harness_key(peer.agent_runtime.harness_name))
-        saved_peers: list[str] = []
-        for saved_name in (*self.saved_member_names, *self.saved_agent_names.values()):
-            clean_saved = saved_name.strip()
-            if (
-                not clean_saved
-                or clean_saved == clean_agent
-                or clean_saved in saved_peers
-                or self.is_member_retired(clean_saved)
-            ):
-                continue
-            if (
-                normalize_member_base_seat(self.workgroup_name, clean_saved)[3]
-                == target_base_seat
-            ):
-                saved_peers.append(clean_saved)
-        return (live_harnesses, tuple(saved_peers))
-
     async def discard_member(
         self,
         agent: BaseAgent,
         *,
         forget_saved_name: bool = False,
         record_retired: bool = True,
-        release_oauth_lease: bool = True,
     ) -> None:
         """Close `agent`, optionally archive its retired transcript paths, and remove it from `self.agents`."""
         if forget_saved_name:
@@ -581,10 +537,7 @@ class Workgroup:
                 self.saved_member_names.remove(agent.agent_name)
         prior_files = agent.agent_runtime.conversation_files()
         try:
-            await agent.close(
-                retire=record_retired,
-                release_oauth_lease=release_oauth_lease,
-            )
+            await agent.close(retire=record_retired)
         finally:
             if unread := agent.take_inbox():
                 self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
@@ -616,14 +569,7 @@ class Workgroup:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 successor_by_role[agent.role_name] = next_name
         results = await asyncio.gather(
-            *(
-                self.discard_member(
-                    agent,
-                    forget_saved_name=True,
-                    release_oauth_lease=False,
-                )
-                for agent in failed
-            ),
+            *(self.discard_member(agent, forget_saved_name=True) for agent in failed),
             return_exceptions=True,
         )
         for next_name in successor_members:
@@ -809,11 +755,12 @@ class Workgroups(Mapping[str, Workgroup]):
     ) -> dict[str, list[str]]:
         """Snapshot live and reserved non-retired member names per workgroup for `checkpoint.json`."""
         excluded = set(exclude_workgroups)
+        dormant = frozenset(self.workflow.agent_scheduler.dormant_agents)
         snapshots: dict[str, list[str]] = {}
         for wg_name, group in tuple(self.workgroups_by_name.items()):
             if wg_name in excluded:
                 continue
-            names = list(group.active_member_names())
+            names = list(group.active_member_names(dormant_agents=dormant))
             if names:
                 snapshots[wg_name] = names
         return snapshots

@@ -27,7 +27,7 @@ from jinja2.loaders import split_template_path
 from loguru import logger
 from pydantic import BaseModel
 
-from forersi.workflow_runtimes.runtime.loader import (
+from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     scan_workflow_file_name,
 )
@@ -50,7 +50,6 @@ __all__ = [
     "register_human_prompt_filters",
     "render_prompt",
     "render_prompt_from_dirs",
-    "summarize_wake_reasons_compact",
 ]
 
 _MAX_SNAPSHOT_TEMPLATE_BYTES = 2 * 1024 * 1024
@@ -148,16 +147,16 @@ class _TemplateSnapshotStore:
                 if evicted > 0:
                     self._generation += 1
                 return evicted
-            targets = [Path(p).expanduser().resolve().as_posix().rstrip("/") for p in paths]
+            targets = [Path(p).expanduser().resolve() for p in paths]
             if not targets:
                 return 0
             to_drop = [
                 root
                 for root in self._snapshots
                 if any(
-                    (root_str := root.as_posix().rstrip("/")) == target
-                    or root_str.startswith(f"{target}/")
-                    or target.startswith(f"{root_str}/")
+                    root == target
+                    or root.is_relative_to(target)
+                    or target.is_relative_to(root)
                     for target in targets
                 )
             ]
@@ -174,7 +173,6 @@ _TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
 def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
     """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
     return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
-
 
 WAKE_REASON_LABELS: Mapping[str, str] = {
     "cold_start_bootstrap": "initial session startup",
@@ -482,16 +480,6 @@ def format_single_wake_reason(raw_reason: str) -> str:
                 "Explorers ran consecutive non-advancing candidates with zero external primary "
                 f"sources ({detail})"
             )
-        if head in ("deterministic_eval_fault", "inner_deterministic_eval_fault"):
-            return (
-                "the 0-token deterministic evaluation pipeline degraded into a fault state and "
-                f"needs live host/harness inspection ({detail})"
-            )
-        if head in ("stalled_experiment_queue_zero_execution", "inner_stalled_experiment_queue"):
-            return (
-                "the evaluation queue is non-empty with zero active executions and no seat "
-                f"advancing it ({detail})"
-            )
         if head == "idle_units_with_queued_experiments":
             return (
                 "queued experiment candidates are waiting while evaluation units sit idle without "
@@ -519,13 +507,15 @@ def format_single_wake_reason(raw_reason: str) -> str:
             )
         if head in ("off_node_idle_hardware_imbalance", "inner_process_imbalance"):
             return (
-                "input-output structural imbalance detected (high off-node overhead, recent "
-                f"evaluation hardware idling, or zero-diff retirement churn: {detail})"
+                "input-output structural imbalance detected (high off-node overhead or >90% "
+                f"evaluation hardware idle rate: {detail})"
             )
         if head == "low_host_disk_space":
             return f"host free disk space dropped below the safe waterline ({detail})"
         if head == "checker_turn_timeout":
-            return f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
+            return (
+                f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
+            )
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
     if cleaned.startswith("<") and cleaned.endswith(">"):
@@ -533,179 +523,17 @@ def format_single_wake_reason(raw_reason: str) -> str:
     return cleaned.replace("_", " ")
 
 
-def _split_top_level_wake_reasons(raw_text: str) -> list[str]:
-    """Split a comma-joined wake-reason string on top-level commas outside parentheses."""
-    parts: list[str] = []
-    depth = 0
-    start = 0
-    for idx, ch in enumerate(raw_text):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        elif ch == "," and depth == 0:
-            if chunk := raw_text[start:idx].strip():
-                parts.append(chunk)
-            start = idx + 1
-    if tail := raw_text[start:].strip():
-        parts.append(tail)
-    return parts
-
-
-def _parse_wake_reason_token(raw_reason: str) -> tuple[str, str, str]:
-    """Parse one wake token into `(inner_session_name, category_head, detail)`."""
-    cleaned = raw_reason.strip()
-    if not cleaned:
-        return "", "", ""
-    inner_name = ""
-    body = cleaned
-    if body.startswith("inner_session(") and "): " in body:
-        prefix, rest = body.split("): ", 1)
-        inner_name = prefix[len("inner_session(") :].strip()
-        body = rest.strip()
-    match = PARENTHETICAL_WAKE_RE.match(body)
-    if match:
-        return inner_name, match.group(1).lower(), match.group(2).strip()
-    return inner_name, body, ""
-
-
-def _extract_wake_detail_identity(detail: str) -> str:
-    """Return a per-member dedup key from a parenthetical wake detail, or empty string if none."""
-    if not detail:
-        return ""
-    first_tok = detail.split(",", 1)[0].strip()
-    if first_tok.startswith("member="):
-        return first_tok.removeprefix("member=").strip()
-    if "=" not in first_tok and "/" in first_tok:
-        return first_tok
-    for segment in detail.split(","):
-        cleaned = segment.strip()
-        if cleaned.startswith("member="):
-            return cleaned.removeprefix("member=").strip()
-    return ""
-
-
-def _deduplicate_wake_reason_groups(
-    raw_reasons: Sequence[str],
-) -> list[tuple[str, str, list[str]]]:
-    """Group wake reasons by `(inner_name, category_head)` while deduplicating repeated members."""
-    groups: dict[tuple[str, str], list[str]] = {}
-    group_member_pos: dict[tuple[str, str], dict[str, int]] = {}
-    order: list[tuple[str, str]] = []
-
-    for raw in raw_reasons:
-        inner_name, head, detail = _parse_wake_reason_token(raw)
-        if not head:
-            continue
-        key = (inner_name, head)
-        if key not in groups:
-            groups[key] = []
-            group_member_pos[key] = {}
-            order.append(key)
-        if not detail:
-            continue
-        entries = groups[key]
-        member_key = _extract_wake_detail_identity(detail)
-        if member_key:
-            pos_map = group_member_pos[key]
-            if member_key in pos_map:
-                entries[pos_map[member_key]] = detail
-            else:
-                pos_map[member_key] = len(entries)
-                entries.append(detail)
-        elif detail not in entries:
-            entries.append(detail)
-    return [(inner_name, head, groups[(inner_name, head)]) for inner_name, head in order]
-
-
-def _normalize_wake_reason_inputs(value: object) -> list[str]:
-    """Normalize a string or sequence of wake reason tokens into individual trimmed strings."""
+def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
+    """Format a list of wake trigger strings into natural conversational English."""
     val = normalize_prompt_value(value)
     if isinstance(val, str):
-        return _split_top_level_wake_reasons(val)
+        translated = format_single_wake_reason(val)
+        return translated or empty
     if isinstance(val, Sequence):
-        tokens: list[str] = []
-        for item in val:
-            raw = str(item).strip()
-            if not raw:
-                continue
-            tokens.extend(_split_top_level_wake_reasons(raw))
-        return tokens
-    return []
-
-
-def summarize_wake_reasons_compact(value: object, empty: str = "routine check-in") -> str:
-    """Return a compact category-aggregated tag summary for registers and prior check-in deltas."""
-    tokens = _normalize_wake_reason_inputs(value)
-    if not tokens:
-        return empty
-    grouped = _deduplicate_wake_reason_groups(tokens)
-    parts: list[str] = []
-    for inner_name, head, details in grouped:
-        prefix = f"inner `{inner_name}`: " if inner_name else ""
-        if head in WAKE_REASON_LABELS:
-            parts.append(f"{prefix}{WAKE_REASON_LABELS[head]}")
-            continue
-        readable = head.replace("_", " ")
-        if not details:
-            parts.append(f"{prefix}{readable}")
-        elif len(details) == 1:
-            member_id = _extract_wake_detail_identity(details[0])
-            suffix = f" ({member_id})" if member_id else f" ({details[0][:64]})"
-            parts.append(f"{prefix}{readable}{suffix}")
-        else:
-            members = [m for d in details if (m := _extract_wake_detail_identity(d))]
-            if members:
-                shown = ", ".join(members[:3])
-                more = f" +{len(members) - 3}" if len(members) > 3 else ""
-                parts.append(f"{prefix}{readable} ({len(details)} seats: {shown}{more})")
-            else:
-                parts.append(f"{prefix}{readable} (x{len(details)})")
-    return "; ".join(parts) if parts else empty
-
-
-def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
-    """Format wake trigger strings into category-deduplicated natural conversational English."""
-    tokens = _normalize_wake_reason_inputs(value)
-    if not tokens:
-        return empty
-    grouped = _deduplicate_wake_reason_groups(tokens)
-    rendered: list[str] = []
-    for inner_name, head, details in grouped:
-        if not details:
-            raw_token = f"inner_session({inner_name}): {head}" if inner_name else head
-            item = format_single_wake_reason(raw_token)
-            if item:
-                rendered.append(item)
-            continue
-        if len(details) == 1:
-            raw_token = (
-                f"inner_session({inner_name}): {head}({details[0]})"
-                if inner_name
-                else f"{head}({details[0]})"
-            )
-            item = format_single_wake_reason(raw_token)
-            if item:
-                rendered.append(item)
-            continue
-        if head == "candidate_nodes_settled":
-            merged_nodes = list(
-                dict.fromkeys(
-                    node.strip() for detail in details for node in detail.split(",") if node.strip()
-                )
-            )
-            merged_detail = ",".join(merged_nodes)
-        else:
-            merged_detail = f"{len(details)}x: " + "; ".join(details)
-        raw_token = (
-            f"inner_session({inner_name}): {head}({merged_detail})"
-            if inner_name
-            else f"{head}({merged_detail})"
-        )
-        item = format_single_wake_reason(raw_token)
-        if item:
-            rendered.append(item)
-    return format_human_list(rendered, empty=empty)
+        items = [format_single_wake_reason(str(item)) for item in val if str(item).strip()]
+        items = [it for it in items if it]
+        return format_human_list(items, empty=empty)
+    return empty
 
 
 def format_human_pace_summary(value: object) -> str:
@@ -858,13 +686,7 @@ def format_human_catalog_summary(value: object) -> str:
             base_clause = "not measured on #0"
         else:
             base_clause = "pending #0"
-        if entry.get("best_is_reference"):
-            best_suffix = " (reference)"
-        elif entry.get("best_pending_confirmation"):
-            best_suffix = " (pending confirmation)"
-        else:
-            best_suffix = ""
-        best_clause = f"current best {best_v}{unit_s} on #{best_id}{best_suffix}"
+        best_clause = f"current best {best_v}{unit_s} on #{best_id}"
         extras: list[str] = []
         floor = entry.get("strongest_floor")
         if isinstance(floor, Mapping):

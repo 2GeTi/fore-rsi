@@ -48,7 +48,6 @@ __all__ = [
     "AGENT_NUMBER_SUFFIX_RE",
     "COMPACTION_DROP_RATIO",
     "COMPACTION_PEAK_FLOOR_TOKENS",
-    "EXPLICIT_COMPACTION_HARNESSES",
     "JSONL_CACHE_LOCK",
     "MEMBER_USAGE_CACHE",
     "ROLE_LABELS_ZH",
@@ -63,7 +62,6 @@ __all__ = [
     "can_use_claude_transcript_link",
     "decode_member_entry",
     "encode_member_stem",
-    "harness_has_explicit_compaction_events",
     "infer_role_name",
     "localize_role_noun",
     "lookup_cached_member",
@@ -87,12 +85,8 @@ __all__ = [
 
 MEMBER_ENTRY_RE = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\.(.+))?$")
 AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)(?:-(\d+))?$")
-EXPLICIT_COMPACTION_HARNESSES: frozenset[str] = frozenset(
-    {"agy", "antigravity", "claude", "claude_code", "codex", "pi"}
-)
-COMPACTION_PEAK_FLOOR_TOKENS = 250_000
-COMPACTION_DROP_RATIO = 0.50
-_CACHE_SAMPLE_DROP_RATIO = 0.65
+COMPACTION_PEAK_FLOOR_TOKENS = 60_000
+COMPACTION_DROP_RATIO = 0.65
 MIRROR_PREFIX_CHECK_BYTES = 4096
 MIRROR_CHUNK_BYTES = 262_144
 BUILTIN_ROLE_NAMES: dict[str, str] = {
@@ -151,17 +145,6 @@ MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = Ordere
 MAX_CACHE_GAP_SAMPLES = 64
 
 
-def harness_has_explicit_compaction_events(harness: str) -> bool:
-    """Return `True` when `harness` records explicit compaction markers in its native transcript."""
-    cleaned = harness.strip().lower()
-    if not cleaned:
-        return False
-    return (
-        cleaned in EXPLICIT_COMPACTION_HARNESSES
-        or normalize_budget_harness_key(cleaned) in EXPLICIT_COMPACTION_HARNESSES
-    )
-
-
 def parse_usage_timestamp_seconds(raw: object) -> float | None:
     """Parse an ISO-8601 string or epoch-s/ms numeric JSONL timestamp into Unix epoch seconds."""
     if isinstance(raw, int | float) and not isinstance(raw, bool):
@@ -189,7 +172,6 @@ class PromptTokenTrace:
     cache_gap_samples: tuple[CacheGapSample, ...] = ()
     latest_call_timestamp: float | None = None
     latest_cache_read_ratio: float | None = None
-    compaction_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,9 +460,7 @@ class IncrementalFileLedger:
         self.by_model: dict[str, TokenUsage] = {}
         self.model_order: list[str] = []
         self.calls_by_key: dict[object, tuple[str, TokenUsage]] = {}
-        self.prompt_tracker = PromptTracker(
-            allow_ratio_fallback=not harness_has_explicit_compaction_events(harness)
-        )
+        self.prompt_tracker = PromptTracker()
         self.subagent_ids: list[str] = []
         self.subagent_id_set: set[str] = set()
         self.current_model: str | None = initial_model
@@ -645,9 +625,8 @@ class IncrementalFileLedger:
 class PromptTracker:
     """Track single-call prompt-token watermarks and `(idle_gap -> cache_read_ratio)` samples."""
 
-    def __init__(self, *, allow_ratio_fallback: bool = True) -> None:
+    def __init__(self) -> None:
         """Initialize an empty prompt-token compaction and empirical cache-hit state machine."""
-        self.allow_ratio_fallback: bool = allow_ratio_fallback
         self.call_count: int = 0
         self.committed_peak: int = 0
         self.committed_compactions: int = 0
@@ -697,12 +676,7 @@ class PromptTracker:
         self.seen_call_ids.add(call_id)
         self.call_count += 1
 
-    def record_compaction(
-        self,
-        event_id: object | None = None,
-        *,
-        summary_tokens: int = 0,
-    ) -> None:
+    def record_compaction(self, event_id: object | None = None) -> None:
         """Record an explicit transcript compaction marker and clear pre-compaction watermarks."""
         if event_id is not None:
             if event_id in self.seen_call_ids:
@@ -717,7 +691,7 @@ class PromptTracker:
         self.committed_peak = 0
         self.last_committed_total_input_tokens = 0
         self.active_call_id = None
-        self.active_prompt_tokens = max(0, int(summary_tokens))
+        self.active_prompt_tokens = 0
         self.active_cache_read_tokens = 0
         self.active_total_input_tokens = 0
         self.active_timestamp_seconds = None
@@ -735,7 +709,7 @@ class PromptTracker:
             or cur_ts < prev_ts
             or prev_in < 2048
             or total_in < 2048
-            or total_in < int(prev_in * _CACHE_SAMPLE_DROP_RATIO)
+            or total_in < int(prev_in * COMPACTION_DROP_RATIO)
         ):
             return None
         gap = cur_ts - prev_ts
@@ -771,10 +745,8 @@ class PromptTracker:
             )
         if self.active_total_input_tokens > 0:
             self.last_committed_total_input_tokens = self.active_total_input_tokens
-        if (
-            self.allow_ratio_fallback
-            and self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS
-            and prompt < int(self.committed_peak * COMPACTION_DROP_RATIO)
+        if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
+            self.committed_peak * COMPACTION_DROP_RATIO
         ):
             self.committed_compactions += 1
             self.committed_peak = prompt
@@ -792,10 +764,8 @@ class PromptTracker:
         latest_ts = self.last_committed_timestamp_seconds
         latest_ratio: float | None = None
         if active_prompt > 0:
-            if (
-                self.allow_ratio_fallback
-                and peak >= COMPACTION_PEAK_FLOOR_TOKENS
-                and active_prompt < int(peak * COMPACTION_DROP_RATIO)
+            if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
+                peak * COMPACTION_DROP_RATIO
             ):
                 compactions += 1
                 peak = active_prompt
@@ -821,7 +791,7 @@ class PromptTracker:
                     min(prev_in, self.active_total_input_tokens)
                     if (
                         prev_in >= 2048
-                        and self.active_total_input_tokens >= int(prev_in * _CACHE_SAMPLE_DROP_RATIO)
+                        and self.active_total_input_tokens >= int(prev_in * COMPACTION_DROP_RATIO)
                     )
                     else self.active_total_input_tokens
                 )
@@ -844,12 +814,11 @@ class PromptTracker:
             cache_gap_samples=tuple(samples),
             latest_call_timestamp=latest_ts,
             latest_cache_read_ratio=latest_ratio,
-            compaction_pending=self.explicit_compaction_pending,
         )
 
     def clone(self) -> PromptTracker:
         """Return a shallow copy used only when folding an incomplete non-newline-terminated EOF line."""
-        copied = PromptTracker(allow_ratio_fallback=self.allow_ratio_fallback)
+        copied = PromptTracker()
         copied.call_count = self.call_count
         copied.committed_peak = self.committed_peak
         copied.committed_compactions = self.committed_compactions
@@ -889,46 +858,24 @@ def update_incremental_jsonl_ledger(
             --> fold any non-newline-terminated EOF JSON line onto a transient clone
     """
     try:
-        file_stat = path.stat()
-    except OSError:
-        if strict_io:
-            raise
-        return FileUsageSnapshot()
-
-    fast_key = (path, state_key)
-    with JSONL_CACHE_LOCK:
-        fast_cached = INCREMENTAL_FILE_STATE_CACHE.get(fast_key)
-        if (
-            fast_cached is not None
-            and fast_cached[0] == file_stat.st_ino
-            and fast_cached[1] == file_stat.st_mtime_ns
-            and fast_cached[2] == file_stat.st_size
-        ):
-            INCREMENTAL_FILE_STATE_CACHE.move_to_end(fast_key)
-            return fast_cached[4]
-
-    try:
         resolved = path.resolve()
-        if resolved != path:
-            file_stat = resolved.stat()
+        file_stat = resolved.stat()
     except OSError:
         if strict_io:
             raise
         return FileUsageSnapshot()
 
     cache_key = (resolved, state_key)
-    if cache_key != fast_key:
-        with JSONL_CACHE_LOCK:
-            cached = INCREMENTAL_FILE_STATE_CACHE.get(cache_key)
-            if (
-                cached is not None
-                and cached[0] == file_stat.st_ino
-                and cached[1] == file_stat.st_mtime_ns
-                and cached[2] == file_stat.st_size
-            ):
-                INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
-                INCREMENTAL_FILE_STATE_CACHE[fast_key] = cached
-                return cached[4]
+    with JSONL_CACHE_LOCK:
+        cached = INCREMENTAL_FILE_STATE_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == file_stat.st_ino
+            and cached[1] == file_stat.st_mtime_ns
+            and cached[2] == file_stat.st_size
+        ):
+            INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+            return cached[4]
 
     file_lock = FILE_STATE_LOCKS[hash(cache_key) % len(FILE_STATE_LOCKS)]
     with file_lock:
@@ -986,17 +933,14 @@ def update_incremental_jsonl_ledger(
         if not chunk:
             snapshot = ledger.snapshot()
             with JSONL_CACHE_LOCK:
-                entry_tuple = (
+                INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
                     end_stat.st_ino,
                     end_stat.st_mtime_ns,
                     start_offset,
                     ledger,
                     snapshot,
                 )
-                INCREMENTAL_FILE_STATE_CACHE[cache_key] = entry_tuple
                 INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
-                if fast_key != cache_key:
-                    INCREMENTAL_FILE_STATE_CACHE[fast_key] = entry_tuple
                 while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
                     INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
             return snapshot
@@ -1018,17 +962,14 @@ def update_incremental_jsonl_ledger(
                     apply_record(ledger, parsed)
             committed_snapshot = ledger.snapshot()
             with JSONL_CACHE_LOCK:
-                entry_tuple = (
+                INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
                     end_stat.st_ino,
                     end_stat.st_mtime_ns,
                     new_offset,
                     ledger,
                     committed_snapshot,
                 )
-                INCREMENTAL_FILE_STATE_CACHE[cache_key] = entry_tuple
                 INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
-                if fast_key != cache_key:
-                    INCREMENTAL_FILE_STATE_CACHE[fast_key] = entry_tuple
                 while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
                     INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
             tail = chunk[last_newline + 1 :].strip()

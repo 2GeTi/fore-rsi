@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import time
 from typing import Any, BinaryIO, Literal, Protocol, cast
 
@@ -35,8 +34,6 @@ from pydantic import BaseModel, Field
 from forersi.agent_runtimes.account_profiles import (
     AGY_3P_POOL_KEY,
     GEMINI_FLASH_TIER_TOKENS,
-    HARNESS_AMBIENT_API_KEYS,
-    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
@@ -62,11 +59,6 @@ from forersi.agent_runtimes.account_profiles.provisioning import (
     resolve_effective_profile_id,
 )
 from forersi.agent_runtimes.account_profiles.quota_state import CODEX_SPARK_TIER_TOKENS
-from forersi.agent_runtimes.account_profiles.session_keys import (
-    HOST_OCCUPANCY_STALE_SECONDS,
-    read_cached_private_json,
-    session_harness_dir,
-)
 from forersi.agent_runtimes.ephemeral import run_headless_cli
 from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.pi.quota import pi_balance_keys, query_pi_balances
@@ -79,7 +71,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
-from forersi.workflow_runtimes.runtime.subworkflows import resolve_root_owning_session_dir
+from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 
 __all__ = [
     "AccountQuota",
@@ -91,7 +83,6 @@ __all__ = [
     "evaluate_profile_runway_slack",
     "has_depleted_model_bucket",
     "is_profile_quota_healthy",
-    "needs_active_quota_refresh",
     "parse_account_windows",
     "peek_cached_account_quota",
     "query_depleted_profile_reset_at",
@@ -103,16 +94,10 @@ __all__ = [
 
 CACHE_SECONDS = 300
 CACHE_JITTER_RANGE: tuple[float, float] = (0.85, 1.20)
-ACTIVE_PROBE_INTERVAL_SECONDS = 900.0
-ACTIVE_PROBE_JITTER_RANGE: tuple[float, float] = (1.0, 1.333)
 DEPLETED_REUSE_SECONDS = 15.0
 DEPLETED_REUSE_JITTER_RANGE: tuple[float, float] = (0.80, 1.30)
 QUERY_TIMEOUT = 25
 URGENT_SHORT_IGNITION_SLACK_SECONDS = 21_600.0
-SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS = 604_800.0
-SUBSCRIPTION_EXPIRY_FINAL_GRACE_SECONDS = 172_800.0
-SUBSCRIPTION_EXPIRY_HIGH_QUOTA_FRACTION = 0.20
-SUBSCRIPTION_EXPIRY_STALE_GRACE_SECONDS = 86_400.0
 _DEPLETED_PERCENT_THRESHOLD = 0.5
 _MAX_SNAPSHOT_CACHE_ENTRIES = 256
 
@@ -120,7 +105,7 @@ _GENERIC_POOL_TOKENS: frozenset[str] = frozenset(
     {"weekly", "5h", "daily", "session", "all", "claude", "code", "codex", "3p", "gemini"}
 )
 _POOL_GOVERNED_BUCKET_PROBES: dict[str, tuple[str, ...]] = {
-    "antigravity": ("gemini-pro", "gemini-2.5-flash", "claude-opus-4-6", "gpt-oss-120b"),
+    "antigravity": ("gemini-pro", "gemini-4-hydrogen", "claude-opus-4-6", "gpt-oss-120b"),
     "codex": ("gpt-5.4", "gpt-5.3-codex-spark"),
     "claude": ("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"),
 }
@@ -178,7 +163,7 @@ class QuotaWindowPolicy:
 
 @dataclass(frozen=True, slots=True)
 class ProfileRunwayAssessment:
-    """Computed quota runway slack, countdown-ignition state, and permanent-expiry drain priority."""
+    """Computed quota runway slack and countdown-ignition state for one candidate profile."""
 
     profile: SavedAccountProfile
     pi_tier: int
@@ -195,62 +180,6 @@ class ProfileRunwayAssessment:
     needs_long_ignition: bool
     needs_urgent_short_ignition: bool
     active_seat_count: int
-    active_seat_load: float = 0.0
-    subscription_expires_at: float | None = None
-    subscription_expiry_priority: bool = False
-
-
-def _active_subscription_expiry(
-    profile: SavedAccountProfile,
-    *,
-    now: float,
-) -> float | None:
-    """Return `profile.subscription_expires_at` when active or within 24h same-day grace."""
-    raw_exp = profile.subscription_expires_at
-    if raw_exp is None or not math.isfinite(raw_exp):
-        return None
-    if raw_exp + SUBSCRIPTION_EXPIRY_STALE_GRACE_SECONDS <= now:
-        return None
-    return raw_exp
-
-
-def _unprobed_expiry_runway_seconds(policy: QuotaWindowPolicy) -> float:
-    """Return conservative burn runway estimate when a permanently expiring account lacks long-window readings."""
-    if policy.short_to_long_capacity_ratio is not None:
-        return (
-            3.0 * policy.default_short_window_seconds
-            + policy.burn_duration_per_short_window_seconds
-        )
-    return max(
-        policy.default_short_window_seconds,
-        min(
-            policy.default_long_window_seconds * 0.20,
-            4.0 * policy.default_short_window_seconds,
-        ),
-    )
-
-
-def _is_subscription_expiry_priority(
-    subscription_expires_at: float | None,
-    *,
-    long_resets_at: int | None,
-    long_remaining_fraction: float | None,
-    now: float,
-) -> bool:
-    """Return `True` when an account is in its final cycle before permanent cutoff with quota to drain."""
-    if subscription_expires_at is None:
-        return False
-    remaining_s = max(0.0, subscription_expires_at - now)
-    in_final_cycle = remaining_s <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS or (
-        long_resets_at is not None and subscription_expires_at <= float(long_resets_at)
-    )
-    if not in_final_cycle:
-        return False
-    if long_remaining_fraction is None:
-        return True
-    if remaining_s <= SUBSCRIPTION_EXPIRY_FINAL_GRACE_SECONDS:
-        return long_remaining_fraction > 0.05
-    return long_remaining_fraction >= SUBSCRIPTION_EXPIRY_HIGH_QUOTA_FRACTION
 
 
 # Empirical window parameters:
@@ -445,12 +374,6 @@ async def refresh_account(
                 _reconcile_quota_state_from_readings, normalized, profile_id, cached
             )
             return _overlay_recorded_exhaustion(normalized, profile_id, cached, now=time())
-        prior_snapshot: AccountQuota | None = None
-        with suppress(OSError, ValueError):
-            if path.is_file():
-                candidate_prior = AccountQuota.model_validate_json(path.read_bytes())
-                if candidate_prior.account == key:
-                    prior_snapshot = candidate_prior
         try:
             if normalized == "pi":
                 readings = [
@@ -467,22 +390,6 @@ async def refresh_account(
         now = time()
         valid = [row for row in readings if row.resets_at is None or row.resets_at > now]
         next_probe_after = now + _compute_jittered_ttl_seconds(key, now)
-        if not valid and prior_snapshot is not None:
-            prior_valid = [
-                row
-                for row in prior_snapshot.readings
-                if row.resets_at is None or row.resets_at > now
-            ]
-            if prior_valid:
-                result = AccountQuota(
-                    account=key,
-                    checked=prior_snapshot.checked,
-                    readings=prior_valid,
-                    next_probe_after=next_probe_after,
-                )
-                await asyncio.to_thread(write_private_text, path, result.model_dump_json())
-                _evict_snapshot_cache(path)
-                return _overlay_recorded_exhaustion(normalized, profile_id, result, now=now)
         result = AccountQuota(
             account=key,
             checked=now,
@@ -672,14 +579,12 @@ def evaluate_profile_runway_slack(
     model: str | None = None,
     lease: _LeaseResetAnchor | None = None,
     active_seat_count: int = 0,
-    active_seat_load: float | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> ProfileRunwayAssessment | None:
     """Evaluate `profile`'s compatibility, runway `slack_seconds`, and lazy-countdown ignition state."""
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time() if now is None else now
-    effective_seat_load = float(active_seat_count) if active_seat_load is None else active_seat_load
     is_def_prof = profile.profile_id == "default"
     effective_model = resolve_effective_harness_model(
         normalized,
@@ -713,7 +618,6 @@ def evaluate_profile_runway_slack(
         return None
 
     policy = quota_window_policy_for_harness(normalized)
-    sub_expires_at = _active_subscription_expiry(profile, now=base_now)
     raw_snapshot = _read_raw_cached_account_quota(
         normalized,
         profile_id=profile.profile_id,
@@ -786,34 +690,16 @@ def evaluate_profile_runway_slack(
         )
         post_ignited_slack: float | None = None
         synth_long_reset: int | None = None
-        unprobed_runway: float | None = None
         if (
             policy.lazy_countdown_ignition
             and locked_post_reset_turn
             and post_reset_turn is not None
         ):
             synth_long_reset = int(post_reset_turn + policy.default_long_window_seconds)
-            unprobed_runway = (
+            post_ignited_slack = max(0.0, float(synth_long_reset) - base_now) - (
                 3.0 * policy.default_short_window_seconds
                 + policy.burn_duration_per_short_window_seconds
             )
-            eff_deadline = (
-                min(float(synth_long_reset), sub_expires_at)
-                if sub_expires_at is not None
-                else float(synth_long_reset)
-            )
-            post_ignited_slack = max(0.0, eff_deadline - base_now) - unprobed_runway
-        elif sub_expires_at is not None and (
-            max(0.0, sub_expires_at - base_now) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
-        ):
-            unprobed_runway = _unprobed_expiry_runway_seconds(policy)
-            post_ignited_slack = max(0.0, sub_expires_at - base_now) - unprobed_runway
-        sub_priority = _is_subscription_expiry_priority(
-            sub_expires_at,
-            long_resets_at=synth_long_reset,
-            long_remaining_fraction=1.0 if synth_long_reset is not None else None,
-            now=base_now,
-        )
         return ProfileRunwayAssessment(
             profile=profile,
             pi_tier=pi_tier,
@@ -825,14 +711,11 @@ def evaluate_profile_runway_slack(
             short_resets_at=None,
             crossed_long_reset_at=crossed_long_reset_at,
             required_short_resets=0,
-            min_runway_seconds=unprobed_runway,
+            min_runway_seconds=None,
             slack_seconds=post_ignited_slack,
             needs_long_ignition=needs_long_ign,
             needs_urgent_short_ignition=False,
             active_seat_count=active_seat_count,
-            active_seat_load=effective_seat_load,
-            subscription_expires_at=sub_expires_at,
-            subscription_expiry_priority=sub_priority,
         )
 
     short_candidates, long_candidates = _partition_short_and_long_windows(active_pct_windows)
@@ -958,25 +841,9 @@ def evaluate_profile_runway_slack(
                     + (lw_k - 1) * short_period_s
                     + tail_frac * policy.burn_duration_per_short_window_seconds
                 )
-            eff_deadline: float | None = None
-            if lw_reset is not None and sub_expires_at is not None:
-                eff_deadline = min(float(lw_reset), sub_expires_at)
-            elif lw_reset is not None:
-                eff_deadline = float(lw_reset)
-            elif sub_expires_at is not None and (
-                max(0.0, sub_expires_at - base_now) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
-            ):
-                eff_deadline = sub_expires_at
-            lw_slack = (
-                max(0.0, eff_deadline - base_now) - lw_runway
-                if eff_deadline is not None
-                else None
-            )
+            lw_slack = (float(lw_reset) - base_now) - lw_runway if lw_reset is not None else None
             long_evals.append((lw_slack, lw_reset, lw_k, lw_runway))
-        elif lw_reset is not None or (
-            sub_expires_at is not None
-            and max(0.0, sub_expires_at - base_now) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
-        ):
+        elif lw_reset is not None:
             dynamic_full_burn_s = max(
                 short_period_s,
                 min(lw_period * 0.20, 4.0 * short_period_s),
@@ -988,12 +855,7 @@ def evaluate_profile_runway_slack(
             ]
             short_choke_wait_s = max(choke_waits, default=0.0)
             lw_runway = eff_lw_rem * dynamic_full_burn_s + short_choke_wait_s
-            eff_deadline = (
-                min(float(lw_reset), sub_expires_at)
-                if (lw_reset is not None and sub_expires_at is not None)
-                else (float(lw_reset) if lw_reset is not None else cast(float, sub_expires_at))
-            )
-            lw_slack = max(0.0, eff_deadline - base_now) - lw_runway
+            lw_slack = (float(lw_reset) - base_now) - lw_runway
             long_evals.append((lw_slack, lw_reset, 0, lw_runway))
 
     if (
@@ -1032,13 +894,8 @@ def evaluate_profile_runway_slack(
             )
             lw_k = 0
             lw_runway = dynamic_full_burn_s
-        eff_synth_deadline = (
-            min(float(synth_reset), sub_expires_at)
-            if sub_expires_at is not None
-            else float(synth_reset)
-        )
         long_evals.append(
-            (max(0.0, eff_synth_deadline - base_now) - lw_runway, synth_reset, lw_k, lw_runway)
+            ((float(synth_reset) - base_now) - lw_runway, synth_reset, lw_k, lw_runway)
         )
 
     with_known_long_slack = [item for item in long_evals if item[0] is not None]
@@ -1063,24 +920,12 @@ def evaluate_profile_runway_slack(
                 if sp_reset is None or sp_reset >= sw_reset
             )
             sw_runway = eff_sw_rem * policy.burn_duration_per_short_window_seconds
-            eff_sw_deadline = (
-                min(float(sw_reset), sub_expires_at)
-                if sub_expires_at is not None
-                else float(sw_reset)
-            )
-            short_evals.append(
-                (max(0.0, eff_sw_deadline - base_now) - sw_runway, sw_reset, sw_runway)
-            )
+            short_evals.append(((float(sw_reset) - base_now) - sw_runway, sw_reset, sw_runway))
         if short_evals:
             slack_s, short_reset, min_runway_s = min(
                 short_evals,
                 key=lambda item: (item[0], item[1]),
             )
-        elif sub_expires_at is not None and (
-            max(0.0, sub_expires_at - base_now) <= SUBSCRIPTION_EXPIRY_DRAIN_HORIZON_SECONDS
-        ):
-            min_runway_s = _unprobed_expiry_runway_seconds(policy)
-            slack_s = max(0.0, sub_expires_at - base_now) - min_runway_s
 
     needs_urgent_short_ignition = bool(
         policy.lazy_countdown_ignition
@@ -1088,13 +933,6 @@ def evaluate_profile_runway_slack(
         and short_unignited
         and slack_s is not None
         and slack_s <= URGENT_SHORT_IGNITION_SLACK_SECONDS
-    )
-
-    sub_priority = _is_subscription_expiry_priority(
-        sub_expires_at,
-        long_resets_at=long_reset,
-        long_remaining_fraction=long_rem,
-        now=base_now,
     )
 
     return ProfileRunwayAssessment(
@@ -1113,69 +951,6 @@ def evaluate_profile_runway_slack(
         needs_long_ignition=needs_long_ignition,
         needs_urgent_short_ignition=needs_urgent_short_ignition,
         active_seat_count=active_seat_count,
-        active_seat_load=effective_seat_load,
-        subscription_expires_at=sub_expires_at,
-        subscription_expiry_priority=sub_priority,
-    )
-
-
-def _active_leased_profile_ids_for_session(
-    normalized: str,
-    session_directory: Path,
-    *,
-    now: float | None = None,
-) -> set[str]:
-    """Read non-stale actively leased `profile_id`s from `oauth_profiles.json` without importing `oauth_pool`."""
-    pool_path = session_harness_dir(normalized, session_directory) / "oauth_profiles.json"
-    payload = read_cached_private_json(pool_path) if pool_path.is_file() else None
-    if not isinstance(payload, dict) or not isinstance(raw_leases := payload.get("seat_leases"), dict):
-        return set()
-    base_now = time() if now is None else now
-    active_ids: set[str] = set()
-    for entry in raw_leases.values():
-        if not isinstance(entry, dict) or not (pid := str(entry.get("profile_id") or "").strip()):
-            continue
-        ts_candidates = [
-            float(raw_ts)
-            for key in ("last_turn_at", "pinned_at")
-            if isinstance(raw_ts := entry.get(key), int | float)
-            and not isinstance(raw_ts, bool)
-            and math.isfinite(float(raw_ts))
-            and float(raw_ts) > 0.0
-        ]
-        if not ts_candidates or (base_now - max(ts_candidates)) > HOST_OCCUPANCY_STALE_SECONDS:
-            continue
-        active_ids.add(pid)
-    return active_ids
-
-
-def _compute_active_refresh_interval_seconds(account: str, checked: float) -> float:
-    """Return deterministic jittered active-consumption refresh interval in `[15m, 20m]`."""
-    digest = sha256(f"active:{account}:{checked:.3f}".encode()).digest()
-    unit = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
-    lo, hi = ACTIVE_PROBE_JITTER_RANGE
-    return ACTIVE_PROBE_INTERVAL_SECONDS * (lo + (hi - lo) * unit)
-
-
-def needs_active_quota_refresh(
-    harness_key: str,
-    profile_id: str,
-    *,
-    home: Path | None = None,
-    now: float | None = None,
-) -> bool:
-    """Return `True` in `<0.05ms` when an actively consuming account's cached snapshot is 15–20m stale."""
-    normalized = normalize_budget_harness_key(harness_key)
-    if normalized not in ("antigravity", "codex", "claude"):
-        return False
-    base_now = time() if now is None else now
-    snapshot = _read_raw_cached_account_quota(normalized, profile_id=profile_id, home=home)
-    if snapshot is None or not snapshot.readings:
-        return False
-    if base_now < _effective_next_probe_after(snapshot):
-        return False
-    return (base_now - snapshot.checked) >= _compute_active_refresh_interval_seconds(
-        snapshot.account, snapshot.checked
     )
 
 
@@ -1186,16 +961,30 @@ async def ensure_session_pool_quotas_fresh(
     *,
     model: str | None = None,
     only_profile_ids: Sequence[str] | None = None,
-    active_profile_ids: Sequence[str] | None = None,
     min_checked_at: float = 0.0,
 ) -> None:
-    """Refresh missing, newly-reset, or actively-consuming stale quota snapshots one profile at a time.
+    """Refresh missing or newly-reset quota snapshots on demand one profile at a time with jitter.
 
     Called via `schedule_session_pool_quota_probe` from `AgentRuntime` and `AgentScheduler` (or
-    awaited directly by diagnostic probes). Idle backup accounts and empty-reading CLIs are never
-    periodically polled; actively consuming accounts (leased in `oauth_profiles.json` or listed in
-    `active_profile_ids`) refresh every 15–20 minutes (jittered) while preserving prior valid
-    readings across transient timeouts.
+    awaited directly by diagnostic probes). Persists `AccountQuota.next_probe_after` in
+    `<user_state_dir>/subscription_quota/<stem>.json` so empty-reading accounts and unignited 100%
+    idle accounts are never re-polled periodically across turns or host restarts.
+
+    Probe decision & anti-risk flow:
+        validate multi-profile local session & non-sandbox environment
+          --> acquire per-harness `asyncio.Lock` (coalesces concurrent member startups)
+          --> for each non-exhausted target `profile`:
+                read raw on-disk `AccountQuota`
+                  +-- `min_checked_at > 0` (post-reset ignition turn completed):
+                  |     +-- `snapshot.checked >= min_checked_at` --> skip
+                  |     +-> probe once after `0.55..1.45s` jitter
+                  +-> `min_checked_at <= 0` (startup / turn check):
+                        +-- `snapshot is None` --> probe once (guarded by in-memory retry cooldown)
+                        +-- `now < snapshot.next_probe_after` --> skip (persisted cooldown)
+                        +-- no recorded window crossed `resets_at <= now` since `checked` --> skip
+                        +-> window crossed `resets_at <= now` --> probe once after jitter
+          [probe error] --> `refresh_account` logs & writes empty `AccountQuota` with persisted
+                            `next_probe_after` so failed/unsupported CLIs do not loop
     """
     normalized = normalize_budget_harness_key(harness_key)
     if (
@@ -1204,18 +993,9 @@ async def ensure_session_pool_quotas_fresh(
         or is_offline_verification_sandbox()
     ):
         return
-    if not profiles and not only_profile_ids:
+    if len(profiles) < 2 and not only_profile_ids:
         return
     target_filter = set(only_profile_ids) if only_profile_ids is not None else None
-    active_ids = (
-        set(active_profile_ids)
-        if active_profile_ids is not None
-        else await asyncio.to_thread(
-            _active_leased_profile_ids_for_session,
-            normalized,
-            session_directory,
-        )
-    )
 
     harness_lock = _ON_DEMAND_HARNESS_LOCKS.setdefault(normalized, asyncio.Lock())
     async with harness_lock:
@@ -1242,8 +1022,6 @@ async def ensure_session_pool_quotas_fresh(
                 profile_id=profile.profile_id,
                 expected_key=profile.quota_account_key or None,
             )
-            requested_ts = min_checked_at if min_checked_at > 0.0 else 0.0
-            active_refresh = False
             if min_checked_at > 0.0:
                 if raw_snapshot is not None and raw_snapshot.checked >= min_checked_at:
                     continue
@@ -1254,19 +1032,8 @@ async def ensure_session_pool_quotas_fresh(
                     row.resets_at is not None and raw_snapshot.checked < row.resets_at <= now
                     for row in raw_snapshot.readings
                 )
-                active_stale = (
-                    profile.profile_id in active_ids
-                    and bool(raw_snapshot.readings)
-                    and (now - raw_snapshot.checked)
-                    >= _compute_active_refresh_interval_seconds(
-                        raw_snapshot.account, raw_snapshot.checked
-                    )
-                )
-                if not has_crossed_window and not active_stale:
+                if not has_crossed_window:
                     continue
-                if active_stale:
-                    active_refresh = True
-                    requested_ts = now
 
             cooldown_key = (normalized, profile.profile_id)
             with _SNAPSHOT_CACHE_LOCK:
@@ -1276,13 +1043,10 @@ async def ensure_session_pool_quotas_fresh(
 
             if probed_count > 0 or min_checked_at > 0.0:
                 await asyncio.sleep(random.uniform(0.55, 1.45))
-            cooldown_seconds = (
-                ACTIVE_PROBE_INTERVAL_SECONDS * random.uniform(*ACTIVE_PROBE_JITTER_RANGE)
-                if active_refresh
-                else CACHE_SECONDS * random.uniform(0.85, 1.25)
-            )
             with _SNAPSHOT_CACHE_LOCK:
-                _ON_DEMAND_PROBE_COOLDOWNS[cooldown_key] = time() + cooldown_seconds
+                _ON_DEMAND_PROBE_COOLDOWNS[cooldown_key] = time() + CACHE_SECONDS * random.uniform(
+                    0.85, 1.25
+                )
                 _ON_DEMAND_PROBE_COOLDOWNS.move_to_end(cooldown_key)
                 while len(_ON_DEMAND_PROBE_COOLDOWNS) > _MAX_SNAPSHOT_CACHE_ENTRIES:
                     _ON_DEMAND_PROBE_COOLDOWNS.popitem(last=False)
@@ -1290,7 +1054,7 @@ async def ensure_session_pool_quotas_fresh(
                 session_directory,
                 normalized,
                 profile_id=profile.profile_id,
-                requested=requested_ts,
+                requested=min_checked_at if min_checked_at > 0.0 else 0.0,
             )
             probed_count += 1
 
@@ -1302,7 +1066,6 @@ def schedule_session_pool_quota_probe(
     *,
     model: str | None = None,
     only_profile_ids: Sequence[str] | None = None,
-    active_profile_ids: Sequence[str] | None = None,
     min_checked_at: float = 0.0,
 ) -> asyncio.Task[None] | None:
     """Schedule a non-blocking single-flight background quota refresh off the turn critical path."""
@@ -1311,7 +1074,7 @@ def schedule_session_pool_quota_probe(
         session_directory is None
         or normalized not in ("antigravity", "codex", "claude")
         or is_offline_verification_sandbox()
-        or (not profiles and not only_profile_ids)
+        or (len(profiles) < 2 and not only_profile_ids)
     ):
         return None
     try:
@@ -1319,7 +1082,6 @@ def schedule_session_pool_quota_probe(
     except RuntimeError:
         return None
     filter_tuple = tuple(sorted(set(only_profile_ids))) if only_profile_ids is not None else ()
-    active_tuple = tuple(sorted(set(active_profile_ids))) if active_profile_ids is not None else None
     flight_key = (normalized, str(session_directory), filter_tuple)
     existing = _BACKGROUND_PROBE_TASKS.get(flight_key)
     if existing is not None and not existing.done() and min_checked_at <= 0.0:
@@ -1334,7 +1096,6 @@ def schedule_session_pool_quota_probe(
                 profiles_snapshot,
                 model=model,
                 only_profile_ids=filter_tuple if only_profile_ids is not None else None,
-                active_profile_ids=active_tuple,
                 min_checked_at=min_checked_at,
             )
         except Exception as error:
@@ -1763,28 +1524,14 @@ async def query_account_windows(
 
         if (executable := await asyncio.to_thread(CodexAgentRuntime.find_executable)) is None:
             return []
-        codex_home = await asyncio.to_thread(
-            resolve_profile_config_dir, "codex", profile_id, ensure_links=True
-        )
+        codex_home = await asyncio.to_thread(resolve_profile_config_dir, "codex", profile_id)
         server = CodexAppServer()
         try:
-            with TemporaryDirectory(prefix="forersi-codex-quota-") as isolated_cwd:
-                async with asyncio.timeout(QUERY_TIMEOUT):
-                    await server.start(
-                        executable,
-                        [],
-                        codex_home=str(codex_home),
-                        cwd=Path(isolated_cwd),
-                        env_overrides=dict.fromkeys(
-                            (
-                                *HARNESS_AMBIENT_API_KEYS["codex"],
-                                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["codex"],
-                            )
-                        ),
-                    )
-                    return parse_account_windows(
-                        harness, await server.request("account/rateLimits/read", {})
-                    )
+            async with asyncio.timeout(QUERY_TIMEOUT):
+                await server.start(executable, [], codex_home=str(codex_home))
+                return parse_account_windows(
+                    harness, await server.request("account/rateLimits/read", {})
+                )
         finally:
             await server.close()
     if harness == "antigravity":
@@ -1809,17 +1556,7 @@ async def query_account_windows(
     if executable is None:
         return []
     claude_env = (
-        apply_harness_profile_environment(
-            "claude",
-            os.environ,
-            profile_id=profile_id,
-            extra_overrides=dict.fromkeys(
-                (
-                    *HARNESS_AMBIENT_API_KEYS["claude"],
-                    *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["claude"],
-                )
-            ),
-        )
+        apply_harness_profile_environment("claude", os.environ, profile_id=profile_id)
         if harness == "claude"
         else None
     )
@@ -1835,22 +1572,15 @@ async def query_account_windows(
         match = re.match(r"v?(\d+)\.(\d+)\.(\d+)\b", version.strip())
         if timed_out or code or not match or tuple(map(int, match.groups())) < (2, 1, 273):
             return []
-    agy_oauth_strip = frozenset(
-        (
-            *HARNESS_AMBIENT_API_KEYS["antigravity"],
-            *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["antigravity"],
-        )
-    )
     environment = (
         apply_harness_profile_environment(
             "antigravity",
             {
                 key: val
                 for key, val in agy_probe_environment(os.environ).items()
-                if key not in agy_oauth_strip
+                if key not in ("GEMINI_API_KEY", "GEMINI_API_KEYS")
             },
             profile_id=profile_id,
-            extra_overrides=dict.fromkeys(agy_oauth_strip),
         )
         if harness == "antigravity" and agy_probe_environment is not None
         else claude_env
@@ -1994,13 +1724,6 @@ def _reconcile_quota_state_from_readings(
                         target_ids.append(entry_dir.name)
 
     for target_pid in target_ids:
-        clear_profile_quota_exhaustion(
-            normalized,
-            target_pid,
-            only_auth_expired=True,
-            max_exhausted_at=quota.checked,
-            now=quota.checked,
-        )
         exhausted = profile_exhausted_models(
             normalized,
             target_pid,

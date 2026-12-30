@@ -5,7 +5,7 @@
 
 When a session starts with `--reference <session> [...]` and an empty `ExplorationPool`,
 `ExplorationSubflow` lets `explorers/explorer-1` propose which settled `mature` nodes, `retired`
-frontier/plateau/orthogonal mature nodes, or interrupted in-flight/queued code snapshots (including
+frontier/plateau/stepping-stone nodes, or interrupted in-flight/queued code snapshots (including
 seeding `#0` directly from the strongest verified prior node without re-benchmarking an older `#0`,
 and reconstructing reclaimed checkouts from Git snapshots or archived `workspace.patch`) should be
 adopted into the new pool, verified by `Checker` before any node is committed. Imported non-`mature`
@@ -41,9 +41,8 @@ from typing import TYPE_CHECKING
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID, compute_ancestors_map
-from forersi.utils.paths import is_foreign_os_path, read_json_object, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -54,6 +53,7 @@ from forersi.workflow_runtimes.evaluation.report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
+    adoptable_conditions_for_measurements,
     parse_exploration_record,
 )
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
@@ -61,15 +61,7 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     materialize_snapshot_ref_readonly,
     resolve_node_snapshot_ref,
 )
-from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
-    relativize_session_external_refs,
-)
 from forersi.workflow_runtimes.exploration_pool.task_state import REFERENCE_LANDMARKS_FILENAME
-from forersi.workflow_runtimes.knowledge.markdown import validate_knowledge_markdown
-from forersi.workflow_runtimes.knowledge.publication import (
-    prune_shadowed_mounted_knowledge,
-    rebuild_knowledge_index,
-)
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODE_EXTENSIONS,
     EPHEMERAL_SHARED_DIRS,
@@ -83,8 +75,9 @@ from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
+    rebuild_knowledge_index,
+    validate_knowledge_markdown,
 )
-from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workspaces.patches import apply_archived_workspace_patch
 from forersi.workflow_runtimes.workspaces.provisioning import (
@@ -165,7 +158,7 @@ class ReferenceNodeSelection(BaseModel):
         description=(
             "Exploration ID in that reference session (pass the strongest `mature` node alone to "
             "seed `#0` directly, or include `'0'` / a `mature` root ancestor when adopting "
-            "frontier, plateau, orthogonal mature, or interrupted partial/pending branches)."
+            "frontier, plateau, stepping-stone, or interrupted partial/pending branches)."
         )
     )
 
@@ -182,7 +175,7 @@ class ReferenceAdoptionSubmission(BaseModel):
             "session's pool (`nodes` must include at least one `status == 'mature'` node or "
             "baseline `'0'` from the reference session): pass the strongest `mature` prior node "
             "alone to seed `#0` directly, or include `'0'` / a `mature` ancestor alongside "
-            "`retired` plateau/orthogonal or interrupted partial/queued snapshots; use `[]` "
+            "`retired` plateau/stepping-stone or interrupted partial/queued snapshots; use `[]` "
             "when protocols differ."
         ),
     )
@@ -382,7 +375,7 @@ def plan_reference_adoption(
                 f"Reference node #{old_id} ({item.name!r}, status={item.status!r}) cannot replace "
                 "root baseline #0 directly without an intact verified checkout and 'valid' "
                 "measurements or 'mature' status; include '0' (or a verified settled ancestor) as "
-                "the common root to import plateau, orthogonal, or drifted/partial branches."
+                "the common root to import plateau, stepping-stone, or drifted/partial branches."
             )
         if resolved_source is not None:
             resolved_sources[old_id] = resolved_source
@@ -534,6 +527,7 @@ def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
             if node.remapped_parents
             else "none (root baseline)"
         )
+        adopted_str = ", ".join(item.adopted_conditions) if item.adopted_conditions else "none"
         valid_count = (
             sum(1 for m in item.measurements if m.status == "valid") if node.keep_evaluation else 0
         )
@@ -552,7 +546,7 @@ def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
             source_desc = f"checkout: `{node.source_workspace}`{patch_note}"
         lines.append(
             f"- `{ref.name}` `#{node.source_id}` (`{item.status}`) -> `#{node.new_id}` `{item.name}` "
-            f"(projected parents: {parents_str}; "
+            f"(projected parents: {parents_str}; adopted_conditions: [{adopted_str}]; "
             f"measurements: {valid_count} valid, {ref_count} reference; "
             f"record: `{node.source_item_dir / 'record.md'}`; {source_desc})"
         )
@@ -590,10 +584,6 @@ def commit_reference_adoption(
 
     for ref in plan.knowledge_sessions:
         _import_reference_knowledge(ref.directory, workflow.knowledge_store.directory)
-    if plan.knowledge_sessions:
-        prune_shadowed_mounted_knowledge(workflow.session_directory)
-        workflow.refresh_session_knowledge()
-        workflow.on_session_knowledge_refreshed()
 
     if not plan.nodes:
         copy_extra_knowledge_shared_docs(plan.knowledge_sessions, workflow=workflow)
@@ -668,14 +658,25 @@ def commit_reference_adoption(
             )
             keep_snapshot_evaluation = node.keep_evaluation
             if node.new_id == BASELINE_ID:
-                adopted_status = "mature" if is_settled_baseline_source else "exploring"
+                if is_settled_baseline_source:
+                    adopted_status = "mature"
+                    adopted_conds = (
+                        list(src_item.adopted_conditions)
+                        if src_item.adopted_conditions
+                        else adoptable_conditions_for_measurements(remapped_measurements)
+                    )
+                else:
+                    adopted_status = "exploring"
+                    adopted_conds = []
             elif src_item.status == "mature" and keep_snapshot_evaluation:
                 adopted_status = "mature"
+                adopted_conds = list(src_item.adopted_conditions)
             else:
-                # Non-`mature` plateau and interrupted partial/queued nodes import as immutable
-                # `retired` snapshots: follow-up work always opens a new child node
+                # Non-`mature` plateau, stepping-stone, and interrupted partial/queued nodes import
+                # as immutable `retired` snapshots: follow-up work always opens a new child node
                 # (`parent_exploration_ids=[node.new_id]`) instead of modifying them in place.
                 adopted_status = "retired"
+                adopted_conds = []
 
             is_unsettled_baseline = node.new_id == BASELINE_ID and adopted_status == "exploring"
             clear_source_evaluation = is_unsettled_baseline or (
@@ -804,7 +805,6 @@ def commit_reference_adoption(
                 )
                 for entry in src_item.reusable_contributions
             ]
-            ref_lit_dir, ref_repos_dir = _resolve_reference_cache_dirs(node.reference.directory)
             adopted_item = ExplorationItem.model_validate(
                 {
                     "exploration_id": node.new_id,
@@ -836,12 +836,7 @@ def commit_reference_adoption(
                     "required_units": src_item.required_units,
                     "target_metrics": adopted_targets,
                     "mechanism_family": src_item.mechanism_family,
-                    "external_refs": relativize_session_external_refs(
-                        src_item.external_refs,
-                        session_dir=node.reference.directory,
-                        literature_dir=(workflow.shared_cache.literature_dir, ref_lit_dir),
-                        repos_dir=(workflow.shared_cache.repos_dir, ref_repos_dir),
-                    ),
+                    "external_refs": list(src_item.external_refs),
                     "knowledge_refs": list(src_item.knowledge_refs),
                     "probe_command": adopted_probe_cmd,
                     "probe_summary": adopted_probe_summary,
@@ -851,6 +846,7 @@ def commit_reference_adoption(
                     "measurements": adopted_measurements,
                     "analysis_summary": adopted_analysis,
                     "causal_notes": adopted_causal_notes,
+                    "adopted_conditions": adopted_conds,
                     "workgroup_name": workgroup_name,
                     "explorer_name": explorer_name,
                     "explorer_model": origin_model,
@@ -928,28 +924,6 @@ def commit_reference_adoption(
 # ------------------------------------------------------------------
 # Workspace cloning, evidence remapping, and knowledge import helpers
 # ------------------------------------------------------------------
-
-
-def _resolve_reference_cache_dirs(reference_dir: Path) -> tuple[Path | str, Path | str]:
-    """Return `(literature_dir, repos_dir)` for `reference_dir`, preserving foreign-OS `cache_dir` verbatim."""
-    record_roots = (
-        reference_dir,
-        *([reference_dir.parent.parent] if reference_dir.parent.name == "subworkflows" else ()),
-    )
-    for root_dir in record_roots:
-        payload = read_json_object(
-            root_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-        )
-        if (
-            payload is not None
-            and isinstance(raw_cache := payload.get("cache_dir"), str)
-            and (clean_cache := raw_cache.strip())
-        ):
-            if is_foreign_os_path(clean_cache):
-                trimmed = clean_cache.rstrip("/\\")
-                return f"{trimmed}/literature", f"{trimmed}/repos"
-            return resolve_cache_subdirs(reference_dir)
-    return resolve_cache_subdirs(reference_dir)
 
 
 def resolve_reference_node_source(
@@ -1115,11 +1089,7 @@ def require_reference_session(
 
 
 def is_uncalibrated_shell_target_profile(profile_path: Path) -> bool:
-    """Return `True` when `profile_path` is absent, empty, or an uncalibrated `--reference` shell stub.
-
-    Allows calibrated profiles that keep the adopted `#0` H1 title once the placeholder instruction
-    line has been removed and real sections or substantive non-stub body lines have been written.
-    """
+    """Return `True` when `profile_path` is absent, empty, or an uncalibrated `--reference` shell stub."""
     if not profile_path.is_file() or profile_path.is_symlink():
         return True
     try:
@@ -1128,24 +1098,14 @@ def is_uncalibrated_shell_target_profile(profile_path: Path) -> bool:
         return True
     if not text:
         return True
-    if "Refresh active bottleneck shares and ceiling bounds in place against `#0`" in text:
+    if (
+        ADOPTED_TARGET_PROFILE_STUB_MARKER in text
+        or "Refresh active bottleneck shares and ceiling bounds in place against `#0`" in text
+    ):
         return True
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    body_lines = [line for line in lines if not line.startswith("#")]
-    if not body_lines:
-        return True
-    if ADOPTED_TARGET_PROFILE_STUB_MARKER in text:
-        has_level2_section = any(line.startswith("## ") for line in lines)
-        stub_bullet_prefixes = (
-            "- Seeded baseline `#0`",
-            "- Active `#0` checkout:",
-            "- Archived prior profile",
-            "- Prior reference archive directory",
-        )
-        has_substantive_body = any(not line.startswith(stub_bullet_prefixes) for line in body_lines)
-        if not has_level2_section and not has_substantive_body:
-            return True
-    return False
+    return not any(
+        line.strip() and not line.lstrip().startswith("#") for line in text.splitlines()
+    )
 
 
 def import_reference_session_knowledge(workflow: TaskDefaultWorkflow) -> int:
@@ -1157,8 +1117,6 @@ def import_reference_session_knowledge(workflow: TaskDefaultWorkflow) -> int:
     for ref in workflow.reference_sessions:
         total_imported += _import_reference_knowledge(ref.directory, dest_kb)
     if total_imported > 0:
-        prune_shadowed_mounted_knowledge(workflow.session_directory)
-        workflow.refresh_session_knowledge()
         workflow.on_session_knowledge_refreshed()
     return total_imported
 

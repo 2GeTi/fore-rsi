@@ -9,15 +9,14 @@ Operator steering update:
 {{ steering_feedback }}
 
 {% endif -%}
-Phase 2 (`AUTHOR_KNOWLEDGE`): run `<15s` probes and author or revise 9-section cards inside private staging `{{ target_knowledge_dir }}` (staged index: `{{ target_index_path }}`; published destination after blind approval: `{{ published_knowledge_dir | default(target_knowledge_dir) }}`; task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}; guides: {{ principle_paths | human_list(code=true) }}).
+Phase 2 (`AUTHOR_KNOWLEDGE`): run `<15s` probes and author or revise 9-section cards in place inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}; guides: {{ principle_paths | human_list(code=true) }}).
 
 - Screened topics: {{ screened_topics | human_list(code=true) }}
 - Cloned repos (`{{ repos_cache_dir }}`): {{ cached_repos | human_list(empty="none", code=true) }}
 - Unpacked literature (`{{ literature_cache_dir }}`): {{ cached_literature | human_list(empty="none", code=true) }}
 - Credibility and `<15s` probe plan: {{ credibility_and_probe_plan }}
-- Task probe Python (`$FORERSI_PROBE_PYTHON` with task `PYTHONPATH`/`LD_LIBRARY_PATH`): `{{ probe_python_path | default("$FORERSI_PROBE_PYTHON") }}`
-{% if paired_overlay_dir %}- Staged local companion overlay (private `<category>/<slug>/` only; keep `.md` and `index.md` in `{{ target_knowledge_dir }}`): `{{ paired_overlay_dir }}`
+{% if paired_overlay_dir %}- Paired local companion overlay (private `<category>/<slug>/` only; keep `.md` and `index.md` in `{{ target_knowledge_dir }}`): `{{ paired_overlay_dir }}`
 {% endif %}
-1. When a topic benefits from an executable contract or parameter check, run exit-`0` `<15s` local probes (`"$FORERSI_PROBE_PYTHON" -B`, forward check + boundary counterexamples importing real repo/task modules wherever available, deleting temporary scratch outside `{{ target_knowledge_dir }}`{% if paired_overlay_dir %} and `{{ paired_overlay_dir }}`{% endif %} afterward) and keep `<category>/<slug>/verify_probe.py` strictly for genuine reuse value (skipping filler probes on pure principle/troubleshooting cards).
-2. Execute write-time belief revision first (rewriting and consolidating updated cards cleanly instead of appending patch blocks, or `rm`-ing disproved cards and repairing `../<category>/<slug>.md` links), then author atomic 9-section cards per the shared contract (long code/scripts isolated in `<category>/<slug>/`, minimal coordinates in `<category>/<slug>/code_refs.md`{% if paired_overlay_dir %} or `{{ paired_overlay_dir }}/<category>/<slug>/local_code_refs.md`{% endif %}).
+1. Run exit-`0` `<15s` local probes (`python3 -B`, forward check + boundary counterexamples, deleting temporary scratch outside `{{ target_knowledge_dir }}`{% if paired_overlay_dir %} and `{{ paired_overlay_dir }}`{% endif %} afterward) to verify mechanisms and cliffs against `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}`.
+2. Execute write-time belief revision first (revising, merging, or `rm`-ing disproved/narrowed cards and repairing `../<category>/<slug>.md` links), then author atomic 9-section cards per the shared contract (coordinates in `<category>/<slug>/code_refs.md`{% if paired_overlay_dir %} or `{{ paired_overlay_dir }}/<category>/<slug>/local_code_refs.md`{% endif %} alongside `<category>/<slug>/verify_probe.py` or kernels).
 3. Explain what your probes and cross-source checks confirmed or falsified plainly in visible prose, then call `{{ tool }}` in this same turn.

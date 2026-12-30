@@ -30,8 +30,8 @@ from pydantic import (
     ValidationInfo,
     field_validator,
 )
+from rich.cells import cell_len
 
-from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.evaluation.report import (
     ExecutionMode,
     ExperimentMetricResult,
@@ -47,8 +47,8 @@ __all__ = [
     "EXPLORATION_DB_FILENAME",
     "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
+    "MAX_EXPLORATION_NAME_CELLS",
     "NODE_PREFIX_PATH_RE",
-    "NON_KNOWLEDGE_BARE_PREFIXES",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
     "ExecutionEfficiencySummary",
@@ -57,13 +57,12 @@ __all__ = [
     "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
-    "canonical_valid_conditions",
+    "adoptable_conditions_for_measurements",
     "claim_uncovered_active_work_window",
     "exploration_item_directory",
     "format_item_execution_efficiency",
     "format_minute_duration",
     "format_seconds",
-    "has_canonical_valid_measurements",
     "latest_closed_overlap_end",
     "looks_like_local_file_path_description",
     "merge_closed_active_work_interval",
@@ -76,10 +75,11 @@ EXPLORATIONS_DIR_NAME = "explorations"
 EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
 PROGRESS_FILENAME = "progress.md"
+MAX_EXPLORATION_NAME_CELLS = 64
 _BARE_KNOWLEDGE_REL_RE = re.compile(
-    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*){1,3}\.[A-Za-z0-9_-]+)$"
+    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*|\.[A-Za-z0-9_-]+))$"
 )
-NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
+_NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
     {
         "cache",
         "shared",
@@ -89,60 +89,24 @@ NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
         "artifacts",
         "report_assets",
         "subworkflows",
-        "runtime",
-        "outputs",
-        "tmp",
         "src",
         "docs",
         "tests",
         "scripts",
-        "configs",
-        "benchmarks",
-        "benchmark",
-        "tasks",
-        "skills",
-        "notes",
-        "examples",
-        "reports",
-        "report",
     }
-)
-_NON_KNOWLEDGE_BARE_FILENAMES: frozenset[str] = frozenset(
-    {
-        "index.md",
-        "readme.md",
-        "readme_zh.md",
-        "record.md",
-        "progress.md",
-        "report.md",
-        "target_profile.md",
-        "frontier_brief.md",
-        "experiment_runbook.md",
-        "operator_intent.md",
-        "codebase_hotspots.md",
-        "code_refs.md",
-        "local_code_refs.md",
-        "agents.md",
-        "claude.md",
-    }
-)
-_EXPLICIT_DISPROVED_PREFIX_RE = re.compile(
-    r"^(?:\[\s*)?(?:disproved|falsified|refuted|outdated|narrowed|inapplicable|已证伪|证伪)(?:\s*\])?\s*[:：]\s*",
-    re.IGNORECASE,
 )
 _EXPLICIT_DISPROVED_SUFFIX_RE = re.compile(
-    r"\s*(?:\(|\[)\s*(?:disproved|falsified|refuted|outdated|superseded|narrowed|inapplicable|"
-    r"cannot\s+fire|does\s+not\s+apply|已证伪|证伪|不适用|失效)(?:[^)\]]*)\s*(?:\)|\])\s*$",
+    r"\s*\((?:disproved|falsified|outdated|narrowed|已证伪|证伪)\)\s*$",
     re.IGNORECASE,
 )
 EXPLORATION_NAME_FIELD_DESCRIPTION = (
-    "Natural everyday engineering title in the active task's language (aim for ~64 display cells, "
-    "around 32 Chinese characters or 64 English characters, so UI cards stay scannable): for "
-    "derived nodes, state plainly with ordinary verbs which parent `#ID` (or merged `#ID`s) this "
-    "node builds on and what concrete change it makes (for example, 'Build on #12 to replace "
-    "linear scan with hash join' or 'Merge #12 and #15 shard routing and zero-copy buffer' in the "
-    "task's language; on `#0`, name the starting baseline), avoiding telegraphic abbreviations, "
-    "verb-less noun piles, or ceremonial wrappers."
+    "Natural everyday engineering title in the active task's language within 64 display cells "
+    "(<= 32 Chinese characters or <= 64 English characters): for derived nodes, state plainly "
+    "with ordinary verbs which parent `#ID` (or merged `#ID`s) this node builds on and what "
+    "concrete change it makes (for example, 'Build on #12 to replace linear scan with hash join' "
+    "or 'Merge #12 and #15 shard routing and zero-copy buffer' in the task's language; on `#0`, "
+    "name the starting baseline), avoiding telegraphic abbreviations, verb-less noun piles, or "
+    "ceremonial wrappers."
 )
 
 NODE_PREFIX_PATH_RE = re.compile(r"^#([A-Za-z0-9][A-Za-z0-9._-]*)[/\\](.+)$")
@@ -151,6 +115,99 @@ _WINDOWS_DRIVE_PATH_RE = re.compile(r"^[a-zA-Z]:[\\/]")
 _OS_ABSOLUTE_PATH_RE = re.compile(
     r"^(?:/Users/[^/\s]+/|/home/[^/\s]+/|/root/|/tmp/|/export/|/var/folders/|/private/(?:tmp|var)/|"
     r"/mnt/[^/\s]+/|/workspace/|/workspaces/|/scratch/|/opt/|/srv/)"
+)
+_CJK_OR_FULLWIDTH_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_ASCII_TO_CJK_GLUE_RE = re.compile(r"[A-Za-z]{2,}[\u4e00-\u9fff]")
+_CJK_TO_ASCII_NON_VERSION_RE = re.compile(
+    r"[\u4e00-\u9fff](?!v\d+(?:$|[./\\]))[A-Za-z]",
+    flags=re.IGNORECASE,
+)
+_CJK_BEFORE_VERSION_RE = re.compile(
+    r"([\u4e00-\u9fff]+)v\d+(?:$|[./\\])",
+    flags=re.IGNORECASE,
+)
+_CJK_CLAUSE_PARTICLE_BEFORE_VERSION_RE = re.compile(
+    r"(?:^(?:将|把|从|由|向|往|对|为|用|以|按|在)|"
+    r"(?:入|出|为|成|到|至|往|于|进|回|给|自|向|上|下|见|化|掉|好|完)$)"
+)
+_CJK_VERB_BEFORE_VERSION_RE = re.compile(
+    r"(?:优化|修复|修改|更新|新增|删除|移除|重构|重写|改写|改用|采用|引入|缓存|收敛|合并|合入|"
+    r"拆分|融合|消除|避免|减少|降低|提升|提高|加速|简化|精简|向量化|并行化|支持|启用|调整|替换|"
+    r"迁移|移入|切入|转入|写入|参见|详见)v\d+(?:$|[./\\])",
+    flags=re.IGNORECASE,
+)
+_QUANTITATIVE_METRIC_TOKEN_RE = re.compile(
+    r"\d+(?:\.\d+)?(?:ms|us|ns|s|x|gb|mb|kb|tb|qps|tps|fps|bps|hz|%)",
+    flags=re.IGNORECASE,
+)
+_CJK_PROSE_CONNECTOR_RE = re.compile(
+    r"[\u4e00-\u9fff0-9A-Za-z](?:并|及|与|或|且|以|而|于|到|至|见|参见|详见)|"
+    r"^(?:为|对|在|从|把|将|用|通过|借助|基于)[\u4e00-\u9fffA-Za-z0-9/]"
+)
+_CJK_PROSE_CLAUSE_RE = re.compile(
+    r"(?:通过|消除|融合|减少|降低|提升|提高|加速|简化|精简|重写|重构|改写|改用|采用|引入|避免|"
+    r"替换|合并|合入|移入|拆分|收敛|缓存|优化|修复|修改|更新|向量化|并行化|将.+?(?:降至|提升)|"
+    r"使.+?(?:提升|降低))"
+)
+_API_ROUTE_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "api",
+        "v1",
+        "v2",
+        "v3",
+        "v4",
+        "users",
+        "user",
+        "data",
+        "items",
+        "export",
+        "graphql",
+        "rpc",
+        "rest",
+        "health",
+        "metrics",
+    }
+)
+_SESSION_RELATIVE_ROOT_DIRS: frozenset[str] = frozenset(
+    {
+        "shared",
+        "explorations",
+        "workspaces",
+        "runtime",
+        "artifacts",
+        "subworkflows",
+    }
+)
+_ENGLISH_PROSE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "is",
+        "of",
+        "on",
+        "onto",
+        "or",
+        "over",
+        "the",
+        "through",
+        "to",
+        "under",
+        "via",
+        "vs",
+        "with",
+        "within",
+        "without",
+    }
 )
 _UNAMBIGUOUS_LOCAL_PATH_PREFIXES: tuple[str, ...] = (
     "./",
@@ -185,7 +242,112 @@ _SENTENCE_PUNCTUATION_CHARS: tuple[str, ...] = (
     "【",
     "】",
 )
-_MAX_EXPLORATION_DIR_NAME_BYTES = 200
+_BARE_KNOWN_FILENAMES: frozenset[str] = frozenset(
+    {
+        ".env",
+        "makefile",
+        "dockerfile",
+        "cmakelists.txt",
+        "record_draft.md",
+        "spec_draft.md",
+        "record.md",
+        "experiment_report.md",
+        "experiment_report.json",
+        "target_profile.md",
+        "experiment_runbook.md",
+        "frontier_brief.md",
+        "operator_intent.md",
+    }
+)
+_KNOWN_FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".adoc",
+        ".arrow",
+        ".asm",
+        ".bash",
+        ".bat",
+        ".c",
+        ".cc",
+        ".cfg",
+        ".cjs",
+        ".conf",
+        ".cpp",
+        ".css",
+        ".csv",
+        ".cu",
+        ".cuh",
+        ".cxx",
+        ".db",
+        ".diff",
+        ".doc",
+        ".docx",
+        ".err",
+        ".feather",
+        ".go",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".htm",
+        ".html",
+        ".ini",
+        ".ipynb",
+        ".j2",
+        ".java",
+        ".jinja",
+        ".jinja2",
+        ".jl",
+        ".js",
+        ".json",
+        ".jsonl",
+        ".jsx",
+        ".kt",
+        ".log",
+        ".lua",
+        ".markdown",
+        ".md",
+        ".mjs",
+        ".mlir",
+        ".nim",
+        ".onnx",
+        ".org",
+        ".out",
+        ".parquet",
+        ".patch",
+        ".pdf",
+        ".php",
+        ".pl",
+        ".ps1",
+        ".pt",
+        ".ptx",
+        ".py",
+        ".pyi",
+        ".r",
+        ".rb",
+        ".rs",
+        ".rst",
+        ".s",
+        ".safetensors",
+        ".scala",
+        ".scss",
+        ".sh",
+        ".sql",
+        ".sqlite",
+        ".sqlite3",
+        ".swift",
+        ".tex",
+        ".toml",
+        ".triton",
+        ".ts",
+        ".tsx",
+        ".tsv",
+        ".txt",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".zig",
+        ".zsh",
+    }
+)
 
 
 def looks_like_local_file_path_description(
@@ -194,12 +356,7 @@ def looks_like_local_file_path_description(
     search_roots: Sequence[Path] = (),
     node_roots: Mapping[str, Sequence[Path]] | None = None,
 ) -> bool:
-    """Return `True` when `raw_description` is a bare local file path rather than a prose summary.
-
-    Relies strictly on `file://` URIs, real on-disk path existence (directly or under
-    `search_roots` / `node_roots`), and unambiguous single-token local path prefixes (`./`, `../`,
-    `~/`, drive letters, or OS root prefixes) rather than lexical prose heuristics.
-    """
+    """Return `True` when `raw_description` is a bare local file path rather than a prose summary."""
     cleaned = raw_description.strip()
     if (
         len(cleaned) >= 2
@@ -229,34 +386,85 @@ def looks_like_local_file_path_description(
                         node_roots=node_roots,
                     )
                 )
-            candidate = safe_expanduser(raw_path_text)
-            if candidate is not None:
-                probes.append(candidate)
-                if not candidate.is_absolute():
-                    probes.extend(root / candidate for root in search_roots)
+            candidate = Path(raw_path_text).expanduser()
+            probes.append(candidate)
+            if not candidate.is_absolute():
+                probes.extend(root / candidate for root in search_roots)
             for probe in probes:
                 if probe.exists() and probe.resolve() != Path(probe.anchor or "/"):
                     return True
             if (
-                candidate is not None
-                and candidate.is_absolute()
+                candidate.is_absolute()
                 and not any(ch in cleaned for ch in _SENTENCE_PUNCTUATION_CHARS)
                 and _is_within_any_search_root(candidate, search_roots)
+                and not _is_whitespace_english_prose(cleaned, has_node_prefix=False)
             ):
                 return True
     if is_file_uri:
         return bool(raw_path_text.strip("/\\"))
 
-    if any(ch.isspace() for ch in cleaned) or any(
-        ch in cleaned for ch in _SENTENCE_PUNCTUATION_CHARS
-    ):
+    if any(ch in cleaned for ch in _SENTENCE_PUNCTUATION_CHARS):
         return False
 
-    return bool(
+    has_node_prefix = node_prefix_match is not None
+    has_unambiguous_local_prefix = (
         lower.startswith(_UNAMBIGUOUS_LOCAL_PATH_PREFIXES)
-        or _WINDOWS_DRIVE_PATH_RE.match(cleaned)
-        or _OS_ABSOLUTE_PATH_RE.match(cleaned)
+        or has_node_prefix
+        or bool(_WINDOWS_DRIVE_PATH_RE.match(cleaned))
+        or bool(_OS_ABSOLUTE_PATH_RE.match(cleaned))
     )
+    normalized_slashes = cleaned.replace("\\", "/").rstrip("/")
+    segments = [seg for seg in normalized_slashes.split("/") if seg]
+    if not segments:
+        return False
+    last_segment = segments[-1]
+    last_lower = last_segment.lower()
+
+    if any(ch.isspace() for ch in cleaned):
+        if not has_unambiguous_local_prefix:
+            return False
+        if _is_whitespace_english_prose(cleaned, has_node_prefix=has_node_prefix):
+            return False
+        return last_lower in _BARE_KNOWN_FILENAMES or _has_known_file_extension(last_segment)
+
+    if lower in _BARE_KNOWN_FILENAMES or lower.rstrip("/\\") in _SESSION_RELATIVE_ROOT_DIRS:
+        return True
+    if segments[0].lower() in _SESSION_RELATIVE_ROOT_DIRS and len(segments) >= 2:
+        return not (
+            bool(_CJK_OR_FULLWIDTH_RE.search(cleaned))
+            and _looks_like_cjk_technical_prose(cleaned, segments)
+        )
+    if has_unambiguous_local_prefix:
+        if has_node_prefix and _CJK_OR_FULLWIDTH_RE.search(cleaned):
+            tail_segments = segments[1:]
+            if tail_segments and _looks_like_cjk_technical_prose(
+                "/".join(tail_segments), tail_segments
+            ):
+                return False
+        if last_lower in _BARE_KNOWN_FILENAMES or _has_known_file_extension(last_segment):
+            return True
+        return not has_node_prefix and not _CJK_OR_FULLWIDTH_RE.search(cleaned)
+    if cleaned.startswith("/"):
+        if len(segments) >= 2 and (
+            last_lower in _BARE_KNOWN_FILENAMES or _has_known_file_extension(last_segment)
+        ):
+            return not (
+                bool(_CJK_OR_FULLWIDTH_RE.search(cleaned))
+                and _looks_like_cjk_technical_prose(cleaned, segments)
+            )
+        return False
+    if last_lower in _BARE_KNOWN_FILENAMES or _has_known_file_extension(last_segment):
+        return not (
+            bool(_CJK_OR_FULLWIDTH_RE.search(cleaned))
+            and _looks_like_cjk_technical_prose(cleaned, segments)
+        )
+    return False
+
+
+def _has_known_file_extension(segment: str) -> bool:
+    """Return `True` when `segment` has a non-empty stem and a real document/code/data extension."""
+    dot_idx = segment.rfind(".")
+    return dot_idx > 0 and segment[dot_idx:].lower() in _KNOWN_FILE_EXTENSIONS
 
 
 def _extract_file_uri_local_path(uri_text: str) -> str:
@@ -276,13 +484,71 @@ def _is_within_any_search_root(candidate: Path, search_roots: Sequence[Path]) ->
     cand_resolved = candidate.resolve(strict=False)
     for root in search_roots:
         with suppress(OSError, ValueError):
-            root_abs = Path(os.path.abspath(root))
+            expanded = root.expanduser()
+            root_abs = Path(os.path.abspath(expanded))
             if cand_abs != root_abs and cand_abs.is_relative_to(root_abs):
                 return True
-            root_resolved = root.resolve(strict=False)
+            root_resolved = expanded.resolve(strict=False)
             if cand_resolved != root_resolved and cand_resolved.is_relative_to(root_resolved):
                 return True
     return False
+
+
+def _is_whitespace_english_prose(cleaned: str, *, has_node_prefix: bool) -> bool:
+    """Return `True` when a whitespace-containing string is a multi-word sentence rather than a spaced path."""
+    if "%" in cleaned or ("#" in (cleaned[1:] if has_node_prefix else cleaned)):
+        return True
+    words = cleaned.split()
+    if len(words) > 4:
+        return True
+    for tok in words[1:]:
+        if tok.startswith(("/", "./", "../", "~/")):
+            return True
+    for tok in words[:-1]:
+        tail = tok.replace("\\", "/").rsplit("/", 1)[-1]
+        if tail.lower() in _BARE_KNOWN_FILENAMES or _has_known_file_extension(tail):
+            return True
+    if any(tok.lower() in _ENGLISH_PROSE_STOPWORDS for tok in words[1:-1]):
+        return True
+    return any(len(seg.split()) > 3 for seg in cleaned.replace("\\", "/").split("/") if seg)
+
+
+def _looks_like_cjk_technical_prose(text: str, segments: Sequence[str]) -> bool:
+    """Return `True` when a spaceless CJK string is technical narrative prose rather than a draft path."""
+    if (
+        _QUANTITATIVE_METRIC_TOKEN_RE.search(text)
+        or _ASCII_TO_CJK_GLUE_RE.search(text)
+        or _CJK_TO_ASCII_NON_VERSION_RE.search(text)
+        or _CJK_VERB_BEFORE_VERSION_RE.search(text)
+        or _CJK_PROSE_CONNECTOR_RE.search(text)
+    ):
+        return True
+    for version_match in _CJK_BEFORE_VERSION_RE.finditer(text):
+        cjk_prefix = version_match.group(1)
+        if len(cjk_prefix) >= 5 or _CJK_CLAUSE_PARTICLE_BEFORE_VERSION_RE.search(cjk_prefix):
+            return True
+    if any(
+        _CJK_CHAR_RE.search(segments[idx]) and not _CJK_CHAR_RE.search(segments[idx + 1])
+        for idx in range(len(segments) - 1)
+    ):
+        return True
+    if any(seg.lower() in _API_ROUTE_SEGMENTS for seg in segments[1:]) and _CJK_CHAR_RE.search(
+        segments[0]
+    ):
+        return True
+    total_cjk = 0
+    cjk_segments = 0
+    for seg in segments:
+        stem = seg.rpartition(".")[0] if "." in seg else seg
+        cjk_count = len(_CJK_CHAR_RE.findall(stem))
+        if cjk_count > 0:
+            cjk_segments += 1
+            total_cjk += cjk_count
+        if cjk_count > 10 or (cjk_count >= 5 and _CJK_PROSE_CLAUSE_RE.search(stem)):
+            return True
+    return total_cjk > 10 or (
+        cjk_segments >= 2 and total_cjk >= 6 and _CJK_PROSE_CLAUSE_RE.search(text) is not None
+    )
 
 
 def _iter_node_prefix_probes(
@@ -371,6 +637,24 @@ class ExplorationSubmission(BaseModel):
         description=EXPLORATION_NAME_FIELD_DESCRIPTION,
     )
 
+    @field_validator("name")
+    @classmethod
+    def validate_card_name(cls, value: str, info: ValidationInfo) -> str:
+        """Enforce `<= 64` display cells on new node names while allowing legacy persisted rows."""
+        if isinstance(info.context, Mapping) and (
+            info.context.get("from_storage") or info.context.get("allow_legacy_name")
+        ):
+            return value
+        width = cell_len(value)
+        if width > MAX_EXPLORATION_NAME_CELLS:
+            raise ValueError(
+                f"Node `name` is {width} display cells ({value!r}); keep it <= {MAX_EXPLORATION_NAME_CELLS} "
+                "display cells (at most 32 Chinese characters or 64 English characters), written "
+                "as a natural everyday phrase in the task's language stating which `#ID` it "
+                "builds on or merges and what concrete change it makes."
+            )
+        return value
+
     description: RequiredText = Field(
         description=(
             "Concise Markdown executive summary displayed at the top of `Work progress -> Proposal -> "
@@ -399,7 +683,6 @@ class ExplorationSubmission(BaseModel):
                 "2-4 sentence proposal summary text directly instead of a path."
             )
         return value
-
     parent_exploration_ids: list[RequiredText] = Field(
         default_factory=list,
         description=(
@@ -454,10 +737,7 @@ class ExplorationSubmission(BaseModel):
         default_factory=list,
         description=(
             "Optional session or mounted `knowledge/<category>/<slug>.md` (or companion "
-            "`<category>/<slug>/...`) paths whose full body you actually opened on disk and "
-            "verified, adopted, narrowed, or disproved (append ` (disproved)` when disproving or "
-            "narrowing a card; leave empty rather than copying unread paths from `index.md` or "
-            "prompt highlights)."
+            "`<category>/<slug>/...`) paths grounded, narrowed, or disproved by this node."
         ),
     )
     probe_command: str = Field(
@@ -514,7 +794,10 @@ class ExplorationSubmission(BaseModel):
                 disproved_by_path[norm] = disproved
             elif disproved:
                 disproved_by_path[norm] = True
-        return [f"{path} (disproved)" if disproved_by_path[path] else path for path in ordered]
+        return [
+            f"{path} (disproved)" if disproved_by_path[path] else path
+            for path in ordered
+        ]
 
 
 class ExplorationItem(ExplorationSubmission):
@@ -643,6 +926,7 @@ class ExplorationItem(ExplorationSubmission):
             "`shared/target_profile.md` claim with primary counter-evidence."
         ),
     )
+    adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     workgroup_name: SingleLineText | None = None
     explorer_name: SingleLineText | None = None
     explorer_model: SingleLineText | None = None
@@ -665,6 +949,19 @@ class ExplorationItem(ExplorationSubmission):
     def strip_causal_notes(cls, value: str) -> str:
         """Strip outer whitespace from post-run causal reconciliation and counter-evidence notes."""
         return value.strip()
+
+    @property
+    def adoptable_conditions(self) -> list[str]:
+        """Return canonical condition names backed by global `valid` metrics with zero failed rows.
+
+        Consumed by `submit_next_action`, `CheckerAgent`, and reporting views so global
+        condition-adopting `mature` promotions require aligned canonical measurements, while
+        pure-`reference` screens or scoped ladder wins (`scope != 'global'`) promote with
+        `adopted_conditions=[]` as orthogonal stepping stones.
+        """
+        if not self.experiment_result:
+            return []
+        return adoptable_conditions_for_measurements(self.measurements)
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -885,14 +1182,8 @@ class ExecutionEfficiencySummary:
 
 def summarize_execution_efficiency(
     items: Sequence[ExplorationItem],
-    *,
-    include_reused: bool = False,
 ) -> ExecutionEfficiencySummary:
-    """Aggregate `hot_reload / warm_reuse / cold_start` counts and load/eval times.
-
-    Defaults to session-native items (`include_reused=False`) for live reporting; pass
-    `include_reused=True` when falling back to `--reference`-adopted runs before native runs land.
-    """
+    """Aggregate session-native `hot_reload / warm_reuse / cold_start` counts and load/eval times."""
     total_runs = 0
     hot_n = 0
     warm_n = 0
@@ -925,7 +1216,7 @@ def summarize_execution_efficiency(
                 eval_secs += float(active_s)
 
     for item in items:
-        if (not include_reused and item.reused_from is not None) or item.status == "rejected":
+        if item.reused_from is not None or item.status == "rejected":
             continue
         for stage in item.prior_stage_evaluations:
             if (
@@ -972,89 +1263,60 @@ def summarize_evaluation_turnaround_telemetry(
     *,
     oldest_queued_wait_seconds: int = 0,
 ) -> str:
-    """Summarize domain-neutral `t_screen / t_full` ratio, startup share, warm/hot reuse, and queue wait.
-
-    Prioritizes session-native measurements per tier (`screen` / `full`) and falls back to
-    `--reference`-adopted (`reused_from`) runs for any tier or efficiency split not yet observed
-    natively so `--reference` sessions surface turnaround economics from Turn 1.
-    """
-    native_screen_durs: list[float] = []
-    native_full_durs: list[float] = []
-    reused_screen_durs: list[float] = []
-    reused_full_durs: list[float] = []
+    """Summarize domain-neutral `t_screen / t_full` ratio, startup share, warm/hot reuse, and queue wait."""
+    screen_durs: list[float] = []
+    full_durs: list[float] = []
 
     def record_run(
         dur: float | None,
         load_s: float | None,
         active_s: float | None,
         measurements: Sequence[ExperimentMetricResult],
-        *,
-        is_reused: bool,
     ) -> None:
         eff_dur = float(dur or 0.0) or (float(load_s or 0.0) + float(active_s or 0.0))
         if eff_dur <= 0.0:
             return
-        target_full = reused_full_durs if is_reused else native_full_durs
-        target_screen = reused_screen_durs if is_reused else native_screen_durs
         if any(m.status == "valid" and m.value is not None for m in measurements):
-            target_full.append(eff_dur)
+            full_durs.append(eff_dur)
         elif any(m.status == "reference" and m.value is not None for m in measurements):
-            target_screen.append(eff_dur)
+            screen_durs.append(eff_dur)
 
     for item in items:
-        if item.status == "rejected":
+        if item.reused_from is not None or item.status == "rejected":
             continue
-        is_reused = item.reused_from is not None
         for st in item.prior_stage_evaluations:
             record_run(
                 st.duration_seconds,
                 st.startup_load_seconds,
                 st.active_eval_seconds,
                 st.measurements,
-                is_reused=is_reused,
             )
         record_run(
             item.experiment_duration_seconds,
             item.startup_load_seconds,
             item.active_eval_seconds,
             item.measurements,
-            is_reused=is_reused,
         )
 
     exec_eff = summarize_execution_efficiency(items)
-    used_reused_eff = False
-    if exec_eff.total_runs == 0:
-        reused_eff = summarize_execution_efficiency(items, include_reused=True)
-        if reused_eff.total_runs > 0:
-            exec_eff = reused_eff
-            used_reused_eff = True
-
-    used_reused_screen = not native_screen_durs and bool(reused_screen_durs)
-    used_reused_full = not native_full_durs and bool(reused_full_durs)
-    recent_screen = (native_screen_durs or reused_screen_durs)[-8:]
-    recent_full = (native_full_durs or reused_full_durs)[-8:]
+    recent_screen, recent_full = screen_durs[-8:], full_durs[-8:]
     t_screen = round(float(median(recent_screen))) if recent_screen else None
     t_full = round(float(median(recent_full))) if recent_full else None
     ratio = (float(t_screen) / float(t_full)) if (t_screen is not None and t_full) else None
 
     clauses: list[str] = []
-    screen_origin = ", --reference" if used_reused_screen else ""
-    full_origin = ", --reference" if used_reused_full else ""
     if t_screen is not None and t_full is not None and ratio is not None:
         clauses.append(
-            f"recent `screen` median {t_screen}s (n={len(recent_screen)}{screen_origin}) vs "
-            f"`full` median {t_full}s (n={len(recent_full)}{full_origin}), `t_screen/t_full`={ratio:.2f}"
+            f"recent `screen` median {t_screen}s (n={len(recent_screen)}) vs `full` median {t_full}s "
+            f"(n={len(recent_full)}), `t_screen/t_full`={ratio:.2f}"
         )
     elif t_full is not None:
-        clauses.append(
-            f"recent `full` median {t_full}s (n={len(recent_full)}{full_origin}, 0 `screen` runs)"
-        )
+        clauses.append(f"recent `full` median {t_full}s (n={len(recent_full)}, 0 `screen` runs)")
     elif t_screen is not None:
         clauses.append(
-            f"recent `screen` median {t_screen}s (n={len(recent_screen)}{screen_origin}, 0 `full` runs)"
+            f"recent `screen` median {t_screen}s (n={len(recent_screen)}, 0 `full` runs)"
         )
 
-    eff_origin = " (--reference)" if used_reused_eff else ""
     span = exec_eff.startup_load_seconds + exec_eff.active_eval_seconds
     startup_share = (
         (exec_eff.startup_load_seconds / span) if (exec_eff.timed_runs > 0 and span > 0.0) else None
@@ -1062,12 +1324,12 @@ def summarize_evaluation_turnaround_telemetry(
     if startup_share is not None:
         clauses.append(
             f"startup/load share {round(startup_share * 100.0)}% ({round(exec_eff.startup_load_seconds)}s startup vs "
-            f"{round(exec_eff.active_eval_seconds)}s active eval across {exec_eff.timed_runs} timed run(s){eff_origin})"
+            f"{round(exec_eff.active_eval_seconds)}s active eval across {exec_eff.timed_runs} timed run(s))"
         )
     if exec_eff.classified_runs > 0:
         hit_pct = round(exec_eff.warm_or_hot_runs / exec_eff.classified_runs * 100.0)
         clauses.append(
-            f"warm/hot reuse {hit_pct}% ({exec_eff.warm_or_hot_runs}/{exec_eff.classified_runs}{eff_origin})"
+            f"warm/hot reuse {hit_pct}% ({exec_eff.warm_or_hot_runs}/{exec_eff.classified_runs})"
         )
     if oldest_queued_wait_seconds > 0:
         clauses.append(f"oldest queued wait {oldest_queued_wait_seconds}s")
@@ -1110,7 +1372,9 @@ def format_item_execution_efficiency(
         load_s = round(float(item.startup_load_seconds or 0.0), 1)
         act_s = round(float(item.active_eval_seconds or 0.0), 1)
         parts.append(
-            f"加载 {load_s:g}s，评测 {act_s:g}s" if is_zh else f"load {load_s:g}s, eval {act_s:g}s"
+            f"加载 {load_s:g}s，评测 {act_s:g}s"
+            if is_zh
+            else f"load {load_s:g}s, eval {act_s:g}s"
         )
     return ("，" if is_zh else ", ").join(parts)
 
@@ -1133,18 +1397,18 @@ def _is_valid_finite_number(value: object) -> bool:
     )
 
 
-def canonical_valid_conditions(
+def adoptable_conditions_for_measurements(
     measurements: Sequence[ExperimentMetricResult],
-) -> tuple[str, ...]:
-    """Return canonical global conditions backed by finite `status='valid'` metrics with zero failed rows.
+) -> list[str]:
+    """Return canonical conditions backed by global `valid` metrics with zero failed/invalid rows.
 
-    A condition qualifies when it has at least one global-scoped (`scope` empty or `'global'`)
+    A condition is adoptable when it has at least one global-scoped (`scope` empty or `'global'`)
     `status='valid'` measurement with a finite numeric value and zero disqualifying rows
     (`status='failed'`, value-less/non-finite/boolean `'valid'`, non-finite/boolean `'reference'`,
     or any status outside `('valid', 'reference')`) under the same condition. Co-located finite or
     value-less `status='reference'` diagnostic rows (such as `runtime_seconds`) and scoped
-    breakdown rows neither qualify on their own nor disqualify a condition already backed by
-    global `valid` primary metrics.
+    breakdown rows neither grant global adoptability on their own nor disqualify a condition
+    already backed by global `valid` primary metrics.
     """
     has_canonical_valid: dict[str, bool] = {}
     disqualified: set[str] = set()
@@ -1163,16 +1427,11 @@ def canonical_valid_conditions(
                 disqualified.add(condition)
         else:
             disqualified.add(condition)
-    return tuple(
+    return [
         condition
         for condition, has_valid in has_canonical_valid.items()
         if has_valid and condition not in disqualified
-    )
-
-
-def has_canonical_valid_measurements(item: ExplorationItem) -> bool:
-    """Return `True` when `item` records at least one canonical global `status='valid'` condition."""
-    return bool(canonical_valid_conditions(item.measurements))
+    ]
 
 
 def exploration_item_directory(
@@ -1180,19 +1439,10 @@ def exploration_item_directory(
     exploration_id: str,
     name: str,
 ) -> Path:
-    """Return `<explorations_directory>/<encoded-id>-<sanitized-name>` within filesystem byte limits."""
+    """Return `<explorations_directory>/<encoded-id>-<sanitized-name>` for one exploration item."""
     key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
     label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
-    prefix = f"{key}-"
-    max_label_bytes = max(16, _MAX_EXPLORATION_DIR_NAME_BYTES - len(prefix.encode("utf-8")))
-    encoded_label = label.encode("utf-8")
-    if len(encoded_label) > max_label_bytes:
-        raw_candidate = explorations_directory / f"{prefix}{label}"
-        with suppress(OSError):
-            if raw_candidate.is_dir():
-                return raw_candidate
-        label = encoded_label[:max_label_bytes].decode("utf-8", errors="ignore").rstrip(" .") or "-"
-    return explorations_directory / f"{prefix}{label}"
+    return explorations_directory / f"{key}-{label}"
 
 
 def format_seconds(seconds: int) -> str:
@@ -1228,12 +1478,8 @@ def normalize_knowledge_ref_entry(
     text = " ".join(str(raw_entry).strip().split()).strip("`'\"")
     if not text:
         return "", False
-    explicit_disproved = False
-    if _EXPLICIT_DISPROVED_PREFIX_RE.search(text):
-        explicit_disproved = True
-        text = _EXPLICIT_DISPROVED_PREFIX_RE.sub("", text).strip().strip("`'\"")
-    if _EXPLICIT_DISPROVED_SUFFIX_RE.search(text):
-        explicit_disproved = True
+    explicit_disproved = bool(_EXPLICIT_DISPROVED_SUFFIX_RE.search(text))
+    if explicit_disproved:
         text = _EXPLICIT_DISPROVED_SUFFIX_RE.sub("", text).strip().strip("`'\"")
     normalized = text.replace("\\", "/").strip()
     while normalized.startswith("./"):
@@ -1253,17 +1499,11 @@ def normalize_knowledge_ref_entry(
             rel_knowledge = normalized[pos + 1 :]
             break
     if not rel_knowledge and allow_bare_category:
-        trimmed = normalized.rstrip(".,;:!?)]}'\"`")
-        match = _BARE_KNOWLEDGE_REL_RE.match(trimmed)
+        match = _BARE_KNOWLEDGE_REL_RE.match(normalized)
         if match is not None:
             rel_body = match.group(1)
-            parts = rel_body.split("/")
-            head = parts[0].lower()
-            tail_name = parts[-1].lower()
-            if (
-                head not in NON_KNOWLEDGE_BARE_PREFIXES
-                and tail_name not in _NON_KNOWLEDGE_BARE_FILENAMES
-            ):
+            head = rel_body.split("/", 1)[0].lower()
+            if head not in _NON_KNOWLEDGE_BARE_PREFIXES:
                 rel_knowledge = f"knowledge/{rel_body}"
     rel_knowledge = rel_knowledge.rstrip(".,;:!?)]}'\"`")
     if not rel_knowledge or rel_knowledge.lower().endswith("/index.md"):

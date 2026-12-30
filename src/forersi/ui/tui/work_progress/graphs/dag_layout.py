@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Pure parent-aligned DAG layout, metric card formatters, and `RenderedCard` geometry models."""
+"""Pure parent-aligned DAG layout, metric card formatters, and pre-baked `RenderedCard` frames."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -26,25 +25,29 @@ from forersi.reporting import (
     format_improvement_percent,
     improvement_percent,
 )
-from forersi.ui.tui.work_progress.graphs.canvas_geometry import node_midpoint
-from forersi.ui.tui.work_progress.graphs.sidecar_models import (
+from forersi.ui.tui.work_progress.graphs.canvas_view import (
+    BakedCometBox,
+    bake_comet_box,
+    node_midpoint,
+    padded_card_line,
+)
+from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CheckerVerdictNode,
     KnowledgeCardNode,
     WatchdogAuditNode,
 )
 from forersi.ui.tui.work_progress.i18n import (
+    COLOR_GREEN,
+    COLOR_LAVENDER,
+    COLOR_LIME,
     COLOR_SKY,
     DisplayStatus,
     compact_metric_unit,
 )
-from forersi.ui.tui.work_progress.session.node_projection import ProvisionalNode
 from forersi.ui.tui.work_progress.session.node_timing import ActiveNodePhase
 from forersi.ui.tui.work_progress.session.subworkflows import NodeInnerSession
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-
-if TYPE_CHECKING:
-    from forersi.ui.tui.work_progress.graphs.canvas_view import BakedCometBox
 
 __all__ = [
     "BOX_WIDTH",
@@ -56,13 +59,16 @@ __all__ = [
     "MAX_CARD_METRIC_ROWS",
     "MAX_ELASTIC_BOX_WIDTH",
     "ROW_GAP",
+    "STATUS_GLYPHS",
     "WATCHDOG_BOX_WIDTH",
     "WATCHDOG_CARD_HEIGHT",
     "WATCHDOG_GUTTER_WIDTH",
     "CardMetricRow",
     "GraphNode",
+    "ProvisionalNode",
     "RenderedCard",
     "abbreviate_metric_name",
+    "bake_node_card",
     "cell_width",
     "compact_condition_label",
     "filter_distinct_reference_measurements",
@@ -75,12 +81,31 @@ __all__ = [
     "layout_card_rows",
     "layout_parent_dag",
     "measure_card_natural_width",
+    "merge_branch_rows",
     "nodes_equal",
-    "normalize_card_title",
     "select_card_measurements",
     "wire_selection_id",
     "wrap_card_title",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisionalNode:
+    """Read-only view projection of an authoring seat working in a pre-node direction/study step."""
+
+    workgroup: str
+    agent: str
+    role: str
+    step: str
+    state: str = "running"
+    turn_started_at_seconds: float | None = None
+    model: str | None = None
+    effort: str | None = None
+    specialty: str | None = None
+    active_subagents: int = 0
+    max_subagents: int | None = None
+    prior_agents: tuple[str, ...] = ()
+    parent_anchor_ids: tuple[str, ...] = ()
 
 
 type GraphNode = (
@@ -107,6 +132,18 @@ _COLUMN_STEP = BOX_WIDTH + GUTTER_WIDTH
 ROW_GAP = 1
 CANVAS_PAD_X = 2
 CANVAS_PAD_Y = 1
+
+STATUS_GLYPHS: dict[DisplayStatus, str] = {
+    "pending_confirmation": "◌",
+    "approved": "●",
+    "rejected": "✕",
+    "exploring": "●",
+    "queued_for_experiment": "◷",
+    "experimenting": "●",
+    "blocked": "!",
+    "retired": "○",
+    "mature": "✓",
+}
 
 TRIVIAL_CONDITIONS: frozenset[str] = frozenset({"", "default", "overall", "all", "main"})
 STAT_TOKENS: frozenset[str] = frozenset(
@@ -520,6 +557,20 @@ def _place_column_toward_targets(
     return ys
 
 
+def merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int]:
+    """Return `count` symmetric attachment rows on the merge bus centered around `target_y`'s midpoint."""
+    center = node_midpoint(target_y, target_height)
+    if count <= 1:
+        return [center]
+    if count == 2:
+        return [center - 1, center + 1]
+    if count == 3:
+        return [center - 1, center, center + 1]
+    interior = max(1, target_height - 2)
+    start_offset = 1 + max(0, (interior - count) // 2)
+    return [target_y + min(interior, start_offset + idx) for idx in range(count)]
+
+
 def _graph_node_identity(node: GraphNode | None) -> str | None:
     """Return a canonical identity string across `ExplorationItem`, `ProvisionalNode`, `Path`, and sidecar nodes."""
     if node is None:
@@ -781,7 +832,7 @@ def _is_cjk_ideograph(ch: str) -> bool:
     )
 
 
-def normalize_card_title(title: str) -> str:
+def _normalize_card_title(title: str) -> str:
     """Collapse title whitespace while joining adjacent CJK glyphs without artificial spaces."""
     collapsed = " ".join(title.split())
     if not collapsed:
@@ -908,7 +959,7 @@ def wrap_card_title(
     max_lines: int = 2,
 ) -> tuple[str, ...]:
     """Wrap `title` naturally across `1..max_lines` full-width lines within `inner_width` cells."""
-    clean = normalize_card_title(title)
+    clean = _normalize_card_title(title)
     if not clean:
         return ("",)
     safe_inner = max(8, inner_width)
@@ -942,7 +993,7 @@ def measure_card_natural_width(
     header_left: str = "",
 ) -> int:
     """Return the outer card width needed for untruncated rows, clamped to `[min_width, max_width]`."""
-    clean_title = normalize_card_title(title)
+    clean_title = _normalize_card_title(title)
     title_label = f"{id_prefix} {clean_title}".strip() if id_prefix else clean_title
     title_cells = cell_width(title_label)
     max_inner = max(8, max_width - 4)
@@ -1271,7 +1322,8 @@ def layout_card_rows(
 ) -> tuple[Text, ...]:
     """Align one card's metric rows into `<label>  <value>  <delta> #anchor  <cumulative> #0` columns.
 
-    Called by `format_zoom_card_body_rows` once per card so the 1-3 rows share column widths. Anchor IDs appear only when some row compares against a non-`#0` node, and the
+    Called by `ExplorationGraph.card_body_rows` once per card so the 1-3 rows share column
+    widths. Anchor IDs appear only when some row compares against a non-`#0` node, and the
     right-aligned cumulative `#0` column only on rows whose anchor is such a parent (other rows
     leave it blank). When rows overflow `inner_width`, columns shrink in readability order
     (`CARD_ROW_FIT_STEPS`: gaps, the cumulative column, significant figures, units, anchors) and
@@ -1433,3 +1485,157 @@ def format_node_sessions_card_row(
         ),
         style=style,
     )
+
+
+def bake_node_card(card: RenderedCard) -> BakedCometBox:
+    """Pre-bake static and animated frames for an `ExplorationGraph` card with multi-row metrics."""
+    if card.mini:
+        clean_title = _normalize_card_title(card.title or card.status_label)
+        title_style = "bold" if card.selected else ("dim" if card.muted else "")
+        mini_row = padded_card_line(Text(clean_title, style=title_style, no_wrap=True), card.width)
+
+        def build_mini_interior(_spinner: str | None) -> list[Text]:
+            return [mini_row]
+
+        return bake_comet_box(
+            width=card.width,
+            height=card.height,
+            color=card.color,
+            selected=card.selected,
+            muted=card.muted,
+            working=card.working,
+            interior_builder=build_mini_interior,
+            header_left=card.header_left,
+            header_right=card.header_right,
+            header_right_style=card.header_right_style,
+        )
+
+    prefix_cells = (cell_width(card.id_prefix) + 1) if card.id_prefix else 0
+    if card.title_lines:
+        resolved_titles: Sequence[str] = card.title_lines
+    elif card.title.strip():
+        resolved_titles = wrap_card_title(
+            card.title,
+            max(8, card.width - 4 - prefix_cells),
+        )
+    else:
+        resolved_titles = ()
+    title_rows = [
+        format_title_row(card, line_text, show_prefix=(idx == 0))
+        for idx, line_text in enumerate(resolved_titles)
+    ]
+    # Metric rows carry their own semantic colors, so unadopted (`muted`) cards dim only their frame,
+    # title, and status line while measured rows still show official/screen and rise/drop at a glance.
+    rendered_body = [padded_card_line(row, card.width) for row in card.body_rows]
+
+    def build_interior(spinner: str | None) -> list[Text]:
+        return [*title_rows, format_status_row(card, spinner), *rendered_body]
+
+    return bake_comet_box(
+        width=card.width,
+        height=card.height,
+        color=card.color,
+        selected=card.selected,
+        muted=card.muted,
+        working=card.working,
+        interior_builder=build_interior,
+        header_left=card.header_left,
+        header_right=card.header_right,
+        header_right_style=card.header_right_style,
+    )
+
+
+def format_title_row(
+    card: RenderedCard,
+    line_text: str | None = None,
+    *,
+    show_prefix: bool = True,
+) -> Text:
+    """Build one left-aligned node title row inside `card.width`."""
+    clean_title = _normalize_card_title(card.title if line_text is None else line_text)
+    row = Text(no_wrap=True)
+    if show_prefix and card.id_prefix:
+        badge_style = (
+            f"bold {card.color}"
+            if card.color != "default" and (card.selected or not card.muted)
+            else ("bold" if card.selected else ("dim" if card.muted else "bold"))
+        )
+        row.append(card.id_prefix, style=badge_style)
+        if clean_title:
+            title_style = "bold" if card.selected else ("dim" if card.muted else "")
+            row.append(" " + clean_title, style=title_style)
+    else:
+        if card.muted and not card.selected:
+            title_style = "dim"
+        elif card.selected and card.color != "default":
+            title_style = f"bold {card.color}"
+        else:
+            title_style = "bold"
+        row.append(clean_title, style=title_style)
+    return padded_card_line(row, card.width)
+
+
+def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
+    """Build row 2 pairing status + total node duration on the left with lineage on the right."""
+    glyph = spinner if spinner is not None else card.status_glyph
+    if card.muted and not card.selected:
+        status_style = "dim"
+    elif card.color == "default":
+        status_style = "bold" if (card.selected or spinner is not None) else ""
+    elif (
+        card.selected
+        or spinner is not None
+        or card.color in (COLOR_GREEN, COLOR_LIME, COLOR_LAVENDER)
+    ):
+        status_style = f"bold {card.color}"
+    else:
+        status_style = card.color
+
+    status_head = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
+    tag_style = (
+        "dim"
+        if (card.muted and not card.selected)
+        else (
+            f"bold {card.lineage_style}"
+            if card.selected and card.lineage_style != "dim"
+            else card.lineage_style
+        )
+    )
+    right = Text(card.lineage_tag, style=tag_style, no_wrap=True) if card.lineage_tag else Text()
+    inner_width = max(8, card.width - 4)
+    min_gap = 2 if card.width <= 36 else 3
+    if right.plain:
+        max_right = max(4, inner_width - min_gap - 8)
+        if right.cell_len > max_right:
+            right.truncate(max_right, overflow="ellipsis")
+        max_left = max(8, inner_width - right.cell_len - min_gap)
+    else:
+        max_left = inner_width
+
+    if card.status_total_label:
+        total_style = (
+            "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
+        )
+        total_text = Text(card.status_total_label, style=total_style, no_wrap=True)
+        total_cells = total_text.cell_len
+        if status_head.cell_len + 2 + total_cells <= max_left:
+            left = Text.assemble(status_head, "  ", total_text)
+        elif status_head.cell_len + 1 + total_cells <= max_left:
+            left = Text.assemble(status_head, " ", total_text)
+        elif total_cells + 4 <= max_left:
+            status_head.truncate(max_left - 1 - total_cells, overflow="ellipsis")
+            left = Text.assemble(status_head, " ", total_text)
+        else:
+            left = Text.assemble(status_head, " ", total_text)
+            left.truncate(max_left, overflow="ellipsis")
+    else:
+        left = status_head
+        if left.cell_len > max_left:
+            left.truncate(max_left, overflow="ellipsis")
+
+    if not right.plain:
+        return padded_card_line(left, card.width)
+
+    gap = max(min_gap, inner_width - left.cell_len - right.cell_len)
+    combined = Text.assemble(left, " " * gap, right)
+    return padded_card_line(combined, card.width)

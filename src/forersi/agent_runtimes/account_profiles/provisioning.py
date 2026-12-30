@@ -27,7 +27,6 @@ from forersi.utils.paths import (
     merge_and_link_shared_subdir,
     read_json_object,
     remove_directory_tree,
-    safe_expanduser,
     unlink_link_or_junction,
     write_private_bytes,
     write_private_text,
@@ -58,7 +57,6 @@ from .inspection import (
 
 __all__ = [
     "HARNESS_AMBIENT_API_KEYS",
-    "HARNESS_AMBIENT_OAUTH_GATEWAY_VARS",
     "PROFILE_METADATA_FILENAME",
     "active_account_profile_id",
     "active_account_profile_stamp",
@@ -86,21 +84,10 @@ CLAUDE_SECRET_SETTINGS_KEYS: frozenset[str] = frozenset(
     {"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"}
 )
 HARNESS_AMBIENT_API_KEYS: dict[str, tuple[str, ...]] = {
-    "antigravity": ("GEMINI_API_KEY", "GEMINI_API_KEYS", "GOOGLE_API_KEY"),
+    "antigravity": ("GEMINI_API_KEY", "GEMINI_API_KEYS"),
     "codex": ("OPENAI_API_KEY", "OPENAI_API_KEYS"),
     "claude": (*CLAUDE_SECRET_ENV_KEYS, "ANTHROPIC_API_KEYS"),
     "pi": (*PI_AMBIENT_KEY_ENV_VARS, "PI_API_KEYS"),
-}
-HARNESS_AMBIENT_OAUTH_GATEWAY_VARS: dict[str, tuple[str, ...]] = {
-    "antigravity": ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL"),
-    "codex": ("OPENAI_BASE_URL",),
-    "claude": ("ANTHROPIC_BASE_URL",),
-    "pi": (
-        "GOOGLE_GEMINI_BASE_URL",
-        "GEMINI_API_BASE_URL",
-        "OPENAI_BASE_URL",
-        "ANTHROPIC_BASE_URL",
-    ),
 }
 PROFILE_STAMP_CACHE: dict[Path, tuple[int, int, tuple[str, int, int]]] = {}
 _CREDENTIAL_DIGEST_CACHE: dict[
@@ -172,12 +159,10 @@ def _resolve_primary_home_for_profiles_root(
     with suppress(OSError):
         if marker.is_file():
             raw_recorded = marker.read_text(encoding="utf-8", errors="replace").strip()
-            if (
-                raw_recorded
-                and (recorded_path := safe_expanduser(raw_recorded)) is not None
-                and recorded_path.is_dir()
-            ):
-                return recorded_path.resolve()
+            if raw_recorded:
+                recorded_path = Path(raw_recorded).expanduser()
+                if recorded_path.is_dir():
+                    return recorded_path.resolve()
     inferred = _infer_existing_primary_home(profiles_root, harness=harness)
     owner = inferred if inferred is not None else resolved_home
     if persist:
@@ -229,11 +214,8 @@ def is_promoted_profile_dir(profile_dir: Path) -> bool:
 
 def is_known_local_claude_profile(profile_path: str | Path, *, home: Path | None = None) -> bool:
     """Return whether `profile_path` is the local default `~/.claude` or an isolated Claude profile."""
-    expanded = safe_expanduser(profile_path)
-    if expanded is None:
-        return False
     try:
-        candidate = expanded.resolve()
+        candidate = Path(profile_path).expanduser().resolve()
     except OSError:
         return False
     if candidate == default_harness_config_dir("claude", home=home).resolve():
@@ -353,54 +335,35 @@ def write_active_profile_marker(
 
 
 def resolve_profile_config_dir(
-    harness_key: str,
-    profile_id: str | None = None,
-    *,
-    home: Path | None = None,
-    ensure_links: bool = False,
+    harness_key: str, profile_id: str | None = None, *, home: Path | None = None
 ) -> Path:
-    """Return the concrete configuration directory for `profile_id` (or active profile when `None`).
-
-    Pure read-only by default (`ensure_links=False`) with zero cross-process locks, directory
-    creation, or symlink writes so telemetry, cache-profile, and window-lifecycle queries never
-    contend on provisioning locks. Subprocess launch and provisioning paths pass
-    `ensure_links=True` to materialize `.signed-out`, sync isolated profile links, and ensure
-    default session subdirectories on demand.
-    """
+    """Return the concrete configuration directory for `profile_id` (or active profile when `None`)."""
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
     default_dir = default_harness_config_dir(normalized, home=resolved_home)
     if normalized in ISOLATED_PROFILE_HARNESSES:
         effective_id = resolve_effective_profile_id(normalized, profile_id, home)
         if effective_id == SIGNED_OUT_PROFILE_ID:
-            if ensure_links:
-                return _ensure_signed_out_directory(normalized, home=home)
-            return (harness_profiles_root(normalized, home=home) / ".signed-out").resolve()
+            return _ensure_signed_out_directory(normalized, home=home)
         isolated_dir = isolated_profiles_directory(normalized, home=home) / effective_id
         if effective_id != "default" and is_promoted_profile_dir(isolated_dir):
             resolved_isolated = isolated_dir.resolve()
-            if ensure_links:
-                sync_isolated_profile_links(normalized, resolved_isolated, default_dir)
+            sync_isolated_profile_links(normalized, resolved_isolated, default_dir)
             return resolved_isolated
-    if ensure_links:
-        if normalized == "antigravity":
-            for conv_subdir in ("conversations", "brain"):
-                target_subdir = default_dir / conv_subdir
-                try:
-                    target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                except OSError as error:
-                    logger.warning(
-                        "Could not create antigravity directory {}: {}", target_subdir, error
-                    )
-        elif normalized == "codex":
-            for session_subdir in ("sessions", "archived_sessions"):
-                target_subdir = default_dir / session_subdir
-                try:
-                    target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                except OSError as error:
-                    logger.warning(
-                        "Could not create codex directory {}: {}", target_subdir, error
-                    )
+    if normalized == "antigravity":
+        for conv_subdir in ("conversations", "brain"):
+            target_subdir = default_dir / conv_subdir
+            try:
+                target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as error:
+                logger.warning("Could not create antigravity directory {}: {}", target_subdir, error)
+    elif normalized == "codex":
+        for session_subdir in ("sessions", "archived_sessions"):
+            target_subdir = default_dir / session_subdir
+            try:
+                target_subdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as error:
+                logger.warning("Could not create codex directory {}: {}", target_subdir, error)
     return default_dir
 
 
@@ -423,41 +386,19 @@ def harness_launch_environment_overrides(
     if (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is None:
         return {}
     if staging_dir is not None:
-        unsets: dict[str, str | None] = dict.fromkeys(
-            (
-                *HARNESS_AMBIENT_API_KEYS.get(normalized, ()),
-                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS.get(normalized, ()),
-            )
-        )
+        unsets: dict[str, str | None] = dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
         return {**unsets, env_var: str(staging_dir.resolve())}
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if effective_id == "default":
         default_dir = default_harness_config_dir(normalized, home=resolved_home)
-        default_unsets: dict[str, str | None] = (
-            dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
-            if inspect_profile_directory(normalized, default_dir, is_default=True).has_oauth
-            else {}
-        )
         ambient = os.environ.get(env_var, "").strip()
-        if (
-            ambient
-            and (expanded_ambient := safe_expanduser(ambient)) is not None
-            and default_dir == expanded_ambient
-        ):
-            return {**default_unsets, env_var: ambient}
-        return {
-            **default_unsets,
-            env_var: None if normalized == "claude" else str(default_dir),
-        }
+        if ambient and default_dir == Path(ambient).expanduser():
+            return {env_var: ambient}
+        return {env_var: None} if normalized == "claude" else {env_var: str(default_dir)}
     target_dir = (
         _ensure_signed_out_directory(normalized, home=resolved_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
-        else resolve_profile_config_dir(
-            normalized,
-            effective_id,
-            home=resolved_home,
-            ensure_links=True,
-        )
+        else resolve_profile_config_dir(normalized, effective_id, home=resolved_home)
     )
     unsets = dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
     return {**unsets, env_var: str(target_dir)}
@@ -655,9 +596,29 @@ def ensure_agy_wrapper_home(
         if is_link_or_junction(gem_wrap):
             unlink_link_or_junction(gem_wrap)
         gem_wrap.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for existing_gem in list(gem_wrap.iterdir()):
-            if existing_gem.name != "antigravity-cli" and is_link_or_junction(existing_gem):
-                unlink_link_or_junction(existing_gem)
+
+        real_gem = real_home / ".gemini"
+        if not is_signed_out and real_gem.is_dir():
+            try:
+                gem_entries = list(real_gem.iterdir())
+            except OSError as error:
+                logger.warning("Failed to list {} for agy wrapper: {}", real_gem, error)
+                gem_entries = []
+            for entry in gem_entries:
+                if (
+                    entry.name
+                    in ("antigravity-cli", "antigravity", "antigravity-unified-session")
+                    or "oauth-token" in entry.name
+                ):
+                    continue
+                target = gem_wrap / entry.name
+                try:
+                    if entry.is_dir():
+                        link_directory(target, entry, replace_stale=True)
+                    elif entry.is_file() or entry.is_symlink():
+                        link_or_copy_shared_file(target, entry)
+                except OSError as error:
+                    logger.warning("Failed to link .gemini entry {} -> {}: {}", entry, target, error)
 
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not is_signed_out:
@@ -748,25 +709,26 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
         elif normalized == "codex":
             for session_subdir in ("sessions", "archived_sessions"):
                 _sync_shared_session_subdir(session_subdir)
-            shared_files = ("herdr-agent-state.sh",)
+            shared_dirs = ("skills", "rules", "memories", "memories_v2", "plugins", "packages")
+            shared_files = ("AGENTS.md", "hooks.json", "herdr-agent-state.sh")
             if not alternate_home_caller or (
                 not (profile_dir / "config.toml").is_file()
                 and (default_dir / "config.toml").is_file()
             ):
                 _sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
         elif normalized == "pi":
-            shared_dirs = ("bin",)
-            shared_files = ("settings.json", "models.json", "models-store.json")
-        elif normalized == "claude" and (
-            not alternate_home_caller
-            or (
+            shared_dirs = ("bin", "skills", "extensions", "prompts")
+            shared_files = ("settings.json", "models.json", "models-store.json", "trust.json")
+        elif normalized == "claude":
+            shared_dirs = ("skills", "hooks", "plugins", "agents", "commands")
+            shared_files = ("CLAUDE.md",)
+            if not alternate_home_caller or (
                 not (profile_dir / "settings.json").is_file()
                 and (default_dir / "settings.json").is_file()
-            )
-        ):
-            _sync_sanitized_claude_settings(
-                profile_dir / "settings.json", default_dir / "settings.json"
-            )
+            ):
+                _sync_sanitized_claude_settings(
+                    profile_dir / "settings.json", default_dir / "settings.json"
+                )
         for name in shared_dirs:
             target_link = profile_dir / name
             if alternate_home_caller and target_link.exists():
@@ -910,15 +872,12 @@ def _agy_launch_environment_overrides(
     default_dir = default_harness_config_dir("antigravity", home=host_home)
     if staging_dir is not None:
         resolved_staging = staging_dir.resolve()
+        sync_isolated_profile_links("antigravity", resolved_staging, default_dir)
         wrapper_home = ensure_agy_wrapper_home(
             resolved_staging.name, resolved_staging, home=host_home
         )
         unsets: dict[str, str | None] = dict.fromkeys(
-            (
-                *HARNESS_AMBIENT_API_KEYS["antigravity"],
-                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["antigravity"],
-                "AGY_ADC_AUTH",
-            )
+            (*HARNESS_AMBIENT_API_KEYS["antigravity"], "AGY_ADC_AUTH")
         )
         return {
             **unsets,
@@ -932,11 +891,7 @@ def _agy_launch_environment_overrides(
     if effective_id == "default":
         seed_default_agy_file_token(default_dir, home=host_home)
         ensure_agy_onboarding_complete(default_dir)
-        overrides: dict[str, str | None] = {}
-        if (default_dir / AGY_FILE_TOKEN_FILENAME).is_file():
-            overrides[AGY_FORCE_FILE_TOKEN_ENV] = "true"
-        if inspect_profile_directory("antigravity", default_dir, is_default=True).has_oauth:
-            overrides.update(dict.fromkeys(HARNESS_AMBIENT_API_KEYS["antigravity"]))
+        overrides: dict[str, str | None] = {AGY_FORCE_FILE_TOKEN_ENV: "true"}
         with suppress(OSError):
             if Path.home().expanduser().resolve() != host_home:
                 overrides["HOME"] = str(host_home)

@@ -39,12 +39,10 @@ use crate::config::{
 };
 #[cfg(test)]
 use crate::input::raw_input::RawInputEvent;
-#[cfg(test)]
-use crate::protocol::ClientMousePosition;
 use crate::protocol::{
-    ClientMessage, ClientPaneInputEvent, ClientShellSnapshot, ClientShellTab, ClientShellWorkspace,
-    ClientSurfaceSize, FrameData, PaneSurfaceFrame, SemanticNotification, SemanticNotificationKind,
-    SemanticNotificationSound,
+    ClientMessage, ClientMousePosition, ClientPaneInputEvent, ClientShellSnapshot, ClientShellTab,
+    ClientShellWorkspace, ClientSurfaceSize, FrameData, PaneSurfaceFrame, SemanticNotification,
+    SemanticNotificationKind, SemanticNotificationSound,
 };
 
 fn target_event_message(target: ClientInputTarget, event: ClientPaneInputEvent) -> ClientMessage {

@@ -117,8 +117,8 @@ def build_walkthrough_renderable(
                 else ""
             )
             verdict_prose.append(
-                "Python/Jinja2 语法与继承、状态图可达性与出口工具对齐、FastMCP 工具签名、"
-                f"提示词渲染截面与只读引用快照均已核验{coupled_note}。"
+                "Python 调用点到 Jinja2 契约绑定、双向 MCP 工具对齐、状态门闩闭合、"
+                f"异步事件循环阻塞图与只读引用快照均已核验{coupled_note}。"
             )
         else:
             coupled_note = (
@@ -127,15 +127,14 @@ def build_walkthrough_renderable(
                 else ""
             )
             verdict_prose.append(
-                "Python/Jinja2 syntax and template inheritance, StateGraph reachability and "
-                "exit-tool parity, FastMCP tool schemas, rendered cross-sections, and reference "
-                f"snapshots verified{coupled_note}."
+                "Python->Jinja2 call-site bindings, bidirectional MCP tool parity, state-latch "
+                f"closure, async blocking call-graph, and reference snapshots verified{coupled_note}."
             )
 
     action_row = Text(no_wrap=True)
     action_row.append_text(
         format_action_button(
-            "查看状态图与工具" if zh else "Open State & Tools",
+            "查看静态探测与工具" if zh else "Open Probes & Tools",
             action="app.switch_tab('contracts')",
             color=COLOR_BLUE,
         )
@@ -213,7 +212,7 @@ def build_walkthrough_renderable(
             running_msg.append(
                 f"已挂载目标工作流包、继承父包、{len(bundle.runtime_dep_files)} 个运行时依赖模块、"
                 f"{total_sections} 个未折叠提示词截面与 prompt_growth.md，仅开放只读浏览工具 (read/grep/find/ls)。"
-                "等待期间可按 2 或 3 查看状态图与工具、INDEX.md 与完整提示词。"
+                "等待期间可按 2 或 3 查看静态探测表、INDEX.md 与完整提示词。"
             )
         else:
             running_msg.append(
@@ -225,8 +224,8 @@ def build_walkthrough_renderable(
                 f"Mounted 0o400 workflow Python/Jinja2 package, MRO parents, "
                 f"{len(bundle.runtime_dep_files)} runtime dependency modules, "
                 f"{total_sections} unfolded cross-sections, and prompt_growth.md with read-only "
-                "file tools (read/grep/find/ls). Press 2 or 3 anytime to browse state graphs, "
-                "tools, INDEX.md, and prompts."
+                "file tools (read/grep/find/ls). Press 2 or 3 anytime to browse static probes, "
+                "INDEX.md, and prompts."
             )
         blocks.append(OverviewNoteBlock(running_msg, rail_text="  │ "))
     elif phase == "error":
@@ -337,7 +336,7 @@ def build_contracts_renderable(
     bundle: WorkflowCheckBundle,
     language: UiLanguage,
 ) -> Group:
-    """Build Tab 2: StateGraph & supervisory turn-gate topologies and live FastMCP tool schemas."""
+    """Build Tab 2: StateGraphs, latch closure, capacity valuation, async audit, wakeups, & tools."""
     zh = language == "zh"
     blocks: list[RenderableType] = []
     inner = bundle.coupled_inner_bundle

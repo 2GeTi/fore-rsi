@@ -73,24 +73,10 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     set_quota_auto_resume_enabled,
 )
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
-from forersi.workflow_runtimes.runtime.operator_pause import read_operator_pause_state
-from forersi.workflow_runtimes.runtime.session_records import (
-    display_session_name,
-    host_log_path,
-    read_workflow_session,
-    runtime_directory,
-    session_record_file,
-)
-from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-_ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = (
-    "quota",
-    "auth",
-    "budget",
-    "deadline",
-    "spend_pause",
-    "fault",
-)
+_ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = ("quota", "auth", "budget", "deadline", "fault")
 
 __all__ = [
     "PauseAlertResolution",
@@ -192,14 +178,6 @@ def diagnose_session_pause(
             paused_at=paused_at,
         )
         quota_inspection = (det_reset, switched_ready)
-    spend_checkpoint_pause: tuple[float, float] | None = None
-    if (
-        session_directory is not None
-        and task_stop is None
-        and state_value in ("stopped", "paused")
-        and (not compact_raw or is_controlled_operator_stop_reason(compact_raw))
-    ):
-        spend_checkpoint_pause = read_operator_pause_state(session_directory).triggered_pause
     return summarize_pause_reason(
         state_value=state_value,
         stop_reason=stop_reason,
@@ -211,7 +189,6 @@ def diagnose_session_pause(
         auto_resume_enabled=auto_resume_enabled,
         quota_inspection=quota_inspection,
         ssh_disconnect_error=ssh_disconnect_error,
-        spend_checkpoint_pause=spend_checkpoint_pause,
     )
 
 
@@ -415,7 +392,7 @@ def _format_delegated_headline(target: PauseAlertTarget, language: UiLanguage) -
     headline = " ".join((diagnostic.short_masthead or diagnostic.title).split())
     if target.is_delegated:
         sep = "：" if language == "zh" else ": "
-        headline = f"{display_session_name(target.session_directory)}{sep}{headline}"
+        headline = f"{WorkflowRunner.display_session_name(target.session_directory)}{sep}{headline}"
     return headline
 
 
@@ -668,8 +645,6 @@ def format_global_alert_metadata(
     if target is None:
         return ("", "")
     diagnostic = target.diagnostic
-    if diagnostic.kind == "spend_pause":
-        return ("", "")
     kind = (
         "quota_ready"
         if (diagnostic.kind == "quota" and diagnostic.quota_reset_due)
@@ -704,9 +679,11 @@ def resolve_child_pause_diagnostic(
         if child_directory.parent == subworkflows_root:
             continue
         child_stop = read_task_stop(child_directory)
-        child_workflow = read_workflow_session(child_directory) or {}
+        child_workflow = WorkflowRunner.read_workflow_session(child_directory) or {}
         raw_state = str(child_workflow.get("state") or child.state or "")
-        workflow_signature = file_stat_signature(session_record_file(child_directory))
+        workflow_signature = file_stat_signature(
+            WorkflowRunner.runtime_directory(child_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        )
         child_auto_resume = effective_quota_auto_resume_enabled(
             child_directory,
             fallback_enabled=resolved_root_auto and child.managed,
@@ -869,12 +846,14 @@ def _load_pause_detail_context(target: PauseAlertTarget) -> _PauseDetailContext:
             diagnostic.kind
         )
     ):
-        preserved = read_preserved_pause_member_states(runtime_directory(session_dir))
+        preserved = read_preserved_pause_member_states(
+            WorkflowRunner.runtime_directory(session_dir)
+        )
         actor_member = next(
             (f"{wg}/{ag}" for (wg, ag), st in preserved.items() if st == desired),
             None,
         )
-    candidate_log = host_log_path(session_dir)
+    candidate_log = WorkflowRunner.host_log_path(session_dir)
     log_path = candidate_log if candidate_log.is_file() else None
     log_excerpt = (
         _extract_recent_log_error_block(candidate_log, already_shown=diagnostic.full_detail)
@@ -1096,11 +1075,11 @@ def render_overview_pause_card(
                 expanded=show_full,
                 expand_label=app.tr("Expand"),
                 collapse_label=app.tr("Collapse"),
-                action=f"toggle_section('overview:pause_diag_full', {default_flag})",
+                action=f"app.toggle_section('overview:pause_diag_full', {default_flag})",
                 color=accent,
             )
         )
-    actions.append(format_action_button(app.tr("Details (d)"), action="app.open_pause_details"))
+    actions.append(format_action_button(app.tr("Details [d]"), action="app.open_pause_details"))
     actions.append(format_action_button(app.tr("Copy details"), action="app.copy_pause_details"))
     if diagnostic.actor_member and "/" in diagnostic.actor_member:
         wg_name, ag_name = diagnostic.actor_member.split("/", 1)
@@ -1156,7 +1135,7 @@ async def _copy_to_system_clipboard_async(payload: str) -> None:
 def copy_to_clipboard_nonblocking(app: Any, payload: str) -> None:
     """Emit immediate OSC 52 clipboard sequence and dispatch non-blocking async OS fallback."""
     app.copy_to_clipboard(payload)
-    spawn_fn = getattr(app, "spawn_background_task", None)
+    spawn_fn = getattr(app, "_spawn_background_task", None)
     if callable(spawn_fn):
         spawn_fn(_copy_to_system_clipboard_async(payload))
 
@@ -1167,7 +1146,7 @@ def _format_pause_detail_copy_text(context: _PauseDetailContext, language: UiLan
     diag = target.diagnostic
     lines = [diag.title]
     if target.is_delegated:
-        session_name = display_session_name(target.session_directory)
+        session_name = WorkflowRunner.display_session_name(target.session_directory)
         lines.append(
             f"{translate('Inner session', language)}: {session_name} ({target.session_directory})"
         )
@@ -1290,7 +1269,7 @@ class PauseDetailModal(ModalScreen[str | None]):
             meta_rows.append(
                 (
                     self._tr("Inner session"),
-                    display_session_name(target.session_directory),
+                    WorkflowRunner.display_session_name(target.session_directory),
                     f"bold {COLOR_SKY}",
                 )
             )
@@ -1323,7 +1302,7 @@ class PauseDetailModal(ModalScreen[str | None]):
         header = Text.assemble((f"{diag.glyph} {diag.title}", f"bold {accent}"))
         if target.is_delegated:
             header.append(
-                f"  ({display_session_name(target.session_directory)})",
+                f"  ({WorkflowRunner.display_session_name(target.session_directory)})",
                 style=COLOR_SKY,
             )
 
@@ -1346,9 +1325,9 @@ class PauseDetailModal(ModalScreen[str | None]):
             utility_buttons.append(
                 _btn(self._tr("Open {member} →").format(member=short_member), "pause-detail-member")
             )
-        utility_buttons.append(_btn(self._tr("Copy (c)"), "pause-detail-copy"))
+        utility_buttons.append(_btn(self._tr("Copy [c]"), "pause-detail-copy"))
 
-        primary_buttons = [_btn(self._tr("Close (Esc)"), "pause-detail-close")]
+        primary_buttons = [_btn(self._tr("Close [Esc]"), "pause-detail-close")]
         if self.primary_label:
             primary_buttons.append(_btn(self.primary_label, "pause-detail-recover", primary=True))
 

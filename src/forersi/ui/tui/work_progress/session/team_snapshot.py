@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Pure read-only Agent Team topology snapshot, logical seat consolidation, and OAuth pool model."""
+"""Pure read-only Agent Team snapshot, logical seat consolidation, and affinity layout model."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from forersi.agent_runtimes.account_profiles import (
     match_seat_assignment,
     normalize_member_base_seat,
 )
-from forersi.agent_runtimes.pane_state import (
+from forersi.agent_runtimes.base_runtime import (
     PAUSED_PANE_STATES,
     TERMINAL_PANE_STATES,
     resolve_inactive_member_state,
@@ -25,40 +25,73 @@ from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     split_member_reference,
 )
-from forersi.reporting import BASELINE_ID
+from forersi.config import UiLanguage
+from forersi.reporting import BASELINE_ID, ComparisonKey, MeasuredBaseline
+from forersi.ui.tui.work_progress.graphs.canvas_view import (
+    LINE_DOWN,
+    LINE_LEFT,
+    LINE_RIGHT,
+    LINE_UP,
+)
+from forersi.ui.tui.work_progress.graphs.dag_layout import STATUS_GLYPHS, ProvisionalNode
+from forersi.ui.tui.work_progress.i18n import (
+    ACTIVE_STATUSES,
+    COLOR_AMBER,
+    COLOR_BLUE,
+    COLOR_SKY,
+    COLOR_SLATE,
+    STATUS_STYLES,
+    DisplayStatus,
+    LiveItemSubphase,
+    provisional_step_label,
+    resolve_node_display_color,
+    translate,
+)
 from forersi.ui.tui.work_progress.session.node_timing import (
     SessionPhaseTimingContext,
     is_co_lease_standby_node,
+    minute_display_bucket,
+    provisional_timing_signature,
+    resolve_node_phase_timings,
+    resolve_provisional_elapsed_seconds,
 )
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, SessionProgress
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 
 if TYPE_CHECKING:
-    from forersi.ui.tui.work_progress.graphs.sidecar_models import (
+    from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
         CompanionSidecarBundle,
         TeamContextCard,
     )
 
 __all__ = [
-    "PASSIVE_MEMBER_STEPS",
-    "POST_NODE_STEPS",
-    "SETTLED_ITEM_STATUSES",
     "AgentMemberSnapshot",
     "AgentTeamSnapshot",
+    "NodeStatusProjection",
+    "NodeVisualState",
+    "OAuthPoolFamilySnapshot",
     "OAuthPoolSummarySnapshot",
     "QuotaNoticeSnapshot",
+    "build_active_nodes_timing_signature",
     "build_agent_team_snapshot",
+    "build_node_status_projection",
     "count_working_members",
     "effective_member_state",
     "format_oauth_pool_family_counts",
+    "has_current_round_evaluation",
     "humanize_custom_step",
-    "member_number_key",
+    "item_matches_provisional_seat",
+    "layout_pool_columns",
+    "order_stage_columns_by_affinity",
+    "partition_team_workgroups",
+    "resolve_provisional_visual",
+    "route_bus_wire",
 ]
 
 _REPORT_STEM_RE = re.compile(r"^(.+)-review-\d+\.md$")
-SETTLED_ITEM_STATUSES: frozenset[str] = frozenset({"mature", "retired", "rejected"})
-PASSIVE_MEMBER_STEPS: frozenset[str] = frozenset(
+_SETTLED_ITEM_STATUSES: frozenset[str] = frozenset({"mature", "retired", "rejected"})
+_PASSIVE_MEMBER_STEPS: frozenset[str] = frozenset(
     {
         "await_experiment",
         "blind_check",
@@ -68,7 +101,7 @@ PASSIVE_MEMBER_STEPS: frozenset[str] = frozenset(
         "await_instruction",
     }
 )
-POST_NODE_STEPS: frozenset[str] = PASSIVE_MEMBER_STEPS | frozenset(
+_POST_NODE_STEPS: frozenset[str] = _PASSIVE_MEMBER_STEPS | frozenset(
     {
         "settle_turn",
         "conclude_exploration",
@@ -84,6 +117,17 @@ POST_NODE_STEPS: frozenset[str] = PASSIVE_MEMBER_STEPS | frozenset(
         "pass2_craft_and_verdict",
     }
 )
+_SUBPHASE_LABEL_KEYS: dict[LiveItemSubphase, str] = {
+    "reviewing": "Reviewing",
+    "queued_for_review": "Queued for review",
+    "awaiting_conclusion": "Awaiting conclusion",
+    "awaiting_closeout": "Awaiting closeout",
+    "monitoring_inner": "Monitoring inner run",
+    "awaiting_instruction": "Awaiting instruction",
+    "awaiting_quota": "Awaiting quota",
+    "awaiting_auth": "Sign in required",
+    "awaiting_slot": "Awaiting slot",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -419,7 +463,7 @@ def build_agent_team_snapshot(
         item.exploration_id
         for item in items
         if item.exploration_id is not None
-        and (item.status in SETTLED_ITEM_STATUSES or bool(item.branch_stop_reason))
+        and (item.status in _SETTLED_ITEM_STATUSES or bool(item.branch_stop_reason))
     }
     raw_member_states: dict[str, str] = {}
     live_checker_cids: list[str] = []
@@ -477,7 +521,7 @@ def build_agent_team_snapshot(
             active_maint_cid = str(maint_cid_raw)
         for wg_clean, ag_clean in sorted(
             active_ckpt_pairs,
-            key=lambda pair: (pair[0], member_number_key(pair[1])),
+            key=lambda pair: (pair[0], _member_number_key(pair[1])),
         ):
             ag_prefix, _, _ = parse_member_seat_and_generation(ag_clean)
             resolved_wg = (
@@ -1014,7 +1058,7 @@ def build_agent_team_snapshot(
                 live_checker_item_ids.update(member_item_ids)
         else:
             step_low = (step_name or stage or "").strip().lower()
-            is_prenode_author_step = bool(step_low and step_low not in POST_NODE_STEPS)
+            is_prenode_author_step = bool(step_low and step_low not in _POST_NODE_STEPS)
             filtered_live_ids = (
                 tuple(
                     nid
@@ -1338,42 +1382,6 @@ def build_agent_team_snapshot(
     )
 
 
-def count_working_members(
-    members: Sequence[AgentMemberSnapshot],
-    *,
-    live: bool,
-    completed: bool,
-) -> int:
-    """Count actively running, queued, or resource-waiting members in `members`."""
-    if not live:
-        return 0
-    return sum(
-        1
-        for m in members
-        if effective_member_state(m.state, live=live, completed=completed)
-        in ("running", "queued", "waiting")
-        or (m.monitoring_gpu and bool(m.item_ids))
-    )
-
-
-def effective_member_state(raw_state: str, *, live: bool, completed: bool) -> str:
-    """Resolve member state across live, paused (preserving quota/auth & retired slots), and completed runs."""
-    return raw_state if live else resolve_inactive_member_state(raw_state, completed=completed)
-
-
-def humanize_custom_step(step: str, item_tag: str) -> str:
-    """Format an arbitrary custom workflow step identifier (`synthesize_code` -> `Synthesize code…`)."""
-    words = step.strip().replace("-", "_").split("_")
-    cleaned = " ".join(w for w in words if w).capitalize() or "Running"
-    return f"{cleaned} {item_tag}…" if item_tag else f"{cleaned}…"
-
-
-def member_number_key(name: str) -> tuple[int, int, str]:
-    """Sort `explorer-9`, `explorer-9-2`, `explorer-10` by `(seat, generation, prefix)`."""
-    prefix, seat, generation = parse_member_seat_and_generation(name)
-    return (seat, generation, prefix)
-
-
 def _consolidate_logical_seats(
     entries: Sequence[tuple[AgentMemberSnapshot, bool]],
     *,
@@ -1550,6 +1558,311 @@ def _resolve_saved_member_account(
     return None
 
 
+def partition_team_workgroups(
+    members: Sequence[AgentMemberSnapshot],
+    *,
+    include_pending_explorers: bool,
+) -> tuple[list[AgentMemberSnapshot], list[tuple[str, list[AgentMemberSnapshot]]]]:
+    """Group `members` into `global` entry members and ordered non-global workgroup pools."""
+    global_members = sorted(
+        (m for m in members if m.workgroup == "global"),
+        key=lambda m: _member_number_key(m.agent),
+    )
+    grouped: dict[str, list[AgentMemberSnapshot]] = {}
+    for member in members:
+        if member.workgroup == "global":
+            continue
+        grouped.setdefault(member.workgroup, []).append(member)
+
+    if not grouped and not include_pending_explorers and len({m.role for m in global_members}) > 1:
+        entry_role = global_members[0].role
+        kept_global = [m for m in global_members if m.role == entry_role]
+        for member in global_members:
+            if member.role != entry_role:
+                role_low = member.role.lower()
+                wg_key = "knowledge" if role_low == "knowledge" else f"{role_low}s"
+                grouped.setdefault(wg_key, []).append(member)
+        global_members = kept_global
+
+    if include_pending_explorers and "explorers" not in grouped:
+        grouped["explorers"] = []
+
+    non_global_groups = [
+        (wg, sorted(wg_members, key=lambda m: _member_number_key(m.agent)))
+        for wg, wg_members in grouped.items()
+    ]
+    return global_members, non_global_groups
+
+
+def layout_pool_columns(
+    non_global_groups: Sequence[tuple[str, list[AgentMemberSnapshot]]],
+    *,
+    control_pools: frozenset[str],
+    active_links: Sequence[tuple[str, str]],
+) -> tuple[
+    list[tuple[str, list[AgentMemberSnapshot]]],
+    list[tuple[str, list[AgentMemberSnapshot]]],
+]:
+    """Partition workgroups into Column 0 oversight sub-pools and `1..M` horizontal stage columns.
+
+    `watchdogs` and `knowledge` sit in Column 0 (`Control & oversight`) alongside `Coordinator`,
+    while `checkers` renders as the right-hand verification stage column (`explorers ->
+    experimenters -> checkers`) whenever upstream authoring/experiment stages are present so
+    cross-pool blind-review `#ID` handoffs draw clean left-to-right wires.
+    """
+    if not non_global_groups:
+        return [], []
+
+    group_names = {wg for wg, _ in non_global_groups}
+    has_primary_stages = bool(group_names - {"watchdogs", "knowledge", "checkers"})
+    effective_ctrl = set(control_pools) | (
+        {"watchdogs", "knowledge"} if len(non_global_groups) >= 2 and has_primary_stages else set()
+    )
+    if has_primary_stages:
+        effective_ctrl.discard("checkers")
+
+    aux_order = {"watchdogs": 0, "knowledge": 1, "checkers": 2}
+    aux_groups = sorted(
+        ((wg, ms) for wg, ms in non_global_groups if wg in effective_ctrl),
+        key=lambda pair: (aux_order.get(pair[0], 9), pair[0]),
+    )
+    stage_raw = [(wg, ms) for wg, ms in non_global_groups if wg not in effective_ctrl]
+    if not stage_raw:
+        return [], list(non_global_groups)
+
+    by_name = dict(stage_raw)
+    ordered_names: list[str] = []
+    if "explorers" in by_name:
+        ordered_names.append("explorers")
+    for src, dst in active_links:
+        if src in by_name and src not in ordered_names and src != "checkers":
+            ordered_names.append(src)
+        if dst in by_name and dst not in ordered_names and dst not in ("experimenters", "checkers"):
+            ordered_names.append(dst)
+    for wg, _ in stage_raw:
+        if wg not in ("experimenters", "checkers") and wg not in ordered_names:
+            ordered_names.append(wg)
+    if "experimenters" in by_name and "experimenters" not in ordered_names:
+        ordered_names.append("experimenters")
+    if "checkers" in by_name and "checkers" not in ordered_names:
+        ordered_names.append("checkers")
+
+    return aux_groups, [(wg, by_name[wg]) for wg in ordered_names]
+
+
+def order_stage_columns_by_affinity(
+    stage_columns: Sequence[tuple[str, list[AgentMemberSnapshot]]],
+    *,
+    snapshot: AgentTeamSnapshot,
+    live: bool,
+) -> list[tuple[str, list[AgentMemberSnapshot]]]:
+    """Order all stage columns bidirectionally by cross-pool `#ID` affinity and parent trunk.
+
+    Works across any built-in or custom multi-stage workflow (`explorers -> experimenters ->
+    checkers`, `designers -> verifiers -> checkers`, `supervisors`, etc.):
+    1. Pre-orders downstream execution/verification columns so active or resource-holding seats
+       surface first, indexing active and queued `#ID` ranks across every downstream stage.
+    2. Orders upstream authoring/stage columns so seats collaborating on active or queued
+       downstream `#ID`s sit at aligned top rows, clustering remaining active seats by parent `#ID`.
+    3. Forward-aligns each downstream column (`1..M-1`) vertically with the settled upstream row
+       positions of its in-flight `#ID`s so cross-column bus wires run straight without crossings.
+    """
+    if not live or not stage_columns:
+        return [(wg, list(ms)) for wg, ms in stage_columns]
+
+    cols: list[tuple[str, list[AgentMemberSnapshot]]] = [(wg, list(ms)) for wg, ms in stage_columns]
+    if len(cols) == 1:
+        only_wg, only_ms = cols[0]
+        only_ms.sort(
+            key=lambda m: (
+                0
+                if (m.item_ids or m.leased_units or m.state in ("running", "queued", "waiting"))
+                else 1,
+                -m.delivered_count,
+                _member_number_key(m.agent),
+            )
+        )
+        return [(only_wg, only_ms)]
+
+    def _numeric_id(raw_id: str | None) -> int:
+        return int(raw_id) if (raw_id is not None and raw_id.isdecimal()) else -1
+
+    pool_queues_by_wg: dict[str, list[str]] = {
+        wg_k: [str(tok).lstrip("#").strip() for tok in q_toks if str(tok).lstrip("#").strip()]
+        for wg_k, q_toks in snapshot.pool_queues
+    }
+    if snapshot.queued_experiment_ids:
+        exp_q = pool_queues_by_wg.setdefault("experimenters", [])
+        for qid in snapshot.queued_experiment_ids:
+            if qid not in exp_q:
+                exp_q.append(qid)
+    conclude_set = set(snapshot.pending_conclusion_ids)
+    author_by_item = dict(snapshot.experiment_authors)
+
+    # Pass 1: Pre-sort downstream columns (`1..M-1`) by live work & collect `#ID` target ranks.
+    active_rank_by_col: list[dict[str, int]] = [{} for _ in cols]
+    queue_rank_by_col: list[dict[str, int]] = [{} for _ in cols]
+    for col_idx in range(1, len(cols)):
+        col_wg, col_ms = cols[col_idx]
+        col_ms.sort(
+            key=lambda m: (
+                0
+                if (
+                    m.item_ids
+                    and (
+                        m.state in ("running", "queued", "waiting")
+                        or m.leased_units
+                        or m.monitoring_gpu
+                    )
+                )
+                else (1 if (m.leased_units or m.state in ("running", "queued")) else 2),
+                -m.delivered_count,
+                _member_number_key(m.agent),
+            )
+        )
+        for row_idx, member in enumerate(col_ms):
+            if (
+                member.state in ("running", "queued", "waiting")
+                or member.leased_units
+                or member.monitoring_gpu
+            ):
+                for eid in member.item_ids:
+                    active_rank_by_col[col_idx].setdefault(eid, row_idx)
+        for q_idx, qid in enumerate(pool_queues_by_wg.get(col_wg, ())):
+            queue_rank_by_col[col_idx].setdefault(qid, q_idx)
+
+    # Pass 2: Sort Column 0 (and any upstream authoring pool) against downstream active/queued `#ID`s.
+    def _upstream_affinity_key(
+        member: AgentMemberSnapshot,
+    ) -> tuple[int, int, int, int, tuple[int, int, str]]:
+        m_ids = member.item_ids
+        lead_id = member.item_id
+        # Tier 0: `#ID` actively running on an immediate or downstream stage column.
+        for dist_idx in range(1, len(cols)):
+            act_map = active_rank_by_col[dist_idx]
+            for eid in m_ids:
+                if eid in act_map:
+                    tier = 0 if dist_idx == 1 else 2
+                    return (
+                        tier,
+                        dist_idx,
+                        act_map[eid],
+                        -_numeric_id(eid),
+                        _member_number_key(member.agent),
+                    )
+        # Tier 1: `#ID` queued for immediate downstream column (`col 1`).
+        for eid in m_ids:
+            if eid in queue_rank_by_col[1]:
+                return (
+                    1,
+                    1,
+                    queue_rank_by_col[1][eid],
+                    -_numeric_id(eid),
+                    _member_number_key(member.agent),
+                )
+        # Tier 2: `#ID` queued for a further downstream stage (e.g. `checkers`) or in `blind_check`.
+        for dist_idx in range(2, len(cols)):
+            q_map = queue_rank_by_col[dist_idx]
+            for eid in m_ids:
+                if eid in q_map:
+                    return (
+                        2,
+                        dist_idx,
+                        100 + q_map[eid],
+                        -_numeric_id(eid),
+                        _member_number_key(member.agent),
+                    )
+        if member.slot_stage == "blind_check" and lead_id:
+            return (2, len(cols), 199, -_numeric_id(lead_id), _member_number_key(member.agent))
+        if (lead_id and lead_id in conclude_set) or member.step == "conclude_exploration":
+            return (3, 0, 0, -_numeric_id(lead_id), _member_number_key(member.agent))
+        if member.slot_stage == "await_experiment" and lead_id:
+            return (1, 1, 199, -_numeric_id(lead_id), _member_number_key(member.agent))
+        if lead_id is not None:
+            lead_parent = max((_numeric_id(pid) for pid in member.parent_anchor_ids), default=-1)
+            return (4, 0, -lead_parent, -_numeric_id(lead_id), _member_number_key(member.agent))
+        if member.state in ("running", "queued"):
+            return (5, 0, 0, 0, _member_number_key(member.agent))
+        return (6, 0, 0, 0, _member_number_key(member.agent))
+
+    cols[0][1].sort(key=_upstream_affinity_key)
+
+    # Pass 3: Forward-align downstream stage columns (`1..M-1`) to settled upstream `#ID` row order.
+    upstream_row_by_item: dict[str, int] = {}
+    upstream_row_by_agent: dict[str, int] = {}
+
+    def _record_column_positions(col_members: Sequence[AgentMemberSnapshot]) -> None:
+        for r_idx, m in enumerate(col_members):
+            upstream_row_by_agent.setdefault(m.agent, r_idx)
+            for p_ag in m.prior_agents:
+                upstream_row_by_agent.setdefault(p_ag, r_idx)
+            for eid in m.item_ids:
+                upstream_row_by_item.setdefault(eid, r_idx)
+        for eid, author in author_by_item.items():
+            if eid not in upstream_row_by_item and author in upstream_row_by_agent:
+                upstream_row_by_item[eid] = upstream_row_by_agent[author]
+
+    _record_column_positions(cols[0][1])
+
+    for col_idx in range(1, len(cols)):
+        _, col_ms = cols[col_idx]
+
+        def _downstream_align_key(
+            member: AgentMemberSnapshot,
+        ) -> tuple[int, int, int, tuple[int, int, str]]:
+            is_busy = (
+                member.state in ("running", "queued", "waiting")
+                or bool(member.leased_units)
+                or member.monitoring_gpu
+            )
+            if is_busy and member.item_ids:
+                matched_rows = [
+                    upstream_row_by_item[eid]
+                    for eid in member.item_ids
+                    if eid in upstream_row_by_item
+                ]
+                anchor_row = min(matched_rows) if matched_rows else 999
+                return (0, anchor_row, -member.delivered_count, _member_number_key(member.agent))
+            if is_busy:
+                return (1, 999, -member.delivered_count, _member_number_key(member.agent))
+            return (2, 999, -member.delivered_count, _member_number_key(member.agent))
+
+        col_ms.sort(key=_downstream_align_key)
+        _record_column_positions(col_ms)
+
+    return cols
+
+
+def count_working_members(
+    members: Sequence[AgentMemberSnapshot],
+    *,
+    live: bool,
+    completed: bool,
+) -> int:
+    """Count actively running, queued, or resource-waiting members in `members`."""
+    if not live:
+        return 0
+    return sum(
+        1
+        for m in members
+        if effective_member_state(m.state, live=live, completed=completed)
+        in ("running", "queued", "waiting")
+        or (m.monitoring_gpu and bool(m.item_ids))
+    )
+
+
+def effective_member_state(raw_state: str, *, live: bool, completed: bool) -> str:
+    """Resolve member state across live, paused (preserving quota/auth & retired slots), and completed runs."""
+    return raw_state if live else resolve_inactive_member_state(raw_state, completed=completed)
+
+
+def humanize_custom_step(step: str, item_tag: str) -> str:
+    """Format an arbitrary custom workflow step identifier (`synthesize_code` -> `Synthesize code…`)."""
+    words = step.strip().replace("-", "_").split("_")
+    cleaned = " ".join(w for w in words if w).capitalize() or "Running"
+    return f"{cleaned} {item_tag}…" if item_tag else f"{cleaned}…"
+
+
 def _infer_order_workgroup(
     order: Mapping[str, Any],
     saved_members: Mapping[tuple[str, str], tuple[str, str]],
@@ -1562,3 +1875,858 @@ def _infer_order_workgroup(
                 return "knowledge" if role_stem == "knowledge" else f"{role_stem}s"
     non_global = [wg for wg, _ in saved_members if wg not in ("global", "supervisors", "watchdogs")]
     return non_global[0] if non_global else None
+
+
+def _member_number_key(name: str) -> tuple[int, int, str]:
+    """Sort `explorer-9`, `explorer-9-2`, `explorer-10` by `(seat, generation, prefix)`."""
+    prefix, seat, generation = parse_member_seat_and_generation(name)
+    return (seat, generation, prefix)
+
+
+def route_bus_wire(
+    h_cells: dict[tuple[int, int], int],
+    v_cells: dict[tuple[int, int], int],
+    start: tuple[int, int],
+    end: tuple[int, int],
+    pivot_x: int,
+) -> None:
+    """Route a crossing-aware orthogonal connector across a stage column bus."""
+    x0, y0 = start
+    x1, y1 = end
+    if x1 < x0:
+        return
+    if y0 == y1:
+        for x in range(x0, x1 + 1):
+            h_cells[x, y0] = h_cells.get((x, y0), 0) | LINE_LEFT | LINE_RIGHT
+        return
+    px = max(x0, min(x1, pivot_x))
+    h_cells[x0, y0] = h_cells.get((x0, y0), 0) | LINE_LEFT
+    for x in range(x0, px):
+        h_cells[x, y0] = h_cells.get((x, y0), 0) | LINE_RIGHT
+        h_cells[x + 1, y0] = h_cells.get((x + 1, y0), 0) | LINE_LEFT
+    step = 1 if y1 > y0 else -1
+    out_bit = LINE_DOWN if step > 0 else LINE_UP
+    in_bit = LINE_UP if step > 0 else LINE_DOWN
+    for y in range(y0, y1, step):
+        v_cells[px, y] = v_cells.get((px, y), 0) | out_bit
+        v_cells[px, y + step] = v_cells.get((px, y + step), 0) | in_bit
+    for x in range(px, x1):
+        h_cells[x, y1] = h_cells.get((x, y1), 0) | LINE_RIGHT
+        h_cells[x + 1, y1] = h_cells.get((x + 1, y1), 0) | LINE_LEFT
+    h_cells[x1, y1] = h_cells.get((x1, y1), 0) | LINE_RIGHT
+
+
+# -------------------------------------------------------------------------
+# Single-owner node status, waiting-subphase, and provisional card projection
+# -------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class NodeVisualState:
+    """Single-owner visual projection for one `ExplorationItem` across DAG, tabs, and Overview."""
+
+    status: DisplayStatus
+    subphase: LiveItemSubphase | None
+    glyph: str
+    color: str
+    label: str
+    phase_label: str
+    inactive_label: str | None
+    blocker: str | None
+    working: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ProvisionalVisualState:
+    """Single-owner visual projection for one pre-node `ProvisionalNode` across DAG and Proposal."""
+
+    eff_state: str
+    glyph: str
+    color: str
+    card_label: str
+    detail_label: str
+    working: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NodeStatusProjection:
+    """Immutable per-snapshot cache of `provisional_nodes` and per-`#ID` `NodeVisualState`s."""
+
+    provisional_nodes: tuple[ProvisionalNode, ...] = ()
+    by_id: tuple[tuple[str, NodeVisualState], ...] = ()
+    live: bool = False
+    completed: bool = False
+    terminal_stopped: bool = False
+    language: UiLanguage = "en"
+
+    def status_map(self) -> dict[str, NodeVisualState]:
+        """Return a `{exploration_id: NodeVisualState}` lookup map for batch callers."""
+        return dict(self.by_id)
+
+    def status_label_for_key(self, status: DisplayStatus) -> str:
+        """Return localized phase text for a summary bucket (`Overview` status counts)."""
+        phase = translate(STATUS_STYLES[status][0], self.language)
+        if status in ACTIVE_STATUSES or status == "queued_for_experiment":
+            if self.completed or self.terminal_stopped:
+                return translate("{phase} ({state})", self.language).format(
+                    phase=phase,
+                    state=translate("Stopped", self.language),
+                )
+            if not self.live:
+                return translate("{phase} ({state})", self.language).format(
+                    phase=phase,
+                    state=translate("Paused", self.language),
+                )
+        return phase
+
+    def visual_for(
+        self,
+        item: ExplorationItem,
+        *,
+        team_snapshot: AgentTeamSnapshot | None = None,
+        phase_timing_context: SessionPhaseTimingContext | None = None,
+        session_progress: SessionProgress | None = None,
+        baselines: Mapping[ComparisonKey, MeasuredBaseline] | None = None,
+        items_by_id: Mapping[str, ExplorationItem] | None = None,
+    ) -> NodeVisualState:
+        """Return cached `NodeVisualState` for `item` in O(1), computing on the fly only if unindexed."""
+        if item.exploration_id is not None:
+            for eid, vis in self.by_id:
+                if eid == item.exploration_id:
+                    return vis
+        return _resolve_item_visual_state(
+            item,
+            team_snapshot=team_snapshot or AgentTeamSnapshot(),
+            phase_timing_context=phase_timing_context or SessionPhaseTimingContext(),
+            session_progress=session_progress or SessionProgress(),
+            baselines=baselines or {},
+            items_by_id=items_by_id or {},
+            live=self.live,
+            completed=self.completed,
+            terminal_stopped=self.terminal_stopped,
+            language=self.language,
+        )
+
+
+def has_current_round_evaluation(item: ExplorationItem) -> bool:
+    """Return `True` when `item` holds settled current-round evaluation outputs awaiting conclusion."""
+    return bool(item.experiment_result or item.measurements or item.measured_at_seconds is not None)
+
+
+def item_matches_provisional_seat(
+    item: ExplorationItem,
+    *,
+    workgroup: str,
+    agent: str,
+    prefix: str,
+    seat: int,
+) -> bool:
+    """Return `True` when `item` was authored by `(workgroup, agent)` or its rotated seat number."""
+    wg_hint, bare_author = split_member_reference(item.explorer_name)
+    if not bare_author:
+        return False
+    item_wg = item.workgroup_name or wg_hint or ""
+    if item_wg and workgroup and item_wg != workgroup:
+        return False
+    if bare_author == agent:
+        return True
+    cand_prefix, cand_seat, _ = parse_member_seat_and_generation(bare_author)
+    if seat > 0:
+        return cand_prefix.lower() == prefix and cand_seat == seat
+    return cand_prefix.lower() == prefix and bool(workgroup)
+
+
+def _resolve_item_blocker(
+    item: ExplorationItem,
+    *,
+    session_progress: SessionProgress,
+    live: bool,
+    language: UiLanguage,
+) -> str | None:
+    """Return a localized explanation when `item` has unconfirmed cleanup or failed allocation."""
+    if item.cleanup_pending:
+        next_step = (
+            "Verify cleanup and notify the Coordinator."
+            if live and not item.branch_stop_reason
+            else "Check that jobs stopped and resources were released."
+        )
+        return (
+            f"{translate('Experiment cleanup is unconfirmed.', language)} "
+            f"{translate(next_step, language)}"
+        )
+    if (
+        item.status == "queued_for_experiment"
+        and live
+        and item.exploration_id in session_progress.blocked_experiments
+    ):
+        return translate(
+            "Resource allocation failed. Ask the Coordinator to resubmit the task to retry.",
+            language,
+        )
+    return None
+
+
+def _resolve_display_status(
+    item: ExplorationItem,
+    *,
+    blocker: str | None,
+    team_snapshot: AgentTeamSnapshot,
+    phase_timing_context: SessionPhaseTimingContext,
+    live: bool,
+    completed: bool,
+) -> DisplayStatus:
+    """Resolve `DisplayStatus` accounting for blockers, co-lease standby, and experiment queues."""
+    if blocker:
+        return "blocked"
+    if (
+        item.status == "experimenting"
+        and (live or bool(phase_timing_context.active_leases_by_node))
+        and is_co_lease_standby_node(item, phase_timing_context)
+    ):
+        return "queued_for_experiment"
+    if (
+        item.status == "exploring"
+        and not completed
+        and item.exploration_id
+        and not item.branch_stop_reason
+        and item.exploration_id in team_snapshot.queued_experiment_ids
+    ):
+        return "queued_for_experiment"
+    return item.status
+
+
+def _resolve_live_item_subphase(
+    item: ExplorationItem,
+    status: DisplayStatus,
+    *,
+    team_snapshot: AgentTeamSnapshot,
+    phase_timing_context: SessionPhaseTimingContext,
+    live: bool,
+    completed: bool,
+    terminal_stopped: bool,
+) -> LiveItemSubphase | None:
+    """Resolve explicit waiting/review/credential sub-phases across live and paused sessions."""
+    if not item.exploration_id or item.branch_stop_reason or completed or terminal_stopped:
+        return None
+    eid = item.exploration_id
+
+    if status == "pending_confirmation":
+        checker_members = [
+            m for m in team_snapshot.members if m.workgroup == "checkers" or m.role == "Checker"
+        ]
+        if live:
+            has_live_review_turn = any(
+                ph == "reviewing"
+                for ph, _ in phase_timing_context.live_turn_starts_by_node.get(eid, ())
+            )
+            if has_live_review_turn or any(
+                m.state == "running" and eid in m.item_ids for m in checker_members
+            ):
+                return "reviewing"
+        if checker_members and not any(m.state == "running" for m in checker_members):
+            bound_chk = [m for m in checker_members if eid in m.item_ids]
+            alert_pool = (
+                bound_chk
+                if bound_chk
+                else (
+                    checker_members
+                    if not any(
+                        m.item_ids
+                        for m in checker_members
+                        if m.state in ("quota_exhausted", "auth_required")
+                    )
+                    else []
+                )
+            )
+            if any(m.state == "quota_exhausted" for m in alert_pool):
+                return "awaiting_quota"
+            if any(m.state == "auth_required" for m in alert_pool):
+                return "awaiting_auth"
+        return "queued_for_review" if live else None
+
+    if eid == team_snapshot.pending_closeout_candidate_id:
+        coord_members = [
+            m for m in team_snapshot.members if m.workgroup == "global" or m.role == "Coordinator"
+        ]
+        if any(m.state == "quota_exhausted" for m in coord_members):
+            return "awaiting_quota"
+        if any(m.state == "auth_required" for m in coord_members):
+            return "awaiting_auth"
+        return "awaiting_closeout"
+
+    bound_members = [m for m in team_snapshot.members if eid in m.item_ids]
+    is_unleased_rsi_observing = (
+        status == "experimenting"
+        and eid == team_snapshot.observing_candidate_id
+        and eid not in phase_timing_context.active_leases_by_node
+    )
+    if status == "experimenting" and not is_unleased_rsi_observing:
+        lease = phase_timing_context.active_leases_by_node.get(eid)
+        if lease is not None and lease.pid_running:
+            return None
+        exp_members = [
+            m for m in bound_members if m.workgroup == "experimenters" or m.role == "Experimenter"
+        ]
+        if exp_members and not any(m.state == "running" for m in exp_members):
+            if any(m.state == "quota_exhausted" for m in exp_members):
+                return "awaiting_quota"
+            if any(m.state == "auth_required" for m in exp_members):
+                return "awaiting_auth"
+        return None
+
+    if live and status in ("exploring", "approved", "mature"):
+        has_live_review_turn = any(
+            ph == "reviewing"
+            for ph, _ in phase_timing_context.live_turn_starts_by_node.get(eid, ())
+        )
+        if has_live_review_turn or any(
+            (m.workgroup == "checkers" or m.role == "Checker") and m.state == "running"
+            for m in bound_members
+        ):
+            return "reviewing"
+        if any(m.slot_stage == "blind_check" or m.step == "blind_check" for m in bound_members):
+            checker_members = [
+                m for m in team_snapshot.members if m.workgroup == "checkers" or m.role == "Checker"
+            ]
+            if checker_members and not any(m.state == "running" for m in checker_members):
+                bound_chk = [m for m in checker_members if eid in m.item_ids]
+                alert_pool = bound_chk or [
+                    m
+                    for m in checker_members
+                    if not m.item_ids and m.state in ("quota_exhausted", "auth_required")
+                ]
+                if any(m.state == "quota_exhausted" for m in alert_pool):
+                    return "awaiting_quota"
+                if any(m.state == "auth_required" for m in alert_pool):
+                    return "awaiting_auth"
+            return "queued_for_review"
+
+    if status not in ("exploring", "approved") and not is_unleased_rsi_observing:
+        return None
+    authoring_members = [
+        m
+        for m in bound_members
+        if m.workgroup not in ("experimenters", "checkers")
+        and m.role not in ("Experimenter", "Checker")
+    ]
+    if not authoring_members and not item.reused_from and item.explorer_name:
+        wg_hint, bare_author = split_member_reference(item.explorer_name)
+        expected_wg = item.workgroup_name or wg_hint or ""
+        authoring_members = [
+            m
+            for m in team_snapshot.members
+            if (m.agent == bare_author or bare_author in m.prior_agents)
+            and (not expected_wg or m.workgroup == expected_wg)
+            and not m.item_ids
+            and m.state not in TERMINAL_PANE_STATES
+        ]
+    if live and any(
+        m.state == "running" and (m.step or "") not in _PASSIVE_MEMBER_STEPS
+        for m in authoring_members
+    ):
+        return None
+    if any(m.state == "quota_exhausted" for m in authoring_members):
+        return "awaiting_quota"
+    if any(m.state == "auth_required" for m in authoring_members):
+        return "awaiting_auth"
+    if any(m.slot_stage == "await_closeout" for m in authoring_members):
+        return "awaiting_closeout"
+    is_rsi_observing = eid == team_snapshot.observing_candidate_id or any(
+        (
+            m.workgroup == "supervisors"
+            or m.role == "Supervisor"
+            or m.slot_stage == "sleep_monitor_inner"
+        )
+        and (m.state in ("waiting", "sleeping") if live else m.slot_stage == "sleep_monitor_inner")
+        for m in authoring_members
+    )
+    if is_rsi_observing and (
+        live
+        or not any(
+            m.slot_stage in ("diagnose_inner", "evolve_or_observe", "bootstrap_baseline")
+            for m in authoring_members
+        )
+    ):
+        return "monitoring_inner"
+    if has_current_round_evaluation(item) or eid in team_snapshot.pending_conclusion_ids:
+        return "awaiting_conclusion"
+    if any(
+        m.slot_stage == "await_instruction"
+        or (
+            live
+            and (m.workgroup == "maintainers" or m.role == "Maintainer")
+            and m.state == "sleeping"
+        )
+        for m in authoring_members
+    ):
+        return "awaiting_instruction"
+    if not live:
+        return None
+    if any(
+        m.state == "queued"
+        or (
+            (m.workgroup == "explorers" or m.role == "Explorer")
+            and m.state in ("waiting", "sleeping")
+        )
+        for m in authoring_members
+    ):
+        return "awaiting_slot"
+    return None
+
+
+def _resolve_item_visual_state(
+    item: ExplorationItem,
+    *,
+    team_snapshot: AgentTeamSnapshot,
+    phase_timing_context: SessionPhaseTimingContext,
+    session_progress: SessionProgress,
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    items_by_id: Mapping[str, ExplorationItem],
+    live: bool,
+    completed: bool,
+    terminal_stopped: bool,
+    language: UiLanguage,
+) -> NodeVisualState:
+    """Resolve `(status, subphase, glyph, color, label, phase_label, working)` for `item`."""
+    blocker = _resolve_item_blocker(
+        item,
+        session_progress=session_progress,
+        live=live,
+        language=language,
+    )
+    status = _resolve_display_status(
+        item,
+        blocker=blocker,
+        team_snapshot=team_snapshot,
+        phase_timing_context=phase_timing_context,
+        live=live,
+        completed=completed,
+    )
+    subphase = _resolve_live_item_subphase(
+        item,
+        status,
+        team_snapshot=team_snapshot,
+        phase_timing_context=phase_timing_context,
+        live=live,
+        completed=completed,
+        terminal_stopped=terminal_stopped,
+    )
+    inactive_label: str | None = None
+    if status in ACTIVE_STATUSES or status == "queued_for_experiment" or subphase is not None:
+        if item.branch_stop_reason or completed or terminal_stopped:
+            inactive_label = translate("Stopped", language)
+        elif not live:
+            inactive_label = translate("Paused", language)
+
+    if subphase == "reviewing":
+        color = COLOR_SKY
+        glyph = STATUS_GLYPHS.get("experimenting", "●")
+    elif subphase in (
+        "queued_for_review",
+        "awaiting_conclusion",
+        "awaiting_closeout",
+        "monitoring_inner",
+        "awaiting_instruction",
+    ):
+        color = COLOR_SKY
+        glyph = "◌"
+    elif subphase in ("awaiting_quota", "awaiting_auth"):
+        color = COLOR_AMBER
+        glyph = "!"
+    elif subphase == "awaiting_slot":
+        color = COLOR_AMBER
+        glyph = STATUS_GLYPHS.get("queued_for_experiment", "◷")
+    else:
+        color = resolve_node_display_color(
+            item,
+            status,
+            baselines=baselines,
+            items_by_id=items_by_id,
+        )
+        glyph = STATUS_GLYPHS.get(status, "◦")
+
+    phase_label = (
+        translate(_SUBPHASE_LABEL_KEYS[subphase], language)
+        if subphase is not None
+        else translate(STATUS_STYLES[status][0], language)
+    )
+    if inactive_label and subphase not in ("awaiting_quota", "awaiting_auth"):
+        label = translate("{phase} ({state})", language).format(
+            phase=phase_label,
+            state=inactive_label,
+        )
+    else:
+        label = phase_label
+
+    working = (
+        live
+        and not item.branch_stop_reason
+        and (
+            subphase == "reviewing"
+            or (status in ("exploring", "approved", "experimenting") and subphase is None)
+        )
+    )
+    return NodeVisualState(
+        status=status,
+        subphase=subphase,
+        glyph=glyph,
+        color=color,
+        label=label,
+        phase_label=phase_label,
+        inactive_label=inactive_label,
+        blocker=blocker,
+        working=working,
+    )
+
+
+def resolve_provisional_visual(
+    node: ProvisionalNode,
+    *,
+    live: bool,
+    completed: bool,
+    language: UiLanguage,
+    mini: bool = False,
+    compact_card: bool = False,
+) -> _ProvisionalVisualState:
+    """Resolve `(eff_state, glyph, color, card_label, detail_label, working)` for `node`."""
+    eff_state = effective_member_state(node.state, live=live, completed=completed)
+    working = live and eff_state == "running"
+    card_phase = provisional_step_label(
+        node.step,
+        language,
+        mini=mini or compact_card,
+    )
+    full_phase = provisional_step_label(node.step, language, mini=False)
+    if working:
+        return _ProvisionalVisualState(
+            eff_state=eff_state,
+            glyph="∷",
+            color=COLOR_BLUE,
+            card_label=card_phase,
+            detail_label=full_phase,
+            working=True,
+        )
+    if live and eff_state == "queued":
+        wait_lbl = translate("Awaiting slot", language)
+        return _ProvisionalVisualState(
+            eff_state=eff_state,
+            glyph="◷",
+            color=COLOR_AMBER,
+            card_label=wait_lbl,
+            detail_label=f"{full_phase}  {wait_lbl}",
+            working=False,
+        )
+    if eff_state == "quota_exhausted":
+        wait_lbl = translate("Awaiting quota", language)
+        return _ProvisionalVisualState(
+            eff_state=eff_state,
+            glyph="!",
+            color=COLOR_AMBER,
+            card_label=wait_lbl,
+            detail_label=f"{full_phase}  {wait_lbl}",
+            working=False,
+        )
+    if eff_state == "auth_required":
+        wait_lbl = translate("Sign in required", language)
+        return _ProvisionalVisualState(
+            eff_state=eff_state,
+            glyph="!",
+            color=COLOR_AMBER,
+            card_label=wait_lbl,
+            detail_label=f"{full_phase}  {wait_lbl}",
+            working=False,
+        )
+    paused_lbl = translate("Paused", language)
+    return _ProvisionalVisualState(
+        eff_state=eff_state,
+        glyph="‖",
+        color=COLOR_SLATE,
+        card_label=translate("{phase} ({state})", language).format(
+            phase=card_phase,
+            state=paused_lbl,
+        ),
+        detail_label=translate("{phase} ({state})", language).format(
+            phase=full_phase,
+            state=paused_lbl,
+        ),
+        working=False,
+    )
+
+
+def _default_prenode_step(workgroup: str, *, has_items: bool) -> str:
+    """Return the workflow-appropriate fallback pre-node step name for `workgroup`."""
+    if workgroup == "supervisors":
+        return "bootstrap_baseline" if not has_items else "diagnose_inner"
+    if workgroup == "maintainers":
+        return "scope_and_design"
+    return "prepare_baseline" if not has_items else "select_direction"
+
+
+def _project_provisional_nodes(
+    team_snapshot: AgentTeamSnapshot,
+    items: Sequence[ExplorationItem],
+    *,
+    phase_timing_context: SessionPhaseTimingContext | None = None,
+    live: bool,
+    completed: bool,
+) -> tuple[ProvisionalNode, ...]:
+    """Project in-flight pre-node authoring seats from `team_snapshot` without touching SQLite."""
+    if completed or team_snapshot.context_cards:
+        return ()
+    authored_order = {wg: idx for idx, wg in enumerate(team_snapshot.authored_workgroups)}
+    if not authored_order:
+        return ()
+
+    settled_ids: set[str] = set()
+    unsettled_agents: set[tuple[str, str]] = set()
+    unsettled_seats: set[tuple[str, str, int]] = set()
+    for item in items:
+        eid = item.exploration_id
+        if eid is None:
+            continue
+        if item.branch_stop_reason or item.status in _SETTLED_ITEM_STATUSES:
+            settled_ids.add(eid)
+            continue
+        if item.reused_from:
+            continue
+        wg_hint, bare_author = split_member_reference(item.explorer_name)
+        item_wg = item.workgroup_name or wg_hint or ""
+        if bare_author:
+            unsettled_agents.add((item_wg, bare_author))
+            unsettled_agents.add(("", bare_author))
+            prefix, seat_num, _ = parse_member_seat_and_generation(bare_author)
+            if seat_num > 0:
+                unsettled_seats.add((item_wg, prefix.lower(), seat_num))
+                unsettled_seats.add(("", prefix.lower(), seat_num))
+
+    has_items = bool(items)
+    candidates: list[tuple[tuple[int, tuple[int, int, str]], ProvisionalNode]] = []
+    for member in team_snapshot.members:
+        wg_rank = authored_order.get(member.workgroup)
+        if wg_rank is None:
+            continue
+        if any(cid not in settled_ids for cid in member.item_ids):
+            continue
+        if (
+            (member.workgroup, member.agent) in unsettled_agents
+            or ("", member.agent) in unsettled_agents
+            or any(
+                (member.workgroup, p_ag) in unsettled_agents or ("", p_ag) in unsettled_agents
+                for p_ag in member.prior_agents
+            )
+        ):
+            continue
+        m_prefix, m_seat, _ = parse_member_seat_and_generation(member.agent)
+        if m_seat > 0 and (
+            (member.workgroup, m_prefix.lower(), m_seat) in unsettled_seats
+            or ("", m_prefix.lower(), m_seat) in unsettled_seats
+        ):
+            continue
+
+        raw_step = (member.step or member.slot_stage or "").strip()
+        step_low = raw_step.lower()
+        if step_low in _POST_NODE_STEPS:
+            continue
+
+        if live:
+            eff_state = effective_member_state(member.state, live=True, completed=False)
+            if eff_state in ("running", "queued", "auth_required", "quota_exhausted"):
+                resolved_step = raw_step or _default_prenode_step(
+                    member.workgroup, has_items=has_items
+                )
+            else:
+                continue
+        else:
+            if (
+                member.state in ("sleeping", "waiting", "ready")
+                or member.state in TERMINAL_PANE_STATES
+            ):
+                continue
+            if member.state in ("auth_required", "quota_exhausted", "running", "queued"):
+                resolved_step = raw_step or _default_prenode_step(
+                    member.workgroup, has_items=has_items
+                )
+            elif member.state == "paused" and raw_step:
+                has_inflight_cycle = (
+                    member.turn_started_at_seconds is not None
+                    or member.workgroup in ("supervisors", "maintainers")
+                    or (
+                        phase_timing_context is not None
+                        and resolve_provisional_elapsed_seconds(
+                            member.turn_started_at_seconds,
+                            workgroup=member.workgroup,
+                            agent=member.agent,
+                            step=raw_step,
+                            show_live_progress=False,
+                            live_active_seconds=phase_timing_context.saved_elapsed,
+                            context=phase_timing_context,
+                        )[1]
+                    )
+                )
+                if not has_inflight_cycle:
+                    continue
+                resolved_step = raw_step
+            else:
+                continue
+
+        candidates.append(
+            (
+                (wg_rank, _member_number_key(member.agent)),
+                ProvisionalNode(
+                    workgroup=member.workgroup,
+                    agent=member.agent,
+                    role=member.role,
+                    step=resolved_step,
+                    state=member.state,
+                    turn_started_at_seconds=member.turn_started_at_seconds,
+                    model=member.model,
+                    effort=member.effort,
+                    specialty=member.specialty,
+                    active_subagents=member.active_subagents,
+                    max_subagents=member.max_subagents,
+                    prior_agents=member.prior_agents,
+                    parent_anchor_ids=member.parent_anchor_ids,
+                ),
+            )
+        )
+    candidates.sort(key=lambda pair: pair[0])
+    return tuple(node for _, node in candidates)
+
+
+def build_node_status_projection(
+    items: Sequence[ExplorationItem],
+    *,
+    team_snapshot: AgentTeamSnapshot,
+    phase_timing_context: SessionPhaseTimingContext,
+    session_progress: SessionProgress,
+    baselines: Mapping[ComparisonKey, MeasuredBaseline],
+    live: bool,
+    completed: bool,
+    terminal_stopped: bool,
+    language: UiLanguage,
+) -> NodeStatusProjection:
+    """Compute immutable `NodeStatusProjection` (`provisional_nodes` + per-`#ID` visuals) once per snapshot."""
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
+    provisional = _project_provisional_nodes(
+        team_snapshot,
+        items,
+        phase_timing_context=phase_timing_context,
+        live=live,
+        completed=completed,
+    )
+    visuals: list[tuple[str, NodeVisualState]] = []
+    for item in items:
+        if item.exploration_id is None:
+            continue
+        vis = _resolve_item_visual_state(
+            item,
+            team_snapshot=team_snapshot,
+            phase_timing_context=phase_timing_context,
+            session_progress=session_progress,
+            baselines=baselines,
+            items_by_id=items_by_id,
+            live=live,
+            completed=completed,
+            terminal_stopped=terminal_stopped,
+            language=language,
+        )
+        visuals.append((item.exploration_id, vis))
+    return NodeStatusProjection(
+        provisional_nodes=provisional,
+        by_id=tuple(visuals),
+        live=live,
+        completed=completed,
+        terminal_stopped=terminal_stopped,
+        language=language,
+    )
+
+
+def build_active_nodes_timing_signature(
+    items: Sequence[ExplorationItem],
+    node_projection: NodeStatusProjection,
+    *,
+    phase_timing_context: SessionPhaseTimingContext,
+    show_live_progress: bool,
+    live_active_seconds: float | None,
+    now_epoch: float,
+    include_minutes: bool,
+) -> tuple[tuple[object, ...], ...]:
+    """Build deduplicated UI render signatures across unsettled `ExplorationItem`s and `provisional_nodes`."""
+    vis_map = node_projection.status_map()
+    entries: list[tuple[object, ...]] = []
+    for item in items:
+        eid = item.exploration_id
+        if eid is None:
+            continue
+        vis = vis_map.get(eid) or node_projection.visual_for(
+            item,
+            phase_timing_context=phase_timing_context,
+        )
+        if item.status in _SETTLED_ITEM_STATUSES and vis.subphase is None:
+            continue
+        timings = resolve_node_phase_timings(
+            item,
+            status=vis.status,
+            subphase=vis.subphase,
+            inactive=bool(vis.inactive_label),
+            show_live_progress=show_live_progress,
+            live_active_seconds=live_active_seconds,
+            now_epoch=now_epoch,
+            context=phase_timing_context,
+        )
+        if include_minutes:
+            entries.append((eid, vis.status, vis.subphase, timings.display_signature()))
+        else:
+            entries.append(
+                (
+                    eid,
+                    vis.status,
+                    vis.subphase,
+                    timings.active_phase,
+                    timings.co_lease_standby,
+                    (
+                        minute_display_bucket(timings.estimated_experiment_seconds)
+                        if timings.estimated_experiment_seconds is not None
+                        else None
+                    ),
+                )
+            )
+    for pnode in node_projection.provisional_nodes:
+        if include_minutes:
+            el_s, has_el = resolve_provisional_elapsed_seconds(
+                pnode.turn_started_at_seconds,
+                workgroup=pnode.workgroup,
+                agent=pnode.agent,
+                step=pnode.step,
+                show_live_progress=show_live_progress,
+                live_active_seconds=live_active_seconds,
+                context=phase_timing_context,
+            )
+            entries.append(
+                (
+                    "provisional",
+                    pnode.workgroup,
+                    pnode.agent,
+                    pnode.step,
+                    pnode.state,
+                    provisional_timing_signature(el_s, has_elapsed=has_el),
+                )
+            )
+        else:
+            entries.append(
+                (
+                    "provisional",
+                    pnode.workgroup,
+                    pnode.agent,
+                    pnode.role,
+                    pnode.step,
+                    pnode.state,
+                    pnode.model,
+                    pnode.effort,
+                    pnode.active_subagents,
+                    pnode.max_subagents,
+                    pnode.prior_agents,
+                    pnode.turn_started_at_seconds is not None,
+                )
+            )
+    return tuple(entries)

@@ -53,7 +53,6 @@ fn is_server_listening_at(socket_path: &Path) -> io::Result<bool> {
     {
         match crate::platform::probe_local_server(socket_path) {
             Ok(()) => Ok(true),
-            Err(err) if crate::ipc::is_busy_socket_connect_error(err.kind()) => Ok(true),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -111,10 +110,7 @@ fn client_protocol_accepts_hello(socket_path: &Path) -> io::Result<bool> {
         return Ok(false);
     }
 
-    let mut stream = match crate::platform::connect_local_stream_with_timeout(
-        socket_path,
-        Duration::from_millis(500),
-    ) {
+    let mut stream = match crate::ipc::connect_local_stream(socket_path) {
         Ok(stream) => stream,
         Err(err)
             if matches!(
@@ -416,10 +412,14 @@ mod windows_tests {
             });
             result_rx
         };
-        assert!(start_probe()
-            .recv_timeout(Duration::from_secs(5))
-            .expect("an occupied pipe must not block startup")
-            .expect("an occupied pipe indicates a live server"));
+        assert_eq!(
+            start_probe()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an occupied pipe must not block startup")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
         let retry = start_probe();
         assert!(matches!(
             retry.recv_timeout(Duration::from_millis(50)),

@@ -18,10 +18,10 @@ from forersi.agent_runtimes.authentication import (
     default_harness_allocation_model,
 )
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
-from forersi.workflow_runtimes.runtime.subworkflows import (
+from forersi.workflow_runtimes.subworkflows import (
     is_attached_parent_stopping,
     reclaim_disabled_subworkflow_if_empty,
     stop_attached_subworkflow_task,
@@ -160,7 +160,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
         ) -> None:
             assert isinstance(sub_base, SidecarWatchdogWorkflow)
             sub_base.attached_parent = parent
-            sub_base.team_quotas.cached_standby_targets = parent.team_quotas.cached_standby_targets
+            sub_base.cached_standby_targets = parent.cached_standby_targets
             sub_base.parent_prompts_dirs = bound_prompts
             sub_base.synced_parent_revision = bound_rev
             sub_base.synced_auditor_allocations = bound_allocs
@@ -271,7 +271,7 @@ def build_watchdog_sidecar_submission(
 ) -> TaskSubmission | None:
     """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled."""
     parent_sub = revision.task_submission
-    effective_roles = parent.team_quotas.effective_revision_roles(revision)
+    effective_roles = parent.effective_revision_team_roles(revision)
     raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
     if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs) and not allow_zero_quota:
         return None

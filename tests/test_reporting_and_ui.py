@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Contract tests for `reporting/` outputs, charts, and headless `WorkProgressApp` TUI."""
+"""Contract tests for `reporting/` outputs, charts, headless `WorkProgressApp` TUI, and `ui/web`."""
 
 from __future__ import annotations
 
@@ -182,6 +182,7 @@ def seed_measured_pool(
             name="BaselineKernel",
             description="Unmodified baseline",
             status="mature",
+            adopted_conditions=["c16"],
             measured_at_seconds=10.0,
             evaluation_step=1,
             measurements=[
@@ -204,6 +205,7 @@ def seed_measured_pool(
             description="Streaming split-K GEMV fastpath",
             parent_exploration_ids=["0"],
             status="mature",
+            adopted_conditions=["c16"],
             measured_at_seconds=120.0,
             evaluation_step=2,
             explorer_name="explorer-1",

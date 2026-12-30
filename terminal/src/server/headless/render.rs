@@ -283,8 +283,12 @@ impl HeadlessServer {
         }
     }
 
-    pub(super) fn has_pending_presentation_work(&self, pending: PendingRender) -> bool {
-        pending.is_full() || self.app.render_dirty.has_immediate_work()
+    pub(super) fn has_pending_presentation_work(
+        &self,
+        needs_full_render: bool,
+        needs_graphics_render: bool,
+    ) -> bool {
+        needs_full_render || needs_graphics_render || self.app.render_dirty.has_immediate_work()
     }
 
     pub(super) fn sync_immediate_pty_sources(&self) {

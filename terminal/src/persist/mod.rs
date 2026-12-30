@@ -9,7 +9,6 @@ mod snapshot;
 mod writer;
 
 pub use self::io::{clear_history, load, load_history};
-pub(crate) use self::io::{SESSION_HISTORY_FILENAME, SESSION_SNAPSHOT_FILES};
 pub use self::restore::restore;
 pub(crate) use self::restore::restored_worktree_space_membership;
 #[cfg(unix)]

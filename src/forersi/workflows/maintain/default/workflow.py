@@ -17,6 +17,11 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
+from forersi.workflow_runtimes._run_settlement import (
+    drain_tasks_uncancelled,
+    run_teardown_sequence,
+)
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -24,22 +29,13 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
-from forersi.workflow_runtimes.exploration_pool.team_quotas import (
-    apply_watchdog_cadence_overrides,
-)
 from forersi.workflow_runtimes.handoffs.briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import snapshot_git_workspace_patch
-from forersi.workflow_runtimes.monitoring.budget_pacing import find_managed_inner_directories
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.runtime.run_settlement import (
-    drain_tasks_uncancelled,
-    run_teardown_sequence,
-)
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
@@ -56,12 +52,9 @@ from .checkpoint import (
     ForersiMaintainCheckpoint,
 )
 from .maintenance_loop import run_maintenance_subflow
-from .state_machine import build_slice_relay_turn1_briefing
-from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent
-from .validators import ScopeAndDesignPlan
+from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent, ScopeAndDesignPlan
 from .worktree import (
     refresh_maintenance_codebase_hotspots,
-    resolve_active_maintainer_worktree,
     resolve_parent_worktree_path,
     resolve_worktree_base_revision,
 )
@@ -211,15 +204,11 @@ class ForersiMaintainWorkflow(
         return f"{base}, {plan_clause}" if base else f"Active cycle {plan_clause}"
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Include `checkpoint.repository_root` and sibling managed inner sessions for L2 -> L3 graduation."""
+        """Include `checkpoint.repository_root` when maintaining an external checkout."""
         base_dirs = list(super().workflow_accessible_directories())
-        for ref in self.reference_sessions:
-            for inner_dir in find_managed_inner_directories(ref.directory):
-                if inner_dir.is_dir() and inner_dir not in base_dirs:
-                    base_dirs.append(inner_dir)
         raw_repo = (self.checkpoint.repository_root or "").strip()
         if raw_repo:
-            repo_path = Path(raw_repo).resolve()
+            repo_path = Path(raw_repo).expanduser().resolve()
             if repo_path.is_dir() and repo_path not in base_dirs:
                 base_dirs.append(repo_path)
         return prune_covered_directories(base_dirs)
@@ -372,7 +361,7 @@ class ForersiMaintainWorkflow(
                 alloc.quota != 0
                 for alloc in self.agent_scheduler.companion_allocations.get("Watchdog", ())
             ):
-                await self.team_quotas.apply_saved_task_quotas(revision)
+                await self.apply_saved_task_quotas(revision)
             return False
 
         chosen_alloc = await self._select_auto_watchdog_allocation(revision, effective_now)
@@ -380,34 +369,8 @@ class ForersiMaintainWorkflow(
             return False
         self.checkpoint.watchdog_auto_allocation = chosen_alloc
         self.save_checkpoint()
-        await self.team_quotas.apply_saved_task_quotas(revision)
+        await self.apply_saved_task_quotas(revision)
         return True
-
-    def build_quota_failover_briefing(
-        self,
-        exhausted_agent: BaseAgent,
-        *,
-        reason: str,
-    ) -> Turn1Briefing:
-        """Preserve frozen slice and intact worktree context across `Maintainer` quota failover."""
-        if isinstance(exhausted_agent, MaintainerAgent):
-            active_cid = (
-                exhausted_agent.active_candidate_id or self.checkpoint.active_candidate_id
-            )
-            if active_cid:
-                active_wt = resolve_active_maintainer_worktree(exhausted_agent)
-                prior_label = exhausted_agent.get_full_name()
-                return build_slice_relay_turn1_briefing(
-                    self,
-                    candidate_id=active_cid,
-                    worktree_path=active_wt,
-                    summary_of_evidence=(
-                        f"Quota failover from {prior_label}; continue frozen slices on "
-                        f"preserved worktree {active_wt} ({reason})."
-                    ),
-                    active_member=prior_label,
-                )
-        return super().build_quota_failover_briefing(exhausted_agent, reason=reason)
 
     async def execute_watchdog_kick(
         self,
@@ -421,8 +384,6 @@ class ForersiMaintainWorkflow(
     ) -> bool:
         """Execute `<1s` `kick_and_respawn` on `Maintainer` when `Watchdog` flags Priority-0 drift."""
         _ = requires_restudy
-        if self.is_member_in_blind_check(target_member):
-            return False
         group, member, saved_short = self._resolve_lead_watchdog_kick_target(target_member)
         if member is None and saved_short is None:
             return False
@@ -581,8 +542,7 @@ class ForersiMaintainWorkflow(
     ) -> dict[str, int]:
         """Persist Watchdog-tuned knowledge and reflection cadences on `ForersiMaintainCheckpoint`."""
         _ = (max_inflight_syntheses, min_non_merge_nodes_between_syntheses, impasse_restudy_streak)
-        applied = apply_watchdog_cadence_overrides(
-            self,
+        applied = self._apply_watchdog_cadence_overrides(
             knowledge_curation_interval=knowledge_curation_interval,
             watchdog_reflection_interval=watchdog_reflection_interval,
         )

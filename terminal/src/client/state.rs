@@ -343,15 +343,10 @@ impl ClientState {
         } else {
             patch.rows
         };
-        let cursor_mode = if self.draw_host_cursor {
-            render_ansi::HostCursorMode::Suppressed
-        } else {
-            render_ansi::HostCursorMode::Native
-        };
         let encode_started = crate::ui::render_prof::timer();
         let Some(encoded) =
             self.blit_encoder
-                .encode_patch(&rows, patch.cursor.clone(), cursor_mode)
+                .encode_patch(&rows, patch.cursor.clone(), self.draw_host_cursor)
         else {
             crate::ui::render_prof::event("client_surface_patch.fallback.encode");
             return Ok(false);
@@ -576,17 +571,17 @@ impl ClientState {
         if self.shell_mouse_capture_preference {
             frame_data.hyperlinks.clear();
         }
-        let (frame_data, cursor_mode) = if self.draw_host_cursor {
-            (
-                render_ansi::frame_with_drawn_cursor(frame_data),
-                render_ansi::HostCursorMode::Suppressed,
-            )
+        let frame_data = if self.draw_host_cursor {
+            render_ansi::frame_with_drawn_cursor(frame_data)
         } else {
-            (frame_data, render_ansi::HostCursorMode::Native)
+            frame_data
         };
-        let encoded = self
-            .blit_encoder
-            .encode(&frame_data, self.repaint_pending, cursor_mode);
+        let encoded = if self.draw_host_cursor {
+            self.blit_encoder
+                .encode_with_suppressed_visible_cursor(&frame_data, self.repaint_pending)
+        } else {
+            self.blit_encoder.encode(&frame_data, self.repaint_pending)
+        };
         if let Err(error) = self.write_composed_output(writer, &encoded.bytes, graphics) {
             tracing::warn!(%error, "failed to present client frame");
             self.repaint_pending = true;

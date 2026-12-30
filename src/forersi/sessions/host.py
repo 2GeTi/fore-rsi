@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
+from threading import Thread
 from time import monotonic
 from typing import TYPE_CHECKING, cast
 
@@ -37,28 +38,12 @@ from forersi.sessions.manager import (
     stop_workflow_and_terminal,
     unbind_session_storage,
 )
-from forersi.sessions.portability.relocation import rebase_relocated_session_directory
-from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
-from forersi.utils.process import (
-    process_create_time,
-    reap_detached_popen_in_background,
-    terminate_local_pid_tree,
-)
+from forersi.sessions.portability import rebase_relocated_session_directory
+from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.utils.process import process_create_time
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
-from forersi.workflow_runtimes.runtime.operator_pause import arm_operator_pause_from_delta
-from forersi.workflow_runtimes.runtime.session_config import (
-    resolve_reference_sessions,
-    resolve_saved_config,
-)
-from forersi.workflow_runtimes.runtime.session_records import (
-    host_log_path,
-    read_workflow_session,
-    resume_request_path,
-    session_directory,
-    session_record_path,
-)
-from forersi.workflow_runtimes.runtime.session_teardown import stop_workflow_session
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 if TYPE_CHECKING:
     from forersi.ui.tui.tui_runner import TuiRunner
@@ -91,7 +76,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         [any startup error] --> stop newly started terminal & unbind storage (rollback_failed_launch)
     """
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.workflow_runtimes.runtime.loader import (
+    from forersi.workflow_runtimes.loader import (
         validate_workflow_spec,
         workflow_requires_agent_runtime,
     )
@@ -100,27 +85,18 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
     with ExitStack() as startup:
         # Stage 1: serialize startup for `name` and reject existing workflow or terminal records.
         startup.enter_context(session_startup(name))
-        anchor_cwd = False
-        if config.workflow.task is not None:
-            from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
-                builtin_task_name_for_path,
-            )
-
-            anchor_cwd = builtin_task_name_for_path(config.workflow.task) is not None
         config.output_dir = resolve_session_storage(name, config.output_dir)
-        config.cache_dir = resolve_project_path(config.cache_dir, anchor_to_cwd=anchor_cwd)
+        config.cache_dir = resolve_project_path(config.cache_dir)
         if config.logging.file is not None:
-            config.logging.file = resolve_project_path(
-                config.logging.file, anchor_to_cwd=anchor_cwd
-            )
-        record = session_record_path(config.output_dir, name)
+            config.logging.file = resolve_project_path(config.logging.file)
+        record = WorkflowRunner.session_record_path(config.output_dir, name)
         if record.exists():
             raise ValueError(
                 f"Session {name!r} already exists; use 'forersi resume' or choose a new session name."
             )
         validate_workflow_spec(config.workflow.workflow_name)
         supplied_options = supplied_option_names(arguments)
-        resolve_reference_sessions(
+        WorkflowRunner.resolve_reference_sessions(
             config.workflow.references,
             config.output_dir,
             cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
@@ -145,9 +121,8 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                     config.workflow.workflow_name
                 )
                 config.workflow.references = tuple(
-                    str(expanded_ref.resolve())
-                    if (expanded_ref := safe_expanduser(reference)) is not None
-                    and expanded_ref.is_dir()
+                    str(Path(reference).expanduser().resolve())
+                    if Path(reference).expanduser().is_dir()
                     else reference
                     for reference in config.workflow.references
                 )
@@ -155,10 +130,10 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         # Stage 3: launch the terminal workspace and hand off execution to the detached host.
         started = False
         bound = False
-        session_dir = session_directory(config.output_dir, name)
+        session_dir = WorkflowRunner.session_directory(config.output_dir, name)
         try:
             if config.workflow.account_profiles:
-                from forersi.agent_runtimes.account_profiles import (
+                from forersi.agent_runtimes.session_profiles import (
                     apply_cli_session_account_profiles,
                 )
 
@@ -235,7 +210,7 @@ async def resume_existing_workflow(
                                                        --> return True
     """
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.workflow_runtimes.runtime.loader import (
+    from forersi.workflow_runtimes.loader import (
         validate_saved_workflow_session,
         validate_workflow_spec,
         workflow_requires_agent_runtime,
@@ -248,14 +223,14 @@ async def resume_existing_workflow(
 
     with session_startup(name):
         config.output_dir = resolve_session_storage(name, config.output_dir)
-        session_dir = session_directory(config.output_dir, name)
+        session_dir = WorkflowRunner.session_directory(config.output_dir, name)
         rebase_relocated_session_directory(
             session_dir,
             output_dir=config.output_dir,
             cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
         )
-        record = session_record_path(config.output_dir, name)
-        session = read_workflow_session(session_dir)
+        record = WorkflowRunner.session_record_path(config.output_dir, name)
+        session = WorkflowRunner.read_workflow_session(session_dir)
         if session is None:
             raise ValueError(f"Session {name!r} does not exist.")
         if session["session_name"] != name:
@@ -269,7 +244,7 @@ async def resume_existing_workflow(
             and "--account-profile" in supplied_options
             and config.workflow.account_profiles
         ):
-            from forersi.agent_runtimes.account_profiles import apply_cli_session_account_profiles
+            from forersi.agent_runtimes.session_profiles import apply_cli_session_account_profiles
 
             apply_cli_session_account_profiles(
                 session_dir,
@@ -279,16 +254,6 @@ async def resume_existing_workflow(
 
         # Already running: attach directly without restarting the host or terminal panes.
         if observed_state == WorkflowState.RUNNING:
-            if (
-                "--pause-after-cost" in supplied_options
-                and config.workflow.pause_after_cost is not None
-            ):
-                arm_operator_pause_from_delta(
-                    session_dir,
-                    config.workflow.pause_after_cost,
-                    armed_for_next_resume=False,
-                    preserve_triggered=False,
-                )
             setup_logging(config.logging)
             await terminal.start_server(saved=True)
             bind_session_storage(name, config.output_dir)
@@ -301,23 +266,13 @@ async def resume_existing_workflow(
             activate_due_quota_profile(session_dir)
 
         if session.get("standby_live") and standby:
-            if (
-                "--pause-after-cost" in supplied_options
-                and config.workflow.pause_after_cost is not None
-            ):
-                arm_operator_pause_from_delta(
-                    session_dir,
-                    config.workflow.pause_after_cost,
-                    armed_for_next_resume=True,
-                    preserve_triggered=True,
-                )
             setup_logging(config.logging)
             await terminal.start_server()
             bind_session_storage(name, config.output_dir)
             await terminal.prepare()
             return True
 
-        _, workflow_spec, merged_workflow, resolved_cache = resolve_saved_config(
+        _, workflow_spec, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
             record,
             config.workflow,
             supplied_options,
@@ -330,7 +285,7 @@ async def resume_existing_workflow(
             and Path(saved_wd).is_dir()
         ):
             os.chdir(saved_wd)
-        ensure_saved_session_agent_working_directory(session_dir, materialize=False)
+        ensure_saved_session_agent_working_directory(session_dir)
         validate_workflow_spec(workflow_spec)
         validate_saved_workflow_session(workflow_spec, session_dir)
         runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)
@@ -382,16 +337,6 @@ async def resume_existing_workflow(
                     member_states={(wg, ag): st for wg, ag, st, _, _, _ in roster},
                     member_tool_calls={(wg, ag): tc for wg, ag, _, _, _, tc in roster},
                 )
-                if (
-                    "--pause-after-cost" in supplied_options
-                    and config.workflow.pause_after_cost is not None
-                ):
-                    arm_operator_pause_from_delta(
-                        session_dir,
-                        config.workflow.pause_after_cost,
-                        armed_for_next_resume=True,
-                        preserve_triggered=True,
-                    )
                 return False
         else:
             from forersi.agent_runtimes import canonical_harness_name
@@ -479,17 +424,8 @@ async def resume_existing_workflow(
             # new credentials or CLI overrides were supplied.
             if standby_live:
                 if not has_cli_overrides and not env_changed and not explicit_env_supplied:
-                    from forersi.workflow_runtimes.handoffs.quota_recovery import (
-                        PRESERVE_PAUSE_AT_COST_ENV_VAR,
-                    )
-
                     setup_logging(config.logging)
-                    if await request_standby_resume(
-                        session_dir,
-                        preserve_pause_at_cost=(
-                            os.environ.get(PRESERVE_PAUSE_AT_COST_ENV_VAR) == "1"
-                        ),
-                    ):
+                    if await request_standby_resume(session_dir):
                         await terminal.start_server()
                         bind_session_storage(name, config.output_dir)
                         await terminal.prepare()
@@ -502,7 +438,7 @@ async def resume_existing_workflow(
                         and bool(existing_terminal.get("running"))
                         and existing_terminal.get("connection_error") is None
                     ):
-                        await stop_workflow_session(
+                        await WorkflowRunner.stop_workflow_session(
                             name,
                             config.output_dir,
                             teardown_leases=False,
@@ -554,7 +490,6 @@ async def start_interactive_host(
     arguments: Sequence[str],
     *,
     mode: str = "run",
-    preserve_pause_at_cost: bool = False,
 ) -> None:
     """Spawn the detached workflow host subprocess and wait until it publishes its PID in `runtime/workflow.json`.
 
@@ -570,25 +505,15 @@ async def start_interactive_host(
                 +-- child exited early without publishing --> raise RuntimeError pointing to `runtime/workflow.log`
                 +-- published --> spawn daemon reaper thread --> return
     """
-    session_dir = session_directory(config.output_dir, cast(str, config.session))
-    raw_log = config.logging.file or host_log_path(session_dir)
-    log_path = safe_expanduser(raw_log)
-    if log_path is None:
-        raise ValueError(f"Invalid --log-file path: {str(raw_log)!r}.")
+    session_dir = WorkflowRunner.session_directory(config.output_dir, cast(str, config.session))
+    log_path = (config.logging.file or WorkflowRunner.host_log_path(session_dir)).expanduser()
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     boot_log_path = log_path.with_name(".workflow-boot.log")
-    from forersi.workflow_runtimes.handoffs.quota_recovery import (
-        PRESERVE_PAUSE_AT_COST_ENV_VAR,
-        detached_recovery_process_env,
-    )
+    from forersi.workflow_runtimes.handoffs.quota_recovery import detached_recovery_process_env
 
-    preserve_pause = preserve_pause_at_cost or (
-        os.environ.get(PRESERVE_PAUSE_AT_COST_ENV_VAR) == "1"
+    host_env = detached_recovery_process_env(
+        extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)},
     )
-    extra_env = {HOST_CONFIG_ENV_VAR: serialize_host_config(config)}
-    if preserve_pause:
-        extra_env[PRESERVE_PAUSE_AT_COST_ENV_VAR] = "1"
-    host_env = detached_recovery_process_env(extra=extra_env)
     with boot_log_path.open("wb") as boot_diagnostics:
         host = subprocess.Popen(
             [sys.executable, "-P", "-m", __name__, mode, workspace_id, *arguments],
@@ -653,8 +578,15 @@ async def start_interactive_host(
 
     async def terminate_unstarted_host() -> None:
         if host.poll() is None:
-            await terminate_local_pid_tree(host.pid, grace_seconds=1.5)
-        with suppress(OSError):
+            with suppress(OSError):
+                host.terminate()
+            try:
+                await asyncio.wait_for(asyncio.to_thread(host.wait), timeout=2.0)
+            except TimeoutError:
+                with suppress(OSError):
+                    host.kill()
+                await asyncio.to_thread(host.wait)
+        else:
             await asyncio.to_thread(host.wait)
 
     startup_deadline = monotonic() + HOST_STARTUP_TIMEOUT_SECONDS
@@ -669,7 +601,7 @@ async def start_interactive_host(
         if os.name == "nt":
             await wait_for_record(deadline=monotonic() + 2.0)
             if record_published():
-                await stop_workflow_session(
+                await WorkflowRunner.stop_workflow_session(
                     cast(str, config.session),
                     config.output_dir,
                 )
@@ -694,7 +626,7 @@ async def start_interactive_host(
     with suppress(OSError):
         boot_log_path.unlink(missing_ok=True)
     # Reap the child process if it finishes while the launcher process is still attached.
-    reap_detached_popen_in_background(host)
+    Thread(target=host.wait, daemon=True).start()
 
 
 async def reset_stopped_terminal_session(name: str) -> None:
@@ -704,14 +636,8 @@ async def reset_stopped_terminal_session(name: str) -> None:
     if existing["running"] or existing.get("connection_error") is not None:
         await run_terminal(["session", "stop", "--", name], capture_output=True)
     session_dir = Path(existing["session_dir"])
-    raw_snapshot_files = existing.get("snapshot_files")
-    snapshot_files = (
-        [str(entry) for entry in raw_snapshot_files if isinstance(entry, str) and entry]
-        if isinstance(raw_snapshot_files, list) and raw_snapshot_files
-        else ["session.json", "session-history.json"]
-    )
-    for filename in snapshot_files:
-        (session_dir / filename).unlink(missing_ok=True)
+    (session_dir / "session.json").unlink(missing_ok=True)
+    (session_dir / "history.json").unlink(missing_ok=True)
 
 
 async def run_interactive_host(
@@ -723,7 +649,7 @@ async def run_interactive_host(
     from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
     )
-    from forersi.workflow_runtimes.runtime.loader import create_workflow_runner
+    from forersi.workflow_runtimes.loader import create_workflow_runner
 
     consume_staged_runtime_pythonpath()
     serialized_config = os.environ.pop(HOST_CONFIG_ENV_VAR, None)
@@ -732,43 +658,33 @@ async def run_interactive_host(
     config = deserialize_host_config(serialized_config)
     if config.session is None:
         config.session = Config.DEFAULT_SESSION_NAME
-    anchor_cwd = False
-    if config.workflow.task is not None:
-        from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
-            builtin_task_name_for_path,
-        )
-
-        anchor_cwd = builtin_task_name_for_path(config.workflow.task) is not None
     config.output_dir = resolve_session_storage(
         config.session,
-        resolve_project_path(config.output_dir, anchor_to_cwd=anchor_cwd),
+        resolve_project_path(config.output_dir),
     )
-    config.cache_dir = resolve_project_path(config.cache_dir, anchor_to_cwd=anchor_cwd)
-    session_dir = session_directory(config.output_dir, config.session)
-    record = session_record_path(config.output_dir, config.session)
+    config.cache_dir = resolve_project_path(config.cache_dir)
+    session_dir = WorkflowRunner.session_directory(config.output_dir, config.session)
+    record = WorkflowRunner.session_record_path(config.output_dir, config.session)
     with suppress(OSError), open(os.devnull, "wb") as null_stream:
         os.dup2(null_stream.fileno(), 2)
-    setup_logging(config.logging, interactive_log=host_log_path(session_dir))
+    setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
     supplied_options = supplied_option_names(arguments)
     explicit_auto_resume = bool(
         {"--auto-resume-on-quota-reset", "--no-auto-resume-on-quota-reset"} & supplied_options
     )
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied_options)
-    from forersi.workflow_runtimes.handoffs.quota_recovery import PRESERVE_PAUSE_AT_COST_ENV_VAR
-
-    preserve_pause_at_cost = os.environ.pop(PRESERVE_PAUSE_AT_COST_ENV_VAR, None) == "1"
     resume = mode in ("resume", "standby")
     if mode == "resume":
         from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
 
         activate_due_quota_profile(session_dir)
     if resume:
-        if (saved_session := read_workflow_session(session_dir)) is not None:
+        if (saved_session := WorkflowRunner.read_workflow_session(session_dir)) is not None:
             saved_wd = saved_session.get("working_directory")
             if isinstance(saved_wd, str) and Path(saved_wd).is_dir():
                 os.chdir(saved_wd)
         ensure_saved_session_agent_working_directory(session_dir)
-        _, _, config.workflow, config.cache_dir = resolve_saved_config(
+        _, _, config.workflow, config.cache_dir = WorkflowRunner.resolve_saved_config(
             record,
             config.workflow,
             supplied_options,
@@ -786,17 +702,6 @@ async def run_interactive_host(
             config.workflow.workflow_name = resolve_local_workflow_spec_for_host(
                 config.workflow.workflow_name
             )
-    if not resume and (
-        config.workflow.cost_budget is not None or config.workflow.time_budget is not None
-    ):
-        caps_payload = {
-            "cost_budget": config.workflow.cost_budget,
-            "time_budget": config.workflow.time_budget,
-        }
-        write_private_text(
-            session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "cli_budget_caps.json",
-            json.dumps(caps_payload, indent=2) + "\n",
-        )
     current_resume = resume
     current_standby = mode == "standby"
     try:
@@ -807,7 +712,6 @@ async def run_interactive_host(
                 standby=current_standby,
                 auto_resume_configured=explicit_auto_resume,
                 elastic_slots_configured=explicit_elastic_slots,
-                preserve_pause_at_cost=preserve_pause_at_cost,
             )
             outcome = await runner.run(workspace_id)
             if (
@@ -818,11 +722,13 @@ async def run_interactive_host(
                 or (await terminal_attached_clients(config.session) or 0) <= 0
             ):
                 break
-            _, workflow_spec, config.workflow, config.cache_dir = resolve_saved_config(
-                record,
-                config.workflow,
-                set(),
-                default_cache_dir=config.cache_dir,
+            _, workflow_spec, config.workflow, config.cache_dir = (
+                WorkflowRunner.resolve_saved_config(
+                    record,
+                    config.workflow,
+                    set(),
+                    default_cache_dir=config.cache_dir,
+                )
             )
             if not await can_enter_standby_after_stop(
                 workflow_spec,
@@ -834,7 +740,6 @@ async def run_interactive_host(
             current_standby = True
             explicit_auto_resume = False
             explicit_elastic_slots = False
-            preserve_pause_at_cost = False
     except asyncio.CancelledError:
         raise
     except BaseException:
@@ -858,7 +763,7 @@ async def can_enter_standby_after_stop(
 ) -> bool:
     """Return whether a stopped/completed interactive run can transition in-process into `standby`."""
     from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.workflow_runtimes.runtime.loader import (
+    from forersi.workflow_runtimes.loader import (
         workflow_requires_agent_runtime,
         workflow_supports_standby,
     )
@@ -879,11 +784,7 @@ async def can_enter_standby_after_stop(
 # ------------------------------------------------------------------
 
 
-async def request_standby_resume(
-    session_dir: Path,
-    *,
-    preserve_pause_at_cost: bool = False,
-) -> bool:
+async def request_standby_resume(session_dir: Path) -> bool:
     """Ask the live standby host of `session_dir` to activate and wait for its answer.
 
     Called by `resume_existing_workflow` for `forersi resume` while a standby host is open.
@@ -892,25 +793,24 @@ async def request_standby_resume(
     Coordinator when a completed or stopped task awaits user instructions), or False when the
     standby host exits without consuming the request so the caller can spawn a fresh resume host.
     """
-    request = resume_request_path(session_dir)
-    payload = "resume_preserve_pause\n" if preserve_pause_at_cost else "resume\n"
-    write_private_text(request, payload)
+    request = WorkflowRunner.resume_request_path(session_dir)
+    write_private_text(request, "resume\n")
     deadline = monotonic() + STANDBY_RESUME_TIMEOUT_SECONDS
     poll_interval = 0.015
     while (
         request.is_file()
-        and (session := read_workflow_session(session_dir)) is not None
+        and (session := WorkflowRunner.read_workflow_session(session_dir)) is not None
         and session.get("standby_live")
     ):
         if monotonic() >= deadline:
             request.unlink(missing_ok=True)
             raise ValueError(
                 f"The standby workflow host did not resume within {STANDBY_RESUME_TIMEOUT_SECONDS:.0f}s; "
-                f"see {host_log_path(session_dir)}."
+                f"see {WorkflowRunner.host_log_path(session_dir)}."
             )
         await asyncio.sleep(poll_interval)
         poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
-    session = read_workflow_session(session_dir)
+    session = WorkflowRunner.read_workflow_session(session_dir)
     if session is not None and (
         session.get("state") == WorkflowState.RUNNING.value or session.get("standby_live")
     ):
@@ -974,16 +874,6 @@ def deserialize_host_config(payload: str) -> Config:
         output_dir=Path(raw["output_dir"]),
         cache_dir=Path(raw["cache_dir"]),
         detach=bool(raw.get("detach", False)),
-        timeout=(
-            float(raw_timeout)
-            if (raw_timeout := raw.get("timeout")) is not None
-            else None
-        ),
-        budget=(
-            float(raw_budget)
-            if (raw_budget := raw.get("budget")) is not None
-            else None
-        ),
         workflow=WorkflowConfig(
             workflow_name=workflow_payload["workflow_name"],
             task=(
@@ -1000,29 +890,6 @@ def deserialize_host_config(payload: str) -> Config:
             elastic_slots=bool(workflow_payload.get("elastic_slots", False)),
             auto_resume_on_quota_reset=bool(
                 workflow_payload.get("auto_resume_on_quota_reset", False)
-            ),
-            pause_after_cost=(
-                float(raw_pause_after)
-                if (raw_pause_after := workflow_payload.get("pause_after_cost")) is not None
-                else None
-            ),
-            cost_budget=(
-                float(raw_cost_budget)
-                if (raw_cost_budget := workflow_payload.get("cost_budget")) is not None
-                else (
-                    float(raw_budget_fb)
-                    if (raw_budget_fb := raw.get("budget")) is not None
-                    else None
-                )
-            ),
-            time_budget=(
-                float(raw_time_budget)
-                if (raw_time_budget := workflow_payload.get("time_budget")) is not None
-                else (
-                    float(raw_timeout_fb)
-                    if (raw_timeout_fb := raw.get("timeout")) is not None
-                    else None
-                )
             ),
         ),
         logging=LoggingConfig(
@@ -1061,7 +928,9 @@ async def rollback_failed_launch(
             await run_terminal(["session", "stop", "--", name], capture_output=True)
         if not record.exists():
             snapshot.unlink(missing_ok=True)
-            cleanup_session_agent_working_directories(session_directory(output_dir, name))
+            cleanup_session_agent_working_directories(
+                WorkflowRunner.session_directory(output_dir, name)
+            )
             if bound:
                 unbind_session_storage(name, output_dir)
     except (OSError, subprocess.CalledProcessError):
@@ -1071,7 +940,7 @@ async def rollback_failed_launch(
 async def stop_unattached_terminal_on_host_exit(session_name: str, session_dir: Path) -> None:
     """Stop `session_name`'s terminal server when its host exits with zero attached clients."""
     with suppress(OSError, ValueError, TypeError, KeyError):
-        current = read_workflow_session(session_dir)
+        current = WorkflowRunner.read_workflow_session(session_dir)
         if current is not None and (
             current.get("state") == WorkflowState.RUNNING.value or current.get("standby_live")
         ):

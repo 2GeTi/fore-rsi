@@ -11,12 +11,11 @@ Fitting scalers, imputers, target encoders, or feature selectors on the full dat
 
 Data leakage is the single most common cause of irreproducible machine learning and quantitative modeling results. Kapoor and Narayanan [1] surveyed hundreds of published applied ML papers across 17 scientific fields and documented widespread validation inflation caused by running feature selection, oversampling, normalization, or temporal windowing across the combined dataset before train-test splitting [4].
 
-Leakage rarely announces itself through runtime exceptions. Instead, it rewards the leakiest feature pipeline with the highest cross-validation score, steering model selection toward brittle artifacts that collapse the day live production traffic arrives. Four mechanisms account for the vast majority of silent split contamination:
+Leakage rarely announces itself through runtime exceptions. Instead, it rewards the leakiest feature pipeline with the highest cross-validation score, steering model selection toward brittle artifacts that collapse the day live production traffic arrives. Three mechanisms account for the vast majority of silent split contamination:
 
 1. Global preprocessing before splitting: selecting the top-$k$ correlated features or fitting target statistics across all $N$ rows lets test labels vote on which predictors enter the model.
 2. Row-wise random K-fold on grouped entities: splitting repeated measurements from the same patient, user, repository, or prompt template randomly across train and validation turns generalization testing into near-duplicate entity memorization.
 3. Overlapping rolling windows in time series: evaluating row $t$ in validation when row $t + 1$ sits in training whose label spans horizon $[t + 1, t + h]$ shares realized future shocks across both sides of the split.
-4. Blind-holdout visibility and per-item trace exposure: even after disjoint splitting, placing unseen holdout source inputs, ground-truth labels, or per-item error traces into directories readable by iterative human or agent solvers lets optimization inspect failing holdout cases and bake instance-specific branches into candidate code.
 
 ## Applicability
 
@@ -25,13 +24,11 @@ Enforce split-first, fold-encapsulated pipelines across every supervised learnin
 ```text
 Raw records (X, y, entity_id, timestamp)
   --> 1. Outer split by entity group & purged/embargoed time horizon
-         (freeze blind holdout splits outside solver-readable shared/ and artifacts/)
   --> 2. Fit transforms (scaler, selector, encoder) ONLY on X_train, y_train
-  --> 3. Apply frozen transforms to X_val (dev errors readable) & X_holdout
-         (per-item holdout traces to private eval storage; aggregate score only to solver)
+  --> 3. Apply frozen transforms to X_val --> score out-of-fold predictions
 ```
 
-Use entity-disjoint `GroupKFold` whenever multiple rows share an underlying generator such as user, document, circuit-family, or prompt identifiers. Use forward-chaining or purged and embargoed temporal splits whenever targets depend on future horizons or features exhibit serial autocorrelation. Standard i.i.d. stratified K-fold is valid only when rows represent genuinely independent draws with zero shared entities and zero temporal horizon overlap. Separate development diagnostics from blind holdout checks cleanly: allow full per-item error inspection on development folds, while keeping unseen holdout source items, labels, and per-item traces in evaluator- and reviewer-private storage so iterative solvers see only aggregate holdout scores.
+Use entity-disjoint `GroupKFold` whenever multiple rows share an underlying generator such as user, document, circuit-family, or prompt identifiers. Use forward-chaining or purged and embargoed temporal splits whenever targets depend on future horizons or features exhibit serial autocorrelation. Standard i.i.d. stratified K-fold is valid only when rows represent genuinely independent draws with zero shared entities and zero temporal horizon overlap.
 
 ## Principles and Analysis
 
@@ -130,7 +127,6 @@ Moving feature transformations inside entity-disjoint and horizon-purged folds e
 | Pre-split top-25 selection ($N=120, p=3000$) | 0.88 to 0.94 accuracy | 0.500 (coin flip) | Fit `FoldPreprocessor` strictly inside `train_indices` |
 | Row-wise random K-fold on 4-row entity clusters | 0.91+ entity-memorized AUC | Drops 0.15 to 0.30 AUC on unseen entities | Partition by `entity_id` groups |
 | 5-day rolling return labels without horizon purge | Sharpe > 3.0 from shared 4-day overlap | Collapses near 0 live | Purge overlapping $[t_i, e_i]$ intervals + embargo |
-| Exposing blind holdout inputs or per-item traces in solver-readable folders | Holdout jumps via case-specific patches | Fails on fresh unseen test batches | Keep holdout splits and per-item traces in private eval storage; report aggregate scores only |
 
 ### Crossover When Purging Shrinks Small Time-Series Training Windows
 
@@ -149,10 +145,6 @@ Deduplicating by database `row_id` fails when augmented prompts, forked code fil
 ### Tuning Early-Stopping Epoch Count Against the Final Test Split
 
 Stopping gradient boosting or neural training at the epoch minimizing test loss uses the test split as a learned hyperparameter (one continuous degree of freedom that overfits small test sets). Carve an inner validation split out of `train_indices` for early stopping and evaluate the frozen checkpoint once on `val_indices`.
-
-### Exposing Blind Holdout Inputs or Per-Item Error Traces in Shared Artifact Directories
-
-Mathematical disjointness alone fails when the evaluation harness writes zero-overlap holdout prompts, ground-truth labels, or per-item holdout failure traces into directories that iterative solvers read during error analysis (`shared/` or per-node `artifacts/`). Once failing holdout items are readable, automated or human optimizers quickly inspect individual test examples and add narrow special-case heuristics that inflate the locked holdout score without improving generalization [5]. Store frozen unseen holdout splits in a dedicated private evaluation path (or external read-only host path) sealed by hash verification, write per-item blind holdout traces exclusively to evaluator- and reviewer-private storage (`$FRSI_PRIVATE_EVAL_DIR`), and emit only aggregate holdout scores into solver-visible `artifacts/` and summary reports.
 
 ### Reopening Transductive Semi-Supervised Adaptation Only Under Fixed Batch Contracts
 

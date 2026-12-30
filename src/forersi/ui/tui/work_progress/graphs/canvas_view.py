@@ -21,7 +21,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 
-from rich.cells import cell_len
 from rich.text import Text
 from textual import events
 from textual.binding import BindingType
@@ -30,18 +29,6 @@ from textual.scroll_view import ScrollView
 from textual.strip import Strip
 from textual.timer import Timer
 
-from forersi.ui.tui.work_progress.graphs.canvas_geometry import (
-    ARROWHEAD,
-    BOX_LINE_GLYPHS,
-    BRIDGE_CROSS_GLYPH,
-    LINE_DOWN,
-    LINE_LEFT,
-    LINE_RIGHT,
-    LINE_UP,
-    NARROW_VIEWPORT_THRESHOLD,
-    iter_display_clusters,
-    node_midpoint,
-)
 from forersi.ui.tui.work_progress.i18n import COLOR_BLUE
 
 if TYPE_CHECKING:
@@ -57,7 +44,6 @@ __all__ = [
     "LINE_LEFT",
     "LINE_RIGHT",
     "LINE_UP",
-    "NARROW_VIEWPORT_THRESHOLD",
     "SPINNER_FRAMES",
     "AnimatedCanvasCard",
     "BakedCometBox",
@@ -73,12 +59,35 @@ __all__ = [
     "format_left_right_card_line",
     "node_midpoint",
     "padded_card_line",
-    "truncate_cells",
 ]
 
+ARROWHEAD = "►"
+BRIDGE_CROSS_GLYPH = "╪"
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 ANIMATION_INTERVAL_SECONDS = 0.07
 HORIZONTAL_WHEEL_CELLS = 6
+
+LINE_LEFT = 1
+LINE_RIGHT = 2
+LINE_UP = 4
+LINE_DOWN = 8
+BOX_LINE_GLYPHS: dict[int, str] = {
+    LINE_LEFT: "─",
+    LINE_RIGHT: "─",
+    LINE_LEFT | LINE_RIGHT: "─",
+    LINE_UP: "│",
+    LINE_DOWN: "│",
+    LINE_UP | LINE_DOWN: "│",
+    LINE_RIGHT | LINE_DOWN: "╭",
+    LINE_RIGHT | LINE_UP: "╰",
+    LINE_LEFT | LINE_DOWN: "╮",
+    LINE_LEFT | LINE_UP: "╯",
+    LINE_UP | LINE_DOWN | LINE_RIGHT: "├",
+    LINE_UP | LINE_DOWN | LINE_LEFT: "┤",
+    LINE_LEFT | LINE_RIGHT | LINE_DOWN: "┬",
+    LINE_LEFT | LINE_RIGHT | LINE_UP: "┴",
+    LINE_LEFT | LINE_RIGHT | LINE_UP | LINE_DOWN: "┼",
+}
 
 
 class HasCanvasRows(Protocol):
@@ -369,7 +378,7 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
             return
         if not self.is_mounted or not self.is_on_screen:
             return
-        if not self.app.view.show_live_progress:
+        if not self.app.show_live_progress:
             for card in self.active_nodes:
                 card.working = False
                 self.paint_card(card)
@@ -409,8 +418,8 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
             return Strip.blank(view_w, self.rich_style)
         strip = self.row_strips[doc_y]
         if strip is None:
-            segments = list(self.canvas_rows[doc_y].render(self.app.console, end=""))
-            strip = Strip(segments).adjust_cell_length(self.canvas_width, self.rich_style)
+            segments = list(self.canvas_rows[doc_y].render(self.app.console))
+            strip = Strip(segments, self.canvas_width)
             self.row_strips[doc_y] = strip
         cropped = strip.crop(scroll_x, scroll_x + view_w)
         if cropped.cell_length < view_w:
@@ -457,29 +466,6 @@ class BakedCometBox:
         return tuple(rows)
 
 
-def truncate_cells(text: str, max_cells: int, *, strip_trailing: str = "") -> str:
-    """Truncate `text` to at most `max_cells` terminal cells with `…`, never injecting spaces."""
-    if max_cells <= 0 or not text:
-        return ""
-    if cell_len(text) <= max_cells:
-        return text
-    budget = max_cells - 1
-    if budget <= 0:
-        return "…"
-    kept: list[str] = []
-    used = 0
-    for cluster in iter_display_clusters(text):
-        cluster_w = cell_len(cluster)
-        if used + cluster_w > budget:
-            break
-        kept.append(cluster)
-        used += cluster_w
-    stem = "".join(kept)
-    if strip_trailing:
-        stem = stem.rstrip(strip_trailing)
-    return f"{stem}…"
-
-
 def padded_card_line(content: Text, width: int) -> Text:
     """Truncate or right-pad `content` to `width - 4` inner cells with 1-space inner margins."""
     inner_w = max(4, width - 4)
@@ -496,14 +482,14 @@ def format_left_right_card_line(*, left: Text, right: Text, width: int) -> Text:
         return padded_card_line(left, width)
     l_copy = left.copy()
     r_copy = right.copy()
-    if l_copy.cell_len + r_copy.cell_len + 1 > inner_w:
-        max_right = max(4, inner_w - min(l_copy.cell_len, max(8, inner_w // 2)) - 1)
+    if l_copy.cell_len + r_copy.cell_len + 2 > inner_w:
+        max_right = max(4, inner_w - min(l_copy.cell_len, max(8, inner_w // 2)) - 2)
         if r_copy.cell_len > max_right:
             r_copy.truncate(max_right, overflow="ellipsis")
-        max_left = max(6, inner_w - r_copy.cell_len - 1)
+        max_left = max(6, inner_w - r_copy.cell_len - 2)
         if l_copy.cell_len > max_left:
             l_copy.truncate(max_left, overflow="ellipsis")
-    gap = max(1, inner_w - l_copy.cell_len - r_copy.cell_len)
+    gap = max(2, inner_w - l_copy.cell_len - r_copy.cell_len)
     return padded_card_line(Text.assemble(l_copy, " " * gap, r_copy), width)
 
 
@@ -529,22 +515,24 @@ def bake_comet_box(
     else:
         border_style = color
 
-    inner_top_w = max(0, width - 2)
+    inner_top_w = width - 2
     left_label = f"{horiz} {header_left} " if header_left else ""
     right_label = f" {header_right} {horiz}" if header_right else ""
     left_text = Text(left_label, no_wrap=True)
     right_text = Text(right_label, no_wrap=True)
     if left_text.cell_len + right_text.cell_len > inner_top_w:
-        if right_text.plain:
-            right_budget = (
-                max(0, inner_top_w - left_text.cell_len - 1) if left_text.plain else inner_top_w
-            )
+        if left_text.plain and right_text.plain:
+            right_budget = max(0, inner_top_w - left_text.cell_len - 1)
             if right_budget >= 4:
-                header_right = truncate_cells(
-                    header_right,
-                    right_budget - 3,
-                    strip_trailing="-_./ ",
-                )
+                trimmed_r = Text(header_right, no_wrap=True)
+                trimmed_r.truncate(right_budget - 3, overflow="ellipsis")
+                clean_r = trimmed_r.plain
+                if clean_r.endswith("…"):
+                    stem_r = clean_r[:-1].rstrip("-_./ ")
+                    clean_r = f"{stem_r}…" if stem_r else ""
+                else:
+                    clean_r = clean_r.rstrip("-_./ ")
+                header_right = clean_r
                 right_text = (
                     Text(f" {header_right} {horiz}", no_wrap=True)
                     if header_right
@@ -553,22 +541,8 @@ def bake_comet_box(
             else:
                 header_right = ""
                 right_text = Text("", no_wrap=True)
-        if left_text.plain and left_text.cell_len + right_text.cell_len > inner_top_w:
-            left_budget = max(0, inner_top_w - right_text.cell_len)
-            if left_budget >= 4:
-                header_left = truncate_cells(
-                    header_left,
-                    left_budget - 3,
-                    strip_trailing="-_./ ",
-                )
-                left_text = (
-                    Text(f"{horiz} {header_left} ", no_wrap=True)
-                    if header_left
-                    else Text("", no_wrap=True)
-                )
-            else:
-                header_left = ""
-                left_text = Text("", no_wrap=True)
+        if left_text.cell_len + right_text.cell_len > inner_top_w:
+            left_text.truncate(max(0, inner_top_w - right_text.cell_len), overflow="ellipsis")
     fill_len = max(0, inner_top_w - left_text.cell_len - right_text.cell_len)
 
     def render_top_row(rail_cells: Sequence[tuple[str, str]] | None) -> Text:
@@ -580,14 +554,15 @@ def bake_comet_box(
         if left_text.plain:
             row.append(horiz, style=(rail_cells[col][1] if rail_cells else border_style))
             col += 1
-            l_lbl = f" {header_left} "
+            lbl_t = Text(f" {header_left} ", no_wrap=True)
+            lbl_t.truncate(max(0, left_text.cell_len - 1), overflow="ellipsis")
             lbl_style = (
                 "dim"
                 if muted and not selected
                 else ("bold" if color == "default" else f"bold {color}")
             )
-            row.append(l_lbl, style=lbl_style)
-            col += cell_len(l_lbl)
+            row.append(lbl_t.plain, style=lbl_style)
+            col += lbl_t.cell_len
         if rail_cells is None:
             if fill_len > 0:
                 row.append(horiz * fill_len, style=border_style)
@@ -609,7 +584,7 @@ def bake_comet_box(
                 else (f"bold {color}" if color != "default" else "bold")
             )
             row.append(r_lbl, style=r_style)
-            col += cell_len(r_lbl)
+            col += Text(r_lbl).cell_len
             row.append(
                 horiz,
                 style=(
@@ -805,3 +780,8 @@ def compose_box_and_wire_row(
     if run_chars:
         row.append("".join(run_chars), style=run_style)
     return row
+
+
+def node_midpoint(y: int, height: int) -> int:
+    """Return the vertical center row of a card or 1-row pass-through rail."""
+    return y + height // 2

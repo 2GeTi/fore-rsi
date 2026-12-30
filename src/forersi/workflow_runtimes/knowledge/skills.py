@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Optional public/private Agent Skill discovery, five-tier resolution, and session snapshotting.
+"""Optional public/private Agent Skill discovery, disambiguation, and session snapshotting.
 
 Resolves `--skill` CLI arguments and `BaseWorkflow.skills` declarations across priority tiers:
     1. Explicit filesystem path (`./my-skill`, `/abs/path/to/my-skill`, or `.../SKILL.md`)
@@ -20,26 +20,34 @@ mirrors, and managed `rsi-default` inner sessions stay self-contained.
 
 from __future__ import annotations
 
+import datetime
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import sysconfig
-from collections.abc import Iterable, Sequence
+import tomllib
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
+from loguru import logger
+
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
 from forersi.utils.paths import (
     is_link_or_junction,
+    link_directory,
+    link_or_copy_shared_file,
+    merge_and_link_shared_subdir,
+    read_unique_lines,
     remove_directory_tree,
-    safe_expanduser,
     unlink_link_or_junction,
     write_private_text,
 )
@@ -49,23 +57,23 @@ __all__ = [
     "SESSION_SKILLS_DIR_NAME",
     "SKILLS_MANIFEST_FILENAME",
     "SKILL_FILENAME",
-    "SKIPPED_SKILL_WALK_DIRS",
     "ResolvedSkill",
     "SnapshottedSkill",
-    "assign_unique_skill_slugs",
+    "agy_isolated_homes_root",
+    "agy_isolated_workflow_homes_root",
     "build_antigravity_skills_manifest",
     "candidate_skill_roots",
     "discover_available_skills",
-    "discover_unmounted_session_skills",
     "ensure_claude_skill_plugin_dir",
-    "inherit_reference_session_skills",
-    "initialize_session_skills",
     "load_snapshotted_session_skills",
-    "normalize_skill_directories",
     "parse_skill_frontmatter",
+    "remove_isolated_agy_home",
+    "remove_isolated_agy_workflow_homes",
     "resolve_skill_specs",
     "session_skills_root",
     "snapshot_session_skills",
+    "stage_isolated_agy_home",
+    "stage_merged_codex_home",
 ]
 
 SKILL_FILENAME = "SKILL.md"
@@ -76,7 +84,7 @@ CLAUDE_PLUGIN_JSON_FILENAME = "plugin.json"
 
 _SOURCE_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
-SKIPPED_SKILL_WALK_DIRS = frozenset(
+_SKIPPED_SKILL_WALK_DIRS = frozenset(
     {
         ".git",
         ".hg",
@@ -118,11 +126,6 @@ class SnapshottedSkill:
     directory: Path
     skill_file: Path
     source_directory: str
-
-
-# ------------------------------------------------------------------
-# Discovery, five-tier resolution, and frontmatter parsing
-# ------------------------------------------------------------------
 
 
 def session_skills_root(session_directory: Path) -> Path:
@@ -185,6 +188,31 @@ def candidate_skill_roots(
     return tuple(resolved)
 
 
+@functools.cache
+def _packaged_skills_directory() -> Path | None:
+    """Locate packaged `share/forersi/skills` via `importlib.metadata` across wheel overlays."""
+    try:
+        package = distribution("forersi")
+    except PackageNotFoundError:
+        return None
+
+    marker = ("share", "forersi", "skills")
+    for record in package.files or ():
+        parts = record.parts
+        for idx in range(len(parts) - len(marker) + 1):
+            if parts[idx : idx + len(marker)] == marker:
+                located = Path(str(package.locate_file(record)))
+                tail_depth = len(parts) - (idx + len(marker))
+                candidate = located
+                for _ in range(tail_depth):
+                    candidate = candidate.parent
+                with suppress(OSError):
+                    if candidate.is_dir():
+                        return candidate.resolve()
+                break
+    return None
+
+
 def parse_skill_frontmatter(skill_file: Path) -> tuple[str, str]:
     """Extract `(name, description)` from `SKILL.md` YAML frontmatter or Markdown fallback."""
     default_name = skill_file.parent.name
@@ -226,13 +254,8 @@ def resolve_skill_specs(
 ) -> tuple[ResolvedSkill, ...]:
     """Resolve CLI `--skill` and `BaseWorkflow.skills` entries into deduplicated `ResolvedSkill`s.
 
-    Called by `cli.validation`, `BaseWorkflow.__init__`, `WorkflowRunner`, `inner_bootstrap`, and
-    `overlay`. Validates non-empty UTF-8 `SKILL.md` plus symlink containment on every leaf skill
-    and raises `ValueError` when a path/name does not exist, contains zero skills, or is ambiguous.
-
-    Resolution tiers:
-        explicit path (`Path` / `./` / `/` / `~`) --> relative path with `SKILL.md`
-            --> `local/skills/` --> `skills/` --> `~/.config/forersi/skills/` --> packaged `skills/`
+    Raises `ValueError` when a skill path or name does not exist, contains zero `SKILL.md` files,
+    or matches multiple categories by bare name.
     """
     if not specs:
         return ()
@@ -255,7 +278,7 @@ def resolve_skill_specs(
                 seen_dirs.add(resolved_dir)
                 raw_matches.append((resolved_dir, origin))
 
-    slugs = assign_unique_skill_slugs([directory for directory, _ in raw_matches])
+    slugs = _assign_unique_skill_slugs([directory for directory, _ in raw_matches])
     resolved_skills: list[ResolvedSkill] = []
     for (directory, origin), slug in zip(raw_matches, slugs, strict=True):
         skill_file = directory / SKILL_FILENAME
@@ -304,7 +327,7 @@ def discover_available_skills(
 
     if not raw_matches:
         return ()
-    slugs = assign_unique_skill_slugs([directory for directory, _, _, _ in raw_matches])
+    slugs = _assign_unique_skill_slugs([directory for directory, _, _, _ in raw_matches])
     return tuple(
         ResolvedSkill(
             slug=slug,
@@ -318,49 +341,12 @@ def discover_available_skills(
     )
 
 
-def normalize_skill_directories(skill_directories: Sequence[Path]) -> tuple[Path, ...]:
-    """Return deduplicated resolved leaf skill directories that contain `SKILL.md`."""
-    resolved: list[Path] = []
-    for raw_dir in skill_directories:
-        expanded = safe_expanduser(raw_dir)
-        if expanded is not None and (expanded / SKILL_FILENAME).is_file():
-            resolved.append(expanded.resolve())
-    return tuple(dict.fromkeys(resolved))
-
-
-def assign_unique_skill_slugs(directories: Sequence[Path]) -> list[str]:
-    """Assign collision-free filesystem slugs across `directories`, using parent names on collisions."""
-    base_slugs = [_sanitize_skill_slug(d.name) for d in directories]
-    counts: dict[str, int] = {}
-    for slug in base_slugs:
-        counts[slug] = counts.get(slug, 0) + 1
-
-    assigned: list[str] = []
-    occupied: set[str] = set()
-    for directory, slug in zip(directories, base_slugs, strict=True):
-        candidate = slug
-        if counts[slug] > 1 and directory.parent.name:
-            parent_slug = _sanitize_skill_slug(directory.parent.name)
-            if parent_slug and parent_slug not in {"skills", "local"}:
-                candidate = f"{parent_slug}-{slug}"
-        unique = _next_available_slug(candidate, occupied)
-        occupied.add(unique)
-        assigned.append(unique)
-    return assigned
-
-
-# ------------------------------------------------------------------
-# Session snapshotting, inheritance, and harness skill mount manifests
-# ------------------------------------------------------------------
-
-
 def load_snapshotted_session_skills(session_directory: Path) -> tuple[SnapshottedSkill, ...]:
     """Read materialized `SnapshottedSkill`s from `<session_directory>/runtime/skills/`."""
     root = session_skills_root(session_directory)
     skills_container = root / "skills"
-    if is_link_or_junction(skills_container) or not skills_container.is_dir():
+    if not skills_container.is_dir():
         return ()
-    resolved_container = skills_container.resolve()
 
     manifest_entries: list[dict[str, object]] = []
     manifest_path = root / SKILLS_MANIFEST_FILENAME
@@ -374,30 +360,12 @@ def load_snapshotted_session_skills(session_directory: Path) -> tuple[Snapshotte
     seen_slugs: set[str] = set()
     for entry in manifest_entries:
         slug = str(entry.get("slug") or "").strip()
-        if (
-            not slug
-            or slug in seen_slugs
-            or slug in {".", ".."}
-            or "/" in slug
-            or "\\" in slug
-            or Path(slug).parts != (slug,)
-        ):
+        if not slug or slug in seen_slugs:
             continue
-        raw_skill_dir = resolved_container / slug
-        if is_link_or_junction(raw_skill_dir) or not raw_skill_dir.is_dir():
-            continue
-        skill_dir = raw_skill_dir.resolve()
-        if skill_dir.parent != resolved_container:
-            continue
-        skill_file = raw_skill_dir / SKILL_FILENAME
+        skill_dir = (skills_container / slug).resolve()
+        skill_file = skill_dir / SKILL_FILENAME
         if not skill_file.is_file():
             continue
-        if is_link_or_junction(skill_file):
-            try:
-                if not skill_file.resolve(strict=True).is_relative_to(skill_dir):
-                    continue
-            except OSError:
-                continue
         seen_slugs.add(slug)
         fallback_name, fallback_desc = parse_skill_frontmatter(skill_file)
         name = str(entry.get("name") or "").strip() or fallback_name
@@ -409,25 +377,19 @@ def load_snapshotted_session_skills(session_directory: Path) -> tuple[Snapshotte
                 name=name,
                 description=description,
                 directory=skill_dir,
-                skill_file=skill_dir / SKILL_FILENAME,
+                skill_file=skill_file,
                 source_directory=source_dir,
             )
         )
 
     with suppress(OSError):
-        for child in sorted(resolved_container.iterdir()):
-            if not child.is_dir() or is_link_or_junction(child) or child.name in seen_slugs:
+        for child in sorted(skills_container.iterdir()):
+            if not child.is_dir() or child.is_symlink() or child.name in seen_slugs:
                 continue
             skill_file = child / SKILL_FILENAME
             if not skill_file.is_file():
                 continue
             resolved_child = child.resolve()
-            if is_link_or_junction(skill_file):
-                try:
-                    if not skill_file.resolve(strict=True).is_relative_to(resolved_child):
-                        continue
-                except OSError:
-                    continue
             name, description = parse_skill_frontmatter(skill_file)
             seen_slugs.add(child.name)
             loaded.append(
@@ -449,21 +411,13 @@ def snapshot_session_skills(
     *,
     additive: bool = False,
 ) -> tuple[SnapshottedSkill, ...]:
-    """Materialize `resolved_skills` into `<session>/runtime/skills/` and write plugin metadata.
-
-    Called by `initialize_session_skills`, `inherit_reference_session_skills`, `inner_bootstrap`,
-    and `overlay`. Physically copies valid leaf skill files (excluding caches and out-of-bounds
-    symlinks), reconciles duplicate slugs on additive resume, prunes removed skills and stale
-    `shards/` when `additive=False`, and writes `.claude-plugin/plugin.json` plus `manifest.json`.
-    """
+    """Materialize `resolved_skills` into `<session>/runtime/skills/` and write plugin metadata."""
     existing = load_snapshotted_session_skills(session_directory) if additive else ()
     if not resolved_skills and not existing:
         return ()
 
     root = session_skills_root(session_directory)
     skills_container = root / "skills"
-    if is_link_or_junction(skills_container):
-        unlink_link_or_junction(skills_container)
     skills_container.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     merged_by_slug: dict[str, SnapshottedSkill] = {}
@@ -483,7 +437,7 @@ def snapshot_session_skills(
         if norm_existing_name:
             slug_by_name.setdefault(norm_existing_name, item.slug)
     for stale_dir in stale_duplicate_dirs:
-        if stale_dir.exists() and not is_link_or_junction(stale_dir):
+        if stale_dir.exists() and not stale_dir.is_symlink():
             remove_directory_tree(stale_dir, ignore_errors=True)
 
     for skill in resolved_skills:
@@ -507,17 +461,9 @@ def snapshot_session_skills(
             else:
                 target_slug = _next_available_slug(skill.slug, set(merged_by_slug))
 
-        raw_target_dir = skills_container / target_slug
-        if is_link_or_junction(raw_target_dir):
-            unlink_link_or_junction(raw_target_dir)
-        target_dir = raw_target_dir.resolve()
+        target_dir = (skills_container / target_slug).resolve()
         if skill.source_directory.resolve() != target_dir:
-            if raw_target_dir.exists():
-                if raw_target_dir.is_dir():
-                    remove_directory_tree(raw_target_dir, ignore_errors=True)
-                else:
-                    raw_target_dir.unlink(missing_ok=True)
-            _materialize_skill_directory(skill.source_directory, target_dir, hardlink=False)
+            _copy_skill_directory(skill.source_directory, target_dir)
 
         skill_file = target_dir / SKILL_FILENAME
         name, description = parse_skill_frontmatter(skill_file)
@@ -539,16 +485,12 @@ def snapshot_session_skills(
         with suppress(OSError):
             for entry in skills_container.iterdir():
                 if entry.name not in active_slugs:
-                    if is_link_or_junction(entry):
-                        unlink_link_or_junction(entry)
-                    elif entry.is_dir():
+                    if entry.is_dir() and not entry.is_symlink():
                         remove_directory_tree(entry, ignore_errors=True)
                     else:
                         entry.unlink(missing_ok=True)
         shards_dir = root / "shards"
-        if is_link_or_junction(shards_dir):
-            unlink_link_or_junction(shards_dir)
-        elif shards_dir.exists():
+        if shards_dir.exists():
             remove_directory_tree(shards_dir, ignore_errors=True)
 
     final_skills = tuple(merged_by_slug.values())
@@ -557,98 +499,19 @@ def snapshot_session_skills(
     return final_skills
 
 
-def initialize_session_skills(
-    session_directory: Path,
-    *,
-    declared_skills: Sequence[str | Path],
-    config_skills: Sequence[str | Path],
-    workflow_base_dir: Path,
-) -> tuple[SnapshottedSkill, ...]:
-    """Resolve workflow + CLI skill specs and materialize `<session>/runtime/skills/`.
-
-    Called by `BaseWorkflow.__init__`. Preserves already-snapshotted skills additively on resume
-    and reloads existing snapshots when no new specs are supplied.
-    """
-    has_existing = (session_skills_root(session_directory) / SESSION_SKILLS_DIR_NAME).is_dir()
-    resolved_list: list[ResolvedSkill] = []
-    if declared_skills:
-        resolved_list.extend(
-            resolve_skill_specs(declared_skills, working_directory=workflow_base_dir)
-        )
-    if config_skills:
-        resolved_list.extend(
-            resolve_skill_specs(config_skills, working_directory=Path.cwd().resolve())
-        )
-    if resolved_list:
-        return snapshot_session_skills(
-            session_directory,
-            resolved_list,
-            additive=has_existing,
-        )
-    if has_existing:
-        return load_snapshotted_session_skills(session_directory)
-    return ()
-
-
-def discover_unmounted_session_skills(
-    working_directory: Path,
-    mounted_skills: Sequence[SnapshottedSkill],
-) -> tuple[ResolvedSkill, ...]:
-    """Return valid optional skills in `local/skills/` and `skills/` not yet mounted on a session."""
-    mounted_keys = _mounted_skill_identity_keys(mounted_skills)
-    discovered = discover_available_skills(working_directory)
-    return tuple(
-        item
-        for item in discovered
-        if item.slug.lower() not in mounted_keys
-        and item.name.lower() not in mounted_keys
-        and str(item.source_directory.resolve()) not in mounted_keys
-    )
-
-
-def inherit_reference_session_skills(
-    session_directory: Path,
-    reference_directories: Sequence[Path],
-    mounted_skills: Sequence[SnapshottedSkill],
-    *,
-    workflow_base_dir: Path,
-) -> tuple[SnapshottedSkill, ...] | None:
-    """Additively snapshot skills from `--reference` sessions not already mounted on this session.
-
-    Returns the updated `SnapshottedSkill` tuple when new reference skills were snapshotted, or
-    `None` when nothing changed or snapshot resolution failed safely.
-    """
-    existing_keys = _mounted_skill_identity_keys(mounted_skills)
-    inherited_dirs: list[Path] = []
-    for ref_dir in reference_directories:
-        for snap in load_snapshotted_session_skills(ref_dir):
-            if (
-                snap.skill_file.is_file()
-                and snap.slug.lower() not in existing_keys
-                and snap.name.lower() not in existing_keys
-                and snap.directory not in inherited_dirs
-            ):
-                inherited_dirs.append(snap.directory)
-    if not inherited_dirs:
-        return None
-    with suppress(OSError, ValueError):
-        resolved_extra = resolve_skill_specs(inherited_dirs, working_directory=workflow_base_dir)
-        return snapshot_session_skills(session_directory, resolved_extra, additive=True)
-    return None
-
-
 def ensure_claude_skill_plugin_dir(
     skill_directories: Sequence[Path],
     *,
     base_root: Path | None = None,
 ) -> Path | None:
-    """Return a Claude `--plugin-dir` root containing `.claude-plugin/plugin.json` and `skills/<slug>/`.
-
-    Reuses `<session>/runtime/skills/` directly when its exact materialized skill set matches
-    `skill_directories`; otherwise builds a deterministic content-addressed shard under
-    `<base_root>/shards/plugin-<digest>` (or `<user_config_dir>/.runtime-skill-shards/`).
-    """
-    resolved_dirs = normalize_skill_directories(skill_directories)
+    """Return a Claude `--plugin-dir` root containing `.claude-plugin/plugin.json` and `skills/<slug>/`."""
+    resolved_dirs = tuple(
+        dict.fromkeys(
+            Path(d).expanduser().resolve()
+            for d in skill_directories
+            if (Path(d).expanduser() / SKILL_FILENAME).is_file()
+        )
+    )
     if not resolved_dirs:
         return None
 
@@ -685,26 +548,23 @@ def ensure_claude_skill_plugin_dir(
         if inferred_root is not None
         else (user_config_dir() / ".runtime-skill-shards")
     )
-    raw_shard_root = shard_parent / f"plugin-{digest}"
-    if is_link_or_junction(raw_shard_root):
-        unlink_link_or_junction(raw_shard_root)
-    shard_root = raw_shard_root.resolve()
+    shard_root = (shard_parent / f"plugin-{digest}").resolve()
     shard_skills = shard_root / "skills"
-    used_slugs = assign_unique_skill_slugs(resolved_dirs)
+    used_slugs = _assign_unique_skill_slugs(resolved_dirs)
     if (shard_root / CLAUDE_PLUGIN_DIR_NAME / CLAUDE_PLUGIN_JSON_FILENAME).is_file() and all(
         (shard_skills / slug / SKILL_FILENAME).is_file() for slug in used_slugs
     ):
         return shard_root
 
-    if raw_shard_root.exists():
-        if raw_shard_root.is_dir():
-            remove_directory_tree(raw_shard_root, ignore_errors=True)
-        else:
-            raw_shard_root.unlink(missing_ok=True)
+    if shard_root.exists():
+        remove_directory_tree(shard_root, ignore_errors=True)
     shard_skills.mkdir(mode=0o700, parents=True, exist_ok=True)
     for source_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
-        _materialize_skill_directory(source_dir, shard_skills / slug, hardlink=True)
-    _write_claude_plugin_manifest(shard_root, plugin_name=f"forersi-skills-{digest}")
+        _link_or_copy_skill_directory(source_dir, shard_skills / slug)
+    _write_claude_plugin_manifest(
+        shard_root,
+        plugin_name=f"forersi-skills-{digest}",
+    )
     return shard_root
 
 
@@ -712,7 +572,13 @@ def build_antigravity_skills_manifest(
     skill_directories: Sequence[Path],
 ) -> dict[str, object] | None:
     """Build `.agents/skills.json` `entries` payload (1-level parent scan + `include_only`) for Antigravity."""
-    resolved_dirs = normalize_skill_directories(skill_directories)
+    resolved_dirs = tuple(
+        dict.fromkeys(
+            Path(d).expanduser().resolve()
+            for d in skill_directories
+            if (Path(d).expanduser() / SKILL_FILENAME).is_file()
+        )
+    )
     if not resolved_dirs:
         return None
     grouped: dict[Path, list[str]] = {}
@@ -727,43 +593,386 @@ def build_antigravity_skills_manifest(
     return {"entries": entries}
 
 
-# ------------------------------------------------------------------
-# Internal discovery, disambiguation, frontmatter, and snapshot helpers
-# ------------------------------------------------------------------
+def stage_merged_codex_home(
+    real_codex_home: Path,
+    temp_root: Path,
+    skill_directories: Sequence[Path],
+    *,
+    isolate_skills: bool = True,
+    cwd: Path | None = None,
+    host_home: Path | None = None,
+) -> Path:
+    """Create or refresh a `<3ms` `CODEX_HOME` binding user auth/config with exact seat `skill_directories`.
 
+    When `isolate_skills=True`, restricts `$CODEX_HOME/skills` strictly to `skill_directories`
+    and writes an isolated copy of `config.toml` inside `merged_home` disabling any extraneous
+    `$HOME/.agents/skills` or workspace `.agents/skills` entries via `[[skills.config]]` without
+    modifying the user's real `~/.codex/config.toml`.
+    """
+    resolved_dirs = tuple(
+        dict.fromkeys(
+            Path(d).expanduser().resolve()
+            for d in skill_directories
+            if (Path(d).expanduser() / SKILL_FILENAME).is_file()
+        )
+    )
+    merged_home = (temp_root / "codex_home").resolve()
+    merged_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    source_home = real_codex_home.expanduser().resolve()
+    manifest_path = merged_home / ".forersi-mirrored"
+    disabled_skill_files = (
+        _collect_codex_extraneous_skill_files(
+            resolved_dirs,
+            cwd=cwd,
+            host_home=host_home,
+        )
+        if isolate_skills
+        else ()
+    )
+    reserved_names = frozenset(
+        {
+            "skills",
+            "sessions",
+            "archived_sessions",
+            ".forersi-mirrored",
+            "sqlite",
+            "ipc",
+            "app-server-control",
+            "app-server-daemon",
+            "process_manager",
+            "thread-writer-locks",
+            "tmp",
+            ".tmp",
+        }
+    )
+    source_entries: dict[str, Path] = {}
+    if source_home.is_dir():
+        with suppress(OSError):
+            for entry in source_home.iterdir():
+                if (
+                    entry.name in reserved_names
+                    or entry.name.startswith(("..", ".sqlite", ".codex-global-state"))
+                    or entry.name.endswith((".lock", ".sqlite", ".sqlite-wal", ".sqlite-shm"))
+                ):
+                    continue
+                source_entries[entry.name] = entry
 
-@functools.cache
-def _packaged_skills_directory() -> Path | None:
-    """Locate packaged `share/forersi/skills` via `importlib.metadata` across wheel overlays."""
-    try:
-        package = distribution("forersi")
-    except PackageNotFoundError:
-        return None
-
-    marker = ("share", "forersi", "skills")
-    for record in package.files or ():
-        parts = record.parts
-        for idx in range(len(parts) - len(marker) + 1):
-            if parts[idx : idx + len(marker)] == marker:
-                located = Path(str(package.locate_file(record)))
-                tail_depth = len(parts) - (idx + len(marker))
-                candidate = located
-                for _ in range(tail_depth):
-                    candidate = candidate.parent
-                with suppress(OSError):
-                    if candidate.is_dir():
-                        return candidate.resolve()
-                break
-    return None
-
-
-def _mounted_skill_identity_keys(mounted_skills: Sequence[SnapshottedSkill]) -> set[str]:
-    """Build case-insensitive slug/name + canonical source path keys for mounted skills."""
-    return {
-        *(skill.slug.lower() for skill in mounted_skills),
-        *(skill.name.lower() for skill in mounted_skills),
-        *(str(Path(skill.source_directory).resolve()) for skill in mounted_skills),
+    prior_mirrored = set(read_unique_lines(manifest_path)) | {
+        "auth.json",
+        "config.toml",
+        "AGENTS.md",
+        "hooks.json",
+        "herdr-agent-state.sh",
     }
+    with os.scandir(merged_home) as entries:
+        for member in entries:
+            if member.name in reserved_names or member.name in source_entries:
+                continue
+            if member.name == "config.toml" and disabled_skill_files:
+                continue
+            member_path = Path(member.path)
+            if is_link_or_junction(member_path):
+                unlink_link_or_junction(member_path)
+            elif member.name in prior_mirrored:
+                with suppress(OSError):
+                    if member_path.is_dir():
+                        remove_directory_tree(member_path, ignore_errors=True)
+                    else:
+                        member_path.unlink(missing_ok=True)
+
+    for shared_session_subdir in ("sessions", "archived_sessions"):
+        source_sessions = source_home / shared_session_subdir
+        with suppress(OSError):
+            source_sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
+            merge_and_link_shared_subdir(
+                merged_home / shared_session_subdir,
+                source_sessions.resolve(),
+            )
+
+    for entry_name, entry in source_entries.items():
+        if entry_name == "config.toml":
+            continue
+        with suppress(OSError):
+            _link_or_copy_isolated_entry(entry, merged_home / entry_name)
+    _sync_isolated_codex_config_toml(
+        source_home / "config.toml",
+        merged_home / "config.toml",
+        disabled_skill_files=disabled_skill_files,
+    )
+    with suppress(OSError):
+        if source_entries:
+            expected_manifest = "\n".join(sorted(source_entries)) + "\n"
+            if (
+                not manifest_path.is_file()
+                or manifest_path.is_symlink()
+                or manifest_path.read_text(encoding="utf-8", errors="replace") != expected_manifest
+            ):
+                write_private_text(manifest_path, expected_manifest)
+        else:
+            manifest_path.unlink(missing_ok=True)
+
+    merged_skills = merged_home / "skills"
+    if is_link_or_junction(merged_skills):
+        unlink_link_or_junction(merged_skills)
+    elif merged_skills.is_file():
+        merged_skills.unlink(missing_ok=True)
+    merged_skills.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    desired_skills: dict[str, Path] = {}
+    if not isolate_skills:
+        source_skills = source_home / "skills"
+        if source_skills.is_dir():
+            with suppress(OSError):
+                for entry in sorted(source_skills.iterdir(), key=lambda p: p.name):
+                    desired_skills[entry.name] = entry
+
+    used_slugs = _assign_unique_skill_slugs(resolved_dirs) if resolved_dirs else ()
+    for skill_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
+        desired_skills[slug] = skill_dir
+
+    for slug, skill_source in desired_skills.items():
+        dest = merged_skills / slug
+        with suppress(OSError):
+            if skill_source.is_dir() and not is_link_or_junction(dest) and dest.is_dir():
+                remove_directory_tree(dest, ignore_errors=True)
+            _link_or_copy_isolated_entry(skill_source, dest)
+
+    with suppress(OSError), os.scandir(merged_skills) as existing_skills:
+        for member in existing_skills:
+            if member.name in desired_skills:
+                continue
+            member_path = Path(member.path)
+            if is_link_or_junction(member_path):
+                unlink_link_or_junction(member_path)
+            elif member_path.is_dir():
+                remove_directory_tree(member_path, ignore_errors=True)
+            else:
+                member_path.unlink(missing_ok=True)
+
+    return merged_home
+
+
+_AGY_ISOLATED_CONFIG_SKIP_NAMES = frozenset(
+    {
+        "skills",
+        "skills.json",
+        "plugins",
+        "plugins.json",
+        "rules",
+        "rules.json",
+    }
+)
+_AGY_COPIED_MANIFEST_FILENAME = ".forersi-copied-files"
+_AGY_ISOLATED_HOME_SKIP_DOT_NAMES = frozenset(
+    {
+        ".agents",
+        ".gemini",
+        ".codex",
+        ".claude",
+        ".pi",
+        _AGY_COPIED_MANIFEST_FILENAME,
+    }
+)
+
+
+def agy_isolated_homes_root(*, home: Path | None = None) -> Path:
+    """Return `<state_root>/account_profiles/antigravity/isolated_homes` outside project trees."""
+    from forersi.agent_runtimes.account_profiles.provisioning import harness_profiles_root
+
+    return (harness_profiles_root("antigravity", home=home) / "isolated_homes").resolve()
+
+
+def agy_isolated_workflow_homes_root(
+    workflow_directory: Path,
+    *,
+    home: Path | None = None,
+) -> Path:
+    """Return the isolated Antigravity homes root owned by `workflow_directory`."""
+    digest = hashlib.sha256(
+        str(workflow_directory.expanduser().resolve()).encode("utf-8")
+    ).hexdigest()[:16]
+    return agy_isolated_homes_root(home=home) / f"wf-{digest}"
+
+
+def stage_isolated_agy_home(
+    source_home: Path,
+    temp_root: Path,
+) -> Path:
+    """Create or refresh a `<2ms` Antigravity `$HOME` blocking host personal skills and plugins.
+
+    Staged outside project trees (under `account_profiles/antigravity/isolated_homes/`) so
+    `~/Desktop`, `~/projects`, and `resolve_host_home()` unwrapping via `FORERSI_HOST_HOME` stay
+    intact. Pre-creates `source_home/.gemini/antigravity-cli` (`0700`) before linking so OAuth
+    credentials and conversations always land in the real profile directory, isolates `.agents/`
+    as an empty directory, omits `skills`/`plugins`/`rules` from `.gemini/config/`, and on
+    Windows without symlink privileges (`winerror=1314`) avoids copying arbitrary non-dot files
+    from `%USERPROFILE%` while tracking dotfile fallback copies in a cleanup manifest.
+    """
+    isolated_home = (temp_root / "agy_home").resolve()
+    isolated_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_source = source_home.expanduser().resolve()
+
+    expected_top: set[str] = {".agents", ".gemini", _AGY_COPIED_MANIFEST_FILENAME}
+    copied_top: list[str] = []
+    if resolved_source.is_dir() and resolved_source != isolated_home:
+        try:
+            top_entries = sorted(resolved_source.iterdir(), key=lambda p: p.name)
+        except OSError as error:
+            logger.warning("Failed to list {} for isolated agy home: {}", resolved_source, error)
+            top_entries = []
+        for entry in top_entries:
+            if entry.name in _AGY_ISOLATED_HOME_SKIP_DOT_NAMES:
+                continue
+            with suppress(OSError):
+                if entry.resolve() == isolated_home:
+                    continue
+            expected_top.add(entry.name)
+            dest = isolated_home / entry.name
+            try:
+                copied = _link_or_copy_agy_home_entry(
+                    entry,
+                    dest,
+                    allow_windows_copy=entry.name.startswith("."),
+                )
+            except OSError as error:
+                logger.warning("Failed to link agy home entry {} -> {}: {}", entry, dest, error)
+                continue
+            if copied:
+                copied_top.append(entry.name)
+    _prune_isolated_dir_entries(
+        isolated_home,
+        expected_names=expected_top,
+        copied_manifest_names=copied_top,
+    )
+
+    isolated_agents = isolated_home / ".agents"
+    if is_link_or_junction(isolated_agents):
+        unlink_link_or_junction(isolated_agents)
+    elif isolated_agents.is_file():
+        isolated_agents.unlink(missing_ok=True)
+    isolated_agents.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    isolated_gemini = isolated_home / ".gemini"
+    if is_link_or_junction(isolated_gemini):
+        unlink_link_or_junction(isolated_gemini)
+    elif isolated_gemini.is_file():
+        isolated_gemini.unlink(missing_ok=True)
+    isolated_gemini.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    source_gemini = resolved_source / ".gemini"
+    source_cli_dir = source_gemini / "antigravity-cli"
+    source_cli_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    link_directory(
+        isolated_gemini / "antigravity-cli", source_cli_dir.resolve(), replace_stale=True
+    )
+
+    expected_gemini: set[str] = {"config", "antigravity-cli", _AGY_COPIED_MANIFEST_FILENAME}
+    copied_gemini: list[str] = []
+    if source_gemini.is_dir():
+        try:
+            gemini_entries = sorted(source_gemini.iterdir(), key=lambda p: p.name)
+        except OSError as error:
+            logger.warning("Failed to list {} for isolated agy home: {}", source_gemini, error)
+            gemini_entries = []
+        for entry in gemini_entries:
+            if entry.name in expected_gemini:
+                continue
+            expected_gemini.add(entry.name)
+            dest = isolated_gemini / entry.name
+            try:
+                copied = _link_or_copy_agy_home_entry(entry, dest, allow_windows_copy=True)
+            except OSError as error:
+                logger.warning("Failed to link .gemini entry {} -> {}: {}", entry, dest, error)
+                continue
+            if copied:
+                copied_gemini.append(entry.name)
+    _prune_isolated_dir_entries(
+        isolated_gemini,
+        expected_names=expected_gemini,
+        copied_manifest_names=copied_gemini,
+    )
+
+    isolated_config = isolated_gemini / "config"
+    if is_link_or_junction(isolated_config):
+        unlink_link_or_junction(isolated_config)
+    elif isolated_config.is_file():
+        isolated_config.unlink(missing_ok=True)
+    isolated_config.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    source_config = source_gemini / "config"
+    expected_config: set[str] = {_AGY_COPIED_MANIFEST_FILENAME}
+    copied_config: list[str] = []
+    if source_config.is_dir():
+        try:
+            config_entries = sorted(source_config.iterdir(), key=lambda p: p.name)
+        except OSError as error:
+            logger.warning("Failed to list {} for isolated agy config: {}", source_config, error)
+            config_entries = []
+        for entry in config_entries:
+            if (
+                entry.name in _AGY_ISOLATED_CONFIG_SKIP_NAMES
+                or entry.name == _AGY_COPIED_MANIFEST_FILENAME
+            ):
+                continue
+            expected_config.add(entry.name)
+            dest = isolated_config / entry.name
+            try:
+                copied = _link_or_copy_agy_home_entry(entry, dest, allow_windows_copy=True)
+            except OSError as error:
+                logger.warning(
+                    "Failed to link .gemini/config entry {} -> {}: {}", entry, dest, error
+                )
+                continue
+            if copied:
+                copied_config.append(entry.name)
+    _prune_isolated_dir_entries(
+        isolated_config,
+        expected_names=expected_config,
+        copied_manifest_names=copied_config,
+    )
+
+    return isolated_home
+
+
+def remove_isolated_agy_home(isolated_home: Path) -> None:
+    """Safely tear down `isolated_home` by unlinking direct symlinks/junctions before removing dirs."""
+    if not isolated_home.exists() and not is_link_or_junction(isolated_home):
+        return
+    gem_dir = isolated_home / ".gemini"
+    cfg_dir = gem_dir / "config"
+    for subdir in (cfg_dir, gem_dir, isolated_home / ".agents", isolated_home):
+        _unlink_direct_links_and_manifest_copies(subdir)
+    for subdir in (cfg_dir, gem_dir, isolated_home / ".agents", isolated_home):
+        if subdir.is_dir() and not is_link_or_junction(subdir):
+            with suppress(OSError):
+                subdir.rmdir()
+
+
+def remove_isolated_agy_workflow_homes(
+    workflow_directory: Path,
+    *,
+    home: Path | None = None,
+) -> None:
+    """Delete all member isolated Antigravity home wrappers owned by `workflow_directory`."""
+    wf_root = agy_isolated_workflow_homes_root(workflow_directory, home=home)
+    if not wf_root.is_dir():
+        return
+    with suppress(OSError):
+        for member_root in sorted(wf_root.iterdir()):
+            if is_link_or_junction(member_root):
+                unlink_link_or_junction(member_root)
+                continue
+            if member_root.is_dir():
+                remove_isolated_agy_home(member_root / "agy_home")
+                with suppress(OSError):
+                    member_root.rmdir()
+    with suppress(OSError):
+        wf_root.rmdir()
+
+
+# ------------------------------------------------------------------
+# Internal discovery, disambiguation, frontmatter, and file helpers
+# ------------------------------------------------------------------
 
 
 def _normalize_raw_skill_specs(
@@ -780,13 +989,10 @@ def _normalize_raw_skill_specs(
         raw = str(entry).strip()
         if not raw:
             continue
-        expanded = safe_expanduser(raw)
-        path_exists = False
-        if expanded is not None:
-            with suppress(OSError):
-                path_exists = expanded.exists() or (
-                    not expanded.is_absolute() and (base_wd / expanded).exists()
-                )
+        expanded = Path(raw).expanduser()
+        path_exists = expanded.exists() or (
+            not expanded.is_absolute() and (base_wd / expanded).exists()
+        )
         parts = (raw,) if ("," not in raw or path_exists) else tuple(raw.split(","))
         for part in parts:
             cleaned = part.strip()
@@ -827,7 +1033,7 @@ def _resolve_single_skill_spec(
 
     # Check relative path in `base_wd` if it exists and contains at least one leaf `SKILL.md`
     # (skipping a top-level `skills/` folder that contains only README files and zero skills).
-    local_candidate = base_wd / raw
+    local_candidate = (base_wd / raw).expanduser()
     root_paths = {root_dir for _, root_dir in roots}
     if local_candidate.exists() and local_candidate.resolve() not in root_paths:
         if local_candidate.is_file() and local_candidate.name == SKILL_FILENAME:
@@ -928,10 +1134,10 @@ def _resolve_single_skill_spec(
 
 
 def _validate_leaf_skill_directory(skill_dir: Path) -> None:
-    """Verify `skill_dir` has a non-empty `SKILL.md` and zero dangling or out-of-bounds links."""
+    """Verify `skill_dir` has a non-empty `SKILL.md` and zero dangling or out-of-bounds symlinks."""
     resolved_root = skill_dir.resolve()
     skill_file = skill_dir / SKILL_FILENAME
-    if is_link_or_junction(skill_file):
+    if skill_file.is_symlink():
         try:
             target_skill = skill_file.resolve(strict=True)
         except OSError as error:
@@ -949,15 +1155,15 @@ def _validate_leaf_skill_directory(skill_dir: Path) -> None:
     if not content.strip():
         raise ValueError(f"Skill file {skill_file} must not be empty.")
 
-    def check_links(current: Path) -> None:
+    def check_symlinks(current: Path) -> None:
         try:
             entries = sorted(current.iterdir(), key=lambda p: p.name)
         except OSError:
             return
         for entry in entries:
-            if entry.name in SKIPPED_SKILL_WALK_DIRS:
+            if entry.name in _SKIPPED_SKILL_WALK_DIRS:
                 continue
-            if is_link_or_junction(entry):
+            if entry.is_symlink():
                 try:
                     resolved_target = entry.resolve(strict=True)
                 except OSError as error:
@@ -971,9 +1177,9 @@ def _validate_leaf_skill_directory(skill_dir: Path) -> None:
                     )
                 continue
             if entry.is_dir():
-                check_links(entry)
+                check_symlinks(entry)
 
-    check_links(resolved_root)
+    check_symlinks(resolved_root)
 
 
 def _expand_explicit_skill_path(
@@ -983,9 +1189,7 @@ def _expand_explicit_skill_path(
     raw_label: str,
 ) -> list[Path]:
     """Validate an explicit filesystem skill path and expand it to 1+ leaf skill directories."""
-    expanded = safe_expanduser(path_spec)
-    if expanded is None:
-        raise ValueError(f"Skill path not found: {raw_label}")
+    expanded = path_spec.expanduser()
     candidate = expanded.resolve() if expanded.is_absolute() else (base_wd / expanded).resolve()
     if not candidate.exists():
         raise ValueError(f"Skill path not found: {raw_label}")
@@ -1021,9 +1225,9 @@ def _collect_leaf_skill_dirs(root: Path) -> list[Path]:
         for child in children:
             if (
                 not child.is_dir()
-                or is_link_or_junction(child)
+                or child.is_symlink()
                 or child.name.startswith(".")
-                or child.name in SKIPPED_SKILL_WALK_DIRS
+                or child.name in _SKIPPED_SKILL_WALK_DIRS
             ):
                 continue
             if (child / SKILL_FILENAME).is_file():
@@ -1048,9 +1252,9 @@ def _collect_category_dirs_by_name(root: Path, target_name: str) -> list[Path]:
         for child in children:
             if (
                 not child.is_dir()
-                or is_link_or_junction(child)
+                or child.is_symlink()
                 or child.name.startswith(".")
-                or child.name in SKIPPED_SKILL_WALK_DIRS
+                or child.name in _SKIPPED_SKILL_WALK_DIRS
                 or (child / SKILL_FILENAME).is_file()
             ):
                 continue
@@ -1109,6 +1313,27 @@ def _next_available_slug(base_slug: str, occupied: set[str]) -> str:
     return f"{base_slug}-{counter}"
 
 
+def _assign_unique_skill_slugs(directories: Sequence[Path]) -> list[str]:
+    """Assign collision-free slugs across `directories`, using parent names when basenames collide."""
+    base_slugs = [_sanitize_skill_slug(d.name) for d in directories]
+    counts: dict[str, int] = {}
+    for slug in base_slugs:
+        counts[slug] = counts.get(slug, 0) + 1
+
+    assigned: list[str] = []
+    occupied: set[str] = set()
+    for directory, slug in zip(directories, base_slugs, strict=True):
+        candidate = slug
+        if counts[slug] > 1 and directory.parent.name:
+            parent_slug = _sanitize_skill_slug(directory.parent.name)
+            if parent_slug and parent_slug not in {"skills", "local"}:
+                candidate = f"{parent_slug}-{slug}"
+        unique = _next_available_slug(candidate, occupied)
+        occupied.add(unique)
+        assigned.append(unique)
+    return assigned
+
+
 def _iter_skill_files(source_dir: Path) -> Iterable[tuple[Path, Path]]:
     """Yield `(source_file, relative_path)` pairs inside `source_dir`, skipping caches and outside links."""
     resolved_root = source_dir.resolve()
@@ -1119,11 +1344,11 @@ def _iter_skill_files(source_dir: Path) -> Iterable[tuple[Path, Path]]:
         except OSError:
             return
         for entry in entries:
-            if entry.name in SKIPPED_SKILL_WALK_DIRS or entry.name.endswith(
+            if entry.name in _SKIPPED_SKILL_WALK_DIRS or entry.name.endswith(
                 (".pyc", ".pyo", ".DS_Store")
             ):
                 continue
-            if is_link_or_junction(entry):
+            if entry.is_symlink():
                 with suppress(OSError):
                     target = entry.resolve()
                     if target.is_file() and target.is_relative_to(resolved_root):
@@ -1137,24 +1362,405 @@ def _iter_skill_files(source_dir: Path) -> Iterable[tuple[Path, Path]]:
     yield from walk(resolved_root)
 
 
-def _materialize_skill_directory(
-    source_dir: Path,
-    target_dir: Path,
-    *,
-    hardlink: bool,
-) -> None:
-    """Materialize valid files from `source_dir` into `target_dir` via copy or hardlink fallback."""
+def _copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
+    """Copy a leaf skill tree physically into `target_dir`."""
+    if target_dir.exists():
+        remove_directory_tree(target_dir, ignore_errors=True)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     for source_file, rel_path in _iter_skill_files(source_dir):
         destination = target_dir / rel_path
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if hardlink:
-            try:
-                os.link(source_file, destination)
-                continue
-            except OSError:
-                pass
         shutil.copy2(source_file, destination)
+
+
+def _link_or_copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
+    """Materialize `source_dir` into `target_dir` using file hardlinks (`shutil.copy2` fallback)."""
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for source_file, rel_path in _iter_skill_files(source_dir):
+        destination = target_dir / rel_path
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.link(source_file, destination)
+        except OSError:
+            shutil.copy2(source_file, destination)
+
+
+def _collect_leaf_skill_dirs_following_symlinks(root: Path) -> list[Path]:
+    """Walk `root` following directory symlinks with `(st_dev, st_ino)` cycle guards."""
+    expanded_root = root.expanduser()
+    if not expanded_root.is_dir():
+        return []
+    found: list[Path] = []
+    visited: set[tuple[int, int]] = set()
+
+    def walk(current: Path) -> None:
+        try:
+            st = current.stat()
+        except OSError:
+            return
+        dir_key = (st.st_dev, st.st_ino)
+        if dir_key in visited:
+            return
+        visited.add(dir_key)
+        if (current / SKILL_FILENAME).is_file():
+            found.append(current)
+            return
+        try:
+            children = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for child in children:
+            if child.name.startswith(".") or child.name in _SKIPPED_SKILL_WALK_DIRS:
+                continue
+            if child.is_dir():
+                walk(child)
+
+    walk(expanded_root)
+    return found
+
+
+def _collect_codex_extraneous_skill_files(
+    mounted_skill_dirs: Sequence[Path],
+    *,
+    cwd: Path | None = None,
+    host_home: Path | None = None,
+) -> tuple[Path, ...]:
+    """Collect extraneous `$HOME/.agents/skills` and repo `.agents/skills` `SKILL.md` files to disable in Codex."""
+    allowed_dirs = tuple(Path(d).expanduser().resolve() for d in mounted_skill_dirs)
+    scan_roots: list[Path] = []
+    if host_home is not None:
+        resolved_home = host_home.expanduser().resolve()
+    else:
+        from forersi.agent_runtimes.account_profiles.provisioning import resolve_host_home
+
+        resolved_home = resolve_host_home().expanduser().resolve()
+    home_agents_skills = resolved_home / ".agents" / "skills"
+    if home_agents_skills.is_dir():
+        scan_roots.append(home_agents_skills)
+    if cwd is not None:
+        resolved_cwd = cwd.expanduser().resolve()
+        git_root = resolve_enclosing_git_root(resolved_cwd)
+        for directory in (resolved_cwd, *resolved_cwd.parents):
+            if not directory.is_relative_to(git_root):
+                break
+            candidate = directory / ".agents" / "skills"
+            if candidate.is_dir():
+                scan_roots.append(candidate)
+
+    extraneous: list[Path] = []
+    seen: set[Path] = set()
+    for scan_root in dict.fromkeys(scan_roots):
+        for leaf_dir in _collect_leaf_skill_dirs_following_symlinks(scan_root):
+            try:
+                resolved_leaf = leaf_dir.resolve()
+            except OSError:
+                continue
+            if any(
+                resolved_leaf == allowed or resolved_leaf.is_relative_to(allowed)
+                for allowed in allowed_dirs
+            ):
+                continue
+            raw_skill_file = leaf_dir / SKILL_FILENAME
+            resolved_skill_file = resolved_leaf / SKILL_FILENAME
+            for candidate_file in (raw_skill_file, resolved_skill_file):
+                if candidate_file.is_file() and candidate_file not in seen:
+                    seen.add(candidate_file)
+                    extraneous.append(candidate_file)
+    return tuple(extraneous)
+
+
+def _format_toml_string(value: str) -> str:
+    """Serialize `value` as a valid TOML 1.0 basic string (preserving UTF-8, escaping DEL)."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _format_toml_key(key: str) -> str:
+    """Format a TOML table key using bare identifier syntax when valid, else a quoted basic string."""
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return _format_toml_string(key)
+
+
+def _format_toml_value(value: object) -> str:
+    """Serialize a TOML scalar, array, or inline table value cleanly."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        return repr(value)
+    if isinstance(value, str):
+        return _format_toml_string(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        items = ", ".join(
+            f"{_format_toml_key(str(k))} = {_format_toml_value(v)}" for k, v in value.items()
+        )
+        return "{" + items + "}"
+    return _format_toml_string(str(value))
+
+
+def _dump_toml_document(data: Mapping[str, object]) -> str:
+    """Serialize a parsed TOML document dictionary into valid TOML 1.0 text."""
+    lines: list[str] = []
+
+    def emit_table(mapping: Mapping[str, object], prefix: tuple[str, ...]) -> None:
+        scalar_items: list[tuple[str, object]] = []
+        subtables: list[tuple[str, Mapping[str, object]]] = []
+        array_tables: list[tuple[str, list[Mapping[str, object]]]] = []
+        for raw_key, value in mapping.items():
+            key = str(raw_key)
+            if isinstance(value, Mapping):
+                subtables.append((key, value))
+            elif (
+                isinstance(value, list)
+                and value
+                and all(isinstance(entry, Mapping) for entry in value)
+            ):
+                array_tables.append((key, value))
+            else:
+                scalar_items.append((key, value))
+
+        if prefix and (scalar_items or (not subtables and not array_tables)):
+            header = ".".join(_format_toml_key(part) for part in prefix)
+            if lines:
+                lines.append("")
+            lines.append(f"[{header}]")
+        for key, value in scalar_items:
+            lines.append(f"{_format_toml_key(key)} = {_format_toml_value(value)}")
+        for key, table_val in subtables:
+            emit_table(table_val, (*prefix, key))
+        for key, entries in array_tables:
+            header = ".".join(_format_toml_key(part) for part in (*prefix, key))
+            for entry in entries:
+                if lines:
+                    lines.append("")
+                lines.append(f"[[{header}]]")
+                emit_table_body_only(entry, (*prefix, key))
+
+    def emit_table_body_only(mapping: Mapping[str, object], prefix: tuple[str, ...]) -> None:
+        subtables: list[tuple[str, Mapping[str, object]]] = []
+        array_tables: list[tuple[str, list[Mapping[str, object]]]] = []
+        for raw_key, value in mapping.items():
+            key = str(raw_key)
+            if isinstance(value, Mapping):
+                subtables.append((key, value))
+            elif (
+                isinstance(value, list)
+                and value
+                and all(isinstance(entry, Mapping) for entry in value)
+            ):
+                array_tables.append((key, value))
+            else:
+                lines.append(f"{_format_toml_key(key)} = {_format_toml_value(value)}")
+        for key, table_val in subtables:
+            emit_table(table_val, (*prefix, key))
+        for key, entries in array_tables:
+            header = ".".join(_format_toml_key(part) for part in (*prefix, key))
+            for entry in entries:
+                if lines:
+                    lines.append("")
+                lines.append(f"[[{header}]]")
+                emit_table_body_only(entry, (*prefix, key))
+
+    emit_table(data, ())
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _merge_codex_disabled_skills_toml(
+    base_text: str,
+    disabled_skill_files: Sequence[Path],
+) -> str:
+    """Merge `disabled_skill_files` into Codex `config.toml` and validate with `tomllib.loads()`."""
+    disabled_strs = [str(skill_file) for skill_file in disabled_skill_files]
+    disabled_set = set(disabled_strs)
+    parsed_source: dict[str, object] = tomllib.loads(base_text) if base_text.strip() else {}
+
+    existing_skills = parsed_source.get("skills")
+    existing_cfg = existing_skills.get("config") if isinstance(existing_skills, dict) else None
+    has_conflicting_entry = isinstance(existing_cfg, list) and any(
+        isinstance(entry, dict) and str(entry.get("path") or "") in disabled_set
+        for entry in existing_cfg
+    )
+
+    if not has_conflicting_entry:
+        blocks = [
+            f"\n[[skills.config]]\npath = {_format_toml_string(path_str)}\nenabled = false\n"
+            for path_str in disabled_strs
+        ]
+        candidate = (base_text.rstrip() + "\n" if base_text.strip() else "") + "".join(blocks)
+        try:
+            validated = tomllib.loads(candidate)
+        except tomllib.TOMLDecodeError:
+            validated = None
+        if isinstance(validated, dict):
+            skills_tbl = validated.get("skills")
+            cfg_list = skills_tbl.get("config") if isinstance(skills_tbl, dict) else None
+            if isinstance(cfg_list, list):
+                disabled_seen = {
+                    str(entry.get("path") or "")
+                    for entry in cfg_list
+                    if isinstance(entry, dict) and entry.get("enabled") is False
+                }
+                if disabled_set.issubset(disabled_seen):
+                    return candidate
+
+    merged_doc: dict[str, object] = dict(parsed_source)
+    raw_skills = merged_doc.get("skills")
+    skills_section: dict[str, object] = dict(raw_skills) if isinstance(raw_skills, dict) else {}
+    raw_cfg = skills_section.get("config")
+    new_cfg: list[dict[str, object]] = []
+    seen_paths: set[str] = set()
+    if isinstance(raw_cfg, list):
+        for item in raw_cfg:
+            if not isinstance(item, dict):
+                continue
+            updated = dict(item)
+            item_path = str(updated.get("path") or "")
+            if item_path in disabled_set:
+                updated["enabled"] = False
+                seen_paths.add(item_path)
+            new_cfg.append(updated)
+    for path_str in disabled_strs:
+        if path_str not in seen_paths:
+            new_cfg.append({"path": path_str, "enabled": False})
+    skills_section["config"] = new_cfg
+    merged_doc["skills"] = skills_section
+    rendered = _dump_toml_document(merged_doc)
+    tomllib.loads(rendered)
+    return rendered
+
+
+def _sync_isolated_codex_config_toml(
+    source_config: Path,
+    dest_config: Path,
+    *,
+    disabled_skill_files: Sequence[Path],
+) -> None:
+    """Own `merged_home/config.toml` exclusively, validating TOML and never suppressing write errors."""
+    if not disabled_skill_files:
+        if source_config.is_file() or source_config.is_symlink():
+            _link_or_copy_isolated_entry(source_config, dest_config)
+        elif dest_config.exists() or is_link_or_junction(dest_config):
+            if is_link_or_junction(dest_config):
+                unlink_link_or_junction(dest_config)
+            else:
+                dest_config.unlink(missing_ok=True)
+        return
+
+    base_text = ""
+    if source_config.is_file():
+        base_text = source_config.read_text(encoding="utf-8-sig", errors="replace")
+    merged_text = _merge_codex_disabled_skills_toml(base_text, disabled_skill_files)
+    if is_link_or_junction(dest_config):
+        unlink_link_or_junction(dest_config)
+    if (
+        not dest_config.is_file()
+        or dest_config.read_text(encoding="utf-8", errors="replace") != merged_text
+    ):
+        write_private_text(dest_config, merged_text)
+
+
+def _link_or_copy_isolated_entry(source: Path, destination: Path) -> None:
+    """Bind directory `source` via symlink/junction or file `source` via symlink/byte-checked copy."""
+    if source.is_dir():
+        if not is_link_or_junction(destination) and destination.is_file():
+            destination.unlink(missing_ok=True)
+        link_directory(destination, source, replace_stale=True)
+    elif source.is_file() or source.is_symlink():
+        link_or_copy_shared_file(destination, source)
+
+
+def _link_or_copy_agy_home_entry(
+    source: Path,
+    destination: Path,
+    *,
+    allow_windows_copy: bool,
+) -> bool:
+    """Link an isolated Antigravity home entry; return `True` if materialized as a regular-file copy."""
+    if source.is_dir():
+        if not is_link_or_junction(destination) and destination.is_file():
+            destination.unlink(missing_ok=True)
+        link_directory(destination, source, replace_stale=True)
+        return False
+    if not (source.is_file() or source.is_symlink()):
+        return False
+    if os.name == "nt" and not allow_windows_copy:
+        resolved_source = source.resolve()
+        if destination.is_symlink():
+            with suppress(OSError):
+                if destination.resolve() == resolved_source:
+                    return False
+        elif is_link_or_junction(destination):
+            unlink_link_or_junction(destination)
+        elif destination.is_file():
+            destination.unlink(missing_ok=True)
+        try:
+            destination.symlink_to(resolved_source)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                return False
+            raise
+        return False
+    link_or_copy_shared_file(destination, source)
+    return destination.is_file() and not is_link_or_junction(destination)
+
+
+def _prune_isolated_dir_entries(
+    directory: Path,
+    *,
+    expected_names: set[str],
+    copied_manifest_names: Sequence[str],
+) -> None:
+    """Remove stale symlinks and manifest-tracked fallback copies from an isolated directory."""
+    manifest_path = directory / _AGY_COPIED_MANIFEST_FILENAME
+    prior_copied = set(read_unique_lines(manifest_path))
+    with suppress(OSError), os.scandir(directory) as existing:
+        for member in existing:
+            if member.name in expected_names:
+                continue
+            member_path = Path(member.path)
+            if is_link_or_junction(member_path):
+                unlink_link_or_junction(member_path)
+            elif member.name in prior_copied and member_path.is_file():
+                with suppress(OSError):
+                    member_path.unlink(missing_ok=True)
+    if copied_manifest_names:
+        expected_text = "\n".join(sorted(set(copied_manifest_names))) + "\n"
+        if (
+            not manifest_path.is_file()
+            or manifest_path.is_symlink()
+            or manifest_path.read_text(encoding="utf-8", errors="replace") != expected_text
+        ):
+            write_private_text(manifest_path, expected_text)
+    else:
+        manifest_path.unlink(missing_ok=True)
+
+
+def _unlink_direct_links_and_manifest_copies(directory: Path) -> None:
+    """Unlink direct symlinks/junctions and delete manifest-tracked file copies without descending."""
+    if not directory.exists() and not is_link_or_junction(directory):
+        return
+    if is_link_or_junction(directory):
+        unlink_link_or_junction(directory)
+        return
+    manifest_path = directory / _AGY_COPIED_MANIFEST_FILENAME
+    copied_names = set(read_unique_lines(manifest_path))
+    with suppress(OSError):
+        for child in list(directory.iterdir()):
+            if is_link_or_junction(child):
+                unlink_link_or_junction(child)
+            elif (
+                child.name in copied_names or child.name == _AGY_COPIED_MANIFEST_FILENAME
+            ) and child.is_file():
+                child.unlink(missing_ok=True)
 
 
 def _write_claude_plugin_manifest(plugin_root: Path, *, plugin_name: str) -> None:

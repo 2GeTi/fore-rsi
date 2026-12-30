@@ -9,11 +9,8 @@ persistence (`<session>/runtime/hooks/on_mature_promoted-<id>.log`), and Screen-
 
     BLIND_CHECK commits status='mature' in lineage.sqlite3
         --> MaturePromotionHookRunner.schedule_or_await(item, prior_status=..., wait=...)
-            +-- [mid-run: wait=False] --> persist pending ID + spawn FIFO-serialized background Task (<1ms return)
+            +-- [mid-run: wait=False] --> spawn FIFO-serialized background Task (<1ms return)
             +-- [finish:  wait=True]  --> await FIFO queue + hook completion before Task.record_stop
-    forersi resume activates TaskDefaultWorkflow
-        --> MaturePromotionHookRunner.schedule_pending_resume_hooks()
-            --> replay unfinished, non-superseded mature hooks in FIFO order (idempotent)
             +-> invoke_overlay_or_workflow_hook(item)
                 --> TaskDefaultWorkflow.on_mature_promoted(item)
                     --> execute_default_mature_promotion_hook(workflow, item)
@@ -30,7 +27,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,14 +35,9 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import safe_expanduser, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
-from forersi.workflow_runtimes.evaluation.ladder import private_eval_directory_for_item
-from forersi.workflow_runtimes.exploration_pool import (
-    canonical_valid_conditions,
-    item_settlement_order_key,
-)
-from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
+from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 
 from .overlay import OVERLAY_HOOK_RUNTIME_ERRORS
 
@@ -81,7 +73,7 @@ MATURE_PROMOTION_HOOK_ENV_VARS: tuple[str, ...] = (
     "FRSI_WORKSPACE",
     "FRSI_ITEM_DIR",
     "FRSI_ARTIFACTS_DIR",
-    "FRSI_PRIVATE_EVAL_DIR",
+    "FRSI_ADOPTED_CONDITIONS",
 )
 MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR = "FRSI_MATURE_HOOK_TIMEOUT_SECONDS"
 # Post-promotion hooks such as `shared/on_mature_promoted.py` may wait up to ~10 min
@@ -114,79 +106,6 @@ def format_mature_promotion_hook_contract() -> str:
     return f"CLI `{cli_spec}` (no other required CLI args) + env `{env_spec}`"
 
 
-def _canonical_mature_scores(item: ExplorationItem) -> dict[tuple[str, str, str, str], float]:
-    """Return oriented canonical global `status='valid'` scores for `item`."""
-    valid_conds = set(canonical_valid_conditions(item.measurements))
-    if not valid_conds:
-        return {}
-    scores: dict[tuple[str, str, str, str], float] = {}
-    for measurement in item.measurements:
-        if (
-            measurement.status != "valid"
-            or measurement.value is None
-            or measurement.condition not in valid_conds
-            or (measurement.scope and measurement.scope.strip().lower() != "global")
-        ):
-            continue
-        key = (
-            measurement.condition,
-            measurement.metric,
-            measurement.unit,
-            measurement.direction,
-        )
-        oriented = (
-            float(measurement.value)
-            if measurement.direction == "higher"
-            else -float(measurement.value)
-        )
-        prev = scores.get(key)
-        if prev is None or oriented > prev:
-            scores[key] = oriented
-    return scores
-
-
-def _item_qualifies_for_global_export(
-    item: ExplorationItem,
-    pool_items: Sequence[ExplorationItem],
-) -> bool:
-    """Return True when `item` should trigger global deliverable export without regressing leaders.
-
-    Qualifies when:
-      - the pool has zero canonical `valid` `mature` nodes yet (milestone/non-metric pools), OR
-      - `item` meets or sets the canonical `mature` high on at least one canonical metric, OR
-      - `item` lies on the canonical `mature` Pareto frontier (not strictly dominated by any
-        single peer `mature` node covering all of `item`'s canonical keys).
-    """
-    mature_scores_by_id: dict[str, dict[tuple[str, str, str, str], float]] = {}
-    for other in pool_items:
-        if (
-            other.status == "mature"
-            and other.exploration_id
-            and (sc := _canonical_mature_scores(other))
-        ):
-            mature_scores_by_id[other.exploration_id.strip()] = sc
-    if not mature_scores_by_id:
-        return True
-    item_scores = _canonical_mature_scores(item)
-    if not item_scores:
-        return False
-    eid = (item.exploration_id or "").strip()
-    peer_scores = [sc for mid, sc in mature_scores_by_id.items() if mid != eid]
-    if not peer_scores:
-        return True
-    for key, val in item_scores.items():
-        peer_vals = [sc[key] for sc in peer_scores if key in sc]
-        if not peer_vals or val >= max(peer_vals) - 1e-12:
-            return True
-    dominated = any(
-        peer.keys() >= item_scores.keys()
-        and all(peer[k] >= item_scores[k] - 1e-12 for k in item_scores)
-        and any(peer[k] > item_scores[k] + 1e-12 for k in item_scores)
-        for peer in peer_scores
-    )
-    return not dominated
-
-
 def _is_usable_python_executable(candidate: Path) -> bool:
     """Return `True` when `candidate` is an existing executable Python binary on disk."""
     if not candidate.is_file():
@@ -199,7 +118,7 @@ def _is_usable_python_executable(candidate: Path) -> bool:
 
 def _abspath_preserve_symlink(path: Path) -> Path:
     """Return an absolute normalized path WITHOUT dereferencing a virtualenv `bin/python` symlink."""
-    return Path(os.path.abspath(path))
+    return Path(os.path.abspath(path.expanduser()))
 
 
 def _is_isolated_env_python(python_exe: Path, envs_dir: Path | None = None) -> bool:
@@ -256,13 +175,8 @@ def _python_from_shebang(script_path: Path) -> Path | None:
         if not body:
             return None
         # Check the whole unquoted shebang line first so unquoted paths with spaces work.
-        direct = safe_expanduser(_strip_matching_quotes(body))
-        if (
-            direct is not None
-            and direct.name.lower() != "env"
-            and direct.is_absolute()
-            and _is_usable_python_executable(direct)
-        ):
+        direct = Path(_strip_matching_quotes(body)).expanduser()
+        if direct.name.lower() != "env" and direct.is_absolute() and _is_usable_python_executable(direct):
             return _abspath_preserve_symlink(direct)
         try:
             parts = shlex.split(body, posix=(os.name != "nt"))
@@ -270,8 +184,8 @@ def _python_from_shebang(script_path: Path) -> Path | None:
             parts = body.split()
         if not parts:
             return None
-        head = safe_expanduser(_strip_matching_quotes(parts[0]))
-        if head is None or head.name.lower() == "env":
+        head = Path(_strip_matching_quotes(parts[0])).expanduser()
+        if head.name.lower() == "env":
             return None
         if head.is_absolute() and _is_usable_python_executable(head):
             return _abspath_preserve_symlink(head)
@@ -298,8 +212,8 @@ def _python_from_command_strings(
             raw_path = match.group("dq") or match.group("sq") or match.group("plain") or ""
             if not raw_path:
                 continue
-            cand = safe_expanduser(raw_path)
-            if cand is None or not cand.is_absolute() or not _is_usable_python_executable(cand):
+            cand = Path(raw_path).expanduser()
+            if not cand.is_absolute() or not _is_usable_python_executable(cand):
                 continue
             normalized = _abspath_preserve_symlink(cand)
             if _is_same_executable(normalized, host_python):
@@ -312,10 +226,9 @@ def _python_from_command_strings(
             raw_dir = match.group("dq") or match.group("sq") or match.group("plain") or ""
             if not raw_dir:
                 continue
-            venv_dir = safe_expanduser(raw_dir)
+            venv_dir = Path(raw_dir).expanduser()
             if (
-                venv_dir is not None
-                and venv_dir.is_absolute()
+                venv_dir.is_absolute()
                 and (found := _venv_python_in_dir(venv_dir)) is not None
                 and not _is_same_executable(found, host_python)
             ):
@@ -405,59 +318,6 @@ class MaturePromotionHookRunner:
         self.workflow = workflow
         self.execution_lock = asyncio.Lock()
         self.in_flight_tasks: dict[str, asyncio.Task[Path | None]] = {}
-        self._pending_ids: list[str] = []
-
-    def restore_from_checkpoint(self) -> None:
-        """Restore persisted unfinished `on_mature_promoted` exploration IDs from `checkpoint.json`."""
-        saved = getattr(self.workflow.checkpoint, "pending_promotion_hook_ids", ())
-        self._pending_ids = list(
-            dict.fromkeys(str(raw_id).strip() for raw_id in saved if str(raw_id).strip())
-        )
-
-    def snapshot_pending_ids(self) -> list[str]:
-        """Return FIFO-ordered unfinished `on_mature_promoted` exploration IDs for `checkpoint.json`."""
-        return list(self._pending_ids)
-
-    def _mark_pending(self, exploration_id: str) -> None:
-        if exploration_id and exploration_id not in self._pending_ids:
-            self._pending_ids.append(exploration_id)
-            self.workflow.save_checkpoint()
-
-    def _clear_pending(self, exploration_id: str) -> None:
-        if exploration_id in self._pending_ids:
-            self._pending_ids = [eid for eid in self._pending_ids if eid != exploration_id]
-            if not self.workflow.standby and not self.workflow.storage_abandoned:
-                self.workflow.save_checkpoint()
-
-    def _should_clear_pending_after_run(self, exploration_id: str, *, succeeded: bool) -> bool:
-        if not succeeded:
-            return False
-        if self.script_path().is_file() and not self._has_custom_override(exploration_id):
-            return _is_completed_promotion_hook_log(self.log_path(exploration_id))
-        return True
-
-    def _enqueue_hook_task(self, item: ExplorationItem) -> asyncio.Task[Path | None]:
-        eid = (item.exploration_id or "").strip()
-        if existing := self.in_flight_tasks.get(eid):
-            return existing
-        self._mark_pending(eid)
-
-        async def execute_serialized() -> Path | None:
-            try:
-                async with self.execution_lock:
-                    result, succeeded = await self.invoke_overlay_or_workflow_hook(item)
-                if self._should_clear_pending_after_run(eid, succeeded=succeeded):
-                    self._clear_pending(eid)
-                return result
-            finally:
-                self.in_flight_tasks.pop(eid, None)
-
-        hook_task = asyncio.create_task(
-            execute_serialized(),
-            name=f"on-mature-promoted-{eid}",
-        )
-        self.in_flight_tasks[eid] = hook_task
-        return hook_task
 
     async def schedule_or_await(
         self,
@@ -471,9 +331,9 @@ class MaturePromotionHookRunner:
         Serializes executions across `self.execution_lock` in exact `BLIND_CHECK` approval order so
         an earlier slow clean-room rebuild never overwrites a newer promoted node's global
         deliverable, while `wait=True` drains queued and active promotion hooks before
-        `Task.record_stop` latches session completion. Screen-only (`reference`), unmeasured, or
-        dominated lower-scoring `mature` nodes skip global deliverable export once the pool already
-        contains a higher-scoring canonical `status="valid"` `mature` leader.
+        `Task.record_stop` latches session completion. Pure `adopted_conditions=[]` stepping stones
+        skip global deliverable export whenever the pool already contains a condition-adopting
+        `mature` leader.
         """
         eid = (item.exploration_id or "").strip()
         eligible = (
@@ -481,7 +341,7 @@ class MaturePromotionHookRunner:
             and prior_status != "mature"
             and item.status == "mature"
             and item.reused_from is None
-            and not self._should_suppress_global_export(item)
+            and not self._is_suppressed_stepping_stone(item)
         )
         if not eligible:
             if wait:
@@ -496,114 +356,21 @@ class MaturePromotionHookRunner:
                 await self.drain()
             return None
 
-        hook_task = self._enqueue_hook_task(item)
+        async def execute_serialized() -> Path | None:
+            try:
+                async with self.execution_lock:
+                    return await self.invoke_overlay_or_workflow_hook(item)
+            finally:
+                self.in_flight_tasks.pop(eid, None)
+
+        hook_task = asyncio.create_task(
+            execute_serialized(),
+            name=f"on-mature-promoted-{eid}",
+        )
+        self.in_flight_tasks[eid] = hook_task
         if wait:
             return await hook_task
         return None
-
-    def schedule_pending_resume_hooks(self) -> tuple[str, ...]:
-        """Re-enqueue unfinished, non-superseded `mature` promotion hooks after `forersi resume`.
-
-        Called by `TaskDefaultWorkflow.run_workflow` right after activation so hooks interrupted by
-        pause/`SIGTERM`/`SIGKILL` (including pre-upgrade paused sessions without
-        `pending_promotion_hook_ids`) always finish idempotently in FIFO order without allowing an
-        older superseded node to overwrite a newer leader's global deliverable.
-        """
-        wf = self.workflow
-        if wf.standby or wf.storage_abandoned or wf.should_stop_execution():
-            return ()
-        deferred_closeout_id = (
-            (wf.checkpoint.pending_closeout_candidate_id or "").strip()
-            if wf.checkpoint.pending_closeout_hook_due
-            else ""
-        )
-        pool_items = wf.exploration_pool.list()
-        ordered_pool_items = [
-            item
-            for _, item in sorted(
-                enumerate(pool_items),
-                key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
-            )
-        ]
-        # Include `deferred_closeout_id` in the supersession set so older nodes covered by a
-        # pending closeout candidate do not replay prematurely, while skipping scheduling it itself.
-        mature_leaders: list[ExplorationItem] = []
-        for item in ordered_pool_items:
-            eid = (item.exploration_id or "").strip()
-            if not eid or item.status != "mature" or item.reused_from is not None:
-                continue
-            if not _item_qualifies_for_global_export(item, ordered_pool_items):
-                continue
-            mature_leaders.append(item)
-
-        if not mature_leaders:
-            if self._pending_ids:
-                self._pending_ids.clear()
-                wf.save_checkpoint()
-            return ()
-
-        # Stage: filter out older nodes superseded by later settled `mature` leaders whose canonical
-        # scores match or beat the older node on every one of its canonical conditions/metrics.
-        non_superseded: list[ExplorationItem] = []
-        leader_scores = [_canonical_mature_scores(leader) for leader in mature_leaders]
-        for idx, item in enumerate(mature_leaders):
-            later_score_maps = leader_scores[idx + 1 :]
-            item_scores = leader_scores[idx]
-            if item_scores:
-                if later_score_maps and all(
-                    any(
-                        (later_val := later_map.get(key)) is not None and later_val >= val - 1e-12
-                        for later_map in later_score_maps
-                    )
-                    for key, val in item_scores.items()
-                ):
-                    continue
-            elif later_score_maps:
-                continue
-            non_superseded.append(item)
-
-        pending_set = set(self._pending_ids)
-        has_default_script = self.script_path().is_file()
-        to_schedule: list[ExplorationItem] = []
-        for item in non_superseded:
-            eid = (item.exploration_id or "").strip()
-            if eid == deferred_closeout_id or eid in self.in_flight_tasks:
-                continue
-            if not self._has_configured_hook(eid):
-                continue
-            if self._has_custom_override(eid):
-                if eid in pending_set:
-                    to_schedule.append(item)
-            elif has_default_script and not _is_completed_promotion_hook_log(self.log_path(eid)):
-                to_schedule.append(item)
-
-        retained_ids = [
-            (item.exploration_id or "").strip()
-            for item in non_superseded
-            if (item.exploration_id or "").strip() != deferred_closeout_id
-            and (item.exploration_id or "").strip() in self.in_flight_tasks
-        ]
-        for item in to_schedule:
-            eid = (item.exploration_id or "").strip()
-            if eid not in retained_ids:
-                retained_ids.append(eid)
-        if retained_ids != self._pending_ids:
-            self._pending_ids = retained_ids
-            wf.save_checkpoint()
-
-        scheduled_ids: list[str] = []
-        for item in to_schedule:
-            eid = (item.exploration_id or "").strip()
-            self._enqueue_hook_task(item)
-            scheduled_ids.append(eid)
-        if scheduled_ids:
-            ids_str = ", ".join(f"#{eid}" for eid in scheduled_ids)
-            logger.info(
-                "Resuming {} unfinished `on_mature_promoted` hook(s) on startup: {}",
-                len(scheduled_ids),
-                ids_str,
-            )
-        return tuple(scheduled_ids)
 
     async def execute_confirmed_closeout_hook(
         self,
@@ -615,7 +382,7 @@ class MaturePromotionHookRunner:
             not eid
             or item.status != "mature"
             or item.reused_from is not None
-            or self._should_suppress_global_export(item)
+            or self._is_suppressed_stepping_stone(item)
         ):
             await self.drain()
             return None
@@ -628,7 +395,8 @@ class MaturePromotionHookRunner:
             return None
 
         await self.drain()
-        return await self._enqueue_hook_task(item)
+        async with self.execution_lock:
+            return await self.invoke_overlay_or_workflow_hook(item)
 
     async def drain(self, *, force_cancel: bool = False) -> None:
         """Wait for background `on_mature_promoted` hooks on session exit, or reap subprocess trees on abort."""
@@ -639,7 +407,7 @@ class MaturePromotionHookRunner:
             force_cancel
             or self.workflow.stop_requested.is_set()
             or self.workflow.is_operator_host_stopping()
-            or (self.workflow.shutting_down and not self.workflow.is_concluding_as_completed())
+            or (self.workflow.shutting_down and not self.workflow._run_settlement.is_completed)
         )
         if abort_hooks:
             if await drain_tasks_uncancelled(pending, cancel=True):
@@ -675,16 +443,23 @@ class MaturePromotionHookRunner:
         )
         return (self.workflow.shared_directory / filename).resolve()
 
-    def _should_suppress_global_export(self, item: ExplorationItem) -> bool:
-        """Return True when `item` is dominated by or lacks canonical metrics vs current `mature` leaders."""
-        return not _item_qualifies_for_global_export(item, self.workflow.exploration_pool.list())
+    def _is_suppressed_stepping_stone(self, item: ExplorationItem) -> bool:
+        """Return True when `item` adopts zero conditions in a pool that already has a condition-adopting `mature` leader."""
+        if item.adopted_conditions:
+            return False
+        return any(
+            other.status == "mature" and bool(other.adopted_conditions)
+            for other in self.workflow.exploration_pool.list()
+        )
 
-    def _has_custom_override(self, exploration_id: str) -> bool:
-        """Return True when a workflow subclass or active node overlay overrides `on_mature_promoted`."""
+    def _has_configured_hook(self, exploration_id: str) -> bool:
+        """Return True when `<session>/shared/on_mature_promoted.py` or a custom subclass/overlay hook exists."""
         from .workflow import TaskDefaultWorkflow
 
-        overlay = self.workflow.overlay_for_node(exploration_id)
-        return type(self.workflow).on_mature_promoted is not TaskDefaultWorkflow.on_mature_promoted or (
+        overlay = self.workflow.dispatch_overlay(self.workflow.overlay_for_node(exploration_id))
+        has_custom_override = type(
+            self.workflow
+        ).on_mature_promoted is not TaskDefaultWorkflow.on_mature_promoted or (
             overlay is not None
             and getattr(overlay.workflow_cls, "on_mature_promoted", None)
             not in (
@@ -693,27 +468,15 @@ class MaturePromotionHookRunner:
                 type(self.workflow).on_mature_promoted,
             )
         )
-
-    def _has_configured_hook(self, exploration_id: str) -> bool:
-        """Return True when `<session>/shared/on_mature_promoted.py` or a custom subclass/overlay hook exists."""
-        return self._has_custom_override(exploration_id) or self.script_path().is_file()
+        return has_custom_override or self.script_path().is_file()
 
     def log_path(self, exploration_id: str) -> Path:
-        """Return `<session>/runtime/hooks/on_mature_promoted-<id>.log` (written only on clean completion)."""
+        """Return `<session>/runtime/hooks/on_mature_promoted-<id>.log`."""
         return (
             self.workflow.runtime_directory
             / HOOKS_DIR_NAME
             / f"on_mature_promoted-{exploration_id.strip()}.log"
         ).resolve()
-
-    def next_failed_attempt_log_path(self, exploration_id: str) -> Path:
-        """Return the next unused `<session>/runtime/hooks/on_mature_promoted-<id>.attempt-<N>.log` path."""
-        hooks_dir = (self.workflow.runtime_directory / HOOKS_DIR_NAME).resolve()
-        clean_id = exploration_id.strip()
-        attempt = 1
-        while (candidate := hooks_dir / f"on_mature_promoted-{clean_id}.attempt-{attempt}.log").exists():
-            attempt += 1
-        return candidate
 
     def timeout_seconds(self, item: ExplorationItem) -> float:
         """Return the causal hard timeout (in seconds) for `on_mature_promoted` on `item`.
@@ -754,15 +517,12 @@ class MaturePromotionHookRunner:
     # Overlay-aware hook dispatch with `<1ms` fault rollback
     # ------------------------------------------------------------------
 
-    async def invoke_overlay_or_workflow_hook(
-        self,
-        item: ExplorationItem,
-    ) -> tuple[Path | None, bool]:
-        """Dispatch `on_mature_promoted` across node overlays or `workflow`, returning `(result, succeeded)`."""
+    async def invoke_overlay_or_workflow_hook(self, item: ExplorationItem) -> Path | None:
+        """Dispatch `on_mature_promoted` across node overlays or `workflow` without rolling back `mature`."""
         from .workflow import TaskDefaultWorkflow
 
         eid = (item.exploration_id or "").strip()
-        target = self.workflow.overlay_for_node(eid)
+        target = self.workflow.dispatch_overlay(self.workflow.overlay_for_node(eid))
         if target is not None:
             candidate_fn = getattr(target.workflow_cls, "on_mature_promoted", None)
             root_fn = getattr(type(self.workflow), "on_mature_promoted", None)
@@ -775,57 +535,24 @@ class MaturePromotionHookRunner:
                 try:
                     raw = candidate_fn(target.delegate, item)
                     resolved = await raw if inspect.isawaitable(raw) else raw
-                    return (resolved if isinstance(resolved, Path) else None), True
+                    return resolved if isinstance(resolved, Path) else None
                 except (*OVERLAY_HOOK_RUNTIME_ERRORS, ValueError) as error:
                     self.workflow.rollback_overlay(target, "on_mature_promoted", error)
 
         try:
-            return await self.workflow.on_mature_promoted(item), True
+            return await self.workflow.on_mature_promoted(item)
         except (*OVERLAY_HOOK_RUNTIME_ERRORS, ValueError) as error:
             alert = f"on_mature_promoted hook raised {type(error).__name__} on #{eid}: {error}"
             logger.warning("{}", alert)
             publish_runtime_hook_alert(self.workflow, alert)
-            return None, False
-
-
-def _is_completed_promotion_hook_log(log_path: Path) -> bool:
-    """Return `True` only when `log_path` records a clean `exit_code: 0` non-cancelled completion."""
-    if not log_path.is_file():
-        return False
-    try:
-        raw_text = log_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    header_fields: dict[str, str] = {}
-    for line in raw_text.splitlines():
-        if line.strip() == "--- output ---":
-            break
-        if ":" in line:
-            key, _, val = line.partition(":")
-            header_fields[key.strip().lower()] = val.strip()
-    if header_fields.get("cancelled", "").lower() == "true":
-        return False
-    if header_fields.get("timed_out", "").lower() == "true":
-        return False
-    if header_fields.get("launch_error", ""):
-        return False
-    if header_fields.get("status", "").lower() in ("failed", "cancelled", "timed_out"):
-        return False
-    return header_fields.get("exit_code") == "0"
+            return None
 
 
 async def execute_default_mature_promotion_hook(
     workflow: TaskDefaultWorkflow,
     item: ExplorationItem,
 ) -> Path | None:
-    """Execute `<session>/shared/on_mature_promoted.py` idempotently with bounded timeout and process-tree cleanup.
-
-    Completion invariant:
-        Only writes the canonical `<session>/runtime/hooks/on_mature_promoted-<id>.log` atomically
-        after `exit_code == 0` with no timeout, cancellation, or launch error. Interrupted or failed
-        attempts persist diagnostics under `on_mature_promoted-<id>.attempt-<N>.log` so `forersi
-        resume` and `VERIFY_CLOSEOUT` always retry unfinished deliverable publication.
-    """
+    """Execute `<session>/shared/on_mature_promoted.py` idempotently with bounded timeout and process-tree cleanup."""
     eid = (item.exploration_id or "").strip()
     if not eid:
         return None
@@ -834,7 +561,7 @@ async def execute_default_mature_promotion_hook(
     if not script_path.is_file():
         return None
     log_path = runner.log_path(eid)
-    if _is_completed_promotion_hook_log(log_path):
+    if log_path.is_file():
         return log_path
 
     session_dir_str = str(workflow.session_directory.resolve())
@@ -843,9 +570,6 @@ async def execute_default_mature_promotion_hook(
     )
     item_dir_str = str(workflow.exploration_pool.item_directory(eid, item.name).resolve())
     artifacts_dir_str = str((Path(item_dir_str) / "artifacts").resolve())
-    private_eval_dir_str = str(
-        private_eval_directory_for_item(workflow.session_directory, eid)
-    )
     timeout_seconds = runner.timeout_seconds(item)
     python_executable = _resolve_promotion_hook_python(workflow, item, script_path)
     cli_values = {
@@ -862,7 +586,7 @@ async def execute_default_mature_promotion_hook(
         "FRSI_WORKSPACE": workspace_str,
         "FRSI_ITEM_DIR": item_dir_str,
         "FRSI_ARTIFACTS_DIR": artifacts_dir_str,
-        "FRSI_PRIVATE_EVAL_DIR": private_eval_dir_str,
+        "FRSI_ADOPTED_CONDITIONS": ",".join(item.adopted_conditions),
     }
     hook_env = {
         **os.environ,
@@ -906,16 +630,13 @@ async def execute_default_mature_promotion_hook(
         if proc is not None:
             await terminate_process_tree(proc, timeout=1.0)
             exit_code = proc.returncode
-        attempt_log_path = runner.next_failed_attempt_log_path(eid)
         cancel_lines = [
-            "status: cancelled",
             f"exploration_id: {eid}",
             f"script_path: {script_path}",
             f"python_executable: {python_executable}",
             f"session_dir: {session_dir_str}",
             f"item_dir: {item_dir_str}",
             f"artifacts_dir: {artifacts_dir_str}",
-            f"private_eval_dir: {private_eval_dir_str}",
             f"workspace: {workspace_str}",
             f"timeout_seconds: {timeout_seconds}",
             "cancelled: True",
@@ -923,22 +644,18 @@ async def execute_default_mature_promotion_hook(
             "--- output ---",
             output_text.rstrip(),
         ]
-        write_private_text(attempt_log_path, "\n".join(cancel_lines).rstrip() + "\n")
+        write_private_text(log_path, "\n".join(cancel_lines).rstrip() + "\n")
         raise
     except OSError as error:
         launch_error = str(error)
 
-    succeeded = not launch_error and not timed_out and exit_code == 0
-    target_log_path = log_path if succeeded else runner.next_failed_attempt_log_path(eid)
     log_lines = [
-        f"status: {'completed' if succeeded else ('timed_out' if timed_out else 'failed')}",
         f"exploration_id: {eid}",
         f"script_path: {script_path}",
         f"python_executable: {python_executable}",
         f"session_dir: {session_dir_str}",
         f"item_dir: {item_dir_str}",
         f"artifacts_dir: {artifacts_dir_str}",
-        f"private_eval_dir: {private_eval_dir_str}",
         f"workspace: {workspace_str}",
         f"timeout_seconds: {timeout_seconds}",
         f"timed_out: {timed_out}",
@@ -948,9 +665,9 @@ async def execute_default_mature_promotion_hook(
         log_lines.append(f"launch_error: {launch_error}")
     log_lines.append("--- output ---")
     log_lines.append(output_text.rstrip())
-    write_private_text(target_log_path, "\n".join(log_lines).rstrip() + "\n")
+    write_private_text(log_path, "\n".join(log_lines).rstrip() + "\n")
 
-    if not succeeded:
+    if launch_error or timed_out or exit_code != 0:
         failure_reason = (
             f"launch_error={launch_error}"
             if launch_error
@@ -960,11 +677,11 @@ async def execute_default_mature_promotion_hook(
         )
         alert = (
             f"Post-promotion hook `{script_path.name}` failed on mature node #{eid} "
-            f"({failure_reason}; log: `{target_log_path}`; expected {format_mature_promotion_hook_contract()})."
+            f"({failure_reason}; log: `{log_path}`; expected {format_mature_promotion_hook_contract()})."
         )
         logger.warning("{}", alert)
         publish_runtime_hook_alert(workflow, alert)
-    return target_log_path
+    return log_path
 
 
 def publish_runtime_hook_alert(workflow: TaskDefaultWorkflow, message: str) -> None:
@@ -980,7 +697,10 @@ def publish_runtime_hook_alert(workflow: TaskDefaultWorkflow, message: str) -> N
         message=cleaned,
     )
     delivered_experimenter = False
-    for member in tuple(workflow.agent_scheduler.active_agents):
+    for member in (
+        *workflow.agent_scheduler.active_agents,
+        *workflow.agent_scheduler.dormant_agents,
+    ):
         if member.role_name in ("Experimenter", "Watchdog"):
             member.add_to_inbox(cleaned, sender="workflow")
             if member.role_name == "Experimenter":

@@ -26,23 +26,18 @@ from .chart_layout import ChartSessionMeta, ChartYMode, NodeResourceEntry, Resol
 
 __all__ = [
     "CHART_MANIFEST_FILENAME",
-    "SERIES_DIGEST_PREFIX",
     "build_chart_pair_keys",
-    "build_chart_series_digest",
     "chart_cache_key_digest",
-    "is_chart_series_on_disk_fresh",
     "is_target_chart_pair_on_disk_fresh",
     "lookup_cached_chart_bundle",
     "lookup_disk_chart_bundle",
     "read_disk_chart_manifest",
     "record_disk_chart_digests",
-    "series_manifest_key",
     "store_cached_chart_bundle",
     "write_chart_bundle",
 ]
 
 CHART_MANIFEST_FILENAME = ".chart-manifest.json"
-SERIES_DIGEST_PREFIX = "series:"
 _MAX_CACHED_CHART_BUNDLES = 512
 _MAX_CACHED_DISK_MANIFESTS = 64
 
@@ -72,7 +67,7 @@ def build_chart_pair_keys(
 ) -> tuple[ChartSessionMeta, tuple[object, ...], tuple[object, ...]]:
     """Compute `(render_meta, milestones_key, search_key)` shared by rendering and freshness checks.
 
-    Called by `progress_charts._render_chart_pair` and `are_cached_progress_charts_fresh`. Pure
+    Called by `progress_charts.render_chart_pair` and `are_cached_progress_charts_fresh`. Pure
     key builder with no disk side effects.
     """
     base_sig = _build_chart_series_key(
@@ -102,7 +97,7 @@ def build_chart_pair_keys(
         f"{'svg' if write_svg else 'nosvg'}{'-wide' if wide_layout else ''}{aspect_tag}"
     )
     milestones_key = (
-        f"milestones-{mode_tag}-v30",
+        f"milestones-{mode_tag}-v28",
         milestones_stem if write_svg else "",
         milestones_axis,
         base_sig,
@@ -115,7 +110,7 @@ def build_chart_pair_keys(
         ),
     )
     search_key = (
-        f"search-{mode_tag}-v30",
+        f"search-{mode_tag}-v28",
         search_stem if write_svg else "",
         search_axis,
         base_sig,
@@ -133,70 +128,6 @@ def build_chart_pair_keys(
 def chart_cache_key_digest(key: tuple[object, ...]) -> str:
     """Return a compact 128-bit digest identifying all visual inputs in `key`."""
     return hashlib.blake2b(repr(key).encode("utf-8"), digest_size=16).hexdigest()
-
-
-def series_manifest_key(png_name: str) -> str:
-    """Return the `.chart-manifest.json` key storing the series-only digest for `png_name`."""
-    return f"{SERIES_DIGEST_PREFIX}{png_name}"
-
-
-def build_chart_series_digest(
-    *,
-    title: str,
-    direction: str,
-    y_mode: ChartYMode,
-    observations: Sequence[Observation],
-    baseline_index: int | None,
-    baseline: MeasuredBaseline | None,
-    meta: ChartSessionMeta,
-    has_time: bool | None = None,
-    write_svg: bool = True,
-    animate: bool = True,
-    dpi: int = 240,
-) -> str:
-    """Return a 128-bit digest over series data and axis availability (immune to idle clock ticks)."""
-    series_key = (
-        "series-v30",
-        dpi,
-        write_svg,
-        animate,
-        has_time,
-        _build_chart_series_key(
-            title,
-            direction,
-            y_mode,
-            observations,
-            baseline_index,
-            baseline,
-            meta,
-        ),
-    )
-    return chart_cache_key_digest(series_key)
-
-
-def is_chart_series_on_disk_fresh(
-    directory: Path,
-    *,
-    png_names: Sequence[str],
-    series_digest: str,
-    write_svg: bool = True,
-) -> bool:
-    """Return `True` when every `png_name` (+ optional SVG) exists on disk with matching `series_digest`."""
-    if not png_names:
-        return True
-    manifest = read_disk_chart_manifest(directory)
-    for png_name in png_names:
-        if manifest.get(series_manifest_key(png_name)) != series_digest:
-            return False
-        png_path = directory / png_name
-        try:
-            if png_path.stat().st_size <= 0:
-                return False
-            if write_svg and png_path.with_suffix(".svg").stat().st_size <= 0:
-                return False
-        except OSError:
-            return False
-    return True
 
 
 def lookup_cached_chart_bundle(key: tuple[object, ...]) -> tuple[bytes, bytes] | None:
@@ -324,15 +255,11 @@ def record_disk_chart_digests(
         if staging_dir == fallback_dir
         else read_disk_chart_manifest(staging_dir)
     )
+    if all(existing.get(k) == v for k, v in updates.items()) and manifest_path.is_file():
+        return
     merged = dict(existing)
     merged.update(updates)
-    live = {
-        name: digest
-        for name, digest in merged.items()
-        if (staging_dir / name.removeprefix(SERIES_DIGEST_PREFIX)).is_file()
-    }
-    if live == existing and manifest_path.is_file():
-        return
+    live = {name: digest for name, digest in merged.items() if (staging_dir / name).is_file()}
     resolved_staging = staging_dir.resolve()
     with _CHART_CACHE_LOCK, suppress(OSError):
         write_private_text(
@@ -371,7 +298,7 @@ def _build_chart_series_key(
             obs.measurement.unit,
             obs.measurement.direction,
             obs.measurement.status,
-            obs.is_mature,
+            obs.adopted,
             tuple(obs.parent_ids),
             obs.ancestor_ids,
             obs.item_name,

@@ -111,6 +111,7 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("experiment_summary", "TEXT"),
     ("measurements", "TEXT NOT NULL DEFAULT '[]'"),
     ("analysis_summary", "TEXT"),
+    ("adopted_conditions", "TEXT NOT NULL DEFAULT '[]'"),
     ("workgroup_name", "TEXT"),
     ("explorer_name", "TEXT"),
     ("explorer_model", "TEXT"),
@@ -158,7 +159,6 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
     {
-        "adopted_conditions",
         "prior_stage_durations",
         "prior_stage_unit_durations",
     }
@@ -195,6 +195,7 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "prior_retry_evaluations",
     "target_metrics",
     "measurements",
+    "adopted_conditions",
     "external_refs",
     "knowledge_refs",
     "reusable_contributions",
@@ -435,6 +436,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             ensure_ascii=False,
         ),
         "analysis_summary": item.analysis_summary,
+        "adopted_conditions": json.dumps(item.adopted_conditions, ensure_ascii=False),
         "workgroup_name": item.workgroup_name,
         "explorer_name": item.explorer_name,
         "explorer_model": item.explorer_model,
@@ -751,7 +753,7 @@ def sync_rebased_exploration_files(
 ) -> None:
     """Refresh on-disk `progress.md` and structured `record.md` files after SQLite path rebasing.
 
-    Called by `forersi.sessions.portability.relocation.rebase_relocated_session_directory` after committing relocated
+    Called by `session_portability.rebase_lineage_workspaces` after committing relocated
     `code_workspace_path` or `workflow_source` updates in `lineage.sqlite3`. Re-renders structured
     `record.md` headers (preserving any `---` supplement notes) and `progress.md` summaries so disk
     artifacts match SQLite immediately, while leaving legacy hand-written `record.md` prose intact.

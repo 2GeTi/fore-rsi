@@ -21,11 +21,11 @@ from textual.widgets import ContentSwitcher, Static, Tab, Tabs
 
 from forersi.config import Config, UiLanguage, read_ui_language, ui_language_path
 from forersi.ui.tui.work_progress.panels.detail_widgets import (
+    FORERSI_ANSI_LIGHT_THEME,
     SelectableBody,
     install_forersi_ansi_themes,
     resolve_tui_theme_config,
     set_active_syntax_light_theme,
-    with_forersi_css_variables,
 )
 from forersi.ui.tui.work_progress.panels.scrollbar import install_thin_scrollbar
 from forersi.utils.paths import write_private_text
@@ -69,9 +69,9 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
     """Interactive zero-side-effect TUI for `forersi check`.
 
     Mounts immediately (`< 0.4s`) after Layer-1 static contract verification so operators can
-    browse `StateGraph` topologies, live FastMCP tool signatures, 100% unfolded rendered prompts,
-    and `--reference/shared/` evaluation scripts while Layer-2 read-only walkthrough executes
-    asynchronously in the background.
+    browse `StateGraph` topologies, live FastMCP tool signatures, 100% untruncated `M0..M3`
+    rendered prompts, and `--reference/shared/` evaluation scripts while Layer-2 single-turn
+    cognitive walkthrough executes asynchronously in the background.
 
     Lifecycle flow:
         mount Layer-1 bundle (< 0.4s) --> render tabs (1 Walkthrough, 2 State & Tools, 3 Prompts & Files)
@@ -136,7 +136,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         margin: 0 2 1 2;
         padding: 0 1;
         background: $surface;
-        color: $surface-text;
+        color: $text;
     }
     #view-switcher { height: 1fr; }
     .check-scroll-pane { height: 1fr; padding: 0 2 1 2; }
@@ -146,7 +146,6 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         margin: 0 0 1 0;
         padding: 0 1;
         background: $surface;
-        color: $surface-text;
     }
     #sections-split { height: 1fr; }
     #catalog-scroll {
@@ -176,10 +175,6 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
     }
     """
 
-    def get_css_variables(self) -> dict[str, str]:
-        """Extend active theme variables with ForeRSI defaults so built-in Textual themes resolve cleanly."""
-        return with_forersi_css_variables(super().get_css_variables())
-
     def __init__(
         self,
         *,
@@ -194,9 +189,8 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
         super().__init__(ansi_color=ansi_color)
         self.console.push_theme(MARKDOWN_CONSOLE_THEME)
         install_forersi_ansi_themes(self)
-        if initial_theme in self.available_themes:
-            self.theme = initial_theme
-        set_active_syntax_light_theme(not self.current_theme.dark)
+        self.theme = initial_theme
+        set_active_syntax_light_theme(initial_theme == FORERSI_ANSI_LIGHT_THEME)
 
         self.bundle = bundle
         self.config = config
@@ -289,14 +283,14 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
 
     def is_light_theme(self) -> bool:
         """Return `True` when the active Textual theme is light."""
-        return not self.current_theme.dark
+        return self.theme == FORERSI_ANSI_LIGHT_THEME
 
     # ------------------------------------------------------------------
     # State transitions & interactive actions
     # ------------------------------------------------------------------
 
     def start_walkthrough_task(self) -> None:
-        """Launch or restart the background Layer-2 cognitive walkthrough."""
+        """Launch or restart the background Layer-2 single-turn cognitive walkthrough."""
         if self.cognitive_task is not None and not self.cognitive_task.done():
             return
         self.phase = "running"

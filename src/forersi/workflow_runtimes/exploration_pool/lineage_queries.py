@@ -9,8 +9,6 @@ coupling graph analysis to SQLite connection management.
 
 from __future__ import annotations
 
-import os
-import posixpath
 import re
 import threading
 from collections import OrderedDict
@@ -20,7 +18,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.utils.paths import is_foreign_os_path, safe_expanduser
 from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
     ComparisonKey,
@@ -36,8 +33,6 @@ from forersi.workflow_runtimes.evaluation.metrics import (
 from forersi.workflow_runtimes.exploration_pool.models import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
-    canonical_valid_conditions,
-    has_canonical_valid_measurements,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
@@ -52,21 +47,17 @@ __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",
     "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "SynthesisCadenceSummary",
-    "UnabsorbedFrontierNodes",
+    "UnabsorbedAdoptableNodes",
     "build_comparison_catalog",
-    "canonical_external_reference_key",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
     "count_trailing_closed_door_candidates",
     "count_trailing_local_self_retirements",
     "count_trailing_zero_hardware_retirements",
-    "deduplicate_external_references",
-    "extract_portable_cache_ref",
-    "find_unabsorbed_frontier_nodes",
+    "find_unabsorbed_adoptable_nodes",
     "format_synthesis_cadence_summary",
     "has_external_primary_grounding",
     "has_local_probe_disproof",
-    "infer_primary_mature_leader_id",
     "is_genuine_external_reference",
     "is_multi_parent_synthesis",
     "is_unprobed_draft_retirement",
@@ -74,11 +65,8 @@ __all__ = [
     "item_settlement_order_key",
     "map_superseded_parents",
     "measure_self_retire_escalation",
-    "normalize_external_reference",
-    "relativize_session_external_refs",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
-    "transitive_non_baseline_ancestors",
     "validate_and_select_parent_anchors",
 ]
 
@@ -106,7 +94,6 @@ _GITHUB_ORG_REPO_SHORTHAND_RE = re.compile(
 )
 _LOCAL_TOP_SEGMENTS = frozenset(
     {
-        "cache",
         "workspaces",
         "workspace",
         "explorations",
@@ -362,17 +349,6 @@ def build_comparison_catalog(
     status_by_id = {
         item.exploration_id: item.status for item in items if item.exploration_id is not None
     }
-    canonical_conds_by_id = {
-        item.exploration_id: set(canonical_valid_conditions(item.measurements))
-        for item in items
-        if item.exploration_id is not None
-    }
-    checker_rejected_ids = {
-        item.exploration_id
-        for item in items
-        if item.exploration_id is not None
-        and (item.status == "rejected" or (item.status == "retired" and item.checker_name is not None))
-    }
     canonical_baseline_signatures = {
         (
             obs.measurement.metric.strip().lower(),
@@ -394,22 +370,13 @@ def build_comparison_catalog(
             obs.measurement.status == "valid" and obs.measurement.value is not None
             for obs in observations
         )
-        has_global_obs = any(
-            obs.measurement.value is not None
-            and (not obs.measurement.scope or obs.measurement.scope.strip().lower() == "global")
-            for obs in observations
-        )
         has_non_base_obs = any(obs.exploration_id != BASELINE_ID for obs in observations)
-        explicit_scopes = (
-            []
-            if has_global_obs
-            else [
-                obs.measurement.scope.strip()
-                for obs in observations
-                if obs.measurement.scope and obs.measurement.scope.strip().lower() != "global"
-            ]
-        )
-        if not explicit_scopes and not has_global_obs:
+        explicit_scopes = [
+            obs.measurement.scope.strip()
+            for obs in observations
+            if obs.measurement.scope and obs.measurement.scope.strip().lower() != "global"
+        ]
+        if not explicit_scopes:
             explicit_scopes = [
                 tm.scope.strip()
                 for it in items
@@ -442,25 +409,19 @@ def build_comparison_catalog(
         best_obs: Observation | None = None
         best_oriented: float | None = None
         for obs in observations:
-            if (
-                not obs.is_mature
-                or obs.measurement.status != "valid"
-                or obs.measurement.value is None
-            ):
-                continue
-            if is_canonical_series and (
-                obs.measurement.condition not in canonical_conds_by_id.get(obs.exploration_id, ())
-                or (
-                    obs.measurement.scope
-                    and obs.measurement.scope.strip().lower() != "global"
-                )
-            ):
+            if obs.measurement.status != "valid" or obs.measurement.value is None:
                 continue
             val = obs.measurement.value
             oriented = val if direction == "higher" else -val
             if best_obs is None or best_oriented is None or oriented > best_oriented:
                 best_obs = obs
                 best_oriented = oriented
+            elif (
+                oriented == best_oriented
+                and status_by_id.get(obs.exploration_id) == "mature"
+                and status_by_id.get(best_obs.exploration_id) != "mature"
+            ):
+                best_obs = obs
 
         # Track any final-stage `status == "reference"` observation that strictly exceeds `#0` and
         # the strongest `valid` node (or leads all `"reference"` observations when no `"valid"`
@@ -481,7 +442,6 @@ def build_comparison_catalog(
                 obs.exploration_id == BASELINE_ID
                 or obs.measurement.status != "reference"
                 or obs.measurement.value is None
-                or obs.exploration_id in checker_rejected_ids
                 or status_by_id.get(obs.exploration_id) == "rejected"
             ):
                 continue
@@ -593,7 +553,7 @@ def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
     """Return `True` when a candidate self-retired or was superseded locally with zero hardware run."""
     if item.exploration_id == BASELINE_ID or item.status != "retired":
         return False
-    if item.checker_name is not None or item.cleanup_pending:
+    if item.cleanup_pending:
         return False
     stop_reason = (item.branch_stop_reason or "").strip()
     if stop_reason.startswith(WATCHDOG_RESPAWN_STOP_PREFIX):
@@ -716,512 +676,38 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
     return streak
 
 
-_MARKDOWN_LINK_RE = re.compile(
-    r"""^\[[^\]]*\]\(\s*(?:<([^<>\s]+)>|([^()\s]+(?:\([^()]*\)[^()\s]*)*))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)$"""
-)
-_SESSION_INTERNAL_CACHE_PARENT_DIRS = frozenset(
-    {
-        "workspace",
-        "runtime",
-        "shared",
-        "artifacts",
-        "attempts",
-        "revisions",
-        "knowledge",
-    }
-)
-_SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS = frozenset(
-    {
-        "workspaces",
-        "explorations",
-        "subworkflows",
-    }
-)
-
-
-def _strip_trailing_parenthetical_notes(text: str) -> str:
-    """Strip trailing English ` (...)` or Chinese `（...）` remarks without harming balanced URL parens."""
-    cur = text.strip()
-    while cur:
-        close_ch = cur[-1]
-        if close_ch not in (")", "）"):
-            break
-        open_ch = "(" if close_ch == ")" else "（"
-        depth = 0
-        match_idx = -1
-        for idx in range(len(cur) - 1, -1, -1):
-            ch = cur[idx]
-            if ch == close_ch:
-                depth += 1
-            elif ch == open_ch:
-                depth -= 1
-                if depth == 0:
-                    match_idx = idx
-                    break
-        if match_idx <= 0:
-            break
-        # Fullwidth Chinese `（...）` is never part of an ASCII URL/ID; ASCII `(...)` is treated as
-        # a trailing annotation only when separated by whitespace so URLs like Wikipedia links stay intact.
-        if close_ch == ")" and not cur[match_idx - 1].isspace():
-            break
-        cur = cur[:match_idx].rstrip()
-    return cur
-
-
-_PathRoots = Path | str | Sequence[Path | str] | None
-_WIN_DRIVE_RE = re.compile(r"^[a-zA-Z]:/")
-
-
-def _clean_portable_relpath(rel: str) -> str | None:
-    """Return a normalized non-empty POSIX relative path free of `..` and whitespace."""
-    trimmed = rel.strip("/")
-    if not trimmed or any(ch.isspace() for ch in trimmed):
-        return None
-    parts = [seg for seg in trimmed.split("/") if seg and seg != "."]
-    return "/".join(parts) if parts and ".." not in parts else None
-
-
-def _normalize_lexical_path(raw_path: str) -> tuple[str, bool]:
-    """Return `(normalized_slash_path, is_windows_path)` preserving relative suffix casing."""
-    stripped = raw_path.strip()
-    slashed = stripped.replace("\\", "/")
-    collapsed = re.sub(r"(?<!:)/{2,}", "/", slashed)
-    if _WIN_DRIVE_RE.match(slashed):
-        rest = posixpath.normpath("/" + collapsed[2:].lstrip("/"))
-        return f"{collapsed[:2].lower()}{rest}", True
-    if stripped.startswith("\\\\") or (
-        os.name == "nt" and slashed.startswith("//") and not slashed.startswith("///")
-    ):
-        return "//" + posixpath.normpath(collapsed.lstrip("/")), True
-    return posixpath.normpath(collapsed), False
-
-
-def _relative_subpath_under(candidate: Path | str, base: Path | str) -> str | None:
-    """Return a clean POSIX relative path when `candidate` lies strictly under `base`."""
-    cand_raw, base_raw = str(candidate).strip(), str(base).strip()
-    if not cand_raw or not base_raw:
-        return None
-    cand_norm, cand_win = _normalize_lexical_path(cand_raw)
-    base_norm, base_win = _normalize_lexical_path(base_raw)
-    base_prefix = base_norm.rstrip("/") + "/"
-    matched = (
-        cand_norm.lower().startswith(base_prefix.lower())
-        if (cand_win or base_win)
-        else cand_norm.startswith(base_prefix)
-    )
-    if matched and (clean := _clean_portable_relpath(cand_norm[len(base_prefix) :])):
-        return clean
-    if is_foreign_os_path(cand_raw) or is_foreign_os_path(base_raw) or (
-        os.name != "nt" and (cand_win or base_win)
-    ):
-        return None
-    cand_path, base_path = safe_expanduser(cand_raw), safe_expanduser(base_raw)
-    if cand_path is None or base_path is None:
-        return None
-    cand_variants, base_variants = [cand_path], [base_path]
-    with suppress(OSError, ValueError):
-        cand_variants.append(cand_path.resolve())
-    with suppress(OSError, ValueError):
-        base_variants.append(base_path.resolve())
-    for cand in cand_variants:
-        for root in base_variants:
-            with suppress(ValueError):
-                if clean := _clean_portable_relpath(cand.relative_to(root).as_posix()):
-                    return clean
-    return None
-
-
-def _nonempty_roots(roots: _PathRoots) -> tuple[Path | str, ...]:
-    """Normalize a single root or sequence of roots to non-empty entries."""
-    seq = (roots,) if isinstance(roots, (Path, str)) else (roots or ())
-    return tuple(r for r in seq if r and str(r).strip())
-
-
-def extract_portable_cache_ref(
-    normalized_slashes: str,
-    *,
-    literature_dir: _PathRoots = None,
-    repos_dir: _PathRoots = None,
-) -> tuple[str, str] | None:
-    """Return `('literature' | 'repos', '<relpath>')` for a valid `SharedCache` path."""
-    if "://" in normalized_slashes:
-        return None
-    raw_stripped = normalized_slashes.strip()
-    trimmed = raw_stripped.replace("\\", "/")
-    while trimmed.startswith("./"):
-        trimmed = trimmed[2:]
-    if not trimmed or ".." in trimmed.split("/"):
-        return None
-    is_abs = trimmed.startswith(("/", "~/")) or bool(_WIN_DRIVE_RE.match(trimmed))
-    lit_roots, repo_roots = _nonempty_roots(literature_dir), _nonempty_roots(repos_dir)
-    has_explicit_roots = bool(lit_roots or repo_roots)
-    if is_abs or trimmed.startswith("~"):
-        for kind, roots in (("literature", lit_roots), ("repos", repo_roots)):
-            for base_dir in roots:
-                if (rel := _relative_subpath_under(raw_stripped, base_dir)) is not None:
-                    return (kind, rel)
-    lower = trimmed.lower()
-    for kind in ("repos", "literature"):
-        prefix = f"cache/{kind}/"
-        tail: str | None = None
-        if lower.startswith(prefix):
-            tail = trimmed[len(prefix) :]
-        elif not has_explicit_roots and is_abs and (idx := lower.find(f"/{prefix}")) >= 0:
-            prefix_parts = [seg.lower() for seg in trimmed[:idx].split("/") if seg]
-            if (prefix_parts and prefix_parts[-1] in _SESSION_INTERNAL_CACHE_PARENT_DIRS) or (
-                len(prefix_parts) >= 2
-                and prefix_parts[-2] in _SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS
-            ):
-                return None
-            tail = trimmed[idx + len(prefix) + 1 :]
-        if tail is not None and (clean := _clean_portable_relpath(tail)):
-            return (kind, clean)
-    return None
-
-
-def _unwrap_external_ref_core(ref: str) -> str:
-    """Strip surrounding quotes/backticks, Markdown link wrappers, and trailing notes."""
-    cleaned = " ".join(str(ref).split()).strip().strip("`'\"").strip()
+def is_genuine_external_reference(ref: str) -> bool:
+    """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/` assets."""
+    cleaned = " ".join(str(ref).split()).strip()
     if not cleaned:
-        return ""
-    stripped_outer = _strip_trailing_parenthetical_notes(cleaned).strip().strip("`'\"").strip()
-    if md_match := _MARKDOWN_LINK_RE.match(stripped_outer):
-        stripped_outer = (md_match.group(1) or md_match.group(2) or "").strip()
-    return _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
-
-
-def _match_authorized_public_ref(
-    core: str,
-    *,
-    authorized_roots: _PathRoots = None,
-) -> str | None:
-    """Return canonical POSIX path when `core` targets an authorized read-only public reference root."""
-    roots = _nonempty_roots(authorized_roots)
-    if not roots or "://" in core or is_foreign_os_path(core):
-        return None
-    slashed = core.replace("\\", "/")
-    if not (slashed.startswith(("/", "~")) or _WIN_DRIVE_RE.match(slashed)):
-        return None
-    cand_path = safe_expanduser(core)
-    if cand_path is None or not cand_path.is_absolute():
-        return None
-    with suppress(OSError, ValueError):
-        cand_resolved = cand_path.resolve()
-        for raw_root in roots:
-            if is_foreign_os_path(str(raw_root)):
-                continue
-            root_path = safe_expanduser(str(raw_root))
-            if root_path is None or not root_path.is_absolute():
-                continue
-            root_resolved = root_path.resolve()
-            if cand_resolved == root_resolved or (
-                root_resolved.is_dir() and cand_resolved.is_relative_to(root_resolved)
-            ):
-                return cand_resolved.as_posix()
-    return None
-
-
-def normalize_external_reference(
-    ref: str,
-    *,
-    literature_dir: _PathRoots = None,
-    repos_dir: _PathRoots = None,
-    authorized_roots: _PathRoots = None,
-) -> str | None:
-    """Extract and validate an external URL, paper/repo ID, portable `cache/` path, or authorized public ref."""
-    core = _unwrap_external_ref_core(ref)
-    if not core:
-        return None
-    if cache_pair := extract_portable_cache_ref(
-        core, literature_dir=literature_dir, repos_dir=repos_dir
+        return False
+    normalized_slashes = cleaned.replace("\\", "/")
+    lower = normalized_slashes.lower()
+    if (
+        lower.startswith(("cache/repos/", "cache/literature/"))
+        or "/cache/repos/" in lower
+        or "/cache/literature/" in lower
     ):
-        return f"cache/{cache_pair[0]}/{cache_pair[1]}"
-    if _EXPLICIT_EXTERNAL_ID_RE.match(core):
-        return core
-    if authorized_ref := _match_authorized_public_ref(core, authorized_roots=authorized_roots):
-        return authorized_ref
-    normalized_slashes = core.replace("\\", "/")
-    if normalized_slashes.startswith(("/", "./", "../", "~")) or _WIN_DRIVE_RE.match(
-        normalized_slashes
+        return True
+    if _EXPLICIT_EXTERNAL_ID_RE.match(cleaned):
+        return True
+    if normalized_slashes.startswith(("/", "./", "../", "~/")) or re.match(
+        r"^[a-zA-Z]:/", normalized_slashes
     ):
-        return None
-    match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(core)
+        return False
+    match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(cleaned)
     if match is None:
-        return None
+        return False
     org, repo = match.group(1), match.group(2)
     if org.lower() in _LOCAL_TOP_SEGMENTS:
-        return None
-    if Path(repo.removesuffix(".git")).suffix.lower() in _SOURCE_FILE_EXTENSIONS:
-        return None
-    return core
+        return False
+    repo_base = repo.removesuffix(".git")
+    return Path(repo_base).suffix.lower() not in _SOURCE_FILE_EXTENSIONS
 
 
-def relativize_session_external_refs(
-    refs: Sequence[str],
-    *,
-    session_dir: Path | str | None = None,
-    literature_dir: _PathRoots = None,
-    repos_dir: _PathRoots = None,
-) -> list[str]:
-    """Rewrite `SharedCache` or session-local absolute paths into portable relative paths without rejecting free text."""
-    result: list[str] = []
-    has_explicit_roots = bool(_nonempty_roots(literature_dir) or _nonempty_roots(repos_dir))
-    for raw_ref in refs:
-        cleaned = " ".join(str(raw_ref).split()).strip()
-        if not cleaned:
-            continue
-        core = _unwrap_external_ref_core(cleaned)
-        slashed = core.replace("\\", "/")
-        is_abs = slashed.startswith(("/", "~")) or bool(_WIN_DRIVE_RE.match(slashed))
-        item: str | None = None
-        if has_explicit_roots and core and (
-            cache_pair := extract_portable_cache_ref(
-                core, literature_dir=literature_dir, repos_dir=repos_dir
-            )
-        ):
-            item = f"cache/{cache_pair[0]}/{cache_pair[1]}"
-        if item is None and is_abs and session_dir:
-            item = _relative_subpath_under(core, session_dir)
-        if item is None:
-            item = (
-                normalize_external_reference(
-                    cleaned, literature_dir=literature_dir, repos_dir=repos_dir
-                )
-                or cleaned
-            )
-        if item not in result:
-            result.append(item)
-    return result
-
-
-_ARXIV_NEW_OR_OLD_ID_RE = re.compile(
-    r"(?:arxiv:\s*|arxiv\.org/(?:abs|pdf|html|src|e-print)/|ar5iv\.labs\.arxiv\.org/html/)"
-    r"(\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?(?:\.pdf|\.html?|\.tex)?",
-    re.IGNORECASE,
-)
-_CACHE_FILENAME_ARXIV_ID_RE = re.compile(
-    r"(?<![0-9])(\d{4}\.\d{4,5})(?:v\d+)?(?![0-9])",
-)
-_DOI_EXTRACT_RE = re.compile(
-    r"(?:^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)|^)(10\.\d{4,9}/\S+)",
-    re.IGNORECASE,
-)
-_OPENREVIEW_EXTRACT_RE = re.compile(
-    r"(?:^openreview:\s*|openreview\.net/(?:forum|pdf)\?[^#\s]*\bid=)([A-Za-z0-9_-]+)",
-    re.IGNORECASE,
-)
-_OPENALEX_EXTRACT_RE = re.compile(
-    r"(?:^openalex:\s*|openalex\.org/)(W\d+)",
-    re.IGNORECASE,
-)
-_CODE_HOST_URL_RE = re.compile(
-    r"^(?:https?://(?:www\.)?)?(github\.com|gitlab\.com|bitbucket\.org|huggingface\.co|hf\.co)/"
-    r"(?:(?:datasets|spaces|models)/)?"
-    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/(issues|pull|discussions)/(\d+)|(?:/.*)?)$",
-    re.IGNORECASE,
-)
-_REPO_SHORTHAND_EXTRACT_RE = re.compile(
-    r"^(?:(?:repo|gh|github):\s*)?([A-Za-z0-9][A-Za-z0-9_.-]{0,38})/([A-Za-z0-9][A-Za-z0-9_.-]{0,99}?)(?:\.git)?(?:#(\d+)|@[A-Za-z0-9_./-]+)?$",
-    re.IGNORECASE,
-)
-_GIT_ORIGIN_URL_RE = re.compile(r"^\s*url\s*=\s*(\S+)\s*$", re.MULTILINE)
-
-
-def _read_cached_repo_origin_url(repo_path: Path) -> str | None:
-    """Read the `remote "origin"` URL from a cached Git repository without spawning subprocesses."""
-    git_entry = repo_path / ".git"
-    config_candidates: list[Path] = []
-    if git_entry.is_dir():
-        config_candidates.append(git_entry / "config")
-    elif (repo_path / "config").is_file() and (repo_path / "HEAD").is_file():
-        config_candidates.append(repo_path / "config")
-    elif git_entry.is_file():
-        with suppress(OSError, UnicodeError):
-            first_line = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-            if first_line.lower().startswith("gitdir:"):
-                raw_gitdir = first_line.split(":", 1)[1].strip()
-                gd = Path(raw_gitdir)
-                resolved_gd = gd if gd.is_absolute() else (repo_path / gd)
-                config_candidates.append(resolved_gd / "config")
-    for cfg in config_candidates:
-        if not cfg.is_file():
-            continue
-        with suppress(OSError, UnicodeError):
-            text = cfg.read_text(encoding="utf-8", errors="replace")
-            in_origin = False
-            for line in text.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("["):
-                    in_origin = stripped.lower() == '[remote "origin"]'
-                elif in_origin and (m := _GIT_ORIGIN_URL_RE.match(line)):
-                    raw_url = m.group(1).strip()
-                    if raw_url.startswith("git@") and ":" in raw_url:
-                        host_part, path_part = raw_url.removeprefix("git@").split(":", 1)
-                        return f"https://{host_part}/{path_part}"
-                    return raw_url
-    return None
-
-
-def canonical_external_reference_key(
-    ref: str,
-    *,
-    literature_dir: Path | None = None,
-    repos_dir: Path | None = None,
-    authorized_roots: _PathRoots = None,
-) -> str:
-    """Return a canonical paper/repo identity key so paired URL + `cache/` refs deduplicate cleanly.
-
-    Collapses equivalent arXiv URLs/IDs/cached PDFs (`arxiv:<id>`), DOIs (`doi:<id>`), OpenReview
-    IDs (`openreview:<id>`), OpenAlex IDs (`openalex:<wid>`), GitHub/GitLab/HF/Bitbucket repo
-    URLs/shorthands/cached clones (`github:<org>/<repo>`), and duplicate `cache/{literature,repos}`
-    paths into one deterministic key.
-    """
-    normalized = (
-        normalize_external_reference(
-            ref,
-            literature_dir=literature_dir,
-            repos_dir=repos_dir,
-            authorized_roots=authorized_roots,
-        )
-        or " ".join(str(ref).split()).strip()
-    )
-    if not normalized:
-        return ""
-    norm_slashes = normalized.replace("\\", "/")
-
-    if arxiv_match := _ARXIV_NEW_OR_OLD_ID_RE.search(norm_slashes):
-        return f"arxiv:{arxiv_match.group(1).lower()}"
-
-    if doi_match := _DOI_EXTRACT_RE.match(norm_slashes):
-        return f"doi:{doi_match.group(1).lower().rstrip('/')}"
-
-    if or_match := _OPENREVIEW_EXTRACT_RE.search(norm_slashes):
-        return f"openreview:{or_match.group(1)}"
-
-    if oa_match := _OPENALEX_EXTRACT_RE.search(norm_slashes):
-        return f"openalex:{oa_match.group(1).upper()}"
-
-    if cache_pair := extract_portable_cache_ref(
-        norm_slashes,
-        literature_dir=literature_dir,
-        repos_dir=repos_dir,
-    ):
-        kind, rel = cache_pair
-        if kind == "literature":
-            stem = Path(rel).name
-            if lit_arxiv := (
-                _CACHE_FILENAME_ARXIV_ID_RE.search(stem) or _CACHE_FILENAME_ARXIV_ID_RE.search(rel)
-            ):
-                return f"arxiv:{lit_arxiv.group(1).lower()}"
-            return f"cache:literature/{rel.lower()}"
-        if kind == "repos" and repos_dir is not None:
-            resolved_repos = safe_expanduser(repos_dir)
-            if resolved_repos is not None:
-                repo_cand = resolved_repos / rel
-                while repo_cand != resolved_repos and repo_cand != repo_cand.parent:
-                    if repo_cand.is_dir():
-                        origin_url = _read_cached_repo_origin_url(repo_cand)
-                        if origin_url:
-                            origin_key = canonical_external_reference_key(origin_url)
-                            if origin_key:
-                                return origin_key
-                    repo_cand = repo_cand.parent
-        return f"cache:repos/{rel.lower()}"
-
-    if host_match := _CODE_HOST_URL_RE.match(norm_slashes):
-        raw_host = host_match.group(1).lower()
-        host_tag = (
-            "github"
-            if raw_host == "github.com"
-            else (
-                "gitlab"
-                if raw_host == "gitlab.com"
-                else ("bitbucket" if raw_host == "bitbucket.org" else "hf")
-            )
-        )
-        org, repo = host_match.group(2).lower(), host_match.group(3).lower()
-        item_kind, item_num = host_match.group(4), host_match.group(5)
-        suffix = f"#{item_num}" if (item_kind and item_num) else ""
-        return f"{host_tag}:{org}/{repo}{suffix}"
-
-    if "://" not in norm_slashes and (short_match := _REPO_SHORTHAND_EXTRACT_RE.match(norm_slashes)):
-        org, repo, issue_num = (
-            short_match.group(1).lower(),
-            short_match.group(2).lower(),
-            short_match.group(3),
-        )
-        suffix = f"#{issue_num}" if issue_num else ""
-        return f"github:{org}/{repo}{suffix}"
-
-    lower = norm_slashes.lower()
-    if lower.startswith(("http://", "https://")):
-        stripped = lower.split("#", 1)[0].rstrip("/")
-        if stripped.startswith("http://"):
-            stripped = "https://" + stripped[len("http://") :]
-        return stripped
-    return lower
-
-
-def deduplicate_external_references(
-    refs: Sequence[str],
-    *,
-    literature_dir: Path | None = None,
-    repos_dir: Path | None = None,
-    authorized_roots: _PathRoots = None,
-) -> list[str]:
-    """Deduplicate normalized external references by canonical paper/repo ID preserving first-seen order."""
-    deduped: list[str] = []
-    seen_keys: set[str] = set()
-    repo_basenames_seen: set[str] = set()
-    for raw_ref in refs:
-        canonical = normalize_external_reference(
-            raw_ref,
-            literature_dir=literature_dir,
-            repos_dir=repos_dir,
-            authorized_roots=authorized_roots,
-        )
-        if canonical is None:
-            continue
-        key = canonical_external_reference_key(
-            canonical,
-            literature_dir=literature_dir,
-            repos_dir=repos_dir,
-            authorized_roots=authorized_roots,
-        )
-        if not key or key in seen_keys:
-            continue
-        # Also collapse `cache/repos/<repo>` against an already-listed `github:<org>/<repo>` when
-        # no `.git/config` remote was readable on disk.
-        if key.startswith("cache:repos/"):
-            tail_name = Path(key.removeprefix("cache:repos/")).name.lower()
-            if tail_name in repo_basenames_seen:
-                continue
-        seen_keys.add(key)
-        if key.startswith(("github:", "gitlab:", "hf:", "bitbucket:")) and "#" not in key:
-            repo_basenames_seen.add(key.split("/", 1)[-1].lower())
-        deduped.append(canonical)
-    return deduped
-
-
-def is_genuine_external_reference(
-    ref: str,
-    *,
-    authorized_roots: _PathRoots = None,
-) -> bool:
-    """Return `True` for external URLs, paper/repo IDs, `cache/` assets, or authorized read-only public refs."""
-    return normalize_external_reference(ref, authorized_roots=authorized_roots) is not None
-
-
-def has_external_primary_grounding(
-    item: ExplorationItem,
-    *,
-    authorized_roots: _PathRoots = None,
-) -> bool:
-    """Return `True` when `item` records genuine `external_refs` (or authorized public refs) or cites cached repos/papers."""
-    if any(
-        is_genuine_external_reference(ref, authorized_roots=authorized_roots)
-        for ref in item.external_refs
-    ):
+def has_external_primary_grounding(item: ExplorationItem) -> bool:
+    """Return `True` when `item` records genuine `external_refs` or cites cached primary repos/papers."""
+    if any(is_genuine_external_reference(ref) for ref in item.external_refs):
         return True
     blob = "\n".join(
         part for part in (item.description, item.analysis_summary or "") if part and part.strip()
@@ -1235,7 +721,7 @@ def _is_milestone_promotion_pool(
     landmarks: Sequence[ReferenceLandmark] = (),
     workflow_name: str = "",
 ) -> bool:
-    """Return `True` when `items` advances via blind-reviewed `mature` milestones rather than quantitative metrics."""
+    """Return `True` when `items` advances via blind-reviewed `mature` milestones rather than quantitative `adopted_conditions`."""
     clean_wf = workflow_name.strip().lower()
     if clean_wf in ("forersi-maintain", "rsi-default"):
         return True
@@ -1249,7 +735,7 @@ def _is_milestone_promotion_pool(
     ):
         return True
     return not landmarks and not any(
-        it.measurements or it.prior_stage_evaluations or it.target_metrics
+        it.measurements or it.prior_stage_evaluations or it.target_metrics or it.adopted_conditions
         for it in items
     )
 
@@ -1260,14 +746,12 @@ def count_trailing_closed_door_candidates(
     session_external_refs: Sequence[str] = (),
     no_external_benchmarks: bool = False,
     workflow_name: str = "",
-    authorized_roots: _PathRoots = None,
 ) -> int:
     """Count trailing settled session-native candidates lacking external primary grounding and failing to promote.
 
     Respects `no_external_benchmarks=True` on self-contained tasks, session-level external primary
-    references (such as `forersi-maintain`'s `checkpoint.external_primary_references`), authorized
-    task-declared read-only public reference roots, outer `rsi-default` workflow overlay candidates,
-    and non-quantitative milestone `mature` promotions.
+    references (such as `forersi-maintain`'s `checkpoint.external_primary_references`), outer
+    `rsi-default` workflow overlay candidates, and non-quantitative milestone `mature` promotions.
     """
     if no_external_benchmarks:
         return 0
@@ -1281,8 +765,7 @@ def count_trailing_closed_door_candidates(
         return 0
     is_milestone_pool = _is_milestone_promotion_pool(items, workflow_name=clean_wf)
     has_session_ext_grounding = any(
-        is_genuine_external_reference(ref, authorized_roots=authorized_roots)
-        for ref in session_external_refs
+        is_genuine_external_reference(ref) for ref in session_external_refs
     )
     if is_milestone_pool and has_session_ext_grounding:
         return 0
@@ -1299,10 +782,8 @@ def count_trailing_closed_door_candidates(
     ordered = sorted(candidates, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
     streak = 0
     for _, item in reversed(ordered):
-        promoted = item.status == "mature" and (
-            is_milestone_pool or has_canonical_valid_measurements(item)
-        )
-        if has_external_primary_grounding(item, authorized_roots=authorized_roots) or promoted:
+        promoted = item.status == "mature" and (is_milestone_pool or bool(item.adopted_conditions))
+        if has_external_primary_grounding(item) or promoted:
             break
         streak += 1
     return streak
@@ -1314,9 +795,8 @@ def summarize_research_grounding(
     session_external_refs: Sequence[str] = (),
     no_external_benchmarks: bool = False,
     workflow_name: str = "",
-    authorized_roots: _PathRoots = None,
-) -> tuple[int, int, int]:
-    """Return `(non_baseline_candidates, externally_grounded_count, trailing_closed_door_streak)`."""
+) -> tuple[int, int, int, int]:
+    """Return `(non_baseline_candidates, externally_grounded_count, distinct_mechanism_families, trailing_closed_door_streak)`."""
     non_base = [
         item
         for item in items
@@ -1328,28 +808,26 @@ def summarize_research_grounding(
     session_grounded = _is_milestone_promotion_pool(
         items,
         workflow_name=workflow_name,
-    ) and any(
-        is_genuine_external_reference(ref, authorized_roots=authorized_roots)
-        for ref in session_external_refs
-    )
+    ) and any(is_genuine_external_reference(ref) for ref in session_external_refs)
     grounded = (
         len(non_base)
         if session_grounded
-        else sum(
-            1
-            for item in non_base
-            if has_external_primary_grounding(item, authorized_roots=authorized_roots)
-        )
+        else sum(1 for item in non_base if has_external_primary_grounding(item))
     )
+    families = {
+        item.mechanism_family.strip().lower()
+        for item in non_base
+        if item.mechanism_family and item.mechanism_family.strip()
+    }
     return (
         len(non_base),
         grounded,
+        len(families),
         count_trailing_closed_door_candidates(
             items,
             session_external_refs=session_external_refs,
             no_external_benchmarks=no_external_benchmarks,
             workflow_name=workflow_name,
-            authorized_roots=authorized_roots,
         ),
     )
 
@@ -1410,32 +888,14 @@ def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
     return reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded" in reason.lower()
 
 
-def transitive_non_baseline_ancestors(
-    parents: Sequence[str],
-    ancestors_by_id: Mapping[str, frozenset[str]],
-) -> frozenset[str]:
-    """Return the transitive closure of non-`#0` parent IDs for redundant-synthesis detection."""
-    closure: set[str] = set()
-    for raw_pid in parents:
-        pid = raw_pid.strip().lstrip("#")
-        if not pid or pid == BASELINE_ID:
-            continue
-        closure.add(pid)
-        for anc in ancestors_by_id.get(pid, ()):
-            if anc and anc != BASELINE_ID:
-                closure.add(anc)
-    return frozenset(closure)
-
-
 def summarize_synthesis_cadence(
     items: Sequence[ExplorationItem],
     *,
     max_inflight_merges: int = MAX_INFLIGHT_SYNTHESIS_NODES,
     min_non_merge_spacing: int = MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
 ) -> SynthesisCadenceSummary:
-    """Measure live multi-parent synthesis occupancy, non-merge node spacing, and transitive subset-merge overlaps."""
+    """Measure live multi-parent synthesis occupancy, non-merge node spacing, and subset-merge overlaps."""
     items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
-    ancestors_by_id = compute_ancestors_map(items)
     active_merges: list[tuple[str, tuple[str, ...], str]] = []
     mature_merges: list[tuple[str, tuple[str, ...]]] = []
     counted_session_nodes: list[tuple[str, bool]] = []
@@ -1454,7 +914,7 @@ def summarize_synthesis_cadence(
         if (
             item.reused_from is not None
             or item.status == "rejected"
-            or is_zero_hardware_local_retirement(item)
+            or _is_superseded_zero_hw_draft(item)
         ):
             continue
         counted_session_nodes.append((eid, is_merge))
@@ -1469,37 +929,22 @@ def summarize_synthesis_cadence(
             non_merge_since_last += 1
 
     subset_overlaps: list[str] = []
-    reference_merges: list[tuple[int, str, tuple[str, ...], frozenset[str], str]] = [
+    reference_merges: list[tuple[int, str, set[str], str]] = [
+        *((idx, mid, set(mparents), "mature") for idx, (mid, mparents) in enumerate(mature_merges)),
         *(
-            (
-                idx,
-                mid,
-                mparents,
-                transitive_non_baseline_ancestors(mparents, ancestors_by_id),
-                "mature",
-            )
-            for idx, (mid, mparents) in enumerate(mature_merges)
-        ),
-        *(
-            (
-                len(mature_merges) + idx,
-                aid,
-                aparents,
-                transitive_non_baseline_ancestors(aparents, ancestors_by_id),
-                astatus,
-            )
+            (len(mature_merges) + idx, aid, set(aparents), astatus)
             for idx, (aid, aparents, astatus) in enumerate(active_merges)
         ),
     ]
     for a_idx, (aid, aparents, _) in enumerate(active_merges):
-        aclosure = transitive_non_baseline_ancestors(aparents, ancestors_by_id)
+        aset = set(aparents)
         a_rank = len(mature_merges) + a_idx
-        for b_rank, bid, bparents, bclosure, bstatus in reference_merges:
+        for b_rank, bid, bset, bstatus in reference_merges:
             if bid == aid:
                 continue
-            if aclosure < bclosure or (aclosure == bclosure and b_rank < a_rank):
+            if aset < bset or (aset == bset and b_rank < a_rank):
                 a_txt = "+".join(f"#{p}" for p in aparents)
-                b_txt = "+".join(f"#{p}" for p in bparents)
+                b_txt = "+".join(f"#{p}" for p in sorted(bset, key=lambda x: (len(x), x)))
                 subset_overlaps.append(
                     f"`#{aid}` ({a_txt}) covered by `#{bid}` ({b_txt}, `{bstatus}`)"
                 )
@@ -1635,16 +1080,14 @@ def compute_settled_since_primary_advance(
 ) -> int:
     """Count settled session candidates since the frontier last crossed an active floor/target milestone (or promoted a milestone).
 
-    On quantitative evaluation pools (`task-*`), advances strictly on `mature` nodes carrying
-    canonical global `status="valid"` improvements, excluding screen-only (`reference`) or
-    unmeasured `mature` nodes, zero-hardware fast probe self-retirements (`has_experiment=False`),
-    queue dedupes (`disposition="supersede"`), sub-floor micro-gains on any axis where a stronger
-    reproducible external floor (`oss_floor` / `official_reference`) remains unbeaten and
-    unfalsified, and sub-target or unanchored auxiliary micro-promotions while any unfalsified
-    floor or `leaderboard_target` milestone remains unbeaten. On milestone-promotion pools
-    (`forersi-maintain`, outer `rsi-default`, or qualitative zero-metric pools), each
-    blind-reviewed `status == "mature"` promotion resets stagnation to `0` while rejected/retired
-    candidates increment the streak.
+    On quantitative evaluation pools (`task-*`), excludes `adopted_conditions=[]` stepping-stone
+    nodes, zero-hardware fast probe self-retirements (`has_experiment=False`) or queue dedupes
+    (`disposition="supersede"`), sub-floor micro-gains on any axis where a stronger reproducible
+    external floor (`oss_floor` / `official_reference`) remains unbeaten and unfalsified, and
+    sub-target or unanchored auxiliary micro-promotions while any unfalsified floor or
+    `leaderboard_target` milestone remains unbeaten. On milestone-promotion pools (`forersi-maintain`,
+    outer `rsi-default`, or qualitative zero-metric pools), each blind-reviewed `status == "mature"`
+    promotion resets stagnation to `0` while rejected/retired candidates increment the streak.
     """
     item_list = list(items)
     settled_session = [
@@ -1675,7 +1118,6 @@ def compute_settled_since_primary_advance(
 
     strongest_floor_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
     milestones_by_key: dict[ComparisonKey, tuple[tuple[ReferenceLandmark, float], ...]] = {}
-    ceiling_bound_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
     if landmarks:
         for key in comparable:
             higher = key[3] == "higher"
@@ -1689,13 +1131,6 @@ def compute_settled_since_primary_advance(
                 milestones.append((floor_landmark, floor_oriented))
                 floor_oriented_bound = floor_oriented
             for target_landmark in gap_summary.matched_landmarks:
-                if target_landmark.kind == "theoretical_bound":
-                    if not target_landmark.falsified_by_checker:
-                        bound_oriented = target_landmark.value if higher else -target_landmark.value
-                        existing_bound = ceiling_bound_by_key.get(key)
-                        if existing_bound is None or bound_oriented > existing_bound[1]:
-                            ceiling_bound_by_key[key] = (target_landmark, bound_oriented)
-                    continue
                 if target_landmark.kind != "leaderboard_target":
                     continue
                 target_oriented = target_landmark.value if higher else -target_landmark.value
@@ -1737,7 +1172,7 @@ def compute_settled_since_primary_advance(
             continue
         advanced = False
         if has_any_comparable_metrics:
-            valid_conds = set(canonical_valid_conditions(candidate.measurements))
+            adopted_set = set(candidate.adopted_conditions)
             improved_anchored_milestone = False
             improved_unanchored = False
             for measurement in candidate.measurements:
@@ -1756,31 +1191,12 @@ def compute_settled_since_primary_advance(
                 )
                 prior_best = running_best.get(metric_key)
                 if prior_best is None or oriented_value > prior_best + 1e-12:
-                    gain = (oriented_value - prior_best) if prior_best is not None else None
-                    # Continuous post-floor noise filter: once floors/targets are met, avoid
-                    # resetting stagnation on sub-0.1% floating-point/measurement jitter while
-                    # still crediting any genuine improvement closing >=0.5% of remaining
-                    # theoretical headroom near a ceiling.
-                    is_meaningful_gain = True
-                    if gain is not None and prior_best is not None:
-                        rel_gain = gain / max(abs(prior_best), 1e-12)
-                        ceiling_entry = ceiling_bound_by_key.get(metric_key)
-                        if ceiling_entry is not None and ceiling_entry[1] > prior_best + 1e-12:
-                            headroom = ceiling_entry[1] - prior_best
-                            headroom_closed = gain / headroom
-                            is_meaningful_gain = headroom_closed >= 0.005 or rel_gain >= 0.0025
-                        else:
-                            is_meaningful_gain = rel_gain >= 0.001
-                    is_canonical_mature_valid = (
-                        candidate.status == "mature"
-                        and measurement.condition in valid_conds
-                        and (
-                            not measurement.scope
-                            or measurement.scope.strip().lower() == "global"
-                        )
-                    )
-                    if is_canonical_mature_valid:
+                    if metric_key in milestones_by_key:
+                        if candidate.status == "mature" and measurement.condition in adopted_set:
+                            running_best[metric_key] = oriented_value
+                    else:
                         running_best[metric_key] = oriented_value
+                    if candidate.status == "mature" and measurement.condition in adopted_set:
                         floor_entry = strongest_floor_by_key.get(metric_key)
                         if floor_entry is not None:
                             floor_landmark, floor_oriented = floor_entry
@@ -1806,8 +1222,6 @@ def compute_settled_since_primary_advance(
                             for landmark, landmark_oriented in unbeaten_milestones
                         ):
                             continue
-                        if not unbeaten_milestones and not is_meaningful_gain:
-                            continue
                         if metric_key in milestones_by_key:
                             improved_anchored_milestone = True
                         else:
@@ -1827,7 +1241,7 @@ def compute_settled_since_primary_advance(
                 )
                 if not has_unmet_active_milestone:
                     advanced = True
-        elif candidate.status == "mature":
+        elif candidate.status == "mature" and candidate.adopted_conditions:
             advanced = True
         stagnant = 0 if advanced else stagnant + 1
     return stagnant
@@ -1980,22 +1394,23 @@ def collect_workspace_code_footprint(
 
 
 @dataclass(frozen=True, slots=True)
-class UnabsorbedFrontierNodes:
-    """Settled `mature` branches and reusable `retired` nodes not yet in leading trunk ancestry."""
+class UnabsorbedAdoptableNodes:
+    """Settled stepping-stone, orthogonal `mature`, and reusable `retired` nodes not yet in leading trunk ancestry."""
 
     primary_leader_id: str
     absorbed_ancestor_ids: frozenset[str]
-    unabsorbed_mature: tuple[ExplorationItem, ...] = ()
+    stepping_stones: tuple[ExplorationItem, ...] = ()
+    orthogonal_mature: tuple[ExplorationItem, ...] = ()
     reusable_retired: tuple[ExplorationItem, ...] = ()
 
     @property
     def has_any(self) -> bool:
-        """Return True when at least one unabsorbed frontier node awaits synthesis or branching."""
-        return bool(self.unabsorbed_mature or self.reusable_retired)
+        """Return True when at least one unabsorbed adoptable node awaits synthesis or branching."""
+        return bool(self.stepping_stones or self.orthogonal_mature or self.reusable_retired)
 
 
-def infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
-    """Resolve the leading `mature` trunk ID from canonical global `status='valid'` measurements."""
+def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
+    """Resolve the leading condition-adopting `mature` trunk ID without importing `forersi.reporting`."""
     item_list = list(items)
     scored_mature = [
         (idx, it)
@@ -2003,7 +1418,7 @@ def infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         if it.status == "mature"
         and it.exploration_id not in (None, BASELINE_ID)
         and not it.cleanup_pending
-        and has_canonical_valid_measurements(it)
+        and bool(it.adopted_conditions)
     ]
     if not scored_mature:
         any_mature = [
@@ -2018,41 +1433,30 @@ def infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         newest = max(any_mature, key=lambda pair: item_settlement_order_key(pair[0], pair[1]))
         return newest[1].exploration_id or BASELINE_ID
 
-    canonical_conds_by_id = {
-        it.exploration_id: set(canonical_valid_conditions(it.measurements))
-        for _, it in scored_mature
-        if it.exploration_id is not None
-    }
     base_idx, m_groups = group_measurements(item_list)
     comp_groups = comparable_groups(item_list, m_groups)
     baselines = {k: comparison_baseline(obs, base_idx) for k, obs in comp_groups.items()}
     best_wins: dict[str, int] = {}
     for (_, _, _, direction), obs_rows in comp_groups.items():
-        mature_valid = [
+        adopted_valid = [
             obs
             for obs in obs_rows
-            if obs.is_mature
-            and obs.exploration_id != BASELINE_ID
+            if obs.adopted
             and obs.measurement.status == "valid"
             and obs.measurement.value is not None
-            and obs.measurement.condition in canonical_conds_by_id.get(obs.exploration_id, ())
-            and (
-                not obs.measurement.scope
-                or obs.measurement.scope.strip().lower() == "global"
-            )
         ]
-        if not mature_valid:
+        if not adopted_valid:
             continue
         best_val = (
             max(
-                float(o.measurement.value) for o in mature_valid if o.measurement.value is not None
+                float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
             )
             if direction == "higher"
             else min(
-                float(o.measurement.value) for o in mature_valid if o.measurement.value is not None
+                float(o.measurement.value) for o in adopted_valid if o.measurement.value is not None
             )
         )
-        for obs in mature_valid:
+        for obs in adopted_valid:
             if (
                 obs.measurement.value is not None
                 and abs(float(obs.measurement.value) - best_val) <= 1e-12
@@ -2064,10 +1468,10 @@ def infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
     ) -> tuple[int, int, float, tuple[int, float, int]]:
         idx, cand = pair
         cid = cand.exploration_id or ""
-        valid_conds = set(canonical_valid_conditions(cand.measurements))
+        adopted_set = set(cand.adopted_conditions)
         gains: list[float] = []
         for m in cand.measurements:
-            if m.condition in valid_conds and m.status == "valid" and m.value is not None:
+            if m.condition in adopted_set and m.status == "valid" and m.value is not None:
                 mk = (m.condition, m.metric, m.unit, m.direction)
                 g = improvement_percent(m, baselines.get(mk))
                 if g is not None:
@@ -2075,7 +1479,7 @@ def infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         mean_gain = (sum(gains) / len(gains)) if gains else float("-inf")
         return (
             best_wins.get(cid, 0),
-            len(valid_conds),
+            len(adopted_set),
             mean_gain,
             item_settlement_order_key(idx, cand),
         )
@@ -2084,23 +1488,23 @@ def infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
     return best_pair[1].exploration_id or BASELINE_ID
 
 
-def find_unabsorbed_frontier_nodes(
+def find_unabsorbed_adoptable_nodes(
     items: Sequence[ExplorationItem],
     *,
     primary_leader_id: str | None = None,
-) -> UnabsorbedFrontierNodes:
-    """Identify settled `mature` branches and reusable `retired` nodes not yet absorbed into the leading `mature` trunk.
+) -> UnabsorbedAdoptableNodes:
+    """Identify settled stepping stones, orthogonal `mature` branches, and reusable `retired` nodes not yet absorbed into the leading `mature` trunk.
 
-    A settled node retires naturally from the unabsorbed sets once it enters the transitive
-    `parent_exploration_ids` ancestor closure of `primary_leader_id` (or once a newer `mature`
-    descendant already supersedes it on its own branch).
+    A settled node retires naturally from the unabsorbed adoptable sets once it enters the
+    transitive `parent_exploration_ids` ancestor closure of `primary_leader_id` (or once a newer
+    `mature` descendant already supersedes it on its own branch).
     """
     item_list = list(items)
     ancestors_by_id = compute_ancestors_map(item_list)
     resolved_leader = (
         primary_leader_id.strip().lstrip("#")
         if primary_leader_id and primary_leader_id.strip()
-        else infer_primary_mature_leader_id(item_list)
+        else _infer_primary_mature_leader_id(item_list)
     )
     leader_closure: frozenset[str] = (
         frozenset({resolved_leader, *ancestors_by_id.get(resolved_leader, frozenset())})
@@ -2119,7 +1523,8 @@ def find_unabsorbed_frontier_nodes(
         key=lambda pair: item_settlement_order_key(pair[0], pair[1]),
         reverse=True,
     )
-    unabsorbed_mature: list[ExplorationItem] = []
+    stepping_stones: list[ExplorationItem] = []
+    orthogonal_mature: list[ExplorationItem] = []
     reusable_retired: list[ExplorationItem] = []
     falsified_tokens = ("invalidat", "falsif", "disprov", "superseded")
 
@@ -2134,7 +1539,10 @@ def find_unabsorbed_frontier_nodes(
         ):
             continue
         if cand.status == "mature":
-            unabsorbed_mature.append(cand)
+            if not cand.adopted_conditions:
+                stepping_stones.append(cand)
+            else:
+                orthogonal_mature.append(cand)
             continue
         if cand.status == "retired" and cand.reusable_contributions:
             stop_low = (cand.branch_stop_reason or "").lower()
@@ -2144,10 +1552,11 @@ def find_unabsorbed_frontier_nodes(
                 continue
             reusable_retired.append(cand)
 
-    return UnabsorbedFrontierNodes(
+    return UnabsorbedAdoptableNodes(
         primary_leader_id=resolved_leader,
         absorbed_ancestor_ids=leader_closure,
-        unabsorbed_mature=tuple(unabsorbed_mature),
+        stepping_stones=tuple(stepping_stones),
+        orthogonal_mature=tuple(orthogonal_mature),
         reusable_retired=tuple(reusable_retired),
     )
 

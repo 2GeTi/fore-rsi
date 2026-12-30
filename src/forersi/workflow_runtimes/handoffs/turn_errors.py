@@ -28,7 +28,6 @@ from forersi.agent_runtimes.account_profiles import (
     SESSION_AUTH_EXPIRED_RE,
     classify_profile_quota_or_auth_fault,
     is_burst_rate_limit_fault,
-    is_session_auth_expired_error,
     parse_burst_retry_delay_seconds,
 )
 from forersi.agent_runtimes.antigravity.customizations import is_known_agy_model
@@ -57,7 +56,6 @@ EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 __all__ = [
     "BURST_RATE_LIMIT_RE",
-    "CLAUDE_THINKING_SIGNATURE_RE",
     "CONTEXT_OVERFLOW_RE",
     "DETERMINISTIC_MODEL_ARG_RE",
     "EMPTY_GIT_TREE_SHA",
@@ -88,7 +86,6 @@ __all__ = [
     "is_conversation_local_turn_fault",
     "is_missing_native_session_error",
     "is_preempt_interruption_error",
-    "is_wall_clock_turn_timeout",
     "isolate_local_worker_fault",
     "snapshot_git_workspace_patch",
 ]
@@ -103,10 +100,7 @@ TURN_RUNTIME_EXCEPTIONS = (
 )
 
 UPSTREAM_TRANSIENT_RE = re.compile(
-    r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:[\s_-]?code)?|error(?:[\s_-]?code)?|code|returned|response)\s*[:=(]?\s*)"
-    r"(?:408|429|500|502|503|504|529)(?![.\w/-])"
-    r"|(?<![.\w/:-])(?:408|429|500|502|503|504|529)\s+"
-    r"(?:request timeout|too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded|resource[_ ]exhausted|status)\b"
+    r"(?<![.\w/:-])(?:408|429|500|502|503|504|529)(?![.\w/-])"
     r"|rate[_ ]limit"
     r"|too many requests"
     r"|\b(?:overloaded|resource[_ ]exhausted|service unavailable|bad gateway|gateway timeout|deadline[_ ]exceeded)\b"
@@ -147,16 +141,8 @@ CONTEXT_OVERFLOW_RE = re.compile(
     r"|request too large"
     r"|input(?: is)? too long"
     r"|context window[^\n]{0,60}(?:exceeded|full|limit)"
-    r"|exceeds the maximum number of tokens"
-    r"|input token count exceeds"
-    r"|token limit exceeded"
-    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b",
-    re.IGNORECASE,
-)
-
-CLAUDE_THINKING_SIGNATURE_RE = re.compile(
-    r"invalid\s+signature\s+in\s+(?:the\s+)?[`'\"]?thinking[`'\"]?\s+block"
-    r"|thinking\s+block[^\n]{0,60}invalid\s+signature",
+    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b"
+    r"|\b400\b[^\n]{0,40}invalid input received",
     re.IGNORECASE,
 )
 
@@ -289,16 +275,6 @@ class AgentKickedTurnError(AgentTurnError):
 # ------------------------------------------------------------------
 
 
-def is_wall_clock_turn_timeout(error: BaseException) -> bool:
-    """Return `True` when `error` represents a sidecar/agent wall-clock or startup `TimeoutError`."""
-    if isinstance(error, TimeoutError) or isinstance(error.__cause__, TimeoutError):
-        return True
-    msg_low = str(error).lower()
-    return "timed out" in msg_low and (
-        "wall-clock" in msg_low or "turn" in msg_low or "sidecar-checker" in msg_low
-    )
-
-
 def classify_turn_error(
     agent_label: str,
     error: BaseException,
@@ -312,11 +288,9 @@ def classify_turn_error(
     Error taxonomy:
       1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
          invalid API key, excluding per-minute/per-second burst rate limits.
-      2. `AgentContextOverflowError` (`0.0s`): genuine prompt/context window overflow
-         (`context_length_exceeded`, `prompt is too long`, `context window exceeded`, `turn ended:
-         MAX_TOKENS`) eligible for bounded automatic conversation rotation. Ordinary HTTP `400
-         invalid input` rejections are NOT treated as context overflow so parameter or schema bugs
-         do not wipe conversation history.
+      2. `AgentContextOverflowError` (`0.0s`): prompt/context window overflow (`context_length_exceeded`,
+         `prompt is too long`, `turn ended: MAX_TOKENS`) or poisoned-transcript `400 Invalid input
+         received` rejections eligible for bounded automatic conversation rotation.
       3. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
          safety/recitation stop, unsupported region/location `400` blocks, missing
          conversation/thread ID, or explicit invalid/unknown model error before `model_verified`
@@ -349,8 +323,6 @@ def classify_turn_error(
             AgentQuotaExhaustedError(f"Authentication key rejected on {agent_label}: {detail}"),
             0.0,
         )
-    if CLAUDE_THINKING_SIGNATURE_RE.search(detail):
-        return AgentTransientTurnError(f"{agent_label} cross-org thinking signature rejected: {detail}"), 1.0
     if CONTEXT_OVERFLOW_RE.search(detail):
         return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
     if NON_RETRYABLE_TURN_RE.search(detail) or DETERMINISTIC_MODEL_ARG_RE.search(detail):
@@ -378,7 +350,7 @@ def classify_turn_error(
             if (
                 invalid_model_hit
                 or UPSTREAM_TRANSIENT_RE.search(detail)
-                or is_session_auth_expired_error(detail)
+                or SESSION_AUTH_EXPIRED_RE.search(detail)
             )
             else 2.0
         )
@@ -460,7 +432,7 @@ def is_preempt_interruption_error(typed_error: AgentTurnError) -> bool:
         detail = str(typed_error)
         return not (
             INVALID_API_KEY_RE.search(detail)
-            or is_session_auth_expired_error(detail)
+            or SESSION_AUTH_EXPIRED_RE.search(detail)
             or _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(detail)
         )
     return False
@@ -489,7 +461,7 @@ def is_conversation_local_turn_fault(
     if include_exhausted_transient and isinstance(error, AgentTransientTurnError):
         if (
             INVALID_API_KEY_RE.search(detail)
-            or is_session_auth_expired_error(detail)
+            or SESSION_AUTH_EXPIRED_RE.search(detail)
             or DETERMINISTIC_MODEL_ARG_RE.search(detail)
         ):
             return False
@@ -546,7 +518,7 @@ async def isolate_local_worker_fault(
     bound_nodes = agent.active_usage_node_ids() or agent.temporary_bound_node_ids
     if had_substantive_work:
         try:
-            await agent.base_workflow.record_member_turn_usage_async(agent, node_ids=bound_nodes)
+            agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug(
                 "Failed to record member turn usage before local worker fault isolation for {}: {}",
@@ -560,10 +532,9 @@ async def isolate_local_worker_fault(
         if had_substantive_work:
             reset_ok = await agent.reset_conversation()
         else:
-            async with agent.sync_runtime_system_prompt_across_reset():
-                reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
-                    rebind_entry_pane=True
-                )
+            reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
+                rebind_entry_pane=True
+            )
     except TURN_RUNTIME_EXCEPTIONS as exc:
         logger.debug(
             "Failed to reset or discard conversation during local worker fault isolation for {}: {}",
@@ -572,7 +543,7 @@ async def isolate_local_worker_fault(
         )
     if had_substantive_work:
         try:
-            await agent.base_workflow.record_member_turn_usage_async(agent, node_ids=bound_nodes)
+            agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug(
                 "Failed to record member turn usage after local worker fault isolation for {}: {}",

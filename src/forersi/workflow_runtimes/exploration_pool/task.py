@@ -12,8 +12,7 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
-import threading
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -36,7 +35,8 @@ from forersi.agent_runtimes.usage.summary import (
     read_saved_session_usage,
 )
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_IMPASSE_RESTUDY_STREAK,
@@ -59,9 +59,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     compute_cost_budget_remaining,
     merge_harness_budget_spec,
     normalize_budget_harness_key,
-    parse_authorized_public_ref_roots,
     parse_task_budgets,
-    read_authorized_public_ref_roots,
     read_reference_landmarks,
     read_task_budgets,
     read_task_cadence_revisions,
@@ -69,8 +67,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     resolve_exploration_cadence_policy,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.types import RequiredText, SingleLineText
+from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -104,13 +101,10 @@ __all__ = [
     "TaskRevision",
     "TaskStop",
     "TaskSubmission",
-    "apply_cli_budget_caps",
     "check_team_backends_ready",
     "find_unpriced_budget_models",
-    "parse_authorized_public_ref_roots",
     "parse_task_budgets",
     "project_wall_epoch_to_active_clock",
-    "read_authorized_public_ref_roots",
     "read_reference_landmarks",
     "read_task_active_windows",
     "read_task_budgets",
@@ -179,15 +173,6 @@ class TaskConstraints(BaseModel):
             "User-declared conditions that end the whole task once confirmed with evidence. "
             "Do not include branch-local finish criteria or time, token, or cost budgets."
         )
-    )
-    readonly_public_refs: list[SingleLineText] = Field(
-        default_factory=list,
-        description=(
-            "Optional absolute paths to host read-only public reference directories or files "
-            "explicitly authorized by the task charter (outside the session, sibling sessions, "
-            "and launch working directory) that Explorers may cite in `external_refs` alongside "
-            "URLs and `SharedCache` assets."
-        ),
     )
     time_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
@@ -266,8 +251,8 @@ class TaskConstraints(BaseModel):
             "stride (`2..max(6, explorer_slots)`), opening-scout scope (`1..3` cards), and "
             "knowledge spend headroom to `time_budget` and evaluation speed without silencing "
             "the knowledge sidecar. Set to `0` only when the user explicitly requests disabling "
-            "automatic live knowledge curation and opening scouting (manual `flush_knowledge_curation` "
-            "and `knowledge_scout_focus` remain available), or set an explicit positive integer when requested."
+            "automatic live knowledge curation and opening scouting (instant `is_disproved=True` "
+            "card repair still runs), or set an explicit positive integer when requested."
         ),
     )
     watchdog_reflection_interval: Annotated[int, Field(strict=True, ge=0)] = Field(
@@ -436,39 +421,6 @@ class TaskRevision:
     task_submission: TaskSubmission
 
 
-def apply_cli_budget_caps(
-    session_directory: Path,
-    task_submission: TaskSubmission,
-) -> TaskSubmission:
-    """Apply persisted CLI `--budget` / `--timeout` hard caps onto an initial `TaskSubmission`."""
-    runtime_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME
-    if (runtime_dir / "parent_outer_session.json").is_file():
-        return task_submission
-    raw_caps = read_json_object(runtime_dir / TASK_DIR_NAME / "cli_budget_caps.json")
-    if not raw_caps:
-        return task_submission
-    updates: dict[str, object] = {}
-    raw_cost = raw_caps.get("cost_budget")
-    if isinstance(raw_cost, int | float) and not isinstance(raw_cost, bool) and float(raw_cost) > 0:
-        cli_cost = float(raw_cost)
-        submitted_cost = task_submission.constraints.cost_budget
-        updates["cost_budget"] = (
-            min(submitted_cost, cli_cost) if submitted_cost is not None else cli_cost
-        )
-    raw_time = raw_caps.get("time_budget")
-    if isinstance(raw_time, int | float) and not isinstance(raw_time, bool) and float(raw_time) > 0:
-        cli_time = float(raw_time)
-        submitted_time = task_submission.constraints.time_budget
-        updates["time_budget"] = (
-            min(submitted_time, cli_time) if submitted_time is not None else cli_time
-        )
-    if not updates:
-        return task_submission
-    return task_submission.model_copy(
-        update={"constraints": task_submission.constraints.model_copy(update=updates)}
-    )
-
-
 class Task:
     """Own task revision history, monotonic time/token/cost budgets, and stop latching for one session.
 
@@ -500,17 +452,40 @@ class Task:
         self.active_since: float | None = None
         self.auto_start_clock = auto_start_clock
         self.recorded_stop: TaskStop | None = None
-        self._elapsed_lock = threading.Lock()
-        self._elapsed_latest_seq = 0
-        self._elapsed_written_seq = 0
         self.load_persisted_state()
 
     # ------------------------------------------------------------------
     # Core lifecycle operations: publication, observation, and stop latch
     # ------------------------------------------------------------------
 
-    def _validate_submission_budgets(self, task_submission: TaskSubmission) -> None:
-        """Ensure declared time, token, and cost budgets exceed already-accumulated session usage."""
+    def publish_task(
+        self,
+        task_submission: TaskSubmission,
+        *,
+        allow_clear_stop: bool = False,
+        explicit_cadence_fields: Collection[str] = (),
+        force_new_revision: bool = False,
+    ) -> TaskRevision:
+        """Validate intake state, persist a new revision if changed, and wake revision observers.
+
+        Called by the Coordinator's `submit_task` MCP tool inside `role_quota_update`.
+
+        Publication flow:
+            [intake closed]                              --> raise ValueError
+            [time/token/cost budget already exhausted]   --> raise ValueError with accumulated usage
+            [task stopped & !allow_clear]                --> raise ValueError
+            [identical to current & live & no override]  --> return `current_task` (idempotent replay)
+            [first, modified, or unstopped]              --> clear `runtime/task/stop.json` if needed
+                                                         --> write `runtime/task/revision_<N>.json`
+                                                         --> stamp `runtime/task/cadence_revisions.json`
+                                                         --> start active clock (when `auto_start_clock`)
+                                                         --> append revision & wake observers
+        """
+        if self.submissions_closed:
+            raise ValueError("This workflow is no longer accepting task submissions.")
+        had_stop = self.recorded_stop is not None
+        if not allow_clear_stop and (reason := self.stop_reason) is not None:
+            raise ValueError(reason)
         budget = task_submission.constraints.time_budget
         elapsed = self.elapsed_seconds
         if budget is not None and elapsed >= budget:
@@ -531,41 +506,6 @@ class Task:
                 f"Session estimated cost has already reached ${bound}; increase "
                 f"constraints.cost_budget above {bound} or set it to null to continue."
             )
-
-    def publish_task(
-        self,
-        task_submission: TaskSubmission,
-        *,
-        allow_clear_stop: bool = False,
-        explicit_cadence_fields: Collection[str] = (),
-        force_new_revision: bool = False,
-        expected_revision_number: int | None = None,
-        merge_on_concurrent: Callable[[TaskRevision], TaskSubmission] | None = None,
-    ) -> TaskRevision:
-        """Validate intake state, persist a new revision if changed, and wake revision observers.
-
-        Called by the Coordinator's `submit_task` MCP tool inside `role_quota_update` and by
-        `persist_budget_modal_revision` (passing `expected_revision_number` + `merge_on_concurrent`
-        so concurrent Coordinator revisions are merged atomically under `.task-revision.lock`).
-
-        Publication flow:
-            [intake closed]                              --> raise ValueError
-            [time/token/cost budget already exhausted]   --> raise ValueError with accumulated usage
-            [task stopped & !allow_clear]                --> raise ValueError
-            [acquire .task-revision.lock & reload]
-                +-- concurrent revision advanced         --> merge_on_concurrent(current) & revalidate budgets
-                +-- identical to current & live          --> return `current_task` (idempotent replay)
-                +-> clear stop if needed --> write revision_<N>.json --> stamp cadence --> wake observers
-        """
-        if self.submissions_closed:
-            raise ValueError("This workflow is no longer accepting task submissions.")
-        had_stop = self.recorded_stop is not None
-        if not allow_clear_stop and (reason := self.stop_reason) is not None:
-            raise ValueError(reason)
-        if self.current_task is None:
-            task_submission = apply_cli_budget_caps(self.session_directory, task_submission)
-        if merge_on_concurrent is None:
-            self._validate_submission_budgets(task_submission)
         cadence_fields = frozenset(
             f for f in explicit_cadence_fields if f in CADENCE_CONSTRAINT_FIELDS
         )
@@ -573,19 +513,6 @@ class Task:
         with exclusive_file_lock(self.directory / ".task-revision.lock"):
             self.reload_external_revisions()
             current = self.current_task
-            if current is None:
-                task_submission = apply_cli_budget_caps(self.session_directory, task_submission)
-            elif (
-                expected_revision_number is not None
-                and current.revision_number != expected_revision_number
-            ):
-                if merge_on_concurrent is None:
-                    raise ValueError(
-                        f"Task revision advanced from r{expected_revision_number} to "
-                        f"r{current.revision_number}; reopen the modal to load the latest revision."
-                    )
-                task_submission = merge_on_concurrent(current)
-            self._validate_submission_budgets(task_submission)
             overrides_active_on_explicit = False
             if current is not None and cadence_fields:
                 active_pol = resolve_exploration_cadence_policy(
@@ -740,64 +667,7 @@ class Task:
             )
             if explicit_cadence:
                 self._record_explicit_cadence_revisions(revision.revision_number, explicit_cadence)
-        self.notify_observers()
-        return revision
-
-    def update_team_roles_atomic(
-        self,
-        transform_roles: Callable[[TaskRevision], dict[str, list[AgentAllocation]] | None],
-    ) -> TaskRevision | None:
-        """Atomically read-modify-write `agent_team.roles` under `.task-revision.lock`.
-
-        Reloads any external revisions inside the exclusive file lock before invoking
-        `transform_roles` so concurrent TUI or outer-workflow edits are never overwritten.
-        Enforces active budget and stop guards consistently with `publish_task`.
-        """
-        if self.submissions_closed:
-            raise ValueError("This workflow is no longer accepting task submissions.")
-        if (reason := self.stop_reason) is not None:
-            raise ValueError(reason)
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with exclusive_file_lock(self.directory / ".task-revision.lock"):
-            self.reload_external_revisions()
-            current = self.current_task
-            if current is None:
-                return None
-            constraints = current.task_submission.constraints
-            elapsed = self.elapsed_seconds
-            if constraints.time_budget is not None and elapsed >= constraints.time_budget:
-                raise ValueError(
-                    f"Active runtime has already reached {elapsed:.1f}s; increase "
-                    f"constraints.time_budget above {elapsed:.1f} or set it to null to continue."
-                )
-            if (
-                constraints.token_budget is not None
-                and self.used_tokens >= constraints.token_budget
-            ):
-                raise ValueError(
-                    f"Session token usage has already reached {self.used_tokens:,} tokens; "
-                    f"increase constraints.token_budget above {self.used_tokens} or set it to "
-                    "null to continue."
-                )
-            if (
-                constraints.cost_budget is not None
-                and self.used_cost_usd >= constraints.cost_budget
-            ):
-                bound = format_usd_bound(self.used_cost_usd)
-                raise ValueError(
-                    f"Session estimated cost has already reached ${bound}; increase "
-                    f"constraints.cost_budget above {bound} or set it to null to continue."
-                )
-            updated_roles = transform_roles(current)
-            if updated_roles is None or updated_roles == current.task_submission.agent_team.roles:
-                return current
-            updated_team = current.task_submission.agent_team.model_copy(
-                update={"roles": updated_roles}
-            )
-            updated_sub = current.task_submission.model_copy(update={"agent_team": updated_team})
-            revision = self.write_task_revision(len(self.task_revisions) + 1, updated_sub)
             self.task_revisions.append(revision)
-        self.flush_elapsed()
         self.notify_observers()
         return revision
 
@@ -935,7 +805,7 @@ class Task:
     def reload_external_revisions(self) -> TaskRevision | None:
         """Sync externally written `revision_<N>.json` files and `stop.json` removals from disk.
 
-        Called by `TaskPoolWorkflow` revision polling/activation, `WorkflowRunner._write_session_record`,
+        Called by `TaskPoolWorkflow` revision polling/activation, `WorkflowRunner.write_session_record`,
         and `update_runtime_preferences` to reconcile external TUI or `--ssh` mirror edits.
         Returns the newest newly loaded `TaskRevision`, or `None` when no new `revision_<N>.json`
         exists. Even when returning `None`, an external `stop.json` deletion clears `recorded_stop`,
@@ -1031,10 +901,10 @@ class Task:
             self.active_window_wall_start = None
         self.flush_elapsed()
 
-    def snapshot_elapsed_json(self) -> tuple[int, str] | None:
-        """Serialize total accumulated active seconds and `active_windows` with a monotonic sequence."""
-        if not self.task_revisions:
-            return None
+    def flush_elapsed(self) -> None:
+        """Persist total accumulated active seconds and `active_windows` to `elapsed.json`."""
+        if not self.task_revisions or not self.directory.is_dir():
+            return
         now_elapsed = round(self.elapsed_seconds, 3)
         windows_out = list(self.active_windows)
         if (
@@ -1054,31 +924,10 @@ class Task:
         payload: dict[str, object] = {"elapsed_seconds": now_elapsed}
         if windows_out:
             payload["active_windows"] = [asdict(w) for w in windows_out]
-        payload_json = json.dumps(payload, indent=2) + "\n"
-        with self._elapsed_lock:
-            self._elapsed_latest_seq += 1
-            return (self._elapsed_latest_seq, payload_json)
-
-    def write_elapsed_json(self, payload_json: str, *, seq: int | None = None) -> None:
-        """Atomically persist `payload_json` under `_elapsed_lock`, skipping older sequence snapshots."""
-        if not self.directory.is_dir():
-            return
-        with self._elapsed_lock:
-            if seq is not None and seq < self._elapsed_written_seq:
-                return
-            write_private_text(self.directory / TASK_ELAPSED_FILENAME, payload_json)
-            if seq is not None:
-                self._elapsed_written_seq = max(self._elapsed_written_seq, seq)
-            else:
-                self._elapsed_latest_seq += 1
-                self._elapsed_written_seq = self._elapsed_latest_seq
-
-    def flush_elapsed(self) -> None:
-        """Persist total accumulated active seconds and `active_windows` to `elapsed.json`."""
-        snapshot = self.snapshot_elapsed_json()
-        if snapshot is not None:
-            seq, payload_json = snapshot
-            self.write_elapsed_json(payload_json, seq=seq)
+        write_private_text(
+            self.directory / TASK_ELAPSED_FILENAME,
+            json.dumps(payload, indent=2) + "\n",
+        )
 
     def clear_stop(self) -> None:
         """Clear a latched `TaskStop` and remove `runtime/task/stop.json` when resuming with an updated task."""
@@ -1464,21 +1313,19 @@ async def check_team_backends_ready(
             ISOLATED_PROFILE_HARNESSES,
             classify_harness_model_quota_family,
             describe_session_auth,
-            summarize_session_oauth_pool_health,
         )
+        from forersi.agent_runtimes.session_profiles import summarize_session_oauth_pool_health
         from forersi.workflow_runtimes.handoffs.roster import is_opus_model
 
         if is_opus_model(model) and not is_opus_model(entry_model):
             if operator_text is None:
-                from forersi.workflow_runtimes.exploration_pool.operator_intent import (
-                    extract_operator_raw_texts,
-                )
                 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
                     TaskPoolWorkflow,
+                    _extract_operator_raw_texts,
                 )
 
                 operator_text = (
-                    extract_operator_raw_texts(workflow)
+                    _extract_operator_raw_texts(workflow)
                     if isinstance(workflow, TaskPoolWorkflow)
                     else ""
                 )

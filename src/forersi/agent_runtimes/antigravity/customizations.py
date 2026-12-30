@@ -21,8 +21,8 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_host_home,
     resolve_profile_config_dir,
 )
+from forersi.agent_runtimes.base_runtime import LOOPBACK_MCP_TIMEOUT_SECONDS
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
-from forersi.agent_runtimes.pane_state import LOOPBACK_MCP_TIMEOUT_SECONDS
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import remove_directory_tree, write_private_text
@@ -45,7 +45,6 @@ __all__ = [
     "materialize_agy_ephemeral_workspace",
     "materialize_agy_member_workspace",
     "normalize_and_validate_agy_model_effort",
-    "read_frozen_agy_role_rule_body",
     "read_user_statusline_config",
     "refresh_agy_member_rules_and_skills",
     "resolve_agy_model_args",
@@ -314,48 +313,47 @@ def agy_healthy_family_model_slugs(
     is_api_key: bool = False,
     home: Path | None = None,
 ) -> tuple[str, ...]:
-    """Return canonical non-Opus `agy` model slugs discovered for this account's quota `family`."""
+    """Return canonical non-Opus `agy` model slugs matching the exact physical quota `family`."""
     clean_family = family.strip().lower()
     if is_api_key:
         if "gemini" in clean_family:
             return _AGY_API_KEY_DEFAULT_SLUGS
         return ()
 
-    cached_rows = read_cached_agy_models(home=home)
-    if cached_rows:
-        probed_slugs: list[str] = []
-        for raw_id, _ in cached_rows:
-            clean_id = raw_id.strip().lower()
-            if not clean_id:
-                continue
-            suffix_match = _AGY_SUFFIXED_SLUG_RE.match(clean_id)
-            base_slug = suffix_match.group(1) if suffix_match else clean_id
-            if base_slug not in probed_slugs:
-                probed_slugs.append(base_slug)
-        if "claude" in clean_family or "3p" in clean_family:
-            return tuple(
-                slug for slug in probed_slugs if slug.startswith("claude-") and "opus" not in slug
-            )
-        if "flash" in clean_family:
-            return tuple(
-                slug
-                for slug in probed_slugs
-                if slug.startswith("gemini-") and _is_agy_flash_slug(slug)
-            )
-        if "gemini" in clean_family:
-            return tuple(
-                slug
-                for slug in probed_slugs
-                if slug.startswith("gemini-")
-                and not _is_agy_flash_slug(slug)
-                and "orchestrator" not in slug
-            )
-        return ()
-
+    families, _, _ = _effective_agy_catalog(home=home)
+    ordered_families = list(dict.fromkeys((*AGY_SUFFIXED_EFFORT_FAMILIES.keys(), *families.keys())))
+    if "claude" in clean_family or "3p" in clean_family:
+        return tuple(
+            slug for slug in ordered_families if slug.startswith("claude-") and "opus" not in slug
+        )
     if "flash" in clean_family:
-        return ("gemini-2.5-flash",)
+        preferred_flash = ("gemini-helium", "gemini-4-hydrogen")
+        return tuple(
+            dict.fromkeys(
+                [
+                    *(slug for slug in preferred_flash if slug in families),
+                    *(
+                        slug
+                        for slug in ordered_families
+                        if slug.startswith("gemini-") and _is_agy_flash_slug(slug)
+                    ),
+                ]
+            )
+        )
     if "gemini" in clean_family:
-        return ("gemini-2.5-pro",)
+        preferred_pro = ("gemini-4-neon", "gemini-4-carbon")
+        return tuple(
+            dict.fromkeys(
+                [
+                    *(slug for slug in preferred_pro if slug in families),
+                    *(
+                        slug
+                        for slug in ordered_families
+                        if slug.startswith("gemini-") and not _is_agy_flash_slug(slug)
+                    ),
+                ]
+            )
+        )
     return ()
 
 
@@ -468,7 +466,7 @@ def normalize_and_validate_agy_model_effort(
                 else agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home)
             ),
         ]
-        slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-2.5-pro`"
+        slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
         raise ValueError(
             f"Model {cleaned_raw!r} looks like a display label rather than an executable "
             f"Antigravity (`agy`) slug. Use a canonical slug (for example: {slug_hint})."
@@ -509,7 +507,7 @@ def normalize_and_validate_agy_model_effort(
         *agy_healthy_family_model_slugs("Gemini Flash", is_api_key=False, home=home),
         *agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home),
     ]
-    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-2.5-pro`"
+    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
     raise ValueError(
         f"Model {cleaned_raw!r} is not a recognized Antigravity (`agy`) model slug. "
         f"Use a canonical `agy` slug from a healthy family (for example: {slug_hint})."
@@ -663,13 +661,8 @@ def materialize_agy_member_workspace(
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
     use_gemini_api_key: bool,
-    preserve_existing_role_rule: bool = False,
 ) -> tuple[str | None, bool]:
     """Materialize member-private `.agents/` (`mcp_config.json`, rules, skills, hooks) and `settings.json`.
-
-    When `preserve_existing_role_rule=True`, leaves an existing non-empty
-    `.agents/rules/forersi-role.md` untouched on disk so live resumed conversations keep their
-    prompt-cached system prefix intact.
 
     Returns `(user_statusline_command, has_mounted_skills)`.
     """
@@ -677,7 +670,8 @@ def materialize_agy_member_workspace(
 
     mcp_path = agents_root / "mcp_config.json"
     if has_tools:
-        mcp_text = (
+        write_private_text(
+            mcp_path,
             json.dumps(
                 {
                     "mcpServers": {
@@ -690,26 +684,13 @@ def materialize_agy_member_workspace(
                 ensure_ascii=False,
                 indent=2,
             )
-            + "\n"
+            + "\n",
         )
-        _write_private_text_if_changed(mcp_path, mcp_text)
     else:
         mcp_path.unlink(missing_ok=True)
 
-    if preserve_existing_role_rule:
-        skills_path = agents_root / "skills.json"
-        has_mounted_skills = False
-        if skills_path.is_file():
-            with suppress(OSError):
-                has_mounted_skills = skills_path.stat().st_size > 0
-    else:
-        has_mounted_skills = write_agy_skills_manifest(agents_root, skill_directories)
-    _write_agy_role_rule(
-        agents_root,
-        effective_prompt,
-        has_tools=has_tools,
-        preserve_existing=preserve_existing_role_rule,
-    )
+    has_mounted_skills = write_agy_skills_manifest(agents_root, skill_directories)
+    _write_agy_role_rule(agents_root, effective_prompt, has_tools=has_tools)
 
     hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
     matcher = (
@@ -729,10 +710,7 @@ def materialize_agy_member_workspace(
             "Stop": [{"type": "command", "command": hook_command, "timeout": 15}],
         }
     }
-    _write_private_text_if_changed(
-        agents_root / "hooks.json",
-        json.dumps(hooks_config, indent=2) + "\n",
-    )
+    write_private_text(agents_root / "hooks.json", json.dumps(hooks_config, indent=2) + "\n")
 
     user_sl_cmd, user_stack_default = read_user_statusline_config()
     stack_default = user_stack_default if user_sl_cmd else True
@@ -749,7 +727,7 @@ def materialize_agy_member_workspace(
         )
     if use_gemini_api_key:
         settings["modelProvider"] = "gemini"
-    _write_private_text_if_changed(settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
+    write_private_text(settings_file, json.dumps(settings, ensure_ascii=False) + "\n")
     return user_sl_cmd, has_mounted_skills
 
 
@@ -758,35 +736,13 @@ def refresh_agy_member_rules_and_skills(
     *,
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
-    preserve_existing_role_rule: bool = False,
 ) -> None:
-    """Update `.agents/skills.json` and `.agents/rules/forersi-role.md` unless frozen for a live conversation."""
+    """Update `.agents/skills.json` and `.agents/rules/forersi-role.md` in place."""
     agents_root = member_workspace / ".agents"
     if not agents_root.is_dir():
         return
-    if not preserve_existing_role_rule:
-        write_agy_skills_manifest(agents_root, skill_directories)
-    _write_agy_role_rule(
-        agents_root,
-        effective_prompt,
-        has_tools=True,
-        preserve_existing=preserve_existing_role_rule,
-    )
-
-
-def read_frozen_agy_role_rule_body(member_workspace: Path) -> str | None:
-    """Return the prompt body stored in `.agents/rules/forersi-role.md` (without frontmatter/cadence note)."""
-    rule_path = member_workspace / ".agents" / "rules" / "forersi-role.md"
-    if not rule_path.is_file():
-        return None
-    try:
-        raw = rule_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    body = raw.removeprefix(_AGY_ROLE_RULE_FRONTMATTER).strip()
-    if body.endswith(_AGY_ROLE_CADENCE_NOTE):
-        body = body[: -len(_AGY_ROLE_CADENCE_NOTE)].rstrip()
-    return body or None
+    write_agy_skills_manifest(agents_root, skill_directories)
+    _write_agy_role_rule(agents_root, effective_prompt, has_tools=True)
 
 
 def materialize_agy_ephemeral_workspace(
@@ -846,31 +802,13 @@ def write_agy_skills_manifest(
 
         manifest = build_antigravity_skills_manifest(skill_directories)
         if manifest is not None:
-            _write_private_text_if_changed(
+            write_private_text(
                 skills_path,
                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
             )
             return True
     skills_path.unlink(missing_ok=True)
     return False
-
-
-_AGY_ROLE_RULE_FRONTMATTER = "---\ntrigger: always_on\n---\n\n"
-_AGY_ROLE_CADENCE_NOTE = (
-    "Execution cadence note: in headless step runs, an assistant turn containing "
-    "prose alone with zero tool calls ends the active turn immediately. Keep your "
-    "plain-language causal reasoning in the same response as your next native tool "
-    "call or step exit MCP tool call (including right after background task wakeups)."
-)
-
-
-def _write_private_text_if_changed(path: Path, text: str) -> None:
-    """Write `text` atomically only when `path` is missing or its UTF-8 content differs."""
-    if path.is_file():
-        with suppress(OSError, UnicodeDecodeError):
-            if path.read_text(encoding="utf-8") == text:
-                return
-    write_private_text(path, text)
 
 
 def _ensure_agy_workspace_git_and_agents_dir(workspace_dir: Path) -> Path:
@@ -890,23 +828,24 @@ def _write_agy_role_rule(
     effective_prompt: str | None,
     *,
     has_tools: bool,
-    preserve_existing: bool = False,
 ) -> None:
-    """Write or remove `.agents/rules/forersi-role.md` (`trigger: always_on`), freezing live conversations."""
+    """Write or remove `.agents/rules/forersi-role.md` (`trigger: always_on`)."""
     rules_dir = agents_root / "rules"
     (rules_dir / "fore-rsi-role.md").unlink(missing_ok=True)
     rule_path = rules_dir / "forersi-role.md"
-    if preserve_existing and rule_path.is_file():
-        with suppress(OSError):
-            if rule_path.stat().st_size > 0:
-                return
     if effective_prompt:
         body = effective_prompt.strip()
         if has_tools:
-            body = f"{body}\n\n{_AGY_ROLE_CADENCE_NOTE}"
-        _write_private_text_if_changed(
+            body = (
+                f"{body}\n\n"
+                "Execution cadence note: in headless step runs, an assistant turn containing "
+                "prose alone with zero tool calls ends the active turn immediately. Keep your "
+                "plain-language causal reasoning in the same response as your next native tool "
+                "call or step exit MCP tool call (including right after background task wakeups)."
+            )
+        write_private_text(
             rule_path,
-            f"{_AGY_ROLE_RULE_FRONTMATTER}{body}\n",
+            f"---\ntrigger: always_on\n---\n\n{body}\n",
         )
     elif has_tools:
         rule_path.unlink(missing_ok=True)

@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import safe_expanduser
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.workflow_check.hygiene import (
@@ -67,10 +66,7 @@ SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 
 def resolve_git_repository_root(candidate_path: Path) -> Path:
     """Resolve `candidate_path` to its enclosing Git repository top-level directory."""
-    expanded = safe_expanduser(candidate_path)
-    if expanded is None:
-        raise ToolError(f"Repository path is not valid: {candidate_path}")
-    resolved = expanded.resolve()
+    resolved = candidate_path.expanduser().resolve()
     if not resolved.exists():
         raise ToolError(f"Repository path does not exist: {resolved}")
     top = run_git_query(resolved, ["rev-parse", "--show-toplevel"]).strip()
@@ -124,7 +120,7 @@ def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:
         except FileNotFoundError:
             pass
     if maintainer.workflow.checkpoint.repository_root:
-        repo = Path(maintainer.workflow.checkpoint.repository_root).resolve()
+        repo = Path(maintainer.workflow.checkpoint.repository_root).expanduser().resolve()
         if repo.is_dir():
             return repo
     return Path.cwd().resolve()
@@ -173,7 +169,7 @@ def resolve_authoritative_hotspot_root(
             return Path(item.code_workspace_path).resolve()
 
     if workflow.checkpoint.repository_root:
-        repo = Path(workflow.checkpoint.repository_root).resolve()
+        repo = Path(workflow.checkpoint.repository_root).expanduser().resolve()
         if repo.is_dir():
             return repo
 
@@ -250,7 +246,7 @@ def resolve_worktree_base_revision(
             if merge_base and merge_base != cur_head:
                 return merge_base
         if workflow.checkpoint.repository_root:
-            repo_path = Path(workflow.checkpoint.repository_root).resolve()
+            repo_path = Path(workflow.checkpoint.repository_root).expanduser().resolve()
             repo_head = run_git_query(repo_path, ["rev-parse", "HEAD"]).strip()
             if repo_head and repo_head != cur_head:
                 return (
@@ -265,7 +261,7 @@ def resolve_worktree_base_revision(
         if parent_sha:
             return parent_sha
     if workflow.checkpoint.repository_root:
-        repo_path = Path(workflow.checkpoint.repository_root).resolve()
+        repo_path = Path(workflow.checkpoint.repository_root).expanduser().resolve()
         if (repo_path / ".git").exists():
             return run_git_query(repo_path, ["rev-parse", "HEAD"]).strip() or None
     return None
@@ -366,30 +362,7 @@ def provision_candidate_git_worktree(
     parent_workspace: Path,
 ) -> None:
     """Materialize `worktree_dir` from a derived parent checkout or detached `git worktree add`."""
-    if chosen_primary != BASELINE_ID and parent_workspace.is_dir():
-        if git_revision != "HEAD":
-            if is_git_working_tree_dirty(parent_workspace):
-                raise ToolError(
-                    f"Refusing explicit `git_revision={git_revision!r}` on non-baseline parent "
-                    f"#{chosen_primary} (`{parent_workspace}`) because it has uncommitted edits; "
-                    "keep `git_revision='HEAD'` to inherit the parent worktree, or anchor to "
-                    f"baseline `#{BASELINE_ID}`."
-                )
-            resolved_target = run_git_query(
-                repository_root, ["rev-parse", f"{git_revision}^{{commit}}"]
-            ).strip()
-            if not resolved_target:
-                raise ToolError(
-                    f"Unknown or invalid `git_revision` {git_revision!r} in `{repository_root}`."
-                )
-            parent_head = run_git_query(parent_workspace, ["rev-parse", "HEAD"]).strip()
-            if parent_head and resolved_target != parent_head:
-                raise ToolError(
-                    f"Explicit `git_revision={git_revision!r}` ({resolved_target[:12]}) conflicts "
-                    f"with non-baseline parent #{chosen_primary} HEAD ({parent_head[:12]}); "
-                    "keep `git_revision='HEAD'` to build on the parent worktree, or anchor to "
-                    f"baseline `#{BASELINE_ID}`."
-                )
+    if git_revision == "HEAD" and chosen_primary != BASELINE_ID and parent_workspace.is_dir():
         if not provision_workspace_checkout(
             parent_workspace, worktree_dir, overwrite_non_empty=True
         ):

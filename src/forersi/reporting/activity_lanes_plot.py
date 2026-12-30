@@ -148,21 +148,7 @@ def create_chart_axes(
         return figure, canvas, axis, None
 
     _, _, y_bottom = _compute_lane_row_positions(timeline)
-    est_fig_w = (
-        round(min(20.5, max(prof.fig_w_dual, 4.5 * (viewport_aspect or 3.05))), 2)
-        if wide_layout
-        else prof.fig_w_dual
-    )
-    est_axis_w_pt = est_fig_w * (prof.right_dual - prof.left_dual) * 72.0 * 0.94
-    _, y_top = _plan_pause_pill_placements(
-        timeline,
-        x_left=0.0,
-        x_right=max(1.0, timeline.end_seconds),
-        divisor=1.0,
-        axis_w_pt=est_axis_w_pt,
-        is_wide=wide_layout,
-        is_zh=meta.is_zh,
-    )
+    y_top = _resolve_lanes_y_top(timeline)
     _, legend_labels = _build_lane_legend_entries(timeline, pal, is_zh=meta.is_zh)
     legend_rows = (
         max(1, math.ceil(len(legend_labels) / prof.legend_max_cols)) if legend_labels else 0
@@ -406,21 +392,10 @@ def render_activity_lanes_panel(
 
     pal = axis_chart_palette(lanes_axis)
     fig = lanes_axis.figure
-    fig_w_in = float(fig.bbox.width) / max(1.0, float(fig.dpi))
-    is_wide = fig_w_in >= 10.4
+    is_wide = (float(fig.bbox.width) / max(1.0, float(fig.dpi))) >= 10.4
     text_halo = [pe.withStroke(linewidth=2.6, foreground=pal.canvas_bg)]
     row_ys, headers, y_bottom = _compute_lane_row_positions(timeline)
-    axis_frac_w = max(0.35, float(fig.subplotpars.right) - float(fig.subplotpars.left))
-    axis_w_pt = fig_w_in * axis_frac_w * 72.0 * 0.94
-    placed_pauses, y_top = _plan_pause_pill_placements(
-        timeline,
-        x_left=x_left,
-        x_right=x_right,
-        divisor=divisor,
-        axis_w_pt=axis_w_pt,
-        is_wide=is_wide,
-        is_zh=is_zh,
-    )
+    y_top = _resolve_lanes_y_top(timeline)
     lanes_axis.set_xlim(x_left, x_right)
     lanes_axis.set_ylim(y_bottom, y_top)
 
@@ -746,27 +721,26 @@ def render_activity_lanes_panel(
         )
         txt_artist.set_clip_on(True)
 
-    for pill in placed_pauses:
+    for seam in timeline.pause_seams:
+        sx = seam.active_seconds / max(1e-9, divisor)
+        if not (x_left + x_span * 0.02 <= sx <= x_right - x_span * 0.02):
+            continue
         score_axis.axvline(
-            pill.seam_x,
-            color=pal.ink_faint,
-            lw=0.85,
-            linestyle=(0, (3, 3)),
-            alpha=0.45,
-            zorder=1.4,
+            sx, color=pal.ink_faint, lw=0.85, linestyle=(0, (3, 3)), alpha=0.45, zorder=1.4
         )
         lanes_axis.axvline(
-            pill.seam_x,
-            color=pal.spine,
-            lw=0.95,
-            linestyle=(0, (3, 3)),
-            alpha=0.65,
-            zorder=2.3,
+            sx, color=pal.spine, lw=0.95, linestyle=(0, (3, 3)), alpha=0.65, zorder=2.3
         )
+        pause_lbl = (
+            f"暂停 {_format_human_duration(seam.wall_pause_seconds, is_zh=True)}"
+            if is_zh
+            else f"Paused {_format_human_duration(seam.wall_pause_seconds, is_zh=False)}"
+        )
+        pill_x = max(x_left + x_span * 0.06, min(x_right - x_span * 0.06, sx))
         lanes_axis.text(
-            pill.pill_x,
-            pill.pill_y,
-            pill.label,
+            pill_x,
+            y_top + 0.08,
+            pause_lbl,
             ha="center",
             va="top",
             fontsize=7.5 if is_wide else 6.9,
@@ -812,88 +786,14 @@ def draw_frontier_drop_guides(
         )
 
 
-@dataclass(frozen=True, slots=True)
-class _PlacedPausePill:
-    """Resolved non-overlapping `(seam_x, pill_x, pill_y, label)` placement for one pause seam."""
-
-    seam_x: float
-    pill_x: float
-    pill_y: float
-    label: str
-
-
-def _plan_pause_pill_placements(
-    timeline: SessionActivityTimeline,
-    *,
-    x_left: float,
-    x_right: float,
-    divisor: float,
-    axis_w_pt: float,
-    is_wide: bool,
-    is_zh: bool,
-) -> tuple[tuple[_PlacedPausePill, ...], float]:
-    """Stagger horizontally colliding pause pills onto disjoint vertical rows and return `y_top`."""
-    if not timeline.pause_seams:
-        return (), (-0.96 if timeline.is_two_layer else -0.56)
-
-    x_span = max(1e-6, x_right - x_left)
-    safe_axis_w_pt = max(120.0, axis_w_pt)
-    fontsize = 7.5 if is_wide else 6.9
-    prof = _WIDE_LAYOUT if is_wide else _STANDARD_LAYOUT
-    pill_row_pitch = round((fontsize * 1.85) / (prof.lane_pitch_in * 72.0), 3)
-    gap_x = (6.0 / safe_axis_w_pt) * x_span
-
-    visible_seams = sorted(
-        (
-            (seam.active_seconds / max(1e-9, divisor), seam)
-            for seam in timeline.pause_seams
-            if (x_left + x_span * 0.02)
-            <= (seam.active_seconds / max(1e-9, divisor))
-            <= (x_right - x_span * 0.02)
-        ),
-        key=lambda item: item[0],
-    )
-    if not visible_seams:
-        return (), (-0.96 if timeline.is_two_layer else -0.56)
-
-    tier_intervals: list[list[tuple[float, float]]] = []
-    assigned: list[tuple[float, float, int, str]] = []
-    for sx, seam in visible_seams:
-        label = (
-            f"暂停 {_format_human_duration(seam.wall_pause_seconds, is_zh=True)}"
-            if is_zh
-            else f"Paused {_format_human_duration(seam.wall_pause_seconds, is_zh=False)}"
-        )
-        pill_w_pt = visual_text_units(label) * fontsize * 1.12 + 12.0
-        half_w_x = 0.5 * (pill_w_pt / safe_axis_w_pt) * x_span
-        edge_pad = min(0.45 * x_span, max(x_span * 0.012, half_w_x))
-        pill_x = max(x_left + edge_pad, min(x_right - edge_pad, sx))
-        box_l, box_r = pill_x - half_w_x, pill_x + half_w_x
-
-        chosen_tier: int | None = None
-        for tier_idx, intervals in enumerate(tier_intervals):
-            if all((box_r + gap_x) <= iv_l or box_l >= (iv_r + gap_x) for iv_l, iv_r in intervals):
-                intervals.append((box_l, box_r))
-                chosen_tier = tier_idx
-                break
-        if chosen_tier is None:
-            chosen_tier = len(tier_intervals)
-            tier_intervals.append([(box_l, box_r)])
-        assigned.append((sx, pill_x, chosen_tier, label))
-
-    num_tiers = len(tier_intervals)
-    base_floor = -0.90 if timeline.is_two_layer else -0.36
-    y_top = round(base_floor - num_tiers * pill_row_pitch - 0.10, 3)
-    placed = tuple(
-        _PlacedPausePill(
-            seam_x=sx,
-            pill_x=pill_x,
-            pill_y=round(y_top + 0.08 + tier_idx * pill_row_pitch, 3),
-            label=label,
-        )
-        for sx, pill_x, tier_idx, label in assigned
-    )
-    return placed, y_top
+def _resolve_lanes_y_top(timeline: SessionActivityTimeline) -> float:
+    """Reserve disjoint top bands for `Paused ...` pills and `Outer workflow (...)` headers."""
+    has_seams = bool(timeline.pause_seams)
+    if timeline.is_two_layer and has_seams:
+        return -1.46
+    if timeline.is_two_layer or has_seams:
+        return -0.96
+    return -0.56
 
 
 def _compute_lane_row_positions(
@@ -1032,8 +932,8 @@ def _build_lane_legend_entries(
             any(s.kind == "working" and s.node_outcome == "mature" for s in fg),
             _COLOR_WORKING_MATURE,
             0.92,
-            "已成熟",
-            "Mature",
+            "已采纳",
+            "Adopted",
         ),
         (
             any(s.kind == "working" and s.node_outcome not in settled_outcomes for s in fg),

@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 import httpx2
 
 from forersi.agent_runtimes.installation import find_installed_cli
-from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
@@ -645,9 +645,6 @@ _PI_CONFIG_CACHE: OrderedDict[
     Path,
     tuple[tuple[int, int], dict[str, tuple[str, frozenset[str]]]],
 ] = OrderedDict()
-_PI_SETTINGS_CACHE: OrderedDict[Path, tuple[tuple[int, int], tuple[str | None, str]]] = (
-    OrderedDict()
-)
 
 
 def _read_stat_cached_config[ValueT](
@@ -746,18 +743,6 @@ def _read_cached_claude_settings_hints(
     return _read_stat_cached_config(settings_json, _CLAUDE_SETTINGS_CACHE, (None, None), _parse)
 
 
-def _read_cached_pi_settings_hints(settings_json: Path) -> tuple[str | None, str]:
-    """Return `(default_provider, default_model)` from Pi `settings.json` with stat caching."""
-
-    def _parse(resolved: Path) -> tuple[str | None, str]:
-        settings_dict = read_json_object(resolved) or {}
-        raw_def_prov = str(settings_dict.get("defaultProvider") or "").strip().lower()
-        raw_def_model = str(settings_dict.get("defaultModel") or "").strip().lower()
-        return (raw_def_prov or None, raw_def_model)
-
-    return _read_stat_cached_config(settings_json, _PI_SETTINGS_CACHE, (None, ""), _parse)
-
-
 def _read_cached_pi_models_catalog(
     models_json: Path,
 ) -> dict[str, tuple[str, frozenset[str]]]:
@@ -847,10 +832,8 @@ def resolve_runtime_endpoint_hints(
 
     if norm_harness == "claude":
         candidate_dirs: list[Path] = []
-        if (env_dir := environ.get("CLAUDE_CONFIG_DIR", "").strip()) and (
-            expanded_dir := safe_expanduser(env_dir)
-        ) is not None:
-            candidate_dirs.append(expanded_dir)
+        if env_dir := environ.get("CLAUDE_CONFIG_DIR", "").strip():
+            candidate_dirs.append(Path(env_dir).expanduser())
         if profile_dir is not None:
             candidate_dirs.append(profile_dir)
         with suppress(OSError):
@@ -875,10 +858,8 @@ def resolve_runtime_endpoint_hints(
 
     if norm_harness == "codex":
         codex_dirs: list[Path] = []
-        if (env_codex := environ.get("CODEX_HOME", "").strip()) and (
-            expanded_codex := safe_expanduser(env_codex)
-        ) is not None:
-            codex_dirs.append(expanded_codex)
+        if env_codex := environ.get("CODEX_HOME", "").strip():
+            codex_dirs.append(Path(env_codex).expanduser())
         if profile_dir is not None:
             codex_dirs.append(profile_dir)
         with suppress(OSError):
@@ -904,10 +885,8 @@ def resolve_runtime_endpoint_hints(
     # Pi (`norm_harness == "pi"`): consult `settings.json` (`defaultProvider` / `defaultModel`)
     # and `models.json` from the active isolated profile or `PI_CODING_AGENT_DIR`.
     pi_dirs: list[Path] = []
-    if (env_pi := environ.get("PI_CODING_AGENT_DIR", "").strip()) and (
-        expanded_pi := safe_expanduser(env_pi)
-    ) is not None:
-        pi_dirs.append(expanded_pi)
+    if env_pi := environ.get("PI_CODING_AGENT_DIR", "").strip():
+        pi_dirs.append(Path(env_pi).expanduser())
     if profile_dir is not None:
         pi_dirs.append(profile_dir)
     with suppress(OSError):
@@ -919,7 +898,13 @@ def resolve_runtime_endpoint_hints(
     for cand_dir in pi_dirs:
         settings_path = cand_dir / "settings.json"
         if settings_path.is_file():
-            default_pi_prov, default_pi_model = _read_cached_pi_settings_hints(settings_path)
+            settings_dict = read_json_object(settings_path) or {}
+            raw_def_prov = str(settings_dict.get("defaultProvider") or "").strip().lower()
+            raw_def_model = str(settings_dict.get("defaultModel") or "").strip().lower()
+            if raw_def_prov:
+                default_pi_prov = raw_def_prov
+            if raw_def_model:
+                default_pi_model = raw_def_model
             break
 
     pi_catalog: dict[str, tuple[str, frozenset[str]]] = {}
@@ -963,11 +948,7 @@ def resolve_runtime_endpoint_hints(
         if prov_lookup in ("anthropic",):
             base_url = environ.get("ANTHROPIC_BASE_URL", "").strip() or None
         elif prov_lookup in ("google", "google-gemini-cli", "google-antigravity"):
-            base_url = (
-                environ.get("GEMINI_API_BASE_URL", "").strip()
-                or environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
-                or None
-            )
+            base_url = environ.get("GEMINI_API_BASE_URL", "").strip() or None
         elif prov_lookup in ("openai", "openai-codex"):
             base_url = environ.get("OPENAI_BASE_URL", "").strip() or None
 

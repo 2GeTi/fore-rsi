@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Unified Turn-1 briefing models, structured handoff validation, and clean conversation rotation.
+"""Unified Turn-1 briefing models, anti-patch-recipe validation, and clean conversation rotation.
 
 Replaces legacy `<= 3.5 KB` truncation cards with a single typed Turn-1 briefing owner across both
 routine context-degradation rotations (`kind="boundary" | "overflow"`, `falsified_dead_ends=()`)
@@ -24,27 +24,20 @@ Briefing lifecycle:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from forersi.agent_runtimes.usage.store import (
-    COMPACTION_DROP_RATIO,
-    COMPACTION_PEAK_FLOOR_TOKENS,
-    harness_has_explicit_compaction_events,
-)
-from forersi.utils.paths import exclusive_file_lock, replace_path, write_private_text
+from forersi.agent_runtimes.usage.store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
+from forersi.utils.paths import replace_path, write_private_text
 from forersi.workflow_runtimes.knowledge.store import (
-    KnowledgeStore,
     list_knowledge_companion_directories,
     list_knowledge_companion_files,
 )
@@ -60,6 +53,7 @@ BRIEFINGS_DIR_NAME = "briefings"
 MAX_TURN1_BRIEFING_BYTES = 12_288
 MAX_KICK_TURN1_BRIEFING_BYTES = 24_576
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
     "Turn-1 disk reality check: verify `shared/operator_intent.md`, your seat working register, "
     "full target modules (with callers/consumers), and raw `artifacts/` on disk before editing; "
@@ -92,13 +86,10 @@ __all__ = [
     "DeadEndAutopsy",
     "HandoffSection",
     "KickDirective",
-    "PendingSeatLeaseRelease",
     "Turn1Briefing",
     "VerifiedFact",
-    "active_role_harnesses",
     "append_rotation_record",
     "archive_unspawned_member_retirement",
-    "archive_unspawned_member_retirement_async",
     "build_agent_compaction_note",
     "build_default_boundary_briefing",
     "check_boundary_rotation_due",
@@ -111,38 +102,11 @@ __all__ = [
     "prepare_quota_failover_successor",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
-    "release_pending_seat_leases",
     "render_turn1_briefing_markdown",
     "retire_agent_onto_successor_seat",
     "retire_unspawned_member_onto_successor_seat",
-    "schedule_pending_seat_leases_release",
     "write_pending_turn1_briefing",
 ]
-
-_PENDING_LEASE_RELEASE_TASKS: set[asyncio.Task[None]] = set()
-
-
-@dataclass(frozen=True, slots=True)
-class PendingSeatLeaseRelease:
-    """Deferred off-loop OAuth seat-lease cleanup extracted from in-memory workgroup archival."""
-
-    workgroup_name: str
-    agent_name: str
-    candidate_harnesses: tuple[str, ...]
-    saved_peer_names: tuple[str, ...] = ()
-
-
-def active_role_harnesses(workflow: BaseWorkflow, role_cls: type[BaseAgent]) -> set[str]:
-    """Return normalized harnesses that currently hold healthy nonzero quota for `role_cls`."""
-    from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
-
-    sched = workflow.agent_scheduler
-    active: set[str] = set()
-    for (harness, model, _effort), cap in sched.quotas.get(role_cls, {}).items():
-        has_cap = cap == "unlimited" or (isinstance(cap, int) and cap > 0)
-        if has_cap and not sched.is_pair_exhausted(harness, model):
-            active.add(normalize_budget_harness_key(harness))
-    return active
 
 
 class VerifiedFact(BaseModel):
@@ -175,8 +139,8 @@ class DeadEndAutopsy(BaseModel):
     @field_validator("attempted_route")
     @classmethod
     def validate_route(cls, value: str) -> str:
-        """Require a non-empty attempted-route summary."""
-        cleaned = value.strip()
+        """Require non-empty route summary free of fenced patch snippets."""
+        cleaned = reject_inline_code_fence(value, field_label="attempted_route")
         if not cleaned:
             raise ValueError("`attempted_route` must be non-empty.")
         return cleaned
@@ -184,8 +148,8 @@ class DeadEndAutopsy(BaseModel):
     @field_validator("physical_falsification")
     @classmethod
     def validate_falsification(cls, value: str) -> str:
-        """Require a non-empty physical falsification summary."""
-        cleaned = value.strip()
+        """Require non-empty physical falsification reason free of fenced patch snippets."""
+        cleaned = reject_inline_code_fence(value, field_label="physical_falsification")
         if not cleaned:
             raise ValueError("`physical_falsification` must be non-empty.")
         return cleaned
@@ -208,20 +172,30 @@ class Turn1Briefing(BaseModel):
     @field_validator("clarified_stage_goal")
     @classmethod
     def validate_goal(cls, value: str) -> str:
-        """Normalize outer whitespace on `clarified_stage_goal`."""
-        return value.strip()
+        """Reject code patch blocks inside `clarified_stage_goal`."""
+        return reject_inline_code_fence(value, field_label="clarified_stage_goal")
 
     @field_validator("applicable_principles")
     @classmethod
     def validate_principles(cls, items: tuple[str, ...]) -> tuple[str, ...]:
-        """Normalize non-empty principle bullets."""
-        return tuple(cleaned for entry in items if (cleaned := entry.strip()))
+        """Reject empty bullets and triple-backtick code recipes in `applicable_principles`."""
+        cleaned: list[str] = []
+        for entry in items:
+            item = reject_inline_code_fence(entry, field_label="applicable_principles")
+            if item:
+                cleaned.append(item)
+        return tuple(cleaned)
 
     @field_validator("observed_defect_phenomena")
     @classmethod
     def validate_phenomena(cls, items: tuple[str, ...]) -> tuple[str, ...]:
-        """Normalize non-empty observed defect phenomenon bullets."""
-        return tuple(cleaned for entry in items if (cleaned := entry.strip()))
+        """Reject empty bullets and triple-backtick code recipes in `observed_defect_phenomena`."""
+        cleaned: list[str] = []
+        for entry in items:
+            item = reject_inline_code_fence(entry, field_label="observed_defect_phenomena")
+            if item:
+                cleaned.append(item)
+        return tuple(cleaned)
 
     @field_validator("invariants_and_acceptance")
     @classmethod
@@ -515,7 +489,6 @@ def observe_agent_prompt_tokens(
     compaction_events: int | None = None,
     call_count: int | None = None,
     conversation_key: str | None = None,
-    compaction_pending: bool = False,
 ) -> bool:
     """Update `agent` prompt-token/call watermarks and detect root-conversation compactions."""
     if (
@@ -544,22 +517,12 @@ def observe_agent_prompt_tokens(
     by_event = (
         compaction_events is not None and compaction_events > agent.observed_compaction_events
     )
-    runtime = getattr(agent, "agent_runtime", None)
-    harness_name = str(getattr(runtime, "harness_name", "") or "")
-    by_ratio = False
-    if (
+    by_ratio = (
         compaction_events is None
         and clamped_tokens > 0
-        and not harness_has_explicit_compaction_events(harness_name)
-    ):
-        auto_compact_fn = getattr(runtime, "effective_auto_compact_tokens", None)
-        raw_auto_compact = auto_compact_fn() if callable(auto_compact_fn) else None
-        peak_floor = (
-            max(COMPACTION_PEAK_FLOOR_TOKENS, int(raw_auto_compact * 0.70))
-            if isinstance(raw_auto_compact, int) and raw_auto_compact > 0
-            else COMPACTION_PEAK_FLOOR_TOKENS
-        )
-        by_ratio = prior >= peak_floor and clamped_tokens < int(prior * COMPACTION_DROP_RATIO)
+        and prior >= COMPACTION_PEAK_FLOOR_TOKENS
+        and clamped_tokens < int(prior * COMPACTION_DROP_RATIO)
+    )
     agent.last_observed_prompt_tokens = clamped_tokens
     if compaction_events is not None:
         agent.observed_compaction_events = max(agent.observed_compaction_events, compaction_events)
@@ -568,19 +531,7 @@ def observe_agent_prompt_tokens(
     if by_event or by_ratio:
         agent.peak_prompt_tokens = clamped_tokens
         agent.compaction_detected_since_last_step = True
-        if compaction_pending or clamped_tokens <= 0:
-            if clamped_tokens > 0:
-                logger.info(
-                    f"Detected compaction on {name} (events={agent.observed_compaction_events}, "
-                    f"prior={prior} tokens, checkpoint summary ~{clamped_tokens} tokens)."
-                )
-            else:
-                logger.info(
-                    f"Detected compaction on {name} (events={agent.observed_compaction_events}, "
-                    f"prior={prior} tokens; awaiting next post-compaction prompt)."
-                )
-        else:
-            logger.info(f"Detected compaction on {name} ({prior} -> {clamped_tokens} tokens).")
+        logger.info(f"Detected compaction on {name} ({prior} -> {clamped_tokens} tokens).")
         return True
     agent.peak_prompt_tokens = max(prior, clamped_tokens)
     return False
@@ -607,12 +558,12 @@ async def retire_agent_onto_successor_seat(
     reason: str,
     briefing: Turn1Briefing | None = None,
     planned: bool = True,
-    release_oauth_lease: bool = False,
 ) -> str:
     """Archive `agent` as `RETIRED` in its workgroup and arm a 4D Turn-1 handoff onto its `-2/-3/-4` successor seat."""
+    import asyncio
+
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
-    from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
 
     wg = agent.workgroup
     workflow = agent.base_workflow
@@ -635,11 +586,7 @@ async def retire_agent_onto_successor_seat(
         historical_names=historical_wg_names,
     )
     successor_full = f"{wg.workgroup_name}/{successor_name}"
-    await wg.discard_member(
-        agent,
-        forget_saved_name=True,
-        release_oauth_lease=release_oauth_lease,
-    )
+    await wg.discard_member(agent, forget_saved_name=True)
     if (
         not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
         and successor_name not in wg.saved_member_names
@@ -654,14 +601,6 @@ async def retire_agent_onto_successor_seat(
             predecessor_member=prior_full,
             target_agent_name=successor_name,
         )
-        if role_name in ("Watchdog", "Knowledge"):
-            await asyncio.to_thread(
-                archive_and_clear_seat_scratchpad,
-                workflow.session_directory,
-                prior_full,
-                reason=reason,
-                archive_prefix="shift",
-            )
         write_pending_turn1_briefing(
             runtime_dir,
             successor_full,
@@ -693,131 +632,38 @@ async def retire_agent_onto_successor_seat(
     return successor_name
 
 
-def _scan_unspawned_member_history(
-    session_directory: Path,
-    workgroup_name: str,
-    agent_name: str,
-    *,
-    explicit_files: Sequence[Path] | None = None,
-) -> tuple[tuple[Path, ...], bool]:
-    """Scan saved transcripts and harness storage markers for one unspawned seat off the event loop."""
-    from forersi.agent_runtimes import find_saved_member_harnesses
-    from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
-
-    files = (
-        tuple(explicit_files)
-        if explicit_files is not None
-        else tuple(
-            list_saved_member_transcript_files(session_directory, workgroup_name, agent_name)
-        )
-    )
-    has_history = bool(files) or bool(
-        find_saved_member_harnesses(session_directory, workgroup_name, agent_name)
-    )
-    return (files, has_history)
-
-
-def release_pending_seat_leases(
-    session_directory: Path,
-    releases: Sequence[PendingSeatLeaseRelease],
-) -> None:
-    """Release deferred unspawned-member OAuth seat leases off the event loop."""
-    if not releases:
-        return
-    from forersi.agent_runtimes import find_saved_member_harnesses
-    from forersi.agent_runtimes.account_profiles import (
-        ISOLATED_PROFILE_HARNESSES,
-        release_session_seat_lease,
-    )
-    from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
-
-    for release in releases:
-        protected: set[str] = set()
-        for saved_peer in release.saved_peer_names:
-            if saved_harnesses := find_saved_member_harnesses(
-                session_directory, release.workgroup_name, saved_peer
-            ):
-                protected.update(normalize_budget_harness_key(h) for h in saved_harnesses)
-            else:
-                protected.update(ISOLATED_PROFILE_HARNESSES)
-                break
-        for harness in release.candidate_harnesses:
-            if harness in protected:
-                continue
-            with suppress(OSError, TimeoutError, ValueError):
-                release_session_seat_lease(
-                    harness,
-                    session_directory,
-                    release.workgroup_name,
-                    release.agent_name,
-                )
-
-
-def schedule_pending_seat_leases_release(
-    session_directory: Path,
-    releases: Sequence[PendingSeatLeaseRelease],
-) -> None:
-    """Offload deferred OAuth seat-lease releases to a thread when an event loop is running, else run sync."""
-    batch = tuple(releases)
-    if not batch:
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        release_pending_seat_leases(session_directory, batch)
-        return
-    task = loop.create_task(
-        asyncio.to_thread(release_pending_seat_leases, session_directory, batch)
-    )
-    _PENDING_LEASE_RELEASE_TASKS.add(task)
-    task.add_done_callback(_PENDING_LEASE_RELEASE_TASKS.discard)
-
-
 def archive_unspawned_member_retirement(
     workflow: BaseWorkflow,
     workgroup_or_name: Workgroup | str,
     agent_name: str,
     *,
     explicit_files: Sequence[Path] | None = None,
-    has_saved_history: bool | None = None,
-    release_oauth_lease: bool = True,
-    preserve_harnesses: Collection[str] = (),
-    pending_oauth_releases: list[PendingSeatLeaseRelease] | None = None,
 ) -> bool:
-    """Archive `agent_name` in memory and extract/schedule off-loop OAuth seat-lease release.
-
-    Mutates only in-memory `workgroup` and `workflow.checkpoint` state (safe strictly on the event
-    loop or synchronous startup). Never blocks on `oauth_profiles.json` or `active_occupancy.json`
-    file locks on a running event loop: callers passing `pending_oauth_releases` await
-    `release_pending_seat_leases` off-loop themselves, and other callers delegate via
-    `schedule_pending_seat_leases_release`.
-    """
-    from forersi.agent_runtimes.account_profiles import ISOLATED_PROFILE_HARNESSES
-    from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
+    """Consume `agent_name` from saved member lists and archive any saved transcripts onto `retired_records`."""
+    from forersi.agent_runtimes import find_saved_member_harnesses
+    from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
 
     wg_name = (
-        workgroup_or_name.strip()
-        if isinstance(workgroup_or_name, str)
-        else workgroup_or_name.workgroup_name
+        workgroup_or_name.workgroup_name
+        if isinstance(workgroup_or_name, Workgroup)
+        else workgroup_or_name.strip()
     )
     clean_agent = agent_name.strip()
     if not wg_name or not clean_agent:
         return False
     session_dir = workflow.session_directory
-    if explicit_files is not None and has_saved_history is not None:
-        files = tuple(explicit_files)
-        has_history = bool(files) or has_saved_history
-    else:
-        files, has_history = _scan_unspawned_member_history(
-            session_dir,
-            wg_name,
-            clean_agent,
-            explicit_files=explicit_files,
-        )
+    files = (
+        tuple(explicit_files)
+        if explicit_files
+        else tuple(list_saved_member_transcript_files(session_dir, wg_name, clean_agent))
+    )
+    has_history = bool(files) or bool(
+        find_saved_member_harnesses(session_dir, wg_name, clean_agent)
+    )
     group = (
-        workflow.workgroups.workgroups_by_name.get(wg_name)
-        if isinstance(workgroup_or_name, str)
-        else workgroup_or_name
+        workgroup_or_name
+        if isinstance(workgroup_or_name, Workgroup)
+        else workflow.workgroups.workgroups_by_name.get(wg_name)
     )
     if has_history:
         target_group = group or workflow.workgroups.ensure(wg_name)
@@ -830,79 +676,10 @@ def archive_unspawned_member_retirement(
         retired_map = getattr(getattr(workflow, "checkpoint", None), "retired_records", None)
         if isinstance(retired_map, dict):
             retired_map[full_key] = [str(p) for p in merged_files]
-    elif group is not None:
+        return True
+    if group is not None:
         group.consume_saved_member_name(clean_agent)
-
-    if release_oauth_lease and not workflow.storage_abandoned:
-        live_harnesses, saved_peers = (
-            group.same_seat_peer_state(clean_agent) if group is not None else (set(), ())
-        )
-        protected_harnesses = {
-            *live_harnesses,
-            *(normalize_budget_harness_key(h) for h in preserve_harnesses if h),
-        }
-        candidate_harnesses = tuple(
-            h for h in ISOLATED_PROFILE_HARNESSES if h not in protected_harnesses
-        )
-        if candidate_harnesses:
-            pending_item = PendingSeatLeaseRelease(
-                workgroup_name=wg_name,
-                agent_name=clean_agent,
-                candidate_harnesses=candidate_harnesses,
-                saved_peer_names=saved_peers,
-            )
-            if pending_oauth_releases is not None:
-                pending_oauth_releases.append(pending_item)
-            else:
-                schedule_pending_seat_leases_release(session_dir, (pending_item,))
-    return has_history
-
-
-async def archive_unspawned_member_retirement_async(
-    workflow: BaseWorkflow,
-    workgroup_or_name: Workgroup | str,
-    agent_name: str,
-    *,
-    explicit_files: Sequence[Path] | None = None,
-    has_saved_history: bool | None = None,
-    release_oauth_lease: bool = True,
-    preserve_harnesses: Collection[str] = (),
-) -> bool:
-    """Async event-loop-safe unspawned retirement: scan off-loop, archive on-loop, release off-loop."""
-    wg_name = (
-        workgroup_or_name.strip()
-        if isinstance(workgroup_or_name, str)
-        else workgroup_or_name.workgroup_name
-    )
-    clean_agent = agent_name.strip()
-    if not wg_name or not clean_agent:
-        return False
-    session_dir = workflow.session_directory
-    if explicit_files is not None and has_saved_history is not None:
-        files = tuple(explicit_files)
-        has_history = bool(files) or has_saved_history
-    else:
-        files, has_history = await asyncio.to_thread(
-            _scan_unspawned_member_history,
-            session_dir,
-            wg_name,
-            clean_agent,
-            explicit_files=explicit_files,
-        )
-    pending_releases: list[PendingSeatLeaseRelease] = []
-    archived = archive_unspawned_member_retirement(
-        workflow,
-        workgroup_or_name,
-        clean_agent,
-        explicit_files=files,
-        has_saved_history=has_history,
-        release_oauth_lease=release_oauth_lease,
-        preserve_harnesses=preserve_harnesses,
-        pending_oauth_releases=pending_releases,
-    )
-    if pending_releases:
-        await asyncio.to_thread(release_pending_seat_leases, session_dir, pending_releases)
-    return archived
+    return False
 
 
 async def prepare_quota_failover_successor(
@@ -954,7 +731,6 @@ async def finalize_quota_failover_handoff(
     import asyncio
 
     from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
-    from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
 
     if not (prior_short and successor_short and successor_short != prior_short):
         return
@@ -967,14 +743,6 @@ async def finalize_quota_failover_handoff(
         predecessor_member=prior_full,
         target_agent_name=successor_short,
     )
-    if agent.role_name in ("Watchdog", "Knowledge"):
-        await asyncio.to_thread(
-            archive_and_clear_seat_scratchpad,
-            workflow.session_directory,
-            prior_full,
-            reason=f"Quota failover from {prior_full}: {error}",
-            archive_prefix="shift",
-        )
     write_pending_turn1_briefing(
         workflow.workflow_runtime_directory,
         f"{workgroup.workgroup_name}/{successor_short}",
@@ -1023,7 +791,6 @@ def retire_unspawned_member_onto_successor_seat(
             workgroup,
             prior_short,
             explicit_files=files,
-            release_oauth_lease=False,
         )
         if workgroup.saved_agent_names.get(role_name) == prior_short:
             workgroup.saved_agent_names.pop(role_name, None)
@@ -1051,12 +818,6 @@ def retire_unspawned_member_onto_successor_seat(
         from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
 
         archive_and_clear_seat_scratchpad(session_dir, prior_full, reason=reason)
-    elif kind == "boundary" and role_name in ("Watchdog", "Knowledge"):
-        from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
-
-        archive_and_clear_seat_scratchpad(
-            session_dir, prior_full, reason=reason, archive_prefix="shift"
-        )
 
     if role_name != "Checker":
         write_pending_turn1_briefing(
@@ -1096,6 +857,7 @@ def append_rotation_record(
     briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
     briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     ledger = briefings_dir / "rotations.jsonl"
+    prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
     recorded_member = member.strip().strip("/")
     clean_target = (target_member or "").strip().strip("/")
     row: dict[str, object] = {
@@ -1106,9 +868,7 @@ def append_rotation_record(
     }
     if clean_target and clean_target != recorded_member:
         row["target_member"] = clean_target
-    with exclusive_file_lock(briefings_dir / ".rotations.lock"):
-        prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
-        write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
+    write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
 
 
 def write_pending_turn1_briefing(
@@ -1265,7 +1025,7 @@ def consume_pending_turn1_briefing(
     reason = ""
     predecessor_member = ""
     parsed_briefing: Turn1Briefing | None = None
-    try:
+    with suppress(OSError, json.JSONDecodeError, TypeError, ValueError):
         if isinstance(payload := json.loads(marker.read_text(encoding="utf-8")), dict):
             raw_kind = str(payload.get("kind") or "boundary")
             if raw_kind in ("boundary", "overflow", "kick"):
@@ -1274,8 +1034,6 @@ def consume_pending_turn1_briefing(
             predecessor_member = str(payload.get("predecessor_member") or "").strip().strip("/")
             if isinstance(raw_briefing := payload.get("briefing"), dict):
                 parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
-        logger.warning("Failed to parse pending Turn-1 briefing {}: {}", marker, error)
 
     if kind == "overflow":
         headline = (
@@ -1317,11 +1075,8 @@ def consume_pending_turn1_briefing(
 def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
     """Delete `<stem>.pending.json` only after Turn 1 of the fresh conversation settles cleanly."""
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
-    marker = runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json"
-    try:
-        marker.unlink(missing_ok=True)
-    except OSError as error:
-        logger.warning("Failed to clear pending Turn-1 briefing {}: {}", marker, error)
+    with suppress(OSError):
+        (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
 
 
 def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
@@ -1336,6 +1091,17 @@ def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
 def read_kick_respawn_counts(runtime_dir: Path) -> dict[str, int]:
     """Return directional `kick_and_respawn` counts keyed by `<workgroup>/<agent>` from disk."""
     return read_ledger_counts_by_kind(runtime_dir, include_kinds={"kick"})
+
+
+def reject_inline_code_fence(value: str, *, field_label: str) -> str:
+    """Reject fenced code blocks (` ``` `) so supervisors pass principles rather than patch recipes."""
+    cleaned = value.strip()
+    if FENCED_CODE_BLOCK_RE.search(cleaned):
+        raise ValueError(
+            f"`{field_label}` must state general principles or objective falsification facts "
+            "without triple-backtick code patch prescriptions."
+        )
+    return cleaned
 
 
 def _interleave_companion_dirs(
@@ -1416,19 +1182,8 @@ def extract_probe_and_cache_anchors(agent: BaseAgent) -> tuple[str, ...]:
         lit, repos = getattr(cache, "literature_dir", None), getattr(cache, "repos_dir", None)
         if lit is not None or repos is not None:
             anchors.append(f"- Cache anchors: literature=`{lit}`, repos=`{repos}`")
-    kb_store = getattr(base, "knowledge_store", None)
-    if isinstance(kb_store, KnowledgeStore):
-        seat_ctx = agent.seat_prompt_knowledge_context(kb_store)
-        mounted_slices = seat_ctx.get("mounted_knowledge_slices", ())
-        if mounted_slices:
-            kb_parts: list[str] = []
-            for entry in mounted_slices:
-                kb_parts.append(
-                    f"`{entry['spec']}` (index=`{entry['index_path']}`, cards=`{entry['focus_directory']}`)"
-                )
-            anchors.append("- Mounted seat knowledge: " + "; ".join(kb_parts))
-    elif mounted_slices := agent.mounted_knowledge_slices():
-        kb_parts = []
+    if mounted_slices := agent.mounted_knowledge_slices():
+        kb_parts: list[str] = []
         for kb, sub, focus_dir in mounted_slices:
             label = f"`{kb.slug}/{sub}`" if sub else f"`{kb.slug}`"
             kb_parts.append(f"{label} (index=`{kb.index_path}`, cards=`{focus_dir}`)")
@@ -1512,41 +1267,6 @@ def build_default_boundary_briefing(
         if (session_kb := session_dir / "knowledge" / "index.md").is_file():
             session_companions = list_knowledge_companion_directories(session_kb.parent)
             session_comp_files = list_knowledge_companion_files(session_kb.parent)
-            kb_store = getattr(base, "knowledge_store", None)
-            live_store = (
-                kb_store if isinstance(kb_store, KnowledgeStore) else KnowledgeStore(session_dir)
-            )
-            highlights = live_store.session_card_highlights(limit=6)
-            card_note = ""
-            if highlights:
-                resolved_session = session_dir.resolve()
-                card_bits: list[str] = []
-                for card in highlights:
-                    c_path = card["path"]
-                    assert isinstance(c_path, Path)
-                    rel_display = (
-                        c_path.relative_to(resolved_session).as_posix()
-                        if c_path.is_relative_to(resolved_session)
-                        else c_path.as_posix()
-                    )
-                    overrides = card["overrides_packages"]
-                    ovr_tag = (
-                        f" [overrides mounted {', '.join(overrides)}]"
-                        if isinstance(overrides, tuple) and overrides
-                        else ""
-                    )
-                    probe_p = card["probe_path"]
-                    probe_tag = (
-                        f" (probe `{probe_p.relative_to(resolved_session).as_posix() if probe_p.is_relative_to(resolved_session) else probe_p.as_posix()}`)"
-                        if isinstance(probe_p, Path)
-                        else ""
-                    )
-                    card_bits.append(f"`{rel_display}`{ovr_tag}{probe_tag}")
-                card_note = (
-                    " Published authoritative cards (supersede pruned mounted copies): "
-                    + ", ".join(card_bits)
-                    + "."
-                )
             facts.append(
                 VerifiedFact(
                     source=str(session_kb.resolve()),
@@ -1554,7 +1274,6 @@ def build_default_boundary_briefing(
                         "Session empirical knowledge (`<session>/knowledge/index.md` + "
                         "`<category>/<slug>.md` cards; "
                         f"{_format_companion_dir_hint(session_kb.parent, session_companions, companion_files=session_comp_files)})."
-                        f"{card_note}"
                     ),
                 )
             )
@@ -1584,9 +1303,7 @@ def build_default_boundary_briefing(
     for anchor in extract_probe_and_cache_anchors(agent):
         facts.append(VerifiedFact(source=str(session_dir), fact=anchor.lstrip("- ").strip()))
 
-    from forersi.workflow_runtimes.handoffs.turn_anchoring import resolve_compaction_reanchor_paths
-
-    reanchor_files = resolve_compaction_reanchor_paths(agent)
+    reanchor_files = agent.compaction_reanchor_paths()
     principles: list[str] = list(CORE_HANDOFF_PRINCIPLES)
     if reanchor_files:
         principles.append(
@@ -1675,9 +1392,7 @@ def build_agent_turn1_briefing(
                 pred_agent,
             )
 
-    from forersi.workflow_runtimes.handoffs.turn_anchoring import resolve_compaction_reanchor_paths
-
-    reanchor_files = resolve_compaction_reanchor_paths(agent)
+    reanchor_files = agent.compaction_reanchor_paths()
     effective_briefing = (
         build_default_boundary_briefing(agent, kind=kind)
         if (briefing is None and kind in ("boundary", "overflow"))
@@ -1851,7 +1566,7 @@ def _normalize_candidate_title(title: str) -> str:
 
 
 def _sanitize_autopsy_field(text: str, *, max_chars: int | None = None) -> str:
-    cleaned = " ".join(text.split())
+    cleaned = " ".join(text.replace("```", "`").split())
     return cleaned[:max_chars] if (max_chars is not None and len(cleaned) > max_chars) else cleaned
 
 

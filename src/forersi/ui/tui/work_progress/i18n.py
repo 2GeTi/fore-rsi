@@ -27,7 +27,6 @@ from forersi.agent_runtimes.usage.store import (
     localize_role_noun,
     split_member_reference,
 )
-from forersi.agent_runtimes.usage.summary import format_usd
 from forersi.config import UiLanguage
 from forersi.reporting import (
     BASELINE_ID,
@@ -114,7 +113,6 @@ type PauseKind = Literal[
     "auth",
     "budget",
     "deadline",
-    "spend_pause",
     "condition",
     "operator",
     "fault",
@@ -147,19 +145,15 @@ class PauseDiagnostic:
             return COLOR_ROSE
         if self.kind == "quota" and self.quota_reset_due:
             return COLOR_GREEN
-        if self.kind == "spend_pause":
-            return COLOR_SKY
         if self.kind in ("quota", "auth", "budget", "deadline"):
             return COLOR_AMBER
         return COLOR_SLATE
 
     @property
     def glyph(self) -> str:
-        """Return single-cell leading status glyph (`●`, `■`, `‖`, or `!`)."""
+        """Return single-cell leading status glyph (`●`, `■`, or `!`)."""
         if self.kind == "quota" and self.quota_reset_due:
             return "●"
-        if self.kind == "spend_pause":
-            return "‖"
         return "■" if self.kind in ("budget", "deadline") else "!"
 
 
@@ -422,7 +416,7 @@ def resolve_node_display_color(
     baselines: Mapping[ComparisonKey, MeasuredBaseline],
     items_by_id: Mapping[str, ExplorationItem],
 ) -> str:
-    """Resolve card/badge color strictly from lifecycle status (`COLOR_GREEN`/`COLOR_LIME` only when `mature`)."""
+    """Resolve card/badge color strictly from lifecycle adoption status (`COLOR_GREEN`/`COLOR_LIME` only when adopted)."""
     if item is None or status is None:
         return "default"
     if item.exploration_id == BASELINE_ID and status in ("mature", "approved"):
@@ -434,9 +428,12 @@ def resolve_node_display_color(
     if not valid_all:
         return COLOR_GREEN
 
+    adopted = set(item.adopted_conditions)
+    scoped = [m for m in valid_all if not adopted or m.condition in adopted]
+    candidates = scoped or valid_all
     tiers = {
         classify_measurement_gain(item, m, baselines=baselines, items_by_id=items_by_id)
-        for m in valid_all
+        for m in candidates
     }
     if "parent" in tiers:
         return COLOR_GREEN
@@ -753,9 +750,6 @@ def format_compact_account_handle(
         if common_len >= 3 and common_len < len(stem):
             max_diverge_tail = max(max_diverge_tail, len(stem) - common_len)
 
-    if trailing_digits == 0 and max_diverge_tail == 0 and cell_len(full_badge) - max_cells <= 2:
-        return _truncate_badge_cells(full_badge, max_cells)
-
     desired_tail = max(trailing_digits, max_diverge_tail, min(3, budget // 3))
     max_tail_budget = max(2, budget - 3)
     keep_tail_cells = min(max_tail_budget, max(2, desired_tail)) if budget >= 5 else 1
@@ -801,16 +795,9 @@ def _take_suffix_by_cells(text: str, max_cells: int) -> str:
     return "".join(out)
 
 
-def _snapshot_field(app: Any, name: str) -> Any:
-    """Read immutable snapshot attribute `name` from `app.view.snapshot`."""
-    view = getattr(app, "view", None)
-    snapshot = getattr(view, "snapshot", None) if view is not None else None
-    return getattr(snapshot, name, None)
-
-
 def is_multi_account_session(app: Any) -> bool:
     """Return `True` when `app`'s viewed session uses a 2+ account pool or multiple bound profiles."""
-    team_snapshot = _snapshot_field(app, "team_snapshot")
+    team_snapshot = getattr(app, "team_snapshot", None)
     if team_snapshot is None:
         return False
     oauth_pools = getattr(team_snapshot, "oauth_pools", ()) or ()
@@ -832,7 +819,7 @@ def collect_session_account_peer_labels(app: Any) -> tuple[str, ...]:
     """Collect all distinct account labels across enabled OAuth pools, pins, and team members."""
     labels: list[str] = []
     seen: set[str] = set()
-    team_snapshot = _snapshot_field(app, "team_snapshot")
+    team_snapshot = getattr(app, "team_snapshot", None)
     if team_snapshot is None:
         return ()
     for pool in getattr(team_snapshot, "oauth_pools", ()) or ():
@@ -875,7 +862,7 @@ def resolve_member_account_label(
         bare_ag or raw_ag,
     )
 
-    team_snapshot = _snapshot_field(app, "team_snapshot")
+    team_snapshot = getattr(app, "team_snapshot", None)
     if team_snapshot is None:
         return ""
     base_match = ""
@@ -1032,7 +1019,7 @@ def resolve_node_role_model(
         return clean_model_label(direct)
 
     if role == "explorer" and item.reused_from:
-        reference_models: Mapping[str, str] | None = _snapshot_field(app, "reference_models")
+        reference_models: Mapping[str, str] | None = getattr(app, "reference_models", None)
         return clean_model_label(
             reference_models.get(item.reused_from) if reference_models is not None else None
         )
@@ -1055,7 +1042,7 @@ def resolve_node_role_model(
         }[role]
     )
 
-    team_snapshot = _snapshot_field(app, "team_snapshot")
+    team_snapshot = getattr(app, "team_snapshot", None)
     if team_snapshot is not None:
         fallback_model = ""
         for member in team_snapshot.members:
@@ -1070,7 +1057,7 @@ def resolve_node_role_model(
         if fallback_model:
             return fallback_model
 
-    usage_summary = _snapshot_field(app, "usage_summary")
+    usage_summary = getattr(app, "usage_summary", None)
     if usage_summary is not None:
         fallback_usage_model = ""
         for member in usage_summary.members:
@@ -1105,7 +1092,7 @@ def resolve_node_agent_role(
     wg_hint, bare_agent = split_member_reference(agent_name)
     agent_candidates = {bare_agent, agent_name.strip()} - {""}
     effective_wg = workgroup_name or wg_hint or None
-    team_snapshot = _snapshot_field(app, "team_snapshot")
+    team_snapshot = getattr(app, "team_snapshot", None)
     if team_snapshot is not None:
         fallback_match = ""
         for member in team_snapshot.members:
@@ -1120,7 +1107,7 @@ def resolve_node_agent_role(
                     fallback_match = role_val
         if fallback_match:
             return fallback_match
-    usage_summary = _snapshot_field(app, "usage_summary")
+    usage_summary = getattr(app, "usage_summary", None)
     if usage_summary is not None:
         for member in usage_summary.members:
             if member.agent in agent_candidates and member.role:
@@ -1165,6 +1152,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Details →": "详情 →",
     "{count} nodes": "共 {count} 个",
     "Node": "节点",
+    "Adopted {conditions}": "已采纳：{conditions}",
     "control #{source}": "对照 #{source}",
     "Experiment cleanup unconfirmed": "待确认资源清理",
     "Verify jobs stopped before reusing resources: {nodes}": (
@@ -1270,6 +1258,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Review": "审查",
     "Reviewing": "审查中",
     "Running (est. {duration})": "实验中（预计 {duration}）",
+    "Adopted conditions": "采纳工况",
     "Reusable contributions": "可复用产出",
     "Mechanism family": "机制类别",
     "External references": "外部引用",
@@ -1317,6 +1306,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Verified T{turn}": "第 {turn} 轮已核验",
     "Checker verified": "盲审已核验",
     "{count} linked": "关联 {count} 篇",
+    "Adopted": "已通过",
+    "Stepping stone": "垫脚石",
     "Not passed": "未通过",
     "Knowledge verified": "知识已核验",
     "Pool repair": "池校准回退",
@@ -1369,7 +1360,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Awaiting conclusion": "已测待结项",
     "Awaiting closeout": "待结项确认",
     "Awaiting instruction": "待新指令",
-    "Awaiting quota": "待配额",
+    "Awaiting quota": "等配额恢复",
     "Awaiting slot": "等调度槽位",
     "{item} queued for experiment": "等 {item} 评测",
     "{item} queued for review": "等 {item} 盲审",
@@ -1423,13 +1414,14 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Monitoring {item}": "监控 {item} 实验",
     "Monitoring {item} inner run": "观察 {item} 内层运行",
     "Monitoring inner run": "观察内层运行",
-    "Ready": "已就绪",
+    "Ready": "就绪",
     "Queued": "排队中",
     "Sign in required": "需登录",
     "Sign in required ({harnesses})": "需登录（{harnesses}）",
-    "Idle": "休眠中",
-    "Retired": "已退役",
-    "retired": "已退役",
+    "Idle": "休眠",
+    "Shift ended": "已换班",
+    "Retired": "已换班",
+    "retired": "已换班",
     "Finished": "已结束",
     "{count} reviews": "已发 {count} 份报告",
     "Team": "负责组",
@@ -1464,13 +1456,12 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Expected value": "预期值",
     "Expected": "预期值",
     "Control baseline": "对照基线",
-    "Failed": "已失败",
+    "Failed": "失败",
     "Improved": "有效提升",
     "Screen reference": "快筛参考",
     "Regressed": "回退",
     "Regressed / failed": "回退/失败",
     "Branch stop reason": "分支停止原因",
-    "Pausing": "暂停中",
     "Paused": "已暂停",
     "Running": "运行中",
     "Completed": "已完成",
@@ -1517,7 +1508,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
     "Remote host ({host})": "远端主机（{host}）",
-    "Experiment compute resources": "实验计算资源",
+    "Compute & local resources": "实验与本机资源",
+    "Compute & remote resources": "实验与远端资源",
     "Local machine": "本机环境",
     "{cores} CPU cores": "{cores} 核 CPU",
     "{cores} CPU cores (load {load:.1f})": "{cores} 核 CPU（负载 {load:.1f}）",
@@ -1557,16 +1549,16 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
         "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作记录。"
     ),
-    "Refresh now (R)": "立即刷新 (R)",
-    "Cancel (Esc)": "取消 (Esc)",
+    "Refresh now [R]": "立即刷新 [R]",
+    "Cancel [Esc]": "取消 [Esc]",
     "Refreshing {agent} conversation in place…": "正在原位刷新 {agent} 对话窗口…",
     "Details": "详情",
-    "Details (d)": "详情 (d)",
+    "Details [d]": "详情 [d]",
     "Pause & fault diagnostics": "异常与暂停诊断",
     "Collapse": "收起",
     "Copy details": "复制详情",
-    "Copy (c)": "复制 (c)",
-    "Close (Esc)": "关闭 (Esc)",
+    "Copy [c]": "复制 [c]",
+    "Close [Esc]": "关闭 [Esc]",
     "Open {member} →": "定位 {member} →",
     "Open inner session →": "进入子会话 →",
     "Inner session": "关联子会话",
@@ -1589,7 +1581,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Seat focus": "席位分工",
     "Open {member} terminal →": "进入 {member} 终端 →",
     "Copied full diagnostic details": "已复制完整诊断信息",
-    "Remote SSH mirror skipped oversized file(s): {files}": "远端文件超出同步上限已跳过：{files}",
 }
 
 
@@ -1616,7 +1607,6 @@ def summarize_pause_reason(
     quota_inspection: tuple[float | None, bool] | None = None,
     task_stop_evidence: str | None = None,
     ssh_disconnect_error: str | None = None,
-    spend_checkpoint_pause: tuple[float, float] | None = None,
 ) -> PauseDiagnostic | None:
     """Classify and localize why a session is currently paused, stopped, or failed."""
     is_zh = language == "zh"
@@ -1774,26 +1764,6 @@ def summarize_pause_reason(
             msg,
             trivial=not raw_multiline or ("\n" not in raw_multiline and len(clean_raw) <= 52),
         )
-
-    if spend_checkpoint_pause is not None:
-        spent_lbl = format_usd(spend_checkpoint_pause[0])
-        target_lbl = format_usd(spend_checkpoint_pause[1])
-        title = "已达阶段花费暂停点" if is_zh else "Spend checkpoint pause reached"
-        short = (
-            f"已达阶段花费暂停点（{target_lbl}）"
-            if is_zh
-            else f"Paused at spend checkpoint ({target_lbl})"
-        )
-        detail = (
-            f"累计花费已达本次设定的暂停水位 {target_lbl}（当前 {spent_lbl}），"
-            "全部现场与检查点已完整保留，复盘后可直接恢复运行。"
-            if is_zh
-            else (
-                f"Cumulative spend reached the one-shot pause watermark ({spent_lbl} / {target_lbl}). "
-                "All in-flight state and checkpoints are preserved; resume anytime after review."
-            )
-        )
-        return _diag("spend_pause", "paused", short, title, detail)
 
     is_standard_operator_msg = is_controlled_operator_stop_reason(raw)
     if task_stop_cause == "operator" or is_standard_operator_msg:

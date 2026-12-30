@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
     resolve_logical_seat_identity,
 )
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import safe_expanduser, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -48,10 +48,7 @@ from forersi.workflow_runtimes.handoffs.register import (
     read_task_goal_and_constraints,
     working_register_path,
 )
-from forersi.workflow_runtimes.knowledge.store import (
-    KnowledgeStore,
-    list_knowledge_companion_files,
-)
+from forersi.workflow_runtimes.knowledge.store import list_knowledge_companion_files
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -387,37 +384,34 @@ def _persist_seat_heritage(
             if rendered_body:
                 target_label = gen_label
                 existing_body = prior_blocks.get(gen_label, "").strip()
-                if existing_body and "#shift-" not in gen_label:
-                    existing_sources = _extract_shift_source_transcript_keys(existing_body)
-                    current_sources = _normalize_shift_source_transcript_keys(gen_files)
-                    if (
-                        existing_sources
-                        and current_sources
-                        and existing_sources.isdisjoint(current_sources)
-                    ):
-                        shift_prefix = f"{gen_label}#shift-"
-                        matching_existing = next(
-                            (
-                                lbl
-                                for lbl in prior_order
-                                if lbl.startswith(shift_prefix)
-                                and not _extract_shift_source_transcript_keys(
-                                    prior_blocks.get(lbl, "")
-                                ).isdisjoint(current_sources)
-                            ),
-                            None,
-                        )
-                        if matching_existing is not None:
-                            target_label = matching_existing
-                        else:
-                            shift_nums = [
-                                int(suffix)
-                                for lbl in prior_order
-                                if lbl.startswith(shift_prefix)
-                                and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
-                            ]
-                            next_num = max(shift_nums, default=1) + 1
-                            target_label = f"{shift_prefix}{next_num}"
+                rendered_stripped = rendered_body.strip()
+                if (
+                    existing_body
+                    and existing_body != rendered_stripped
+                    and existing_body not in rendered_stripped
+                    and "#shift-" not in gen_label
+                ):
+                    shift_prefix = f"{gen_label}#shift-"
+                    matching_existing = next(
+                        (
+                            lbl
+                            for lbl in prior_order
+                            if lbl.startswith(shift_prefix)
+                            and prior_blocks.get(lbl, "").strip() == rendered_stripped
+                        ),
+                        None,
+                    )
+                    if matching_existing is not None:
+                        target_label = matching_existing
+                    else:
+                        shift_nums = [
+                            int(suffix)
+                            for lbl in prior_order
+                            if lbl.startswith(shift_prefix)
+                            and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
+                        ]
+                        next_num = max(shift_nums, default=1) + 1
+                        target_label = f"{shift_prefix}{next_num}"
                 if target_label not in prior_order:
                     prior_order.append(target_label)
                 prior_blocks[target_label] = rendered_body
@@ -639,32 +633,6 @@ def _collect_rotation_generations(
     return rotation_generations
 
 
-def _normalize_shift_source_transcript_keys(paths: Sequence[Path | str]) -> frozenset[str]:
-    """Normalize shift transcript paths for overlap checks (`transcript_full` == `transcript`)."""
-    keys: set[str] = set()
-    for raw in paths:
-        text = str(raw).strip()
-        if not text:
-            continue
-        cand = safe_expanduser(text) or Path(text)
-        with suppress(OSError):
-            cand = cand.resolve()
-        if cand.name == "transcript_full.jsonl":
-            cand = cand.with_name("transcript.jsonl")
-        keys.add(str(cand).replace("\\", "/").lower())
-    return frozenset(keys)
-
-
-def _extract_shift_source_transcript_keys(shift_body: str) -> frozenset[str]:
-    """Extract normalized `- Source transcripts (...): ...` header paths from a shift document."""
-    for line in shift_body.splitlines()[:10]:
-        if line.startswith("- Source transcripts"):
-            _, sep, tail = line.partition(": ")
-            if sep:
-                return _normalize_shift_source_transcript_keys(re.findall(r"`([^`]+)`", tail))
-    return frozenset()
-
-
 def _load_seeded_shift_bodies(
     *,
     shifts_dir: Path,
@@ -716,19 +684,12 @@ def _render_shift_document_body(
     gen_files: Sequence[Path],
     is_human_chat_role: bool,
 ) -> str:
-    """Render one standalone noise-stripped shift file body, or `""` when empty."""
-    source_desc = (
-        "tool stdout/stderr stripped; 100% of visible Q&A preserved"
-        if is_human_chat_role
-        else (
-            "tool outputs and intermediate tool-turn narrations stripped; final step conclusions, "
-            "structured submissions, and peer notices preserved"
-        )
-    )
+    """Render one standalone 100% uncapped noise-stripped shift file body, or `""` when empty."""
     lines = [
         f"# Shift Heritage Record (`{gen_label}`)",
         f"- Seat: `{qualified_seat}` | Role: `{role_name}` | Session: `{session_name}`",
-        f"- Source transcripts ({source_desc}): " + ", ".join(f"`{p}`" for p in gen_files),
+        "- Source transcripts (tool stdout/stderr stripped; 100% of visible Q&A or settled step conclusions preserved): "
+        + ", ".join(f"`{p}`" for p in gen_files),
     ]
     if is_human_chat_role:
         u_spine, full_qa = extract_human_dialogue_heritage(gen_files)
@@ -747,11 +708,10 @@ def _render_shift_document_body(
     full_steps = extract_settled_step_heritage(gen_files)
     if not full_steps:
         return ""
-    deduped_steps = _deduplicate_live_heritage_entries(full_steps, is_human_chat_role=False)
     lines.extend(
         [
-            "## Settled Step Final Conclusions, Structured Submissions & Peer Notices",
-            *deduped_steps,
+            "## Complete Settled Step Conclusions, Structured Submissions & Peer Notices (100% Uncapped)",
+            *full_steps,
         ]
     )
     return "\n\n".join(lines).rstrip()
@@ -799,19 +759,18 @@ def _render_active_live_heritage_markdown(
         u_spine, full_qa = extract_human_dialogue_heritage(active_files)
         if not (u_spine or full_qa):
             return ""
-        deduped_qa = _deduplicate_live_heritage_entries(full_qa, is_human_chat_role=True)
         if u_spine:
             blocks.append(
                 "\n\n".join(
                     ["## 3. Active Shift Chronological User Input Spine (Verbatim)", *u_spine]
                 )
             )
-        if deduped_qa:
+        if full_qa:
             blocks.append(
                 "\n\n".join(
                     [
                         "## 4. Active Shift Pre-Compaction Visible Dialogue & Actions (100% Uncapped)",
-                        *deduped_qa,
+                        *full_qa,
                     ]
                 )
             )
@@ -820,157 +779,15 @@ def _render_active_live_heritage_markdown(
     full_steps = extract_settled_step_heritage(active_files)
     if not full_steps:
         return ""
-    deduped_steps = _deduplicate_live_heritage_entries(full_steps, is_human_chat_role=False)
     blocks.append(
         "\n\n".join(
             [
-                "## 3. Active Shift Pre-Compaction Settled Step Conclusions, Submissions & Notices",
-                *deduped_steps,
+                "## 3. Active Shift Pre-Compaction Settled Steps, Submissions & Notices (100% Uncapped)",
+                *full_steps,
             ]
         )
     )
     return "\n\n".join(blocks).rstrip() + "\n"
-
-
-_MIN_DEDUP_PARAGRAPH_BYTES = 120
-
-
-def _fence_run(stripped: str) -> tuple[str, int, str] | None:
-    """Return `(fence_char, run_length, trailing_text)` when `stripped` starts with `>=3` `` ` `` or `~`."""
-    if not stripped or stripped[0] not in ("`", "~"):
-        return None
-    ch = stripped[0]
-    run = len(stripped) - len(stripped.lstrip(ch))
-    return (ch, run, stripped[run:]) if run >= 3 else None
-
-
-def _is_atx_heading(block: str) -> bool:
-    """Return `True` only for single-line ATX Markdown headings (`1..6` `#` + space/tab/EOL)."""
-    if "\n" in block:
-        return False
-    stripped = block.lstrip()
-    hashes = len(stripped) - len(stripped.lstrip("#"))
-    return 1 <= hashes <= 6 and (hashes == len(stripped) or stripped[hashes] in (" ", "\t"))
-
-
-def _split_prose_blocks(prose: str) -> list[tuple[str, bool]]:
-    """Split `prose` into `(block, is_fenced)` paragraphs while keeping fenced code blocks intact."""
-    blocks: list[tuple[str, bool]] = []
-    buf: list[str] = []
-    fence_char = ""
-    fence_len = 0
-    has_fence = False
-    for line in prose.splitlines():
-        stripped = line.lstrip()
-        fence = _fence_run(stripped)
-        if not fence_char and fence is not None and (fence[0] == "~" or "`" not in fence[2]):
-            fence_char, fence_len, has_fence = fence[0], fence[1], True
-            buf.append(line)
-        elif (
-            fence_char
-            and fence is not None
-            and fence[0] == fence_char
-            and fence[1] >= fence_len
-            and not fence[2].strip()
-        ):
-            fence_char, fence_len = "", 0
-            buf.append(line)
-        elif not fence_char and not line.strip():
-            if buf:
-                blocks.append(("\n".join(buf).strip(), has_fence))
-                buf.clear()
-                has_fence = False
-        else:
-            buf.append(line)
-    if buf:
-        blocks.append(("\n".join(buf).strip(), has_fence))
-    return blocks
-
-
-def _split_assistant_prose(entry: str, *, is_human_chat_role: bool) -> tuple[str, str, str]:
-    """Split a heritage entry into `(preserved_prefix, marker, assistant_prose)` without regexes."""
-    if not is_human_chat_role:
-        lines = entry.splitlines()
-        if not lines or not lines[0].startswith("Settled step "):
-            return entry, "", ""
-        for idx in range(1, len(lines)):
-            line = lines[idx]
-            if line.startswith("- Final conclusion:"):
-                prefix = "\n".join(lines[:idx]).rstrip()
-                head = line[len("- Final conclusion:") :].lstrip()
-                tail = "\n".join(lines[idx + 1 :])
-                body = f"{head}\n{tail}".strip() if head and tail else (head or tail).strip()
-                return prefix, "- Final conclusion:", body
-            if not line.startswith(("- Incoming notice:", "- Submitted:")):
-                break
-        return entry, "", ""
-
-    first_line = entry.partition("\n")[0]
-    if not first_line.startswith("Turn ") or not first_line.endswith(
-        ("(User):", "(Autonomous Coordinator):")
-    ):
-        return entry, "", ""
-    turn_no = first_line.split(" ", 2)[1]
-    marker = f"Turn {turn_no} (Assistant):"
-    needle = f"\n{marker}\n"
-    pos = entry.rfind(needle)
-    if pos < 0:
-        return entry, "", ""
-    return entry[:pos].rstrip(), marker, entry[pos + len(needle) :].strip()
-
-
-def _deduplicate_live_heritage_entries(
-    entries: Sequence[str],
-    *,
-    is_human_chat_role: bool,
-) -> tuple[str, ...]:
-    """Fold exact cross-turn duplicate long paragraphs across assistant prose, keeping the latest copy."""
-    if len(entries) <= 1:
-        return tuple(entries)
-    seen_across_turns: set[str] = set()
-    kept_reversed: list[str] = []
-
-    for entry in reversed(entries):
-        prefix, marker, body = _split_assistant_prose(entry, is_human_chat_role=is_human_chat_role)
-        if not marker or not body:
-            kept_reversed.append(entry)
-            continue
-        turn_seen: set[str] = set()
-        kept_blocks: list[tuple[str, bool, bool]] = []
-        for block, is_fenced in _split_prose_blocks(body):
-            is_heading = _is_atx_heading(block)
-            norm = " ".join(block.split())
-            dedup_eligible = (
-                not is_fenced
-                and not is_heading
-                and len(norm.encode("utf-8")) >= _MIN_DEDUP_PARAGRAPH_BYTES
-            )
-            if dedup_eligible and norm in seen_across_turns:
-                if kept_blocks and kept_blocks[-1][1]:
-                    kept_blocks[-1] = (kept_blocks[-1][0], True, True)
-                continue
-            kept_blocks.append((block, is_heading, False))
-            if dedup_eligible:
-                turn_seen.add(norm)
-        seen_across_turns.update(turn_seen)
-        pruned_blocks = [
-            block
-            for idx, (block, is_heading, had_drop) in enumerate(kept_blocks)
-            if not (
-                is_heading
-                and had_drop
-                and (idx + 1 >= len(kept_blocks) or kept_blocks[idx + 1][1])
-            )
-        ]
-        rebuilt_body = "\n\n".join(pruned_blocks).strip()
-        if not rebuilt_body:
-            kept_reversed.append(entry)
-            continue
-        sep = "\n" if is_human_chat_role else " "
-        rebuilt = f"{prefix}\n{marker}{sep}{rebuilt_body}" if prefix else f"{marker}{sep}{rebuilt_body}"
-        kept_reversed.append(rebuilt)
-
-    return tuple(reversed(kept_reversed))
 
 
 def _summarize_shift_all_turns(shift_path: Path, *, char_budget: int) -> tuple[int, int, str]:
@@ -1102,7 +919,7 @@ def _render_compact_lineage_toc(
             ),
             (
                 "- Turn-1 reading contract: cross-window rotations read this full directory plus all "
-                "`<42KB` (`<=720` line) slices of the latest shift (`[Turn-1 mandatory full read]`) "
+                "`<42KB` (`<=720` line) slices of the latest 3 shifts (`[Turn-1 mandatory full read]`) "
                 "in parallel; open earlier `[on-demand by topic]` shifts via their exact slice ranges "
                 "when their indexed nodes or disproofs match your current direction."
             ),
@@ -1138,7 +955,7 @@ def _render_compact_lineage_toc(
             reversed(list(enumerate(shift_entries, start=1))),
             start=1,
         ):
-            tier = "[Turn-1 mandatory full read]" if rev_pos == 1 else "[on-demand by topic]"
+            tier = "[Turn-1 mandatory full read]" if rev_pos <= 3 else "[on-demand by topic]"
             slices = compute_read_file_slices(shift_path)
             slice_desc = ", ".join(f"{s}-{e}" for s, e in slices) if slices else "1-1"
             lines_cnt, bytes_cnt, summary = _summarize_shift_all_turns(
@@ -1223,25 +1040,7 @@ def collect_role_dimension4_anchors(
                     )
 
     add_mandatory(target_session_dir / "knowledge" / "index.md")
-    session_kb_store = KnowledgeStore(target_session_dir)
-    session_kb_entries = session_kb_store.list_session_recent()
-    shadowed_relpaths = set(session_kb_store.shadowed_package_map())
-    active_mounted_slices: list[tuple[Path, str | None]] = []
-    for kb, sub, _ in agent.mounted_knowledge_slices():
-        kb_root_resolved = kb.directory.resolve()
-        slice_cards = KnowledgeStore(
-            target_session_dir,
-            directory=kb_root_resolved,
-            package_roots=(),
-        ).list_session()
-        if sub:
-            slice_cards = [entry for entry in slice_cards if entry.category == sub]
-        if not slice_cards or (
-            shadowed_relpaths
-            and all(entry.relative_path in shadowed_relpaths for entry in slice_cards)
-        ):
-            continue
-        active_mounted_slices.append((kb_root_resolved, sub))
+    for kb, _, _ in agent.mounted_knowledge_slices():
         add_mandatory(kb.index_path)
 
     for std_path in agent.base_workflow.compaction_reanchor_paths(agent):
@@ -1272,24 +1071,12 @@ def collect_role_dimension4_anchors(
         "shared/experiment_runbook.md",
     ):
         add_ecosystem(target_session_dir / rel_doc)
-    for entry in session_kb_entries[:4]:
-        add_ecosystem(entry.path)
     if (session_kb_dir := (target_session_dir / "knowledge").resolve()).is_dir():
         for comp_file in list_knowledge_companion_files(session_kb_dir)[:4]:
             add_ecosystem(comp_file)
-    for kb_root_resolved, sub in active_mounted_slices:
-        for comp_file in list_knowledge_companion_files(kb_root_resolved, category=sub):
-            resolved_comp = comp_file.resolve()
-            if resolved_comp.is_relative_to(kb_root_resolved):
-                rel_parts = resolved_comp.relative_to(kb_root_resolved).parts
-                if (
-                    len(rel_parts) >= 2
-                    and f"{rel_parts[0]}/{rel_parts[1]}.md" in shadowed_relpaths
-                ):
-                    continue
-            add_ecosystem(resolved_comp)
-            if len(ecosystem) >= 8:
-                break
+    for kb, sub, _ in agent.mounted_knowledge_slices():
+        for comp_file in list_knowledge_companion_files(kb.directory, category=sub)[:4]:
+            add_ecosystem(comp_file)
 
     return mandatory_capped, tuple(ecosystem[:8])
 
@@ -1301,24 +1088,25 @@ def build_seat_heritage_handoff_lines(
 ) -> tuple[str, ...]:
     """Render unclippable 4D Turn-1 coordinates with `<42KB` (`<=720` line) mandatory slice plans.
 
-    Emits explicit `read_file(StartLine=..., EndLine=...)` slices for the latest slimmed shift
-    (`shift_N`), the `<= 8 KB` all-shift TOC `_lineage_heritage.md` (indexing earlier shifts for
-    selective on-demand reads), the seat's persistent `working_register`, and active primary role
-    anchors on disk, plus a compact (`<= 900 B`) inline preview of the immediate predecessor's
-    final settled conclusion/exchange.
+    Emits explicit parallel `read_file(StartLine=..., EndLine=...)` slices for the latest 3 shifts
+    (`shift_N .. shift_N-2`), the `<= 8 KB` all-shift TOC `_lineage_heritage.md`, the seat's
+    persistent `working_register`, and active primary role anchors on disk, plus a compact
+    (`<= 900 B`) inline preview of the immediate predecessor's final settled conclusion/exchange.
     """
     rows: list[str] = []
-    latest_shift = next((p for p in reversed(bundle.shift_files) if p.is_file()), None)
-    if latest_shift is None and bundle.shift_file is not None and bundle.shift_file.is_file():
-        latest_shift = bundle.shift_file
+    recent_shifts = list(reversed(bundle.shift_files[-3:]))
+    if not recent_shifts and bundle.shift_file is not None and bundle.shift_file.is_file():
+        recent_shifts = [bundle.shift_file]
 
-    if latest_shift is not None:
+    if recent_shifts:
+        slice_plans = "; ".join(format_read_file_slice_plan(p) for p in recent_shifts)
         rows.append(
-            "- Dimension 1 (Latest Shift Archive on Disk; mandatory Turn-1 full `read_file` "
-            f"across every `<42KB` slice for continuity): {format_read_file_slice_plan(latest_shift)}"
+            f"- Dimension 1 (Latest {len(recent_shifts)} Shift Archive(s) on Disk; mandatory Turn-1 "
+            f"parallel `read_file` across every `<42KB` slice for 100% zero-truncation continuity): "
+            f"{slice_plans}"
         )
         _, _, final_entry = _extract_final_shift_entry(
-            latest_shift,
+            recent_shifts[0],
             max_bytes=MAX_INLINE_SETTLEMENT_BYTES,
         )
         if final_entry:
@@ -1331,7 +1119,7 @@ def build_seat_heritage_handoff_lines(
             )
 
     if bundle.lineage_file is not None and bundle.lineage_file.is_file():
-        older_count = max(0, bundle.generation_count - (1 if latest_shift is not None else 0))
+        older_count = max(0, bundle.generation_count - len(recent_shifts))
         older_clause = (
             f"; indexes all turns/nodes of {older_count} earlier shift(s) for selective topic-matched reads"
             if older_count > 0
@@ -1384,8 +1172,8 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
 
     Flushes `_live_heritage.md` immediately and emits explicit `<42KB` (`<=720` line) slice ranges
     for **this active shift's `_live_heritage.md`**, the seat's persistent `working_register`, and
-    active primary role files/standards on disk without re-dumping retired predecessor shifts into
-    the post-compaction `55%` token runway. Strictly returns `()` for zero-context blind `Checker`.
+    active primary role files/standards on disk without re-dumping 3 retired shifts into the
+    post-compaction `55%` token runway. Strictly returns `()` for zero-context blind `Checker`.
     """
     if agent.role_name == "Checker":
         return ()

@@ -22,8 +22,10 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
-from forersi.workflow_runtimes.evaluation.readonly_integrity import ReadonlyIntegrityManifest
+from forersi.workflow_runtimes.evaluation.ladder import (
+    DeterministicEvalContract,
+    ReadonlyIntegrityManifest,
+)
 from forersi.workflow_runtimes.evaluation.report import ExecutionMode
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 
@@ -88,6 +90,7 @@ class PendingConclusionCheckpoint(BaseModel):
     exploration_id: str
     action: NextAction
     analysis_summary: str
+    adopted_conditions: tuple[str, ...] = ()
     publish: bool = True
     reusable_contributions: tuple[str, ...] | None = None
 
@@ -141,7 +144,6 @@ class DeterministicSchedulerCheckpoint(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     contract: DeterministicEvalContract | None = None
-    contract_owner: str | None = None
     readonly_manifest: ReadonlyIntegrityManifest | None = None
     fault_reason: str | None = None
     resident_topology_by_group: dict[str, str] = Field(default_factory=dict)
@@ -186,17 +188,11 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
     pending_closeout_candidate_id: str | None = None
     pending_closeout_hook_due: bool = False
-    pending_promotion_hook_ids: list[str] = Field(default_factory=list)
     pending_stop_condition: str | None = None
     pending_stop_evidence: str | None = None
     pending_closeout_is_finish: bool = False
     coordinator_decision_log: list[str] = Field(default_factory=list)
     coordinator_open_watchpoints: list[str] = Field(default_factory=list)
-    authorized_worker_concurrency_cap: int | None = None
-    authorized_worker_concurrency_cap_revision: int = 0
-    post_baseline_ratio_reviewed: bool = False
-    last_team_ratio_rebalance_elapsed: float | None = None
-    last_team_ratio_review_elapsed: float | None = None
 
     @field_validator("queued_experiments", mode="before")
     @classmethod
@@ -297,18 +293,12 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
     return checkpoint
 
 
-def save_checkpoint(
-    session_directory: Path,
-    checkpoint: TaskDefaultWorkflowCheckpoint | None = None,
-    *,
-    serialized_json: str | None = None,
-) -> None:
-    """Atomically write `<session>/runtime/workflow/checkpoint.json` from a model or pre-serialized JSON."""
-    if serialized_json is None:
-        if checkpoint is None:
-            raise ValueError("save_checkpoint requires either `checkpoint` or `serialized_json`.")
-        serialized_json = checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n"
-    write_private_text(checkpoint_file_path(session_directory), serialized_json)
+def save_checkpoint(session_directory: Path, checkpoint: TaskDefaultWorkflowCheckpoint) -> None:
+    """Atomically write `<session>/runtime/workflow/checkpoint.json`."""
+    write_private_text(
+        checkpoint_file_path(session_directory),
+        checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n",
+    )
 
 
 def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:

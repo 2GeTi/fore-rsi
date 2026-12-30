@@ -17,8 +17,6 @@ from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
-    HARNESS_AMBIENT_API_KEYS,
-    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
     ISOLATED_PROFILE_HARNESSES,
     PROFILE_METADATA_FILENAME,
     SIGNED_OUT_PROFILE_ID,
@@ -30,13 +28,12 @@ from forersi.agent_runtimes.account_profiles import (
     finalize_staged_account_profile,
     inspect_local_harness_account,
     prepare_staged_login_directory,
-    probe_session_api_key_pool,
     remove_isolated_profile_storage,
 )
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
 from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
 from forersi.utils.paths import read_json_object, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
@@ -45,22 +42,17 @@ __all__ = [
     "HARNESS_SUPPORTED_EFFORTS",
     "STANDBY_HARNESS_MODELS",
     "cached_account_auth_probe",
-    "can_open_session_standby",
-    "check_session_api_keys_ready",
     "default_effort_for_harness_model",
     "default_harness_allocation_model",
     "default_harness_effort",
     "default_harness_model",
-    "ensure_session_or_interactive_auth",
     "has_fast_local_harness_credentials",
     "normalize_and_validate_harness_model_effort",
-    "pi_default_model_for_provider",
     "prompt_login_choice",
     "prompt_secret",
     "run_auth_probe",
     "run_interactive_login",
     "run_isolated_or_default_sign_in",
-    "verify_session_api_keys_or_exit",
 ]
 
 CANCELLED_SIGN_IN = "forersi: Sign-in was not completed; session was not started."
@@ -68,7 +60,7 @@ AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
 STANDBY_HARNESS_MODELS: tuple[tuple[CanonicalHarness, str, str], ...] = (
     ("codex", "gpt-5.4", "gpt-5.4"),
     ("claude", "claude-opus-4-6", "claude-sonnet-4-6"),
-    ("antigravity", "gemini-2.5-pro", "gemini-2.5-pro"),
+    ("antigravity", "gemini-4-neon", "gemini-4-neon"),
     ("pi", "gpt-5.4", "gpt-5.4"),
 )
 HARNESS_SUPPORTED_EFFORTS: dict[CanonicalHarness, frozenset[ReasoningEffort]] = {
@@ -127,66 +119,12 @@ def default_harness_model(
     *,
     session_directory: Path | None = None,
 ) -> str | None:
-    """Return ForeRSI's default entry model when `--model` is omitted (`None` = use CLI's own default)."""
-    _ = harness, session_directory
+    """Return ForeRSI's default entry model when `--model` is omitted (`gemini-4-neon` on `agy` OAuth/ADC)."""
+    if normalize_budget_harness_key(harness) == "antigravity" and not _is_agy_api_key_mode(
+        session_directory
+    ):
+        return "gemini-4-neon"
     return None
-
-
-_PI_PROVIDER_PUBLIC_DEFAULT_MODELS: dict[str, str] = {
-    "openai": "openai/gpt-5.4",
-    "openai-codex": "openai-codex/gpt-5.4",
-    "anthropic": "anthropic/claude-sonnet-4-6",
-    "google": "google/gemini-2.5-pro",
-    "google-ai-ultra": "google-ai-ultra/gemini-2.5-pro",
-    "google-gemini-cli": "google-gemini-cli/gemini-2.5-pro",
-    "deepseek": "deepseek/deepseek-reasoner",
-    "openrouter": "openrouter/openai/gpt-5.4",
-    "xai": "xai/grok-3",
-    "groq": "groq/llama-3.3-70b-versatile",
-    "mistral": "mistral/mistral-large-latest",
-    "moonshot": "moonshotai/kimi-k2",
-    "moonshotai": "moonshotai/kimi-k2",
-    "moonshotai-cn": "moonshotai-cn/kimi-k2",
-    "github-copilot": "github-copilot/gpt-5.4",
-}
-
-
-def pi_default_model_for_provider(
-    provider: str,
-    *,
-    config_dir: Path | None = None,
-) -> str | None:
-    """Return a concrete non-Opus `provider/model` slug for Pi `provider` using cached catalogs first."""
-    clean_provider = provider.strip().lower()
-    if not clean_provider:
-        return None
-    if config_dir is not None:
-        for catalog_name in ("models-store.json", "models.json"):
-            catalog = read_json_object(config_dir / catalog_name)
-            if not isinstance(catalog, Mapping):
-                continue
-            providers_map = catalog.get("providers")
-            if isinstance(providers_map, Mapping):
-                prov_entry = providers_map.get(clean_provider)
-                raw_models = prov_entry.get("models") if isinstance(prov_entry, Mapping) else None
-                if isinstance(raw_models, list):
-                    for item in raw_models:
-                        raw_id = (
-                            item.get("id")
-                            if isinstance(item, Mapping)
-                            else (item if isinstance(item, str) else None)
-                        )
-                        if (
-                            isinstance(raw_id, str)
-                            and (cleaned := raw_id.strip())
-                            and "opus" not in cleaned.lower()
-                        ):
-                            return (
-                                cleaned
-                                if cleaned.startswith(f"{clean_provider}/")
-                                else f"{clean_provider}/{cleaned}"
-                            )
-    return _PI_PROVIDER_PUBLIC_DEFAULT_MODELS.get(clean_provider)
 
 
 def default_harness_allocation_model(
@@ -194,33 +132,16 @@ def default_harness_allocation_model(
     *,
     session_directory: Path | None = None,
 ) -> str:
-    """Return a concrete non-Opus fallback model slug derived from probed models or public defaults."""
+    """Return a concrete non-Opus fallback model slug for `harness` when no donor or `--model` exists."""
     norm = normalize_budget_harness_key(harness)
     if norm == "antigravity":
-        if _is_agy_api_key_mode(session_directory):
-            return "gemini-2.5-pro"
-        from forersi.agent_runtimes.antigravity.customizations import agy_healthy_family_model_slugs
-
-        probed_slugs = agy_healthy_family_model_slugs("Gemini", is_api_key=False)
-        return probed_slugs[0] if probed_slugs else "gemini-2.5-pro"
+        return "gemini-2.5-pro" if _is_agy_api_key_mode(session_directory) else "gemini-4-neon"
     if norm == "pi":
-        from forersi.agent_runtimes.account_profiles import (
-            configured_pi_providers,
+        from forersi.agent_runtimes.session_profiles import (
             healthy_family_canonical_slugs,
-            resolve_effective_harness_model,
-            resolve_profile_config_dir,
             summarize_session_model_family_readiness,
         )
 
-        pi_dir = resolve_profile_config_dir("pi")
-        auth_snap = describe_session_auth("pi", session_directory)
-        if auth_snap.mode == "api_key" and auth_snap.healthy_keys:
-            first_provider = auth_snap.healthy_keys[0].provider
-            if mapped := pi_default_model_for_provider(first_provider, config_dir=pi_dir):
-                return mapped
-        effective_pi = resolve_effective_harness_model("pi", None)
-        if effective_pi and "*" not in effective_pi and "/" in effective_pi:
-            return effective_pi
         rows = summarize_session_model_family_readiness(
             session_directory,
             default_harness="pi",
@@ -232,15 +153,10 @@ def default_harness_allocation_model(
                 "pi",
                 family,
                 is_api_key=is_api_key,
-                session_directory=session_directory,
                 default_harness="pi",
             )
             if slugs:
                 return slugs[0]
-        providers = sorted(configured_pi_providers(pi_dir, include_ambient=True))
-        for prov in providers:
-            if mapped := pi_default_model_for_provider(prov, config_dir=pi_dir):
-                return mapped
     for candidate_harness, _, pool_model in STANDBY_HARNESS_MODELS:
         if candidate_harness == norm:
             return pool_model
@@ -427,7 +343,6 @@ async def run_auth_probe(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        start_new_session=(os.name != "nt"),
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
     try:
@@ -435,11 +350,9 @@ async def run_auth_probe(
             stdout, stderr = await process.communicate()
     except BaseException:
         if process.returncode is None:
-            await terminate_process_tree(
-                process,
-                timeout=1.0,
-                assume_pgrp_leader=(os.name != "nt"),
-            )
+            with suppress(ProcessLookupError):
+                process.terminate()
+            await process.wait()
         raise
     assert process.returncode is not None
     return (
@@ -480,7 +393,9 @@ async def run_interactive_login(
         return await process.wait()
     except BaseException:
         if process.returncode is None:
-            await terminate_process_tree(process, timeout=1.0)
+            with suppress(ProcessLookupError):
+                process.terminate()
+            await process.wait()
         raise
     finally:
         with suppress(OSError):
@@ -538,109 +453,6 @@ async def prompt_secret(prompt: str) -> str:
     return value
 
 
-async def check_session_api_keys_ready(
-    harness_name: str,
-    *,
-    model: str | None = None,
-    session_dir: Path | None = None,
-) -> bool | None:
-    """Return `True`/`False` via 1-token probe when session API keys are active, else `None`.
-
-    Called by `can_open_session_standby` and `antigravity.auth_gate.can_open_agy_standby` to
-    short-circuit non-interactive standby checks when the session uses explicit API keys.
-    """
-    snapshot = describe_session_auth(harness_name, session_dir, default_model=model)
-    if snapshot.mode != "api_key":
-        return None
-    report = await probe_session_api_key_pool(
-        harness_name,
-        session_dir,
-        default_model=model,
-        use_cache=True,
-        persist_quarantine=True,
-    )
-    if report.quarantined_verdicts and report.healthy_entries:
-        logger.warning("{}", report.format_quarantine_notice(is_zh=False))
-    return bool(report.healthy_entries)
-
-
-async def verify_session_api_keys_or_exit(
-    harness_name: str,
-    *,
-    model: str | None = None,
-    session_dir: Path | None = None,
-) -> bool:
-    """Verify active session API keys with 1-token probes; return `False` outside key mode.
-
-    Called by `ensure_session_or_interactive_auth` and `antigravity.auth_gate` before starting
-    a workflow session. Raises `SystemExit` with a formatted failure summary when key mode is
-    active but zero healthy keys remain.
-    """
-    snapshot = describe_session_auth(harness_name, session_dir, default_model=model)
-    if snapshot.mode != "api_key":
-        return False
-    report = await probe_session_api_key_pool(
-        harness_name,
-        session_dir,
-        default_model=model,
-        use_cache=True,
-        persist_quarantine=True,
-    )
-    if not report.healthy_entries:
-        raise SystemExit(f"forersi: {report.format_failure_summary(is_zh=False)}")
-    if report.quarantined_verdicts:
-        logger.warning("{}", report.format_quarantine_notice(is_zh=False))
-    return True
-
-
-async def can_open_session_standby(
-    harness_name: str,
-    executable: Path | None,
-    oauth_probe: Callable[[Path], Awaitable[bool]],
-    *,
-    model: str | None = None,
-    session_dir: Path | None = None,
-    extra_exceptions: tuple[type[BaseException], ...] = (),
-) -> bool:
-    """Shared non-interactive standby check probing session API keys first, then `oauth_probe`."""
-    if executable is None:
-        return False
-    try:
-        if (
-            keys_ok := await check_session_api_keys_ready(
-                harness_name,
-                model=model,
-                session_dir=session_dir,
-            )
-        ) is not None:
-            return keys_ok
-        return await oauth_probe(executable)
-    except (OSError, SystemExit, *extra_exceptions):
-        return False
-
-
-async def ensure_session_or_interactive_auth(
-    harness_name: str,
-    executable: Path,
-    oauth_probe: Callable[[Path], Awaitable[bool]],
-    *,
-    sign_in_fn: Callable[[dict[str, str]], Awaitable[bool]],
-    model: str | None = None,
-    session_dir: Path | None = None,
-) -> None:
-    """Shared session-key -> session-OAuth-pool -> isolated/default interactive sign-in guard."""
-    if await verify_session_api_keys_or_exit(
-        harness_name,
-        model=model,
-        session_dir=session_dir,
-    ):
-        return
-    if await oauth_probe(executable):
-        return
-    if not await run_isolated_or_default_sign_in(harness_name, sign_in_fn):
-        raise SystemExit(CANCELLED_SIGN_IN)
-
-
 def has_fast_local_harness_credentials(harness_key: str) -> tuple[bool, bool]:
     """Return `(cli_installed, has_local_credentials)` in `<3ms` without spawning subprocesses."""
     snapshot = inspect_local_harness_account(harness_key)
@@ -667,18 +479,7 @@ async def run_isolated_or_default_sign_in(
             staging_dir = prepare_staged_login_directory(harness_name)
             child_env = apply_harness_profile_environment(harness_name, staging_dir=staging_dir)
         else:
-            default_sign_in_unsets: dict[str, str | None] = dict.fromkeys(
-                (
-                    *HARNESS_AMBIENT_API_KEYS.get(harness_name, ()),
-                    *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS.get(harness_name, ()),
-                    *(("AGY_ADC_AUTH",) if harness_name == "antigravity" else ()),
-                )
-            )
-            child_env = apply_harness_profile_environment(
-                harness_name,
-                profile_id="default",
-                extra_overrides=default_sign_in_unsets,
-            )
+            child_env = apply_harness_profile_environment(harness_name, profile_id="default")
             if harness_name != "claude":
                 default_harness_config_dir(harness_name).mkdir(
                     mode=0o700, parents=True, exist_ok=True

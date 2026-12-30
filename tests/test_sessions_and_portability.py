@@ -31,10 +31,12 @@ from forersi.sessions.manager import (
     read_session_bindings,
     stop_inactive_session,
 )
-from forersi.sessions.portability.relocation import rebase_relocated_session_directory
-from forersi.sessions.remote_mirror.protocol import read_next_protocol_frame
-from forersi.sessions.remote_mirror.session import RemoteSessionMirror
-from forersi.sessions.remote_mirror.storage import local_mirror_identity
+from forersi.sessions.portability import rebase_relocated_session_directory
+from forersi.sessions.remote_mirror import (
+    RemoteSessionMirror,
+    local_mirror_identity,
+    read_next_protocol_frame,
+)
 from forersi.sessions.remote_responder import REMOTE_HOST_RESOURCES_RELATIVE_PATH
 from forersi.ui.tui.work_progress.session.resource_status import read_resource_telemetry
 from forersi.utils.paths import write_private_text
@@ -42,13 +44,6 @@ from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.task import Task
-from forersi.workflow_runtimes.runtime.session_records import (
-    read_workflow_session,
-    resume_request_path,
-    session_directory,
-    session_record_path,
-    stop_request_path,
-)
 
 from .conftest import SANDBOX_ID_ENV, ForersiSandbox, wait_until_async
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
@@ -69,7 +64,7 @@ def test_cli_list_stop_dead_pid_and_delete_prunes_worktrees(
     session_name = "lifecycle-cli"
     output_dir = isolated_forersi_sandbox.output_dir
     cache_dir = isolated_forersi_sandbox.cache_dir
-    session_dir = session_directory(output_dir, session_name)
+    session_dir = WorkflowRunner.session_directory(output_dir, session_name)
     runtime_dir = session_dir / "runtime"
     runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     bind_session_storage(session_name, output_dir)
@@ -88,7 +83,7 @@ def test_cli_list_stop_dead_pid_and_delete_prunes_worktrees(
     readonly_pack.chmod(0o444)
     readonly_pack.parent.chmod(0o555)
 
-    record_file = session_record_path(output_dir, session_name)
+    record_file = WorkflowRunner.session_record_path(output_dir, session_name)
     write_private_text(
         record_file,
         json.dumps(
@@ -165,7 +160,7 @@ async def test_orphaned_workflow_runner_exits_without_resurrecting_storage(
 
     session_name = "orphan-session"
     output_dir = isolated_forersi_sandbox.output_dir
-    session_dir = session_directory(output_dir, session_name)
+    session_dir = WorkflowRunner.session_directory(output_dir, session_name)
     runner = WorkflowRunner(
         AbandonProbeWorkflow,
         WorkflowConfig(workflow_name="abandon-probe"),
@@ -349,7 +344,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert ExplorationPool(mirror.mirror_directory, read_only=True).get("0").name == (
                 "Remote Baseline"
             )
-            mirrored_rec = read_workflow_session(mirror.mirror_directory)
+            mirrored_rec = WorkflowRunner.read_workflow_session(mirror.mirror_directory)
             assert mirrored_rec is not None and mirrored_rec.get("remote_ssh_target") == "gpu-host"
             remote_host_file = mirror.mirror_directory / REMOTE_HOST_RESOURCES_RELATIVE_PATH
             assert remote_host_file.is_file()
@@ -368,23 +363,17 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert missing_telemetry.host.disk_total_gib == 0.0
 
             # Verify control forwarding pauses while an incremental multi-chunk batch is open.
-            mirror.apply_delta_frame(
-                {"type": "delta", "batch_complete": False, "updates": {}},
-                initial=False,
+            mirror.batch_in_progress = True
+            write_private_text(
+                WorkflowRunner.stop_request_path(mirror.mirror_directory), "finish\n"
             )
-            assert mirror.batch_in_progress is True
-            write_private_text(stop_request_path(mirror.mirror_directory), "finish\n")
             await mirror.forward_local_controls()
-            assert stop_request_path(mirror.mirror_directory).is_file()
+            assert WorkflowRunner.stop_request_path(mirror.mirror_directory).is_file()
             assert not (remote_runtime / ".stop-request").exists()
 
             # Unlocking the batch forwards `push_task_revision`, `clear_task_stop`, `stop_request`,
             # and `resume_request` over live stdio to `remote_responder.py`, which applies them in order.
-            mirror.apply_delta_frame(
-                {"type": "delta", "batch_complete": True, "updates": {}},
-                initial=False,
-            )
-            assert mirror.batch_in_progress is False
+            mirror.batch_in_progress = False
             mirrored_root_stop = mirror.mirror_directory / "runtime" / "task" / "stop.json"
             assert mirrored_root_stop.is_file()
             mirrored_root_stop.unlink()
@@ -392,7 +381,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 mirror.mirror_directory / "runtime" / "task" / "revision_1.json",
                 '{"revision_number": 1}\n',
             )
-            write_private_text(resume_request_path(mirror.mirror_directory), "1\n")
+            write_private_text(WorkflowRunner.resume_request_path(mirror.mirror_directory), "1\n")
             await mirror.forward_local_controls()
 
             assert mirror.process is not None
@@ -423,8 +412,8 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
 
             assert acked_cmds == expected_root_acks
             assert not (remote_runtime / "task" / "stop.json").exists()
-            assert not stop_request_path(mirror.mirror_directory).exists()
-            assert not resume_request_path(mirror.mirror_directory).exists()
+            assert not WorkflowRunner.stop_request_path(mirror.mirror_directory).exists()
+            assert not WorkflowRunner.resume_request_path(mirror.mirror_directory).exists()
             assert (remote_runtime / "task" / "revision_1.json").read_text(
                 encoding="utf-8"
             ) == '{"revision_number": 1}\n'
@@ -540,7 +529,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 inner_mirror_dir / "runtime" / "task" / "revision_2.json",
                 '{"revision_number": 2}\n',
             )
-            write_private_text(stop_request_path(inner_mirror_dir), "pause\n")
+            write_private_text(WorkflowRunner.stop_request_path(inner_mirror_dir), "pause\n")
             await mirror.forward_local_controls()
             inner_acks: list[str] = []
             try:

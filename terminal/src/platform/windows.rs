@@ -529,8 +529,8 @@ use windows_sys::{
                 IsWow64Process2, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
                 TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
                 DETACHED_PROCESS, PROCESS_BASIC_INFORMATION, PROCESS_INFORMATION,
-                PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-                PROCESS_TERMINATE, PROCESS_VM_READ, STARTUPINFOW, THREAD_SUSPEND_RESUME,
+                PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+                STARTUPINFOW, THREAD_SUSPEND_RESUME,
             },
         },
         UI::{
@@ -1084,95 +1084,43 @@ pub(crate) fn configure_status_command(process: &mut std::process::Command) {
     process.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
 }
 
-fn create_kill_on_close_job() -> std::io::Result<HANDLE> {
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let limits_size = match u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()) {
-        Ok(size) => size,
-        Err(_) => {
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(std::io::Error::other("job limits size exceeds u32"));
-        }
-    };
-    if unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(),
-            limits_size,
-        )
-    } == 0
-    {
-        let error = std::io::Error::last_os_error();
-        unsafe {
-            CloseHandle(job);
-        }
-        return Err(error);
-    }
-    Ok(job)
-}
-
-/// Kill-on-close Win32 Job Object bounding a Windows PTY pane and all its descendants.
-pub(crate) struct PaneProcessJob {
-    job: usize,
-}
-
-impl PaneProcessJob {
-    pub(crate) fn attach(pid: u32) -> std::io::Result<Self> {
-        if pid == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "pane process id is zero",
-            ));
-        }
-        let job = create_kill_on_close_job()?;
-        let Some(process) = ProcessHandle::open(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE) else {
-            let error = std::io::Error::last_os_error();
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(error);
-        };
-        if unsafe { AssignProcessToJobObject(job, process.0) } == 0 {
-            let error = std::io::Error::last_os_error();
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(error);
-        }
-        Ok(Self { job: job as usize })
-    }
-
-    fn terminate(&mut self) {
-        if self.job != 0 {
-            unsafe {
-                CloseHandle(self.job as HANDLE);
-            }
-            self.job = 0;
-        }
-    }
-}
-
-impl Drop for PaneProcessJob {
-    fn drop(&mut self) {
-        self.terminate();
-    }
-}
-
 pub(crate) struct StatusCommandGuard {
     job: usize,
 }
 
 impl StatusCommandGuard {
     pub(crate) fn new(child: &tokio::process::Child) -> std::io::Result<Self> {
-        let job = create_kill_on_close_job()?;
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let limits_size = match u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()) {
+            Ok(size) => size,
+            Err(_) => {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return Err(std::io::Error::other("job limits size exceeds u32"));
+            }
+        };
+        if unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                limits_size,
+            )
+        } == 0
+        {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                CloseHandle(job);
+            }
+            return Err(error);
+        }
 
         let Some(process) = child.raw_handle() else {
             unsafe {
@@ -2693,7 +2641,7 @@ pub fn signal_processes(pids: &[u32], signal: Signal) {
     }
 
     for &pid in pids {
-        let Some(process) = ProcessHandle::open(pid, PROCESS_TERMINATE) else {
+        let Some(process) = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
             continue;
         };
         unsafe {

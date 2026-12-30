@@ -11,8 +11,10 @@ from contextlib import suppress
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
-from forersi.agent_runtimes.pane_state import (
+from forersi.agent_runtimes.base_runtime import (
+    AGENT_SEAT_TOOL_CALLS_METADATA_KEY,
     AGENT_STATE_METADATA_KEY,
+    AGENT_TOOL_CALLS_METADATA_KEY,
     AGENT_WAIT_TARGET_METADATA_KEY,
     member_pane_key,
 )
@@ -27,12 +29,11 @@ from forersi.utils.terminal import (
     remove_terminal_pane,
     report_terminal_metadata,
 )
+from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 from forersi.workflow_runtimes.monitoring.member_snapshot import (
-    materialize_saved_member_specs,
     read_preserved_pause_member_states,
     resolve_effective_member_state,
 )
-from forersi.workflow_runtimes.monitoring.member_tool_counts import count_member_tool_calls
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -74,6 +75,10 @@ async def sync_workflow_sidebar_panes(
                 await agent.agent_runtime.publish_agent_state_to_pane(
                     eff_state,
                     tool_calls=live_steps,
+                    seat_tool_calls=workflow.accumulated_seat_tool_calls(
+                        group.workgroup_name,
+                        agent.agent_name,
+                    ),
                     wait_target=workflow.effective_sidebar_wait_target(agent, eff_state),
                 )
 
@@ -104,11 +109,7 @@ async def sync_workflow_sidebar_panes(
     inner_prefix = workflow.subworkflow_pane_prefix or ""
     uninstantiated_by_pair: dict[tuple[str, str], Mapping[str, object]] = {
         (str(entry.get("workgroup") or ""), str(entry.get("agent") or "")): entry
-        for entry in materialize_saved_member_specs(
-            workflow,
-            workflow.uninstantiated_member_state_specs(),
-            paused_all=workflow.standby,
-        )
+        for entry in workflow.uninstantiated_member_state_entries(paused_all=workflow.standby)
         if entry.get("workgroup") and entry.get("agent")
     }
     desired_by_key: dict[str, tuple[str, str, str]] = {}
@@ -166,26 +167,28 @@ async def sync_workflow_sidebar_panes(
             else set()
         )
 
-        def _resolve_saved_step_counts() -> dict[tuple[str, str], int]:
+        def _resolve_saved_step_tokens() -> dict[tuple[str, str], str]:
             pairs = {(wg_name, ag_name) for _, (wg_name, ag_name, _) in desired_by_key.items()} | {
                 (wg_name, ag_name) for _, _, wg_name, ag_name, _, _ in stale_candidates
             }
             return {
-                pair: count_member_tool_calls(workflow.session_directory, pair[0], pair[1])
+                pair: str(count_member_tool_calls(workflow.session_directory, pair[0], pair[1]))
                 for pair in pairs
             }
 
-        step_counts_by_pair = (
-            await asyncio.to_thread(_resolve_saved_step_counts)
+        step_tokens_by_pair = (
+            await asyncio.to_thread(_resolve_saved_step_tokens)
             if (desired_by_key or stale_candidates)
             else {}
         )
-        for (wg_name, ag_name), step_cnt in step_counts_by_pair.items():
-            workflow.member_tool_call_counts[f"{wg_name}/{ag_name}"] = step_cnt
+        for (wg_name, ag_name), step_tok in step_tokens_by_pair.items():
+            if step_tok.isdecimal():
+                workflow.member_tool_call_counts[f"{wg_name}/{ag_name}"] = int(step_tok)
 
         updates = []
         for pane_key, (wg_name, ag_name, target_state) in desired_by_key.items():
-            target_steps = step_counts_by_pair.get((wg_name, ag_name), 0)
+            target_steps = step_tokens_by_pair.get((wg_name, ag_name), "0")
+            target_seat_steps = str(workflow.accumulated_seat_tool_calls(wg_name, ag_name))
             existing = panes_by_key.get(pane_key)
             if existing is not None:
                 pane_id = existing.get("pane_id")
@@ -195,7 +198,21 @@ async def sync_workflow_sidebar_panes(
                 current_state = (
                     tokens.get(AGENT_STATE_METADATA_KEY) if isinstance(tokens, Mapping) else None
                 )
-                if current_state != target_state:
+                current_steps = (
+                    tokens.get(AGENT_TOOL_CALLS_METADATA_KEY)
+                    if isinstance(tokens, Mapping)
+                    else None
+                )
+                current_seat_steps = (
+                    tokens.get(AGENT_SEAT_TOOL_CALLS_METADATA_KEY)
+                    if isinstance(tokens, Mapping)
+                    else None
+                )
+                if (
+                    current_state != target_state
+                    or current_steps != target_steps
+                    or current_seat_steps != target_seat_steps
+                ):
                     updates.append(
                         report_terminal_metadata(
                             workflow.terminal_session_name,
@@ -203,6 +220,8 @@ async def sync_workflow_sidebar_panes(
                             pane_id,
                             {
                                 AGENT_STATE_METADATA_KEY: target_state,
+                                AGENT_TOOL_CALLS_METADATA_KEY: target_steps,
+                                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: target_seat_steps,
                                 AGENT_WAIT_TARGET_METADATA_KEY: "",
                             },
                         )
@@ -227,6 +246,8 @@ async def sync_workflow_sidebar_panes(
                 "forersi_group_order": workgroup_order(wg_name),
                 "forersi_member": ag_name,
                 AGENT_STATE_METADATA_KEY: target_state,
+                AGENT_TOOL_CALLS_METADATA_KEY: target_steps,
+                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: target_seat_steps,
             }
             if inner_prefix:
                 pane_tokens["forersi_inner_session"] = inner_prefix
@@ -244,7 +265,6 @@ async def sync_workflow_sidebar_panes(
                     model_label=model_label,
                     live_headless=False,
                     hydrate_full=((wg_name, ag_name) in saved_pairs),
-                    tool_calls=target_steps,
                 )
             )
 
@@ -269,6 +289,9 @@ async def sync_workflow_sidebar_panes(
                             pane_id,
                             {
                                 AGENT_STATE_METADATA_KEY: "retired",
+                                AGENT_TOOL_CALLS_METADATA_KEY: step_tokens_by_pair.get(
+                                    (wg_name, ag_name), "0"
+                                ),
                             },
                         )
                     )

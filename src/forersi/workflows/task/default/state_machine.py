@@ -21,7 +21,7 @@ from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
 
 if TYPE_CHECKING:
-    from .explorer_agent import ExplorerAgent
+    from .tools import ExplorerAgent
 
 __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
@@ -52,16 +52,6 @@ class ExplorerStep(StrEnum):
     def is_external_wait(self) -> bool:
         """Return `True` for zero-token passive waits on `Experimenter` or blind `Checker`."""
         return self in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK)
-
-    @property
-    def requires_active_item(self) -> bool:
-        """Return `True` for node-bound steps that require a live `slot.active_item_id`."""
-        return self in (
-            ExplorerStep.IMPLEMENT_AND_PROBE,
-            ExplorerStep.AWAIT_EXPERIMENT,
-            ExplorerStep.CONCLUDE_EXPLORATION,
-            ExplorerStep.BLIND_CHECK,
-        )
 
 
 class ExperimenterStep(StrEnum):
@@ -122,7 +112,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.SELECT_DIRECTION,
-            purpose="Verify feasibility via a <15s read-only premise/call-chain probe when applicable, then route to study or register one cohesive falsifiable hypothesis, foundation, or synthesis node #k.",
+            purpose="Verify feasibility via a <15s read-only premise/call-chain probe when applicable, then route to study or register one cohesive falsifiable hypothesis, stepping stone, or synthesis node #k.",
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
                 {
@@ -168,7 +158,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         ),
         StepSpec(
             state=ExplorerStep.CONCLUDE_EXPLORATION,
-            purpose="Reconcile raw artifacts against pre-run targets and advance, promote into unified `mature` after blind Checker verification, or retire.",
+            purpose="Reconcile raw artifacts against pre-run targets and advance, promote (including zero-extra-burn adopted_conditions=[] stepping stones and bugfixes), or retire.",
             template="explorer/conclude_exploration.j2",
             exit_tools=frozenset({"submit_next_action"}),
             allowed_next=frozenset(
@@ -273,6 +263,7 @@ class PendingConclusionSubmission:
     exploration_id: str
     action: NextAction
     analysis_summary: str
+    adopted_conditions: tuple[str, ...]
     publish: bool
     reusable_contributions: tuple[str, ...] | None = None
 

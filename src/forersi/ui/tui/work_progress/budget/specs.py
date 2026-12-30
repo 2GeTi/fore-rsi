@@ -5,14 +5,12 @@
 
 from __future__ import annotations
 
-import math
 import re
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
-from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from rich.text import Text
 
@@ -22,11 +20,7 @@ from forersi.agent_runtimes.account_profiles import (
     configured_pi_providers,
     format_compact_eta_seconds,
 )
-from forersi.agent_runtimes.authentication import (
-    default_effort_for_harness_model,
-    default_harness_allocation_model,
-    normalize_and_validate_harness_model_effort,
-)
+from forersi.agent_runtimes.authentication import default_harness_effort
 from forersi.agent_runtimes.quota_monitor import AccountQuota, QuotaReading
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.ui.tui.work_progress.i18n import (
@@ -35,22 +29,21 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_ROSE,
     display_harness_badge,
 )
-from forersi.ui.tui.work_progress.panels.text_format import display_cell_len
+from forersi.ui.tui.work_progress.panels.detail_widgets import display_cell_len
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 
 __all__ = [
     "ALL_HARNESS_KEYS",
     "DEFAULT_HARNESS_MODELS",
     "LEAD_REVIEW_ROLES",
-    "BudgetLimitKind",
     "adjust_allocations_concurrency",
     "append_standby_harness_spec",
-    "apply_budget_limit_delta",
     "build_agy_hybrid_role_spec",
     "build_backend_preset_role_spec",
+    "bump_budget_limit_value",
     "count_active_role_slots",
     "format_account_quota",
     "format_allocation_spec",
@@ -66,11 +59,9 @@ __all__ = [
     "resolve_migrated_entry_harness_updates",
 ]
 
-type BudgetLimitKind = Literal["time", "cost", "token", "pause_cost"]
-
 ALL_HARNESS_KEYS: tuple[str, ...] = ("antigravity", "codex", "claude", "pi")
 DEFAULT_HARNESS_MODELS: dict[str, str] = {
-    "antigravity": "gemini-2.5-pro",
+    "antigravity": "gemini-4-neon",
     "codex": "gpt-5.4",
     "claude": "claude-sonnet-4-6",
     "pi": "gpt-5.4",
@@ -93,173 +84,23 @@ ALLOC_TOKEN_RE = re.compile(
 )
 
 
-def _allocation_spec_key(
-    allocation: AgentAllocation,
-    *,
-    default_harness: str,
-) -> tuple[str, str, str]:
-    """Return canonical `(harness_badge, model, effort)` grouping key for `allocation`."""
-    harness_raw = allocation.harness or default_harness
-    model_name = allocation.model.strip()
-    effective_effort = allocation.effort
-    if effective_effort is None:
-        effective_effort = default_effort_for_harness_model(harness_raw, model_name)
-    return (
-        display_harness_badge(harness_raw),
-        model_name,
-        (effective_effort or "").strip().lower(),
-    )
-
-
-def _has_allocation_shard_metadata(allocations: Sequence[AgentAllocation]) -> bool:
-    """Return `True` when any entry carries per-seat specialty/skills/knowledge or distinct caps."""
-    if any(a.specialty.strip() or a.skills or a.knowledge for a in allocations):
-        return True
-    return len({(a.max_subagents, a.elastic_slots) for a in allocations}) > 1
-
-
-def _claim_prior_allocations_for_chunk(
-    *,
-    harness_value: AgentHarness,
-    model: str,
-    effort: ReasoningEffort | None,
-    quota_value: int | Literal["unlimited"],
-    available_priors: list[AgentAllocation],
-    exact_key: tuple[str, str, str] | None,
-    default_harness: str,
-    default_subagents: int | None,
-    default_elastic: bool | None,
-) -> list[AgentAllocation]:
-    """Expand one parsed spec chunk back into `AgentAllocation` entries while preserving per-seat metadata."""
-    base_update = {"harness": harness_value, "model": model, "effort": effort}
-
-    def _fresh(
-        quota: int | Literal["unlimited"],
-        *,
-        subagents: int | None = default_subagents,
-        elastic: bool | None = default_elastic,
-    ) -> AgentAllocation:
-        return AgentAllocation(
-            harness=harness_value,
-            model=model,
-            effort=effort,
-            quota=quota,
-            max_subagents=subagents,
-            elastic_slots=elastic,
-        )
-
-    matched_indices = [
-        idx
-        for idx, prior in enumerate(available_priors)
-        if exact_key is None
-        or _allocation_spec_key(prior, default_harness=default_harness) == exact_key
-    ]
-    matched = [available_priors[idx] for idx in matched_indices]
-    if not matched or (exact_key is None and not _has_allocation_shard_metadata(matched)):
-        return [_fresh(quota_value)]
-
-    if quota_value == "unlimited":
-        for idx in reversed(matched_indices):
-            available_priors.pop(idx)
-        if len(matched) == 1 or any(item.quota == "unlimited" for item in matched):
-            return [
-                item.model_copy(
-                    update={
-                        **base_update,
-                        "quota": "unlimited" if len(matched) == 1 else item.quota,
-                    }
-                )
-                for item in matched
-            ]
-        return [
-            _fresh(
-                "unlimited", subagents=matched[0].max_subagents, elastic=matched[0].elastic_slots
-            )
-        ]
-
-    if quota_value == 0:
-        if exact_key is not None:
-            for idx in reversed(matched_indices):
-                available_priors.pop(idx)
-            if len(matched) == 1:
-                return [matched[0].model_copy(update={**base_update, "quota": 0})]
-        return [_fresh(0)]
-
-    if len(matched) == 1 and (
-        exact_key is not None
-        or matched[0].quota == "unlimited"
-        or int(matched[0].quota) <= quota_value
-    ):
-        return [
-            available_priors.pop(matched_indices[0]).model_copy(
-                update={**base_update, "quota": quota_value}
-            )
-        ]
-
-    if not _has_allocation_shard_metadata(matched):
-        for idx in reversed(matched_indices):
-            available_priors.pop(idx)
-        return [matched[0].model_copy(update={**base_update, "quota": quota_value})]
-
-    expanded: list[AgentAllocation] = []
-    remaining = quota_value
-    consumed_indices: list[int] = []
-    for idx in matched_indices:
-        if remaining <= 0:
-            break
-        prior = available_priors[idx]
-        if prior.quota == "unlimited":
-            expanded.append(prior.model_copy(update={**base_update, "quota": remaining}))
-            consumed_indices.append(idx)
-            remaining = 0
-            break
-        prior_quota = int(prior.quota)
-        if prior_quota <= 0:
-            continue
-        take = min(prior_quota, remaining)
-        expanded.append(prior.model_copy(update={**base_update, "quota": take}))
-        if take == prior_quota:
-            consumed_indices.append(idx)
-        else:
-            available_priors[idx] = prior.model_copy(update={"quota": prior_quota - take})
-        remaining -= take
-    for idx in reversed(consumed_indices):
-        available_priors.pop(idx)
-    if remaining > 0:
-        expanded.append(
-            _fresh(remaining, subagents=matched[0].max_subagents, elastic=matched[0].elastic_slots)
-        )
-    return expanded
-
-
 def parse_role_allocations_spec(
     raw: str,
     *,
     default_harness: str,
     prior_allocations: list[AgentAllocation],
-    session_directory: Path | None = None,
-    allow_all_zero: bool = False,
 ) -> list[AgentAllocation]:
     """Parse `harness/model@effort x quota, ...` back into validated `AgentAllocation` entries."""
     chunks = [chunk.strip() for chunk in re.split(r"[,;]+", raw) if chunk.strip()]
     if not chunks:
         raise ValueError("Each role requires at least one model allocation.")
     default_subagents = prior_allocations[0].max_subagents if prior_allocations else None
-    default_elastic = prior_allocations[0].elastic_slots if prior_allocations else None
-    parsed_chunks: list[
-        tuple[
-            AgentHarness,
-            str,
-            ReasoningEffort | None,
-            int | Literal["unlimited"],
-            tuple[str, str, str],
-        ]
-    ] = []
+    parsed_allocations: list[AgentAllocation] = []
     for chunk in chunks:
         match = ALLOC_TOKEN_RE.match(chunk)
         if match is None:
             raise ValueError(
-                f"Cannot parse allocation {chunk!r} (expected e.g. agy/gemini-2.5-pro x 3)"
+                f"Cannot parse allocation {chunk!r} (expected e.g. agy/gemini-4-neon@high x 3)"
             )
         raw_harness, raw_model, raw_effort, raw_quota = match.groups()
         badge = display_harness_badge(raw_harness or default_harness)
@@ -267,125 +108,49 @@ def parse_role_allocations_spec(
         harness_value: AgentHarness = (
             "agy" if canonical_harness == "antigravity" else canonical_harness
         )
-        model_name = raw_model.strip()
-        model_default_effort = default_effort_for_harness_model(
-            canonical_harness,
-            model_name,
-            session_directory=session_directory,
-        )
         matching_prior_effort = next(
             (
                 prior.effort
                 for prior in prior_allocations
                 if canonical_harness_name(prior.harness or default_harness) == canonical_harness
-                and prior.effort is not None
             ),
             None,
         )
-        explicit_effort: ReasoningEffort | None = None
-        if raw_effort is not None:
-            effort_lower = raw_effort.strip().lower()
-            if effort_lower not in VALID_EFFORTS:
-                raise ValueError(
-                    f"Unknown effort {effort_lower!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
-                )
-            explicit_effort = cast("ReasoningEffort", effort_lower)
-        inherited_default_effort = (
-            matching_prior_effort if matching_prior_effort is not None else model_default_effort
-        )
-        norm_model, effort_value = normalize_and_validate_harness_model_effort(
-            canonical_harness,
-            model_name,
-            explicit_effort,
-            default_effort=inherited_default_effort,
-            session_directory=session_directory,
-        )
-        effort_text = (effort_value or "").strip().lower()
-        quota_value: int | Literal["unlimited"] = (
+        effort_text = (
+            raw_effort or matching_prior_effort or default_harness_effort(canonical_harness)
+        ).strip().lower()
+        if effort_text not in VALID_EFFORTS:
+            raise ValueError(
+                f"Unknown effort {effort_text!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
+            )
+        quota_value: int | str = (
             1
             if raw_quota is None
             else ("unlimited" if raw_quota.lower() in ("unlimited", "∞") else int(raw_quota))
         )
-        parsed_chunks.append(
-            (harness_value, norm_model, effort_value, quota_value, (badge, norm_model, effort_text))
-        )
-
-    available_priors = list(prior_allocations)
-    resolved_by_chunk: list[list[AgentAllocation] | None] = [None] * len(parsed_chunks)
-    for idx, (harness_value, model_name, effort_value, quota_value, spec_key) in enumerate(
-        parsed_chunks
-    ):
-        if any(
-            _allocation_spec_key(prior, default_harness=default_harness) == spec_key
-            for prior in available_priors
-        ):
-            subagent_cap = next(
-                (prior.max_subagents for prior in prior_allocations if prior.model == model_name),
-                default_subagents,
-            )
-            resolved_by_chunk[idx] = _claim_prior_allocations_for_chunk(
-                harness_value=harness_value,
-                model=model_name,
-                effort=effort_value,
-                quota_value=quota_value,
-                available_priors=available_priors,
-                exact_key=spec_key,
-                default_harness=default_harness,
-                default_subagents=subagent_cap,
-                default_elastic=default_elastic,
-            )
-
-    for idx, (harness_value, model_name, effort_value, quota_value, _spec_key) in enumerate(
-        parsed_chunks
-    ):
-        if resolved_by_chunk[idx] is not None:
-            continue
         subagent_cap = next(
-            (prior.max_subagents for prior in prior_allocations if prior.model == model_name),
+            (prior.max_subagents for prior in prior_allocations if prior.model == raw_model),
             default_subagents,
         )
-        resolved_by_chunk[idx] = _claim_prior_allocations_for_chunk(
-            harness_value=harness_value,
-            model=model_name,
-            effort=effort_value,
-            quota_value=quota_value,
-            available_priors=available_priors,
-            exact_key=None,
-            default_harness=default_harness,
-            default_subagents=subagent_cap,
-            default_elastic=default_elastic,
+        parsed_allocations.append(
+            AgentAllocation(
+                harness=harness_value,
+                model=raw_model.strip(),
+                effort=cast("ReasoningEffort", effort_text),
+                quota=cast("Any", quota_value),
+                max_subagents=subagent_cap,
+            )
         )
-
-    parsed_allocations: list[AgentAllocation] = []
-    for chunk_allocs in resolved_by_chunk:
-        if chunk_allocs:
-            parsed_allocations.extend(chunk_allocs)
-    if not allow_all_zero and all(allocation.quota == 0 for allocation in parsed_allocations):
-        raise ValueError("Each role requires at least one active slot (quota > 0 or unlimited).")
     return parsed_allocations
 
 
-def format_allocation_spec(
-    allocations: Sequence[AgentAllocation],
-    *,
-    default_harness: str,
-) -> str:
-    """Format role `AgentAllocation` list into concise human syntax, folding repeated specs into `x N`."""
-    grouped_order: list[tuple[str, str, str]] = []
-    grouped_quotas: dict[tuple[str, str, str], int | Literal["unlimited"]] = {}
-    for allocation in allocations:
-        key = _allocation_spec_key(allocation, default_harness=default_harness)
-        if key not in grouped_quotas:
-            grouped_order.append(key)
-            grouped_quotas[key] = allocation.quota
-        elif grouped_quotas[key] == "unlimited" or allocation.quota == "unlimited":
-            grouped_quotas[key] = "unlimited"
-        else:
-            grouped_quotas[key] = int(grouped_quotas[key]) + int(allocation.quota)
+def format_allocation_spec(allocations: list[AgentAllocation], *, default_harness: str) -> str:
+    """Format role `AgentAllocation` list into concise human syntax (`agy/model@high x 3`)."""
     return ", ".join(
-        f"{badge}/{model}{f'@{effort}' if effort else ''} x "
-        f"{'∞' if grouped_quotas[(badge, model, effort)] == 'unlimited' else grouped_quotas[(badge, model, effort)]}"
-        for badge, model, effort in grouped_order
+        f"{display_harness_badge(a.harness or default_harness)}/{a.model}@"
+        f"{a.effort or default_harness_effort(a.harness or default_harness)} x "
+        f"{'∞' if a.quota == 'unlimited' else a.quota}"
+        for a in allocations
     )
 
 
@@ -435,12 +200,7 @@ def build_agy_hybrid_role_spec(
     role_name: str,
     current_allocations: Sequence[AgentAllocation],
 ) -> tuple[str, str]:
-    """Build `(spec_text, slot_count_label)` for an Antigravity hybrid preset from probed models."""
-    from forersi.agent_runtimes.antigravity.customizations import (
-        agy_healthy_family_model_slugs,
-        agy_model_supported_efforts,
-    )
-
+    """Build `(spec_text, slot_count_label)` for `1 Carbon@medium + (N-1) Neon@high` hybrid `agy`."""
     total_slots = max(
         1,
         sum(
@@ -448,28 +208,13 @@ def build_agy_hybrid_role_spec(
             for allocation in current_allocations
         ),
     )
-    probed = agy_healthy_family_model_slugs("Gemini", is_api_key=False)
-    primary = probed[0] if probed else "gemini-2.5-pro"
-    secondary = probed[1] if len(probed) >= 2 else primary
-
-    def _fmt(slug: str, preferred_effort: str) -> str:
-        efforts = agy_model_supported_efforts(slug)
-        if efforts:
-            tier = (
-                preferred_effort
-                if preferred_effort in efforts
-                else ("high" if "high" in efforts else "medium")
-            )
-            return f"agy/{slug}@{tier}"
-        return f"agy/{slug}"
-
     lowered_role = role_name.strip().lower()
-    if lowered_role == "explorer" and total_slots >= 2 and secondary != primary:
-        spec = f"{_fmt(secondary, 'medium')} x 1, {_fmt(primary, 'high')} x {total_slots - 1}"
+    if lowered_role == "explorer" and total_slots >= 2:
+        spec = f"agy/gemini-4-carbon@medium x 1, agy/gemini-4-neon@high x {total_slots - 1}"
     elif lowered_role in ("supervisor", "maintainer"):
-        spec = f"{_fmt(secondary, 'medium')} x {total_slots}"
+        spec = f"agy/gemini-4-carbon@medium x {total_slots}"
     else:
-        spec = f"{_fmt(primary, 'high')} x {total_slots}"
+        spec = f"agy/gemini-4-neon@high x {total_slots}"
     return spec, str(total_slots)
 
 
@@ -482,12 +227,12 @@ def build_backend_preset_role_spec(
     pool_model: str,
     lead_effort: str | None = None,
     pool_effort: str | None = None,
-    session_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Build `(spec_text, slot_count_label)` rebinding `role_name` onto `harness_alias`."""
     canonical_harness = normalize_budget_harness_key(harness_alias)
     badge = display_harness_badge(canonical_harness)
     total_quota: int | str = 0
+    default_effort = default_harness_effort(canonical_harness)
     prior_same_harness = next(
         (
             a.effort
@@ -496,6 +241,7 @@ def build_backend_preset_role_spec(
         ),
         None,
     )
+    effort = prior_same_harness or default_effort
     for allocation in current_allocations:
         if allocation.quota == "unlimited":
             total_quota = "unlimited"
@@ -504,46 +250,22 @@ def build_backend_preset_role_spec(
     quota_label = "∞" if total_quota == "unlimited" else str(max(1, int(total_quota)))
     is_lead = role_name.strip().lower() in LEAD_REVIEW_ROLES
     chosen_model = lead_model if is_lead else pool_model
-    model_default_effort = default_effort_for_harness_model(
-        canonical_harness,
-        chosen_model,
-        session_directory=session_directory,
-    )
-    explicit_effort = lead_effort if is_lead else pool_effort
     chosen_effort = (
-        explicit_effort
-        if explicit_effort
-        else (
-            None if model_default_effort is None else (prior_same_harness or model_default_effort)
-        )
+        lead_effort
+        if (is_lead and lead_effort)
+        else (pool_effort if (not is_lead and pool_effort) else effort)
     )
-    effort_suffix = f"@{chosen_effort}" if chosen_effort else ""
-    return f"{badge}/{chosen_model}{effort_suffix} x {quota_label}", quota_label
+    return f"{badge}/{chosen_model}@{chosen_effort} x {quota_label}", quota_label
 
 
-def append_standby_harness_spec(
-    raw_spec: str,
-    harness_alias: str,
-    *,
-    session_directory: Path | None = None,
-) -> str:
+def append_standby_harness_spec(raw_spec: str, harness_alias: str) -> str:
     """Append an `x 0` standby failover slot for `harness_alias` if not already present."""
     canonical_harness = normalize_budget_harness_key(harness_alias)
-    model_name = (
-        default_harness_allocation_model(canonical_harness, session_directory=session_directory)
-        if canonical_harness in ("antigravity", "pi")
-        else DEFAULT_HARNESS_MODELS.get(canonical_harness, "gpt-5.4")
-    )
+    model_name = DEFAULT_HARNESS_MODELS.get(canonical_harness, "gpt-5.4")
     badge = display_harness_badge(canonical_harness)
     if f"{badge}/" in raw_spec:
         return raw_spec
-    effort = default_effort_for_harness_model(
-        canonical_harness,
-        model_name,
-        session_directory=session_directory,
-    )
-    effort_suffix = f"@{effort}" if effort else ""
-    standby_spec = f"{badge}/{model_name}{effort_suffix} x 0"
+    standby_spec = f"{badge}/{model_name}@{default_harness_effort(canonical_harness)} x 0"
     existing = raw_spec.strip()
     return f"{existing}, {standby_spec}" if existing else standby_spec
 
@@ -595,40 +317,44 @@ def infer_active_harness_model(
     return None
 
 
-def apply_budget_limit_delta(
-    limit_kind: BudgetLimitKind,
-    delta: float | None,
+def bump_budget_limit_value(
+    action_id: str,
     raw_value: str,
     *,
     elapsed_seconds: float,
     spent_usd: float,
     used_tokens: int,
-) -> str:
-    """Compute the next input text for a typed budget limit bump (`delta > 0`) or clear (`delta=None`)."""
-    if delta is None:
-        return ""
-    if limit_kind == "pause_cost":
-        parsed_pause_usd: float | None = None
-        with suppress(ValueError):
-            parsed_pause_usd = parse_usd_input(raw_value)
-        return f"{round((parsed_pause_usd or 0.0) + delta, 2):g}"
-    if limit_kind == "time":
+) -> tuple[Literal["time", "cost", "token"], str] | None:
+    """Compute the next input text for quick budget bump and clear actions, or `None` if unmatched."""
+    clear_kinds: dict[str, Literal["time", "cost", "token"]] = {
+        "clear-time": "time",
+        "clear-cost": "cost",
+        "clear-token": "token",
+    }
+    if clear_kind := clear_kinds.get(action_id):
+        return clear_kind, ""
+    if action_id in ("bump-time-2h", "bump-time-6h"):
+        delta_hours = 2.0 if action_id == "bump-time-2h" else 6.0
         parsed_seconds: float | None = None
         with suppress(ValueError):
             parsed_seconds = parse_duration_input(raw_value)
         base_seconds = max(parsed_seconds or 0.0, elapsed_seconds)
-        return format_duration_input(base_seconds + delta)
-    if limit_kind == "cost":
+        return "time", format_duration_input(base_seconds + delta_hours * 3600.0)
+    if action_id in ("bump-cost-200", "bump-cost-500"):
+        delta_usd = 200.0 if action_id == "bump-cost-200" else 500.0
         parsed_usd: float | None = None
         with suppress(ValueError):
             parsed_usd = parse_usd_input(raw_value)
         base_usd = max(parsed_usd or 0.0, spent_usd)
-        return f"{round(base_usd + delta, 2):g}"
-    parsed_tokens: int | None = None
-    with suppress(ValueError):
-        parsed_tokens = parse_token_input(raw_value)
-    base_tokens = max(parsed_tokens or 0, used_tokens)
-    return format_token_input(base_tokens + round(delta))
+        return "cost", f"{round(base_usd + delta_usd, 2):g}"
+    if action_id in ("bump-token-500m", "bump-token-2b"):
+        delta_tokens = 500_000_000 if action_id == "bump-token-500m" else 2_000_000_000
+        parsed_tokens: int | None = None
+        with suppress(ValueError):
+            parsed_tokens = parse_token_input(raw_value)
+        base_tokens = max(parsed_tokens or 0, used_tokens)
+        return "token", format_token_input(base_tokens + delta_tokens)
+    return None
 
 
 def parse_duration_input(raw: str) -> float | None:
@@ -638,8 +364,8 @@ def parse_duration_input(raw: str) -> float | None:
         return None
     if re.fullmatch(r"\d+(?:\.\d+)?", cleaned):
         numeric_value = float(cleaned)
-        if not math.isfinite(numeric_value) or numeric_value <= 0:
-            raise ValueError("Time budget must be a finite positive duration or blank.")
+        if numeric_value <= 0:
+            raise ValueError("Time budget must be positive or blank.")
         return numeric_value
     total_seconds = 0.0
     position = 0
@@ -651,7 +377,7 @@ def parse_duration_input(raw: str) -> float | None:
         total_seconds += (
             float(match.group(1)) * {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}[unit]
         )
-    if cleaned[position:].strip() or not math.isfinite(total_seconds) or total_seconds <= 0:
+    if cleaned[position:].strip() or total_seconds <= 0:
         raise ValueError(f"Invalid duration format: {raw!r} (examples: 6h, 90m, 1h30m)")
     return round(total_seconds, 1)
 
@@ -665,7 +391,7 @@ def parse_usd_input(raw: str) -> float | None:
         numeric_value = float(cleaned)
     except ValueError as exc:
         raise ValueError(f"Invalid USD budget: {raw!r}") from exc
-    if not math.isfinite(numeric_value) or numeric_value <= 0:
+    if numeric_value <= 0:
         raise ValueError("USD budget must be greater than 0 or blank.")
     return round(numeric_value, 4)
 
@@ -679,10 +405,7 @@ def parse_token_input(raw: str) -> int | None:
     if match is None:
         raise ValueError(f"Invalid token budget: {raw!r} (examples: 500M, 2B)")
     multiplier = {"": 1, "k": 1_000, "m": 1_000_000, "b": 1_000_000_000}[match.group(2)]
-    scaled_tokens = float(match.group(1)) * multiplier
-    if not math.isfinite(scaled_tokens) or scaled_tokens <= 0:
-        raise ValueError("Token budget must be greater than 0 or blank.")
-    total_tokens = round(scaled_tokens)
+    total_tokens = round(float(match.group(1)) * multiplier)
     if total_tokens <= 0:
         raise ValueError("Token budget must be greater than 0 or blank.")
     return total_tokens
@@ -784,7 +507,8 @@ def format_backup_profile_quota(
             configured_pi_providers(
                 profile.config_directory,
                 include_ambient=(profile.profile_id == "default"),
-            )
+            ),
+            key=lambda item: (0 if item == "google-ai-ultra" else 1, item),
         )
         if providers and not (
             set(providers) & {"deepseek", "openrouter", "moonshot", "moonshotai", "moonshotai-cn"}
@@ -922,50 +646,53 @@ def _render_wide_backup_readings(
         else:
             grouped[index_by_family[family]][1].append(row)
 
-    formatted_groups: list[tuple[str, list[tuple[str, str, str, str]]]] = []
-    for family, items in grouped:
-        formatted_items: list[tuple[str, str, str, str]] = []
-        for row in items:
-            amount = _format_reading_amount(row)
-            formatted_items.append(
-                (
-                    _format_window_duration(row.minutes, is_zh=is_zh),
-                    f"剩余 {amount}" if is_zh else f"{amount} left",
-                    _format_reset_runway_clause(row.resets_at, is_zh=is_zh, narrow=False, now=now),
-                    _reading_amount_style(row),
-                )
-            )
-        formatted_groups.append((family, formatted_items))
-
-    has_family = any(family for family, _ in formatted_groups)
+    has_family = any(family for family, _ in grouped)
     family_width = (
-        max(12, *(display_cell_len(family) + 2 for family, _ in formatted_groups if family))
+        max(12, *(display_cell_len(family) + 2 for family, _ in grouped if family))
         if has_family
         else 0
     )
-    col0_formatted = [items[0] for _, items in formatted_groups if len(items) > 1]
-    dur0_width = max((display_cell_len(d) + 1 for d, _, _, _ in col0_formatted if d), default=5)
-    bal0_width = max((display_cell_len(b) + 1 for _, b, _, _ in col0_formatted), default=11)
-    rst0_width = max((display_cell_len(r) for _, _, r, _ in col0_formatted), default=19)
+    col0_Formatted: list[tuple[str, str, str]] = []
+    for _, items in grouped:
+        if len(items) > 1:
+            r0 = items[0]
+            d0 = _format_window_duration(r0.minutes, is_zh=is_zh)
+            a0 = _format_reading_amount(r0)
+            b0 = f"剩余 {a0}" if is_zh else f"{a0} left"
+            rst0 = _format_reset_runway_clause(r0.resets_at, is_zh=is_zh, narrow=False, now=now)
+            col0_Formatted.append((d0, b0, rst0))
+    dur0_width = max((display_cell_len(d) + 1 for d, _, _ in col0_Formatted if d), default=5)
+    bal0_width = max((display_cell_len(b) + 1 for _, b, _ in col0_Formatted), default=11)
+    rst0_width = max((display_cell_len(r) for _, _, r in col0_Formatted), default=19)
 
     out = Text()
-    for row_idx, (family, items) in enumerate(formatted_groups):
+    for row_idx, (family, items) in enumerate(grouped):
         if row_idx:
             out.append("\n")
         if family_width:
             _append_padded(out, family, family_width, style="bold" if family else "")
-        for col_idx, (duration, balance, reset, amount_style) in enumerate(items):
+        for col_idx, row in enumerate(items):
             if col_idx:
                 out.append("   ")
+            duration = _format_window_duration(row.minutes, is_zh=is_zh)
+            amount = _format_reading_amount(row)
+            balance = f"剩余 {amount}" if is_zh else f"{amount} left"
+            reset = _format_reset_runway_clause(
+                row.resets_at,
+                is_zh=is_zh,
+                narrow=False,
+                now=now,
+            )
+
             if col_idx == 0 and len(items) > 1:
                 if duration:
                     _append_padded(out, duration, dur0_width, style="dim")
-                _append_padded(out, balance, bal0_width, style=amount_style)
+                _append_padded(out, balance, bal0_width, style=_reading_amount_style(row))
                 _append_padded(out, reset, rst0_width, style="dim")
             else:
                 if duration:
                     out.append(f"{duration} ", style="dim")
-                out.append(balance, style=amount_style)
+                out.append(balance, style=_reading_amount_style(row))
                 if reset:
                     out.append(f" {reset}", style="dim")
     return out

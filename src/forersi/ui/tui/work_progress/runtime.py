@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 import forersi
-from forersi.utils.paths import replace_path, safe_expanduser, write_private_text
+from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.terminal import run_terminal
 
 __all__ = [
@@ -196,10 +196,9 @@ def consume_staged_runtime_pythonpath() -> None:
     for raw_entry in raw_pythonpath.split(os.pathsep):
         if not raw_entry:
             continue
-        candidate = safe_expanduser(raw_entry)
-        if candidate is not None and (
-            candidate.name == PROGRESS_RUNTIME_DIR_NAME
-            or (active_runtime is not None and candidate == active_runtime)
+        candidate = Path(raw_entry).expanduser()
+        if candidate.name == PROGRESS_RUNTIME_DIR_NAME or (
+            active_runtime is not None and candidate == active_runtime
         ):
             continue
         kept_entries.append(raw_entry)
@@ -293,15 +292,11 @@ def progress_runtime_stamp_path(entry_path: Path | None) -> Path | None:
 
 
 def installed_ui_package_mtime_ns() -> int:
-    """Return the latest `st_mtime_ns` across `forersi/__init__.py` and `ui/tui/work_progress/**/*.py|*.tcss`."""
+    """Return the latest `st_mtime_ns` across `forersi/__init__.py` and `ui/tui/work_progress/**/*.py`."""
     pkg_init = Path(forersi.__file__).resolve()
     ui_dir = pkg_init.parent / "ui" / "tui" / "work_progress"
-    candidates: list[Path] = [pkg_init]
-    if ui_dir.is_dir():
-        candidates.extend(ui_dir.rglob("*.py"))
-        candidates.extend(ui_dir.rglob("*.tcss"))
     latest = 0
-    for candidate in candidates:
+    for candidate in (pkg_init, *(ui_dir.rglob("*.py") if ui_dir.is_dir() else ())):
         try:
             latest = max(latest, candidate.stat().st_mtime_ns)
         except OSError:

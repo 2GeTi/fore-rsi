@@ -9,12 +9,12 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field
 
-from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -38,7 +38,6 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     active_candidate_id: str | None = None
     blind_check_candidate_id: str | None = None
     active_mode: Literal["evolve", "audit", "review_pr"] = "evolve"
-    locked_mode: Literal["evolve", "audit", "review_pr"] | None = None
     active_scope: Literal["small_local", "major_structural"] = "major_structural"
     allow_remote_pr_actions: bool = False
     current_stage: str = "scope_and_design"

@@ -37,12 +37,10 @@ VALID_ROLE_ACTIVITY_KINDS: frozenset[str] = frozenset(
 __all__ = [
     "BASELINE_ID",
     "VALID_ROLE_ACTIVITY_KINDS",
-    "AgentState",
     "RequiredText",
     "RoleActivityKind",
     "SingleLineText",
     "WorkflowState",
-    "WorkflowValidationError",
 ]
 
 # Built-in and custom workflows register the initial unedited configuration as exploration `#0`.
@@ -86,49 +84,3 @@ class WorkflowState(StrEnum):
     FAILED = "failed"
     INTERRUPTED = "interrupted"
     UNKNOWN = "unknown"
-
-
-class AgentState(StrEnum):
-    """Execution states published by workflow agents to `AgentScheduler` and terminal panes."""
-
-    READY = "ready"
-    QUEUED = "queued"
-    RUNNING = "running"
-    WAITING = "waiting"
-    SLEEPING = "sleeping"
-    PAUSING = "pausing"
-    PAUSED = "paused"
-    QUOTA_EXHAUSTED = "quota_exhausted"
-    RETIRED = "retired"
-    FAILED = "failed"
-
-    @property
-    def is_terminal(self) -> bool:
-        """Return whether this member is closed (`RETIRED`) or permanently faulted (`FAILED`)."""
-        return self in (AgentState.RETIRED, AgentState.FAILED)
-
-    @property
-    def is_paused_like(self) -> bool:
-        """Return whether this member is suspended in place (`PAUSED` or `QUOTA_EXHAUSTED`)."""
-        return self in (AgentState.PAUSED, AgentState.QUOTA_EXHAUSTED)
-
-    @property
-    def is_dispatchable_idle(self) -> bool:
-        """Return whether this member is resting idle and ready to lease (`READY`/`WAITING`/`SLEEPING`)."""
-        return self in (AgentState.READY, AgentState.WAITING, AgentState.SLEEPING)
-
-    @property
-    def can_start_queued_turn(self) -> bool:
-        """Return whether a queued workflow dispatch transitions this member into `RUNNING`."""
-        return self in (
-            AgentState.READY,
-            AgentState.QUEUED,
-            AgentState.WAITING,
-            AgentState.SLEEPING,
-            AgentState.PAUSED,
-            AgentState.QUOTA_EXHAUSTED,
-        )
-
-
-class WorkflowValidationError(ValueError):
-    """Intentional workflow submission rejection raised by `validate_*` hooks without rolling back overlays."""

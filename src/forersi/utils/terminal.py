@@ -35,9 +35,6 @@ __all__ = [
     "can_subscribe_terminal_events",
     "clamp_dormant_text_to_json_budget",
     "ensure_terminal_pane",
-    "focus_terminal_agent",
-    "get_terminal_agent",
-    "get_terminal_pane",
     "is_forersi_socket_path",
     "json_wire_byte_len",
     "list_terminal_panes",
@@ -46,7 +43,6 @@ __all__ = [
     "report_terminal_metadata",
     "run_terminal",
     "send_terminal_agent_keys",
-    "start_terminal_agent",
     "submit_terminal_agent_prompt",
     "subscribe_terminal_events",
     "terminal_attached_clients",
@@ -240,7 +236,8 @@ async def call_terminal_rpc_or_stdin(
         if error.returncode == 2 and "herdr api call" not in combined:
             raise RuntimeError(
                 "The installed ForeRSI terminal executable is outdated and lacks `api call` "
-                f"stdin JSON-RPC support. Reinstall ForeRSI (`{_reinstall_forersi_command()}`)."
+                "stdin JSON-RPC support. Reinstall ForeRSI "
+                "(`uv tool install --python 3.13 --reinstall -e .`)."
             ) from error
         raise
     parsed = json.loads(proc.stdout or "{}")
@@ -346,112 +343,15 @@ async def read_terminal_agent(
     return proc.stdout or ""
 
 
-async def focus_terminal_agent(session: str, *, target: str) -> None:
-    """Focus interactive terminal agent `target` via pooled socket RPC or CLI fallback."""
-    rpc_focused = await call_terminal_rpc(
-        session,
-        "agent.focus",
-        {"target": target},
-    )
-    if rpc_focused is None:
-        await run_terminal(
-            ["agent", "focus", target],
-            session,
-            capture_output=True,
-        )
-
-
-async def start_terminal_agent(
-    session: str,
-    *,
-    name: str,
-    kind: str,
-    pane_id: str,
-    command: Sequence[str],
-) -> None:
-    """Start managed CLI `command` inside `pane_id` via pooled socket RPC or CLI fallback."""
-    rpc_started = await call_terminal_rpc(
-        session,
-        "agent.start",
-        {
-            "name": name,
-            "kind": kind,
-            "pane_id": pane_id,
-            "managed_executable": command[0],
-            "args": list(command[1:]),
-        },
-    )
-    if rpc_started is None:
-        await run_terminal(
-            [
-                "agent",
-                "start",
-                name,
-                "--kind",
-                kind,
-                "--pane",
-                pane_id,
-                "--managed-executable",
-                command[0],
-                "--no-wait",
-                "--",
-                *command[1:],
-            ],
-            session,
-            capture_output=True,
-        )
-
-
-async def get_terminal_agent(session: str, *, target: str) -> dict[str, object] | None:
-    """Return the `agent.get` descriptor for `target`, or `None` when stopped or absent."""
-    try:
-        rpc_res = await call_terminal_rpc(
-            session,
-            "agent.get",
-            {"target": target},
-        )
-    except subprocess.CalledProcessError:
-        return None
-    if rpc_res is not None:
-        agent = rpc_res.get("agent")
-    else:
-        try:
-            result = await run_terminal(
-                ["agent", "get", target],
-                session,
-                capture_output=True,
-            )
-        except subprocess.CalledProcessError:
-            return None
-        parsed = json.loads(result.stdout) if result.stdout else {}
-        raw_result = parsed.get("result") if isinstance(parsed, Mapping) else None
-        agent = raw_result.get("agent") if isinstance(raw_result, Mapping) else None
-    return dict(agent) if isinstance(agent, Mapping) else None
-
-
-async def get_terminal_pane(session: str, *, pane_id: str) -> dict[str, object] | None:
-    """Return the `pane.get` descriptor for `pane_id` over Unix RPC, or `None` if unavailable."""
-    payload = await call_terminal_rpc(
-        session,
-        "pane.get",
-        {"pane_id": pane_id},
-    )
-    pane = payload.get("pane") if isinstance(payload, Mapping) else None
-    return dict(pane) if isinstance(pane, Mapping) else None
-
-
 async def wait_terminal_agent(
     session: str,
     *,
     target: str,
-    until_ready: bool = False,
     until_stopped: bool = False,
     timeout_ms: int | None = None,
 ) -> dict[str, object]:
     """Wait for terminal agent `target` state transition via pooled socket RPC or CLI fallback."""
     params: dict[str, object] = {"target": target}
-    if until_ready:
-        params["until_ready"] = True
     if until_stopped:
         params["until_stopped"] = True
     if timeout_ms is not None:
@@ -460,8 +360,6 @@ async def wait_terminal_agent(
     if rpc_result is not None:
         return rpc_result
     arguments = ["agent", "wait", target]
-    if until_ready:
-        arguments.append("--until-ready")
     if until_stopped:
         arguments.append("--until-stopped")
     if timeout_ms is not None:
@@ -733,21 +631,6 @@ def terminal_command(arguments: list[str], session: str | None = None) -> list[s
         command.extend(["--session", session])
     command.extend(arguments)
     return command
-
-
-@cache
-def _reinstall_forersi_command() -> str:
-    """Return an install-mode-accurate ForeRSI reinstall command based on PEP 610 `direct_url.json`."""
-    try:
-        raw = distribution("forersi").read_text("direct_url.json")
-        if raw:
-            parsed = json.loads(raw)
-            dir_info = parsed.get("dir_info") if isinstance(parsed, dict) else None
-            if isinstance(dir_info, dict) and dir_info.get("editable") is True:
-                return "uv tool install --python 3.13 --reinstall -e ."
-    except Exception:
-        pass
-    return "uv tool install --reinstall forersi"
 
 
 @cache

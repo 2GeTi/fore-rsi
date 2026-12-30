@@ -7,15 +7,12 @@ from __future__ import annotations
 
 import os
 import tempfile
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
-from forersi.utils.paths import safe_expanduser
-
 if TYPE_CHECKING:
-    from tyro.conf import Positional, Suppress, arg
+    from tyro.conf import Positional, arg
 
 __all__ = [
     "AgentConfig",
@@ -26,7 +23,6 @@ __all__ = [
     "ReasoningEffort",
     "UiLanguage",
     "WorkflowConfig",
-    "WorkspacePermission",
     "read_ui_language",
     "session_index_path",
     "ui_language_path",
@@ -39,17 +35,6 @@ type AgentHarness = Literal["pi", "codex", "claude", "agy", "antigravity"]
 type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]
 type ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 type UiLanguage = Literal["en", "zh"]
-type WorkspacePermission = Literal["read_only", "read_exec", "read_write"]
-
-
-def _expanded_path_exists(raw_path: str) -> bool:
-    """Return whether `raw_path` expands to an existing path without failing on invalid tildes."""
-    expanded = safe_expanduser(raw_path)
-    if expanded is None:
-        return False
-    with suppress(OSError):
-        return expanded.exists()
-    return False
 
 
 @dataclass
@@ -64,11 +49,9 @@ class AgentConfig:
     effort: ReasoningEffort | None = None
     max_subagents: int | None = DEFAULT_MAX_SUBAGENTS
     auto_compact_tokens: int = AUTO_COMPACT_TOKENS
-    workspace_permission: WorkspacePermission = "read_write"
     specialty: str = ""
     skills: tuple[str, ...] = ()
     knowledge: tuple[str, ...] = ()
-    environment_variables: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -115,7 +98,7 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="knowledge", prefix_name=False, help_behavior_hint=""),
     ] = ()
-    # Optional isolated OAuth account profile subset `[<harness>:]<profile_id>[,...]`, seat pin `<seat>=<profile_id>`, or subscription expiry `<profile_id>@expires=<YYYY-MM-DD|none>`.
+    # Optional isolated OAuth account profile ID(s), `[<harness>:]<profile_id>[,...]` subset, or `[<harness>:]<seat>=<profile_id>` bindings enabled for this session.
     account_profiles: Annotated[
         tuple[str, ...],
         arg(name="account-profile", prefix_name=False, help_behavior_hint=""),
@@ -139,15 +122,6 @@ class WorkflowConfig:
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
     # Automatically resume a quota-paused session on rolling quota reset and recover unexpected host kills.
     auto_resume_on_quota_reset: Annotated[bool, arg(prefix_name=False)] = False
-    # Pause cleanly after spending this many additional USD in the current run or resume segment (one-shot, host runtime only).
-    pause_after_cost: Annotated[
-        float | None,
-        arg(name="pause-after-cost", metavar="USD", prefix_name=False, help_behavior_hint=""),
-    ] = None
-    # Internal carrier for top-level run `--budget` USD cap (applied to TaskConstraints.cost_budget).
-    cost_budget: Suppress[float | None] = None
-    # Internal carrier for top-level run `--timeout` wall-clock seconds (applied to TaskConstraints.time_budget).
-    time_budget: Suppress[float | None] = None
 
     def __post_init__(self) -> None:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""
@@ -155,7 +129,11 @@ class WorkflowConfig:
             raise ValueError("--max-attempts must be at least 1.")
         normalized_refs: list[str] = []
         for entry in self.references:
-            parts = (entry,) if "," not in entry or _expanded_path_exists(entry) else entry.split(",")
+            parts = (
+                (entry,)
+                if "," not in entry or Path(entry).expanduser().exists()
+                else entry.split(",")
+            )
             for part in parts:
                 cleaned = part.strip()
                 if cleaned and cleaned not in normalized_refs:
@@ -163,7 +141,11 @@ class WorkflowConfig:
         self.references = tuple(normalized_refs)
         normalized_skills: list[str] = []
         for entry in self.skills:
-            parts = (entry,) if "," not in entry or _expanded_path_exists(entry) else entry.split(",")
+            parts = (
+                (entry,)
+                if "," not in entry or Path(entry).expanduser().exists()
+                else entry.split(",")
+            )
             for part in parts:
                 cleaned = part.strip()
                 if cleaned and cleaned not in normalized_skills:
@@ -171,7 +153,11 @@ class WorkflowConfig:
         self.skills = tuple(normalized_skills)
         normalized_kbs: list[str] = []
         for entry in self.knowledge:
-            parts = (entry,) if "," not in entry or _expanded_path_exists(entry) else entry.split(",")
+            parts = (
+                (entry,)
+                if "," not in entry or Path(entry).expanduser().exists()
+                else entry.split(",")
+            )
             for part in parts:
                 cleaned = part.strip()
                 if cleaned and cleaned not in normalized_kbs:
@@ -242,12 +228,12 @@ class Config:
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
     # Exit with status 0 instead of 3 when Layer-2 walkthrough reports RISK without BLOCKED (`forersi check` only).
     allow_risk: Annotated[bool, arg(name="allow-risk", prefix_name=False)] = False
-    # Wall-clock time limit in seconds (session time_budget on `run`, or Layer-2 walkthrough timeout on `forersi check`).
+    # Wall-clock timeout in seconds for the Layer-2 cognitive walkthrough (`forersi check` only).
     timeout: Annotated[
         float | None,
         arg(name="timeout", metavar="SECONDS", prefix_name=False, help_behavior_hint=""),
     ] = None
-    # Maximum estimated model spend in USD (session cost_budget on `run`, or Layer-2 cap on `forersi check` with `pi`).
+    # Maximum estimated model spend in USD for the Layer-2 cognitive walkthrough (`forersi check` on `pi` only).
     budget: Annotated[
         float | None,
         arg(name="budget", metavar="USD", prefix_name=False, help_behavior_hint=""),

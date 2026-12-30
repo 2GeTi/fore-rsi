@@ -45,19 +45,21 @@ from forersi.agent_runtimes.account_profiles import (
     active_account_profile_id,
     active_account_profile_stamp,
     clear_profile_quota_exhaustion,
-    describe_session_oauth_pool,
     earliest_profile_quota_reset,
     extract_quota_reset_timestamp,
     format_compact_eta_seconds,
     harness_model_matches_quota_key,
-    has_healthy_session_oauth_profile,
     infer_harnesses_from_quota_text,
     inspect_local_harness_account,
-    list_session_enabled_profiles,
     models_match_quota_key,
     profile_exhausted_models,
 )
 from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
+from forersi.agent_runtimes.session_profiles import (
+    describe_session_oauth_pool,
+    has_healthy_session_oauth_profile,
+    list_session_enabled_profiles,
+)
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.sessions.location import (
     current_host_name,
@@ -65,11 +67,7 @@ from forersi.sessions.location import (
     read_session_workflow_record,
 )
 from forersi.utils.paths import read_json_object, write_private_text
-from forersi.utils.process import (
-    BACKGROUND_PROCESS_FLAGS,
-    process_create_time,
-    reap_detached_popen_in_background,
-)
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
     read_latest_task_revision,
@@ -79,7 +77,6 @@ from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
     "AUTH_STOP_KEYWORDS",
-    "PRESERVE_PAUSE_AT_COST_ENV_VAR",
     "QUOTA_AUTO_RESUME_GRACE_JITTER_SECONDS",
     "QUOTA_AUTO_RESUME_GRACE_SECONDS",
     "ROLLING_QUOTA_KEYWORDS",
@@ -103,8 +100,6 @@ __all__ = [
     "stop_detached_recovery_helpers",
 ]
 
-PRESERVE_PAUSE_AT_COST_ENV_VAR = "FORERSI_PRESERVE_PAUSE_AT_COST"
-
 QUOTA_MEMBER_MODEL_RE = re.compile(
     r"(?:Model quota or billing limit reached on\s+([^\s(:.,]+)(?:\s*\(([^)]+)\))?"
     r"|Model quota or billing limit reached for all configured\s+([A-Za-z0-9_-]+)\s+models"
@@ -119,10 +114,6 @@ HOST_CRASH_RECOVERY_RECORD_NAME = ".host-crash-recovery.json"
 HOST_GUARDIAN_POLL_SECONDS = 15.0
 WATCHER_POLL_JITTER_RANGE: tuple[float, float] = (0.80, 1.25)
 MAX_ZERO_PROGRESS_HOST_RECOVERIES = 3
-HOST_CRASH_RECOVERY_BACKOFF_BASE_SECONDS = 5.0
-HOST_CRASH_RECOVERY_BACKOFF_MAX_SECONDS = 60.0
-MAX_DETACHED_RESUME_SPAWN_ATTEMPTS = 3
-DETACHED_RESUME_SPAWN_BACKOFF_BASE_SECONDS = 2.0
 
 
 def quota_auto_resume_grace_seconds(
@@ -229,15 +220,8 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
             json.dumps(build_helper_lock_payload(process.pid, wf_sig=list(workflow_signature)))
             + "\n",
         )
-        reap_detached_popen_in_background(process)
         return True
-    except OSError as error:
-        logger.warning(
-            "Failed to spawn detached quota resume watcher for {} in {}: {}",
-            session_name,
-            session_directory,
-            error,
-        )
+    except OSError:
         return False
 
 
@@ -266,18 +250,15 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
     ):
         return False
 
-    # Break import cycle with workflow_runtimes.runtime.session_records.
-    from forersi.workflow_runtimes.runtime.session_records import (
-        has_valid_process_identity,
-        matching_workflow_process,
-    )
+    # Break import cycle with workflow_runtimes.workflow_runner.
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     host_pid = raw_record.get("pid")
     host_created_at = raw_record.get("process_created_at")
-    if not has_valid_process_identity(host_pid, host_created_at):
+    if not WorkflowRunner.has_valid_process_identity(host_pid, host_created_at):
         return False
     assert isinstance(host_pid, int) and isinstance(host_created_at, int | float)
-    if matching_workflow_process(host_pid, float(host_created_at)) is None:
+    if WorkflowRunner.matching_workflow_process(host_pid, float(host_created_at)) is None:
         return False
 
     lock_path = resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_GUARDIAN_LOCK_NAME
@@ -316,31 +297,18 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
             lock_path,
             json.dumps(build_helper_lock_payload(process.pid, host_identity=host_identity)) + "\n",
         )
-        reap_detached_popen_in_background(process)
         return True
-    except OSError as error:
-        logger.warning(
-            "Failed to spawn detached host guardian for {} in {}: {}",
-            session_name,
-            resolved_directory,
-            error,
-        )
+    except OSError:
         return False
 
 
-def spawn_detached_session_resume(
-    session_name: str,
-    output_dir: Path,
-    *,
-    preserve_pause_at_cost: bool = False,
-) -> bool:
+def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
     """Launch `forersi resume --detach` for standalone `session_name` in a background process."""
     resolved_output = output_dir.resolve()
     if resolved_output.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         return False
-    extra_env = {PRESERVE_PAUSE_AT_COST_ENV_VAR: "1"} if preserve_pause_at_cost else None
     try:
-        process = subprocess.Popen(
+        subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -353,53 +321,16 @@ def spawn_detached_session_resume(
                 str(resolved_output),
             ],
             cwd=tempfile.gettempdir(),
-            env=detached_recovery_process_env(extra=extra_env),
+            env=detached_recovery_process_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
-        reap_detached_popen_in_background(process)
         return True
-    except OSError as error:
-        logger.warning(
-            "Failed to spawn detached session resume for {} in {}: {}",
-            session_name,
-            resolved_output,
-            error,
-        )
+    except OSError:
         return False
-
-
-def _spawn_detached_session_resume_with_backoff(
-    session_name: str,
-    output_dir: Path,
-    *,
-    preserve_pause_at_cost: bool = False,
-) -> bool:
-    """Retry `spawn_detached_session_resume` with bounded exponential backoff on transient OS errors."""
-    for attempt in range(MAX_DETACHED_RESUME_SPAWN_ATTEMPTS):
-        if spawn_detached_session_resume(
-            session_name,
-            output_dir,
-            preserve_pause_at_cost=preserve_pause_at_cost,
-        ):
-            return True
-        if attempt + 1 < MAX_DETACHED_RESUME_SPAWN_ATTEMPTS:
-            delay = (
-                DETACHED_RESUME_SPAWN_BACKOFF_BASE_SECONDS
-                * (2**attempt)
-                * random.uniform(*WATCHER_POLL_JITTER_RANGE)
-            )
-            time.sleep(delay)
-    logger.error(
-        "Exhausted {} attempts to spawn detached session resume for {} in {}; stopping helper.",
-        MAX_DETACHED_RESUME_SPAWN_ATTEMPTS,
-        session_name,
-        output_dir,
-    )
-    return False
 
 
 def stop_detached_recovery_helpers(session_directory: Path) -> None:
@@ -476,7 +407,7 @@ def effective_quota_auto_resume_enabled(
 def quota_auto_resume_preference(session_directory: Path) -> bool | None:
     """Return explicit `auto_resume_on_quota_reset` boolean for `session_directory`, or `None` when unset.
 
-    `WorkflowRunner._write_session_record` writes default `"auto_resume_on_quota_reset": false` into
+    `WorkflowRunner.write_session_record` writes default `"auto_resume_on_quota_reset": false` into
     every session's `runtime/workflow.json` while `TaskConstraints.auto_resume_on_quota_reset` stays
     `null` until configured. Treat `workflow.json` `false` as an explicit opt-out only when marked
     `"auto_resume_configured": true` (or when `revision_<N>.json` stores explicit `false`), so
@@ -576,12 +507,12 @@ def set_quota_auto_resume_enabled(
     immediately when `enabled` is `True`.
     """
     from forersi.workflow_runtimes.exploration_pool.task import Task
-    from forersi.workflow_runtimes.runtime.session_records import update_session_record_fields
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     resolved_directory = session_directory.resolve()
     task_store = Task(resolved_directory, auto_start_clock=False)
     task_store.update_runtime_preferences(auto_resume_on_quota_reset=enabled)
-    update_session_record_fields(
+    WorkflowRunner.update_session_record_fields(
         resolved_directory,
         {"auto_resume_on_quota_reset": enabled, "auto_resume_configured": True},
     )
@@ -602,37 +533,31 @@ def should_recover_unexpected_host_death(
     expected_created_at: float,
 ) -> bool:
     """Return `True` when `expected_pid` died unexpectedly (`SIGKILL`/OOM) before zero-progress circuit break."""
-    # Break import cycle with workflow_runtimes.runtime.session_records.
-    from forersi.workflow_runtimes.runtime.session_records import (
-        matching_workflow_process,
-        stop_request_path,
-    )
+    # Break import cycle with workflow_runtimes.workflow_runner.
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-    def _host_death_recovery_still_eligible() -> bool:
-        if not effective_quota_auto_resume_enabled(session_directory):
-            return False
-        if stop_request_path(session_directory).is_file():
-            return False
-        if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
-            return False
-        if read_task_stop(session_directory) is not None:
-            return False
-        raw_record = read_session_workflow_record(session_directory)
-        if raw_record is None or raw_record.get("remote_ssh_target"):
-            return False
-        if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
-            return False
-        if raw_record.get("pid") != expected_pid:
-            return False
-        saved_created = raw_record.get("process_created_at")
-        if (
-            not isinstance(saved_created, int | float)
-            or abs(float(saved_created) - expected_created_at) > 1.0
-        ):
-            return False
-        return matching_workflow_process(expected_pid, expected_created_at) is None
-
-    if not _host_death_recovery_still_eligible():
+    if not effective_quota_auto_resume_enabled(session_directory):
+        return False
+    if WorkflowRunner.stop_request_path(session_directory).is_file():
+        return False
+    if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
+        return False
+    if read_task_stop(session_directory) is not None:
+        return False
+    raw_record = read_session_workflow_record(session_directory)
+    if raw_record is None or raw_record.get("remote_ssh_target"):
+        return False
+    if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
+        return False
+    if raw_record.get("pid") != expected_pid:
+        return False
+    saved_created = raw_record.get("process_created_at")
+    if (
+        not isinstance(saved_created, int | float)
+        or abs(float(saved_created) - expected_created_at) > 1.0
+    ):
+        return False
+    if WorkflowRunner.matching_workflow_process(expected_pid, expected_created_at) is not None:
         return False
 
     progress_signature = session_crash_progress_signature(session_directory)
@@ -640,59 +565,16 @@ def should_recover_unexpected_host_death(
         session_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_CRASH_RECOVERY_RECORD_NAME
     )
     consecutive_stalled_crashes = 0
-    last_recovery_epoch: float | None = None
-    if crash_record_path.is_file():
-        try:
-            parsed = read_json_object(crash_record_path)
-        except OSError as error:
-            logger.warning(
-                "Aborting host crash recovery because {} could not be read: {}",
-                crash_record_path,
-                error,
-            )
-            return False
-        if parsed is None:
-            logger.warning(
-                "Aborting host crash recovery because existing {} is malformed or unreadable.",
-                crash_record_path,
-            )
-            return False
-        if (
-            parsed.get("progress_signature") == progress_signature
-            and isinstance(parsed.get("consecutive_crashes"), int)
-            and not isinstance(parsed.get("consecutive_crashes"), bool)
-        ):
-            consecutive_stalled_crashes = max(0, int(parsed["consecutive_crashes"]))
-            raw_last_epoch = parsed.get("last_recovery_epoch")
-            if (
-                isinstance(raw_last_epoch, int | float)
-                and not isinstance(raw_last_epoch, bool)
-                and math.isfinite(float(raw_last_epoch))
-            ):
-                last_recovery_epoch = float(raw_last_epoch)
+    parsed = read_json_object(crash_record_path)
+    if (
+        parsed is not None
+        and parsed.get("progress_signature") == progress_signature
+        and isinstance(parsed.get("consecutive_crashes"), int)
+        and not isinstance(parsed.get("consecutive_crashes"), bool)
+    ):
+        consecutive_stalled_crashes = max(0, int(parsed["consecutive_crashes"]))
     if consecutive_stalled_crashes >= MAX_ZERO_PROGRESS_HOST_RECOVERIES:
-        logger.warning(
-            "Tripping host crash recovery circuit breaker for {} after {} consecutive zero-progress crashes.",
-            session_directory.name,
-            consecutive_stalled_crashes,
-        )
         return False
-
-    now_epoch = time.time()
-    if consecutive_stalled_crashes > 0 and last_recovery_epoch is not None:
-        required_backoff = min(
-            HOST_CRASH_RECOVERY_BACKOFF_MAX_SECONDS,
-            HOST_CRASH_RECOVERY_BACKOFF_BASE_SECONDS * (2 ** (consecutive_stalled_crashes - 1)),
-        )
-        remaining_backoff = required_backoff - max(0.0, now_epoch - last_recovery_epoch)
-        if remaining_backoff > 0.0:
-            time.sleep(remaining_backoff)
-            # Re-verify stop/live-host guards after sleeping so manual stop or resume during the
-            # backoff window is never raced by a stale guardian recovery.
-            if not _host_death_recovery_still_eligible():
-                return False
-            now_epoch = time.time()
-
     try:
         write_private_text(
             crash_record_path,
@@ -700,18 +582,14 @@ def should_recover_unexpected_host_death(
                 {
                     "progress_signature": progress_signature,
                     "consecutive_crashes": consecutive_stalled_crashes + 1,
-                    "last_recovery_epoch": now_epoch,
                 }
             )
             + "\n",
         )
     except OSError as error:
         logger.warning(
-            "Failed to persist crash recovery counter at {} (tripping circuit breaker): {}",
-            crash_record_path,
-            error,
+            "Failed to persist crash recovery counter at {}: {}", crash_record_path, error
         )
-        return False
     return True
 
 
@@ -778,7 +656,7 @@ def hash_exploration_lineage_progress(lineage_database: Path) -> str | None:
             rows = connection.execute(
                 """
                 SELECT exploration_id, task_revision_number, status, evaluation_step,
-                       measurements, experiment_summary, branch_stop_reason
+                       measurements, adopted_conditions, experiment_summary, branch_stop_reason
                 FROM explorations
                 ORDER BY exploration_id
                 """
@@ -1281,18 +1159,17 @@ def is_standby_viewer_live(raw_record: dict[str, object]) -> bool:
     """Return whether `raw_record` currently has an attached live `WorkProgressApp` standby host."""
     if raw_record.get("standby_live"):
         return True
-    # Break import cycle with workflow_runtimes.runtime.session_records.
-    from forersi.workflow_runtimes.runtime.session_records import (
-        has_valid_process_identity,
-        matching_workflow_process,
-    )
+    # Break import cycle with workflow_runtimes.workflow_runner.
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     standby_pid = raw_record.get("standby_pid")
     standby_created_at = raw_record.get("standby_created_at")
-    if not has_valid_process_identity(standby_pid, standby_created_at):
+    if not WorkflowRunner.has_valid_process_identity(standby_pid, standby_created_at):
         return False
     assert isinstance(standby_pid, int) and isinstance(standby_created_at, int | float)
-    return matching_workflow_process(standby_pid, float(standby_created_at)) is not None
+    return (
+        WorkflowRunner.matching_workflow_process(standby_pid, float(standby_created_at)) is not None
+    )
 
 
 def is_parent_controlled_sidecar_stop_reason(stop_reason: str | None) -> bool:
@@ -1348,8 +1225,8 @@ def run_host_guardian_loop(
     expected_created_at: float,
 ) -> int:
     """Monitor `(expected_pid, expected_created_at)` at zero tokens, recovering from `SIGKILL`/OOM or quota pause."""
-    # Break import cycle with workflow_runtimes.runtime.session_records.
-    from forersi.workflow_runtimes.runtime.session_records import matching_workflow_process
+    # Break import cycle with workflow_runtimes.workflow_runner.
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     lock_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_GUARDIAN_LOCK_NAME
     expected_identity = [expected_pid, expected_created_at]
@@ -1360,7 +1237,9 @@ def run_host_guardian_loop(
         while record_path.is_file():
             if not effective_quota_auto_resume_enabled(session_directory):
                 return 0
-            live_process = matching_workflow_process(expected_pid, expected_created_at)
+            live_process = WorkflowRunner.matching_workflow_process(
+                expected_pid, expected_created_at
+            )
             if live_process is not None:
                 poll_wait = HOST_GUARDIAN_POLL_SECONDS * random.uniform(*WATCHER_POLL_JITTER_RANGE)
                 try:
@@ -1376,11 +1255,7 @@ def run_host_guardian_loop(
                 expected_pid=expected_pid,
                 expected_created_at=expected_created_at,
             ):
-                _spawn_detached_session_resume_with_backoff(
-                    session_name,
-                    session_directory.parent,
-                    preserve_pause_at_cost=True,
-                )
+                spawn_detached_session_resume(session_name, session_directory.parent)
             else:
                 spawn_detached_quota_resume_watcher(session_name, session_directory)
             return 0
@@ -1432,17 +1307,14 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
     if argv and argv[0] == "--finalize-paused-stop":
         if len(argv) != 2:
             return 2
-        from forersi.workflow_runtimes.runtime.session_records import (
-            resolve_saved_workflow_class,
-            stop_request_path,
-        )
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
         target_directory = Path(argv[1]).resolve()
-        workflow_class = resolve_saved_workflow_class(target_directory)
+        workflow_class = WorkflowRunner.resolve_saved_workflow_class(target_directory)
         asyncio.run(
             workflow_class.finalize_paused_session_stop(target_directory, "Stopped from UI")
         )
-        stop_request_path(target_directory).unlink(missing_ok=True)
+        WorkflowRunner.stop_request_path(target_directory).unlink(missing_ok=True)
         return 0
     if len(argv) != 4:
         return 2
@@ -1461,11 +1333,7 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
             if current_signature != expected_signature:
                 return 0
             if remaining_seconds <= 0.0:
-                _spawn_detached_session_resume_with_backoff(
-                    session_name,
-                    session_directory.parent,
-                    preserve_pause_at_cost=True,
-                )
+                spawn_detached_session_resume(session_name, session_directory.parent)
                 return 0
             poll_cap = 15.0 * random.uniform(*WATCHER_POLL_JITTER_RANGE)
             time.sleep(min(poll_cap, max(0.5, remaining_seconds)))

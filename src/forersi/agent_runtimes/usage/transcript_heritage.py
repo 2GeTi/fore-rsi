@@ -9,10 +9,9 @@ Reuses `saved_transcript` streaming-message coalescing and `antigravity` argumen
   1. Human-conversational roles (`extract_human_dialogue_heritage`): coalesces rapid-fire consecutive
      human messages into natural turns, returning the chronological verbatim human input spine plus
      recent completed Q&A exchanges and any unanswered trailing user burst right before handoff.
-  2. Autonomous state-machine / event roles (`extract_settled_step_heritage`): extracts settled
-     turns' terminal conclusions, structured MCP step submissions, and peer notices while
-     dropping intermediate tool-turn play-by-play narration (never called for blind `Checker` or
-     directional `kick` respawns).
+  2. Autonomous state-machine / event roles (`extract_settled_step_heritage`): extracts recent
+     settled turns' final visible conclusions, structured MCP step submissions, and peer notices
+     (never called for blind `Checker` or directional `kick` respawns).
   3. Principle self-read verification (`inspect_transcript_principle_reads`): counts explicit
      compaction boundaries and tracks which primary standard paths were read since last compaction.
 """
@@ -28,7 +27,6 @@ from pathlib import Path
 
 from forersi.agent_runtimes.antigravity.acp import extract_user_request, format_tool_label
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
-from forersi.utils.paths import safe_expanduser
 
 __all__ = [
     "TranscriptTurnRecord",
@@ -156,6 +154,7 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "name",
     "description",
     "parent_exploration_ids",
+    "adopted_conditions",
     "reusable_contributions",
     "mechanism_family",
     "external_refs",
@@ -193,7 +192,6 @@ class TranscriptTurnRecord:
 
     user_text: str
     assistant_visible_text: str
-    final_assistant_text: str = ""
     structured_submissions: tuple[str, ...] = ()
     peer_notices: tuple[str, ...] = ()
     is_automated_bootstrap: bool = False
@@ -346,10 +344,9 @@ def extract_human_dialogue_heritage(
 def extract_settled_step_heritage(
     transcript_paths: Sequence[Path],
 ) -> tuple[str, ...]:
-    """Extract settled step terminal conclusions, structured submissions, and peer notices.
+    """Extract 100% uncapped settled step conclusions, structured submissions, and peer notices.
 
-    Strips raw tool stdout/stderr payloads, internal thinking blocks, and intermediate
-    tool-calling narration prose at zero tokens so shift archives stay concise.
+    Strips raw tool stdout/stderr payloads and internal thinking blocks at zero tokens.
     """
     turns: list[TranscriptTurnRecord] = []
     for path in resolve_heritage_transcript_paths(transcript_paths):
@@ -357,14 +354,13 @@ def extract_settled_step_heritage(
 
     settled: list[str] = []
     for idx, turn in enumerate(turns, start=1):
-        conclusion = (turn.final_assistant_text or turn.assistant_visible_text).strip()
-        if not (conclusion or turn.structured_submissions or turn.peer_notices):
+        if not (turn.assistant_visible_text or turn.structured_submissions or turn.peer_notices):
             continue
         lines = [f"Settled step {idx}:"]
         lines.extend(f"- Incoming notice: {notice}" for notice in turn.peer_notices)
         lines.extend(f"- Submitted: {sub}" for sub in turn.structured_submissions)
-        if conclusion:
-            lines.append(f"- Final conclusion: {conclusion}")
+        if turn.assistant_visible_text:
+            lines.append(f"- Final conclusion: {turn.assistant_visible_text}")
         settled.append("\n".join(lines))
     return tuple(settled)
 
@@ -441,35 +437,18 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
     turns: list[TranscriptTurnRecord] = []
     user_parts: list[str] = []
     assistant_parts: list[str] = []
-    terminal_assistant_parts: list[str] = []
     submissions: list[str] = []
     notices: list[str] = []
-
-    def append_coalesced(bucket: list[str], cleaned: str) -> None:
-        if bucket:
-            prev = bucket[-1]
-            if cleaned == prev or prev.startswith(cleaned):
-                return
-            if cleaned.startswith(prev):
-                bucket[-1] = cleaned
-                return
-        bucket.append(cleaned)
 
     def flush_turn() -> None:
         if not (user_parts or assistant_parts or submissions or notices):
             return
         joined_user = "\n".join(user_parts).strip()
         joined_assistant = "\n\n".join(assistant_parts).strip()
-        final_assistant = (
-            "\n\n".join(terminal_assistant_parts).strip()
-            if terminal_assistant_parts
-            else (assistant_parts[-1] if assistant_parts else "")
-        )
         turns.append(
             TranscriptTurnRecord(
                 user_text=joined_user,
                 assistant_visible_text=joined_assistant,
-                final_assistant_text=final_assistant,
                 structured_submissions=tuple(dict.fromkeys(submissions)),
                 peer_notices=tuple(dict.fromkeys(notices)),
                 is_automated_bootstrap=(
@@ -486,7 +465,6 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
         )
         user_parts.clear()
         assistant_parts.clear()
-        terminal_assistant_parts.clear()
         submissions.clear()
         notices.clear()
 
@@ -502,22 +480,18 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             if snippet := " ".join(match.group(0).split()):
                 notices.append(snippet)
 
-    def push_assistant(
-        raw_reply: str,
-        *,
-        has_tool_calls: bool = False,
-        replace_terminal: bool = False,
-    ) -> None:
+    def push_assistant(raw_reply: str) -> None:
         cleaned = raw_reply.strip()
         if not cleaned:
             return
-        append_coalesced(assistant_parts, cleaned)
-        if has_tool_calls:
-            terminal_assistant_parts.clear()
-        elif replace_terminal:
-            terminal_assistant_parts[:] = [cleaned]
-        else:
-            append_coalesced(terminal_assistant_parts, cleaned)
+        if assistant_parts:
+            prev = assistant_parts[-1]
+            if cleaned == prev or prev.startswith(cleaned):
+                return
+            if cleaned.startswith(prev):
+                assistant_parts[-1] = cleaned
+                return
+        assistant_parts.append(cleaned)
 
     for rec in entries:
         rtype = rec.get("type")
@@ -527,13 +501,10 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             push_user(str(rec.get("content") or rec.get("user_input") or ""))
             continue
         if rtype == "PLANNER_RESPONSE":
-            tool_calls = list(iter_record_tool_calls(rec))
             reply = rec.get("content") or rec.get("response")
             if isinstance(reply, str) and reply.strip():
-                push_assistant(reply, has_tool_calls=bool(tool_calls))
-            elif tool_calls:
-                terminal_assistant_parts.clear()
-            for name, raw_args in tool_calls:
+                push_assistant(reply)
+            for name, raw_args in iter_record_tool_calls(rec):
                 if summary := format_submission_call_if_relevant(name, raw_args):
                     submissions.append(summary)
             continue
@@ -546,15 +517,13 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
                     push_user(text)
                 elif role in ("assistant", "agent") and text:
                     push_assistant(text)
-            elif ptype in ("function_call", "custom_tool_call", "web_search_call"):
-                terminal_assistant_parts.clear()
-                if ptype != "web_search_call" and (
-                    summary := format_submission_call_if_relevant(
-                        str(payload.get("name") or ""),
-                        payload.get("arguments") or payload.get("input"),
-                    )
-                ):
-                    submissions.append(summary)
+            elif ptype in ("function_call", "custom_tool_call") and (
+                summary := format_submission_call_if_relevant(
+                    str(payload.get("name") or ""),
+                    payload.get("arguments") or payload.get("input"),
+                )
+            ):
+                submissions.append(summary)
             continue
         if (
             rtype == "event_msg"
@@ -567,7 +536,7 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
                 if ev_type == "user_message":
                     push_user(ev_msg)
                 elif ev_type == "agent_message":
-                    push_assistant(ev_msg, replace_terminal=True)
+                    push_assistant(ev_msg)
             continue
 
         msg = raw_msg if isinstance(raw_msg := rec.get("message"), Mapping) else rec
@@ -600,12 +569,9 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             if text := extract_visible_prose_blocks(raw_content):
                 push_user(text)
         elif role in ("assistant", "agent"):
-            tool_calls = list(iter_record_tool_calls(rec))
             if text := extract_visible_prose_blocks(raw_content):
-                push_assistant(text, has_tool_calls=bool(tool_calls))
-            elif tool_calls:
-                terminal_assistant_parts.clear()
-            for name, raw_args in tool_calls:
+                push_assistant(text)
+            for name, raw_args in iter_record_tool_calls(rec):
                 if summary := format_submission_call_if_relevant(name, raw_args):
                     submissions.append(summary)
 
@@ -852,8 +818,7 @@ def is_synthetic_api_error_record(rec: Mapping[str, object]) -> bool:
 
 def normalize_path_key(raw_path: str | Path) -> str:
     """Normalize a file path for cross-symlink and case-tolerant standard-read matching."""
-    expanded = safe_expanduser(raw_path)
-    if expanded is not None:
-        with suppress(OSError):
-            return str(expanded.resolve()).replace("\\", "/").lower()
-    return str(raw_path).strip().replace("\\", "/").lower()
+    try:
+        return str(Path(raw_path).expanduser().resolve()).replace("\\", "/").lower()
+    except OSError:
+        return str(raw_path).strip().replace("\\", "/").lower()

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](cli.md) | 简体中文
 
-本文列出 `forersi`（命令行别名 `fore-rsi`、`frsi`）的命令语法、子命令、参数默认值、环境变量、退出码与磁盘目录结构。
+本文列出 `forersi`（命令行别名 fore-rsi、frsi）的命令语法、子命令、参数默认值、环境变量、退出码与磁盘目录结构。
 
 - 任务编写、后端登录、额度管理与 `Work progress` 操作：见[用户指南](guide_zh.md)
 - 内置工作流导航与 Python 工作流扩展接口：见[自定义工作流](workflows_zh.md)
@@ -93,8 +93,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--detach` | `False` | 新建会话或 `resume` 已有会话时转入后台运行；在 `forersi check` 中跳过交互界面直接向标准输出打印报告 |
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 跨语言静态契约核验后立即退出 |
 | `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
-| `--timeout SECONDS` | 无（`check` 默认 `900`） | 挂钟时长上限（秒）：在 `forersi run` 上强制生效为会话 `time_budget`，在 `forersi check` 上限制第 2 层只读源码走查超时 |
-| `--budget USD` | 无 | 最大预估模型花费（美元）：在 `forersi run` 上强制生效为会话 `cost_budget`，在 `forersi check` 搭配 `pi` 时超限即停止（`resume` 续跑请改用 `--pause-after-cost` 或在面板按 `b` 调整） |
+| `--timeout SECONDS` | 无 | 仅在 `forersi check` 中有效：第 2 层只读源码挂载走查的总挂钟秒数上限，省略时沿用内置超时 |
+| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（任务会话的时长、美元与 Token 预算在 `--task` 任务书或面板 `b` / `a` 账号与预算中设置） |
 
 ## 工作流与 Agent 参数
 
@@ -105,23 +105,21 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--workflow TARGET` | `rsi-default` | 启动 / 恢复 / 预检 | 内置工作流名、已安装插件名、本地目录、Python 脚本路径或 `module:ClassName` |
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
-| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径挂载可选 Agent Skill，按优先级依次检索显式路径、`local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`。支持展开父级目录、快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在四后端隔离宿主机无关个人技能，且跳过盲审 `Checker` 与 `check` 走查（仅在 `--task` 提名字不会加载） |
-| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 切片挂载只读知识包，按优先级依次检索显式路径、`local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`。校验九小节 `index.md` 目录树，合并 `local/knowledge/` 配套叠加文件至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且跳过盲审 `Checker` 与 `check` 走查（见[知识库说明](../knowledge/README_zh.md)） |
-| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集、绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），或通过 `<profile>@expires=<YYYY-MM-DD\|ISO\|none>` 声明/清除账号会员永久到期日，支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
+| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立盲审 `Checker` 与 `check` 只读走查 |
+| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立盲审 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
+| `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
-| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（省略时沿用各 CLI 账号原生默认模型） |
-| `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度：`agy` 支持 `low` 至 `xhigh`（支持推理强度的工作模型默认 `high`，standalone 模型省略），`claude` 支持 `low` 至 `max`（默认 `medium`），`codex` 支持 `minimal` 至 `xhigh`（默认 `medium`），`pi` 支持 `off` 至 `max`（默认 `medium`）；未传时入口 `Coordinator` 在模型支持的前提下默认用 `low` 档加速冷启动；不支持的组合以退出码 `2` 拦截 |
+| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（`agy` 默认 `gemini-4-neon`） |
+| `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
-| `--pause-after-cost USD` | 无 | 启动 / 恢复 | 从本次启动或恢复起再累计花满 `USD` 美元后自动无损暂停复盘。在 `rsi-default` 上按内外层合并花费判定，对所有智能体不可见且不改总预算，配额自动续跑沿用原水位，触发或普通 `forersi resume` 后清零 |
 
-每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。你可以传入启用账号列表（如 `codex:default,acct-99a1b2c3`），或单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代，让其余席位继续共享其他已保存账号。传入 `<profile>@expires=<YYYY-MM-DD|ISO|none>` 可在账号持久化元数据中写入或清除会员永久断续日，调度器按真实物理截止 `min(周刷时间, 会员到期日)` 与余量排序，永久断续在同一紧迫小时内决胜。在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则重新启用全部已保存账号并清空旧绑定：
+每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。可传入启用账号列表（如 `codex:default,acct-99a1b2c3`），也可单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则恢复启用全部已保存账号并清空旧绑定：
 
 ```bash
 forersi --session multi-acct --harness agy \
   --account-profile agy:explorers/explorer-1=alice@example.com \
-  --account-profile agy:bob@example.com@expires=2026-12-31 \
   --account-profile codex:default,acct-99a1b2c3
 ```
 
@@ -144,7 +142,7 @@ forersi --session multi-acct --harness agy \
 | `PI_CODING_AGENT_DIR` | 覆盖 Pi 配置目录（默认 `~/.pi/agent`） |
 | `CODEX_HOME` | 覆盖 Codex 配置目录 |
 | `CLAUDE_CONFIG_DIR` | 覆盖 Claude Code 配置目录 |
-| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 在显式 API 密钥模式或未登录 OAuth 账号时读取的无头后端认证密钥。默认 OAuth 模式下，四个后端会剥离各自对应的环境 API 密钥（`codex` 为 `OPENAI_API_KEY`、`claude` 为 `ANTHROPIC_API_KEY`、`agy` 为 `GEMINI_API_KEY` 与 `GOOGLE_API_KEY`、`pi` 为各供应商密钥）及自定义 `*_BASE_URL` 网关变量（`OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL`、`GOOGLE_GEMINI_BASE_URL`、`GEMINI_API_BASE_URL`），防止订阅会话静默落入按量计费或误连外部网关；显式 API 密钥模式保留自定义网关。在账号与预算面板切换凭据模式、写入 `<session>/runtime/harnesses/<harness>/api_key`（`0600`）或携带新密钥执行 `forersi resume` 均可原地热更新，无需重启 `forersi-terminal` |
+| `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` | 启动或 `resume` 时读取的无头后端认证密钥；在账号与预算面板切换凭据模式、写入 `<session>/runtime/harnesses/<harness>/api_key`（`0600`）或携带新密钥执行 `forersi resume` 均可原地热更新，无需重启 `forersi-terminal` |
 | `GEMINI_API_KEYS`、`OPENAI_API_KEYS`、`ANTHROPIC_API_KEYS`、`PI_API_KEYS` | 以逗号或空白分隔的显式 API 密钥池，在 `agy`、`codex`、`claude` 与 `pi` 上按成员槽位确定性分流绑定（`PI_API_KEYS` 支持 `deepseek:sk-...` 这类 `provider:key` 前缀）；经 1 个 Token 最小生成请求验活，支持在账号与预算面板或 `<session>/runtime/harnesses/<harness>/api_keys.json`（`0600`）按会话在线切换并在回合边界热生效 |
 | `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY` | 供 Pi 调用模型及在账号与预算面板中查询可用余额的密钥 |
 | `AGY_ADC_AUTH` | 设为 `true` 时使用 Google Cloud ADC（`gcloud auth application-default login`）认证 Antigravity |
@@ -190,6 +188,6 @@ forersi --session multi-acct --harness agy \
 | `<user_config_dir>/skills/` | 供 `--skill` 检索的用户级私有 Agent Skill 目录 |
 | `<user_config_dir>/knowledge/` | 供 `--knowledge` 检索的用户级私有知识包目录 |
 | `<user_state_dir>/sessions.sqlite3` | 记录 `--session` 短名称与本地会话目录的绑定索引 |
-| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置、当前激活标记、额度状态记录、同宿主机跨会话共享的 `active_occupancy.json` 并发占用记录与仅存摘要哈希的 1-Token 密钥验活缓存 |
+| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置、当前激活标记、额度状态记录与仅存摘要哈希的 1-Token 密钥验活缓存 |
 | `<user_state_dir>/subscription_quota/` | 本地缓存 5 分钟的各后端额度查询快照 |
 | `<user_state_dir>/remote_sessions/` | `--ssh` 前景连接同步到本地的增量会话镜像 |

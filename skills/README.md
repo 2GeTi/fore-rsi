@@ -19,14 +19,6 @@ ForeRSI searches five locations in priority order when resolving `--skill` or `B
 4. User-level private skills under `~/.config/forersi/skills/` (or `%APPDATA%\forersi\skills` on Windows)
 5. Public packaged skills bundled with ForeRSI under `skills/` (installed into `share/forersi/skills/`)
 
-## Authoring and minimal admission
-
-Treat every new skill as a long-term maintenance commitment and admit new skills sparingly:
-
-1. Study official tutorials and primary documentation first: read the current major version's official tutorial, CLI manual, and reference implementation before encoding any workflow into a skill.
-2. Reuse mature upstream skills with minimal edits first: check bundled `skills/`, `local/skills/`, and proven upstream open-source skills before creating a new directory, preferring a small surgical adaptation over writing a parallel copy.
-3. Author a new skill only when genuinely necessary: create a new skill only for a recurring multi-session operational procedure that native CLI tools, existing skills, or a 9-section `knowledge/` card cannot handle cleanly. Keep `SKILL.md` concise and self-verifying, and delete obsolete or thin wrapper skills instead of letting them accumulate.
-
 ## Skill layout
 
 Place `SKILL.md` with YAML frontmatter (`name` and `description`) at the root of each leaf skill directory alongside any helper scripts or reference notes. Keep one `SKILL.md` at the root of a cohesive multi-module toolkit so ForeRSI snapshots the entire package atomically as a single skill, and reference bundled files using paths relative to `SKILL.md` (`scripts/...` and `references/...`):

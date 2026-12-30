@@ -21,15 +21,19 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
     VerifiedFact,
 )
-from forersi.workflow_runtimes.handoffs.register import working_register_path
-from forersi.workflow_runtimes.handoffs.register_projection import match_sensitive_principle_paths
-from forersi.workflow_runtimes.monitoring.status_header import build_checker_header
-from forersi.workflow_runtimes.monitoring.telemetry_snapshot import write_workflow_telemetry_summary
+from forersi.workflow_runtimes.handoffs.register import (
+    match_sensitive_principle_paths,
+    working_register_path,
+)
+from forersi.workflow_runtimes.monitoring.status_header import (
+    build_checker_header,
+    write_workflow_telemetry_summary,
+)
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.workflow_check.hygiene import EXCLUDED_WALK_DIRECTORIES
 from forersi.workflows.rsi.change_ledger import run_git_query
 
-from .validators import PlannedMaintenanceSlice
+from .tools import PlannedMaintenanceSlice
 
 if TYPE_CHECKING:
     from .workflow import ForersiMaintainWorkflow
@@ -319,13 +323,12 @@ def build_slice_relay_turn1_briefing(
         "Complete all remaining frozen slices, subtract dead code and tests cleanly, and pass "
         "`uv run --no-sync python scripts/verify_local.py` once before `action='ready_to_settle'`."
     )
-    clean_goal_summary = " ".join(summary_of_evidence.replace("`", "'").split())[:240]
-    goal_detail = f" ({clean_goal_summary})" if clean_goal_summary else ""
     return Turn1Briefing(
         kind="boundary",
         clarified_stage_goal=(
-            f"Continue candidate #{candidate_id} from clean slice boundary{goal_detail} "
-            "and finish remaining frozen slices without re-doing completed work."
+            f"Continue candidate `#{candidate_id}` from clean slice boundary "
+            f"(`{summary_of_evidence.strip()}`) and finish remaining frozen slices "
+            "without re-doing completed work."
         ),
         applicable_principles=tuple(principles),
         verified_code_and_env_facts=tuple(facts),

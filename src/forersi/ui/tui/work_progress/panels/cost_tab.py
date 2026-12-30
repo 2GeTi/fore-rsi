@@ -51,11 +51,10 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     ProseText,
     display_cell_len,
     format_action_button,
-    format_inline_disclosure_button,
 )
+from forersi.ui.tui.work_progress.panels.overview_tab import append_host_telemetry_spans
 from forersi.ui.tui.work_progress.session.resource_status import (
     ResourceTelemetrySnapshot,
-    compact_deployment_summary,
     read_resource_telemetry,
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import (
@@ -121,19 +120,15 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     state without mutating session stores.
     """
     app = details.app
-    view = app.view
-    snap = view.snapshot
-    budgets = snap.task_budgets
-    resources = view.resource_telemetry or read_resource_telemetry(
-        view.session_directory, snap.items
+    budgets = app.task_budgets
+    resources = getattr(app, "resource_telemetry", None) or read_resource_telemetry(
+        app.session_directory, app.items
     )
-    pause_at_cost_usd: float | None = snap.pause_at_cost_usd
     if (
         summary.is_empty
         and not budgets.has_any
-        and pause_at_cost_usd is None
         and resources.configured_count == 0
-        and not resources.deployment_summary
+        and not resources.host.has_telemetry
     ):
         return Text(app.tr("No token or experiment usage recorded yet"), style="dim")
 
@@ -158,22 +153,6 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             cost_pill.append(app.tr("Unpriced"), style=f"bold {COLOR_AMBER}")
         kpi_pills.append(cost_pill)
 
-    if pause_at_cost_usd is not None:
-        is_zh = app.language == "zh"
-        spent_for_pause = snap.pause_effective_spent_usd
-        effective_spent = float(spent_for_pause) if spent_for_pause is not None else tot.cost_usd
-        rem_usd = max(0.0, pause_at_cost_usd - effective_spent)
-        pause_pill = Text(no_wrap=True)
-        pause_pill.append(f"{'阶段暂停' if is_zh else 'Pause at'}  ", style="dim")
-        pause_pill.append(format_usd(pause_at_cost_usd), style=f"bold {COLOR_SKY}")
-        if rem_usd > 0.0:
-            pause_pill.append(
-                f" ({f'余 {format_usd(rem_usd)}' if is_zh else f'{format_usd(rem_usd)} left'})",
-                style="dim",
-            )
-        kpi_pills.append(pause_pill)
-
-    if tot.total_tokens > 0 or budgets.cost_budget is not None or budgets.token_budget is not None:
         tok_pill = Text(no_wrap=True)
         tok_pill.append(f"{app.tr('Total tokens')}  ", style="dim")
         tok_pill.append(format_token_count(tot.total_tokens), style="bold")
@@ -229,8 +208,9 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     max_kpi_width = min(TABLE_MAX_WIDTH, avail_width)
     parts.extend(_layout_kpi_pills(kpi_pills, max_width=max_kpi_width))
 
-    # Section 1a: Live experiment compute slots and target deployment environment (host CPU/RAM/disk lives on Overview).
-    if resources.configured_count > 0 or resources.deployment_summary:
+    # Section 1a: Live experiment compute slots and local or remote host resources.
+    host = resources.host
+    if resources.configured_count > 0 or host.has_telemetry:
         if parts:
             parts.append(Text(""))
         res_sub = (
@@ -238,8 +218,13 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             if resources.is_delegated_inner
             else (str(resources.configured_count) if resources.configured_count > 0 else "")
         )
+        res_title = (
+            app.tr("Compute & remote resources")
+            if host.remote_ssh_target
+            else app.tr("Compute & local resources")
+        )
         res_heading, res_expanded = details.collapsible_section_heading(
-            app.tr("Experiment compute resources"),
+            res_title,
             section_key="cost:resources",
             subtitle=res_sub,
         )
@@ -358,7 +343,9 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     if summary.by_node:
         if parts:
             parts.append(Text(""))
-        items_by_id = view.items_by_id
+        items_by_id = {
+            item.exploration_id: item for item in app.items if item.exploration_id is not None
+        }
         node_durations: dict[str, str] = {}
         node_rows: list[tuple[str, TokenUsage]] = []
         for node_id, node_usage in summary.by_node.items():
@@ -366,7 +353,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             if matched_item is not None:
                 title = app.tr("Baseline") if node_id == BASELINE_ID else matched_item.name
                 label = f"#{node_id} {title}".strip()
-                timings = view.resolve_item_phase_timings(matched_item)
+                timings = app.resolve_item_phase_timings(matched_item)
                 if timings.total_seconds > 0 or timings.active_phase is not None:
                     node_durations[label] = format_minute_duration(timings.total_seconds)
                 elif matched_item.reused_from:
@@ -417,61 +404,21 @@ def _render_compute_and_host_section(
     avail_width: int,
     budget: int,
 ) -> list[RenderableType]:
-    """Render collapsible target deployment environment summary and per-slot experiment lease table."""
+    """Render local or remote host CPU/RAM/SSD headroom and per-slot experiment lease table."""
     app = details.app
     blocks: list[RenderableType] = []
     prose_cap = min(TABLE_MAX_WIDTH, avail_width)
+    host = resources.host
+    if host.has_telemetry:
+        host_line = ProseText()
+        append_host_telemetry_spans(host_line, host, app.tr, include_host_label=True)
+        blocks.append(MaxWidthBlock(host_line, max_width=prose_cap, indent=_BLOCK_INDENT))
 
     if resources.deployment_summary:
-        compact_target = compact_deployment_summary(
-            resources.deployment_summary,
-            max_chars=max(44, min(88, prose_cap - 24)),
-        )
-        has_extra_topology = (
-            compact_target != resources.deployment_summary or len(resources.deployment_details) > 1
-        )
-        if not has_extra_topology:
-            dep_line = ProseText()
-            dep_line.append(f"{app.tr('Target environment')}  ", style="dim")
-            dep_line.append(compact_target)
-            blocks.append(MaxWidthBlock(dep_line, max_width=prose_cap, indent=_BLOCK_INDENT))
-        elif not details.is_section_expanded("cost:target_env_full", default=False):
-            dep_line = ProseText()
-            dep_line.append(f"{app.tr('Target environment')}  ", style="dim")
-            dep_line.append(compact_target)
-            dep_line.append("  ")
-            dep_line.append_text(
-                format_inline_disclosure_button(
-                    expanded=False,
-                    expand_label=app.tr("Expand"),
-                    collapse_label=app.tr("Collapse"),
-                    action="toggle_section('cost:target_env_full', False)",
-                )
-            )
-            blocks.append(MaxWidthBlock(dep_line, max_width=prose_cap, indent=_BLOCK_INDENT))
-        else:
-            dep_head = ProseText()
-            dep_head.append(f"{app.tr('Target environment')}  ", style="dim")
-            dep_head.append_text(
-                format_inline_disclosure_button(
-                    expanded=True,
-                    expand_label=app.tr("Expand"),
-                    collapse_label=app.tr("Collapse"),
-                    action="toggle_section('cost:target_env_full', False)",
-                )
-            )
-            blocks.append(MaxWidthBlock(dep_head, max_width=prose_cap, indent=_BLOCK_INDENT))
-            detail_rows = (
-                resources.deployment_details
-                if resources.deployment_details
-                else (("", resources.deployment_summary),)
-            )
-            for key_lbl, val_txt in detail_rows:
-                row_line = ProseText()
-                if key_lbl:
-                    row_line.append(f"{key_lbl}: ", style="dim")
-                row_line.append(val_txt)
-                blocks.append(MaxWidthBlock(row_line, max_width=prose_cap, indent="    "))
+        dep_line = ProseText()
+        dep_line.append(f"{app.tr('Target environment')}  ", style="dim")
+        dep_line.append(resources.deployment_summary)
+        blocks.append(MaxWidthBlock(dep_line, max_width=prose_cap, indent=_BLOCK_INDENT))
 
     if resources.slots:
         slot_cells: list[Text] = []
@@ -582,14 +529,12 @@ def _build_harness_budget_table(
 ) -> RenderableType:
     """Render per-harness spend, concurrent pool count, caps, and per-account relay health."""
     app = details.app
-    view = app.view
-    snap = view.snapshot
     is_zh = app.language == "zh"
     narrow = budget < 64
-    budgets = snap.task_budgets
-    pause_diag = view.current_pause_diagnostic()
+    budgets = app.task_budgets
+    pause_diag = app.current_pause_diagnostic()
     wf_default_h = "antigravity"
-    oauth_pools = snap.team_snapshot.oauth_pools
+    oauth_pools = getattr(app.team_snapshot, "oauth_pools", ()) or ()
 
     harness_cells: list[Text] = []
     cost_cells: list[Text] = []
@@ -633,7 +578,7 @@ def _build_harness_budget_table(
         live_qn = next(
             (
                 q
-                for q in snap.team_snapshot.quota_notices
+                for q in app.team_snapshot.quota_notices
                 if q.harness == hk or display_harness_badge(q.harness) == badge
             ),
             None,

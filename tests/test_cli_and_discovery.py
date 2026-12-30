@@ -11,6 +11,8 @@ import sys
 from importlib.metadata import distribution
 from pathlib import Path
 
+import pytest
+
 import forersi
 import forersi.workflows as forersi_workflows
 from forersi.cli.parser import parse_args
@@ -20,7 +22,7 @@ from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
     available_builtin_task_names,
     resolve_task_path,
 )
-from forersi.workflow_runtimes.runtime.loader import discover_builtin_workflows, load_workflow_class
+from forersi.workflow_runtimes.loader import discover_builtin_workflows, load_workflow_class
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 
 from .conftest import ForersiSandbox
@@ -66,11 +68,9 @@ def test_cli_console_entrypoints_and_version(isolated_forersi_sandbox: ForersiSa
         assert proc.stdout.strip() == f"forersi {dist_version}"
 
 
-def test_cli_boundary_validation_exit_code_two(
-    isolated_forersi_sandbox: ForersiSandbox,
-) -> None:
-    """Reject conflicting or incomplete CLI flag combinations with exit status 2 and zero disk writes."""
-    invalid_cases = (
+@pytest.mark.parametrize(
+    "bad_args",
+    [
         ["list", "--task", "nonexistent.md"],
         ["list", "--cache-dir", "unused-cache"],
         ["list", "--reference", "prior-a"],
@@ -90,11 +90,16 @@ def test_cli_boundary_validation_exit_code_two(
         ["check", "--ssh", "remote-box"],
         ["check", "--max-attempts", "2"],
         ["check", "--elastic-slots"],
-    )
-    for bad_args in invalid_cases:
-        res = isolated_forersi_sandbox.run_cli(bad_args)
-        assert res.returncode == 2, f"Expected exit 2 for {bad_args!r}, got {res.returncode}"
-        assert not list(isolated_forersi_sandbox.output_dir.iterdir())
+    ],
+)
+def test_cli_boundary_validation_exit_code_two(
+    isolated_forersi_sandbox: ForersiSandbox,
+    bad_args: list[str],
+) -> None:
+    """Reject conflicting or incomplete CLI flag combinations with exit status 2 and zero disk writes."""
+    res = isolated_forersi_sandbox.run_cli(bad_args)
+    assert res.returncode == 2
+    assert not list(isolated_forersi_sandbox.output_dir.iterdir())
 
 
 def test_cli_reference_and_detach_parsing() -> None:

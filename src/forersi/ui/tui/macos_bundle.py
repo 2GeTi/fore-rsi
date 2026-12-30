@@ -11,11 +11,9 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping
-from contextlib import suppress
 from pathlib import Path
 
 from forersi.config import user_config_dir, user_state_dir
-from forersi.utils.paths import exclusive_file_lock
 
 __all__ = [
     "apple_terminal_font_size",
@@ -41,123 +39,96 @@ def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = Non
     bundle_dir = user_state_dir() / "ForeRSI.app"
     stamp_path = bundle_dir / "Contents" / ".forersi-stamp"
     stamp = f"{info_st.st_mtime_ns}:{info_st.st_size}:{icon_mtime}\n"
+    try:
+        if (
+            (bundle_dir / "Contents" / "MacOS" / "ghostty").is_file()
+            and stamp_path.is_file()
+            and stamp_path.read_text(encoding="utf-8") == stamp
+        ):
+            return bundle_dir
+    except OSError:
+        pass
 
-    def bundle_is_current() -> bool:
-        try:
-            return (
-                (bundle_dir / "Contents" / "MacOS" / "ghostty").is_file()
-                and stamp_path.is_file()
-                and stamp_path.read_text(encoding="utf-8") == stamp
-            )
-        except OSError:
-            return False
-
-    if bundle_is_current():
-        return bundle_dir
-
-    staging_root: Path | None = None
+    tmp_bundle = bundle_dir.with_name("ForeRSI.app.tmp")
     try:
         bundle_dir.parent.mkdir(parents=True, exist_ok=True)
-        with exclusive_file_lock(
-            bundle_dir.with_name(".ForeRSI.app.lock"),
-            timeout_seconds=30.0,
-        ):
-            if bundle_is_current():
-                return bundle_dir
-            staging_root = Path(
-                tempfile.mkdtemp(
-                    prefix=f".ForeRSI.app-{os.getpid()}-",
-                    dir=str(bundle_dir.parent),
-                )
-            )
-            tmp_bundle = staging_root / "ForeRSI.app"
-            clone_res = subprocess.run(
-                ["cp", "-cR", str(ghostty_app), str(tmp_bundle)],
+        shutil.rmtree(tmp_bundle, ignore_errors=True)
+        clone_res = subprocess.run(
+            ["cp", "-cR", str(ghostty_app), str(tmp_bundle)],
+            capture_output=True,
+            check=False,
+        )
+        if clone_res.returncode != 0:
+            shutil.rmtree(tmp_bundle, ignore_errors=True)
+            subprocess.run(
+                ["cp", "-R", str(ghostty_app), str(tmp_bundle)],
                 capture_output=True,
-                check=False,
+                check=True,
             )
-            if clone_res.returncode != 0:
-                shutil.rmtree(tmp_bundle, ignore_errors=True)
-                subprocess.run(
-                    ["cp", "-R", str(ghostty_app), str(tmp_bundle)],
-                    capture_output=True,
-                    check=True,
-                )
 
-            tmp_info_path = tmp_bundle / "Contents" / "Info.plist"
-            plist_data = plistlib.loads(tmp_info_path.read_bytes())
-            if not isinstance(plist_data, dict):
-                return ghostty_app
-            plist_data["CFBundleName"] = "ForeRSI"
-            plist_data["CFBundleDisplayName"] = "ForeRSI"
+        tmp_info_path = tmp_bundle / "Contents" / "Info.plist"
+        plist_data = plistlib.loads(tmp_info_path.read_bytes())
+        if not isinstance(plist_data, dict):
+            shutil.rmtree(tmp_bundle, ignore_errors=True)
+            return ghostty_app
+        plist_data["CFBundleName"] = "ForeRSI"
+        plist_data["CFBundleDisplayName"] = "ForeRSI"
 
-            if resolved_icon is not None:
-                with tempfile.TemporaryDirectory() as td:
-                    iconset = Path(td) / "ForeRSI.iconset"
-                    iconset.mkdir()
-                    for sz in (16, 32, 128, 256, 512):
-                        subprocess.run(
-                            [
-                                "sips",
-                                "-z",
-                                str(sz),
-                                str(sz),
-                                str(resolved_icon),
-                                "--out",
-                                str(iconset / f"icon_{sz}x{sz}.png"),
-                            ],
-                            check=True,
-                            capture_output=True,
-                        )
-                        sz2 = sz * 2
-                        subprocess.run(
-                            [
-                                "sips",
-                                "-z",
-                                str(sz2),
-                                str(sz2),
-                                str(resolved_icon),
-                                "--out",
-                                str(iconset / f"icon_{sz}x{sz}@2x.png"),
-                            ],
-                            check=True,
-                            capture_output=True,
-                        )
-                    icns_out = tmp_bundle / "Contents" / "Resources" / "ForeRSI.icns"
+        if resolved_icon is not None:
+            with tempfile.TemporaryDirectory() as td:
+                iconset = Path(td) / "ForeRSI.iconset"
+                iconset.mkdir()
+                for sz in (16, 32, 128, 256, 512):
                     subprocess.run(
-                        ["iconutil", "-c", "icns", str(iconset), "-o", str(icns_out)],
+                        [
+                            "sips",
+                            "-z",
+                            str(sz),
+                            str(sz),
+                            str(resolved_icon),
+                            "--out",
+                            str(iconset / f"icon_{sz}x{sz}.png"),
+                        ],
                         check=True,
                         capture_output=True,
                     )
-                plist_data["CFBundleIconFile"] = "ForeRSI"
-                plist_data.pop("CFBundleIconName", None)
+                    sz2 = sz * 2
+                    subprocess.run(
+                        [
+                            "sips",
+                            "-z",
+                            str(sz2),
+                            str(sz2),
+                            str(resolved_icon),
+                            "--out",
+                            str(iconset / f"icon_{sz}x{sz}@2x.png"),
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                icns_out = tmp_bundle / "Contents" / "Resources" / "ForeRSI.icns"
+                subprocess.run(
+                    ["iconutil", "-c", "icns", str(iconset), "-o", str(icns_out)],
+                    check=True,
+                    capture_output=True,
+                )
+            plist_data["CFBundleIconFile"] = "ForeRSI"
+            plist_data.pop("CFBundleIconName", None)
 
-            tmp_info_path.write_bytes(plistlib.dumps(plist_data))
-            (tmp_bundle / "Contents" / ".forersi-stamp").write_text(stamp, encoding="utf-8")
-            subprocess.run(["xattr", "-cr", str(tmp_bundle)], check=False, capture_output=True)
-            subprocess.run(
-                ["codesign", "--force", "--deep", "--sign", "-", str(tmp_bundle)],
-                check=True,
-                capture_output=True,
-            )
-            backup_bundle = staging_root / "ForeRSI.app.prev"
-            moved_existing = False
-            if bundle_dir.exists():
-                bundle_dir.rename(backup_bundle)
-                moved_existing = True
-            try:
-                tmp_bundle.rename(bundle_dir)
-            except OSError:
-                if moved_existing and backup_bundle.exists() and not bundle_dir.exists():
-                    with suppress(OSError):
-                        backup_bundle.rename(bundle_dir)
-                raise
-            return bundle_dir
-    except (OSError, TimeoutError, subprocess.SubprocessError, ValueError):
+        tmp_info_path.write_bytes(plistlib.dumps(plist_data))
+        (tmp_bundle / "Contents" / ".forersi-stamp").write_text(stamp, encoding="utf-8")
+        subprocess.run(["xattr", "-cr", str(tmp_bundle)], check=False, capture_output=True)
+        subprocess.run(
+            ["codesign", "--force", "--deep", "--sign", "-", str(tmp_bundle)],
+            check=True,
+            capture_output=True,
+        )
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        tmp_bundle.rename(bundle_dir)
+        return bundle_dir
+    except (OSError, subprocess.SubprocessError, ValueError):
+        shutil.rmtree(tmp_bundle, ignore_errors=True)
         return ghostty_app
-    finally:
-        if staging_root is not None:
-            shutil.rmtree(staging_root, ignore_errors=True)
 
 
 def resolve_forersi_macos_icon() -> Path | None:

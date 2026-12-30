@@ -15,7 +15,15 @@ if TYPE_CHECKING:
         TokenUsage,
         collect_session_usage,
     )
-    from forersi.workflow_runtimes.base_agent import BaseAgent
+    from forersi.workflow_runtimes.agent_scheduler import (
+        AgentAllocation,
+        AgentScheduler,
+        Quota,
+    )
+    from forersi.workflow_runtimes.base_agent import (
+        AgentState,
+        BaseAgent,
+    )
     from forersi.workflow_runtimes.base_workflow import (
         BaseWorkflow,
         ReferenceSession,
@@ -25,9 +33,10 @@ if TYPE_CHECKING:
         DeterministicEvalContract,
         EvaluationLadder,
         EvaluationRung,
-    )
-    from forersi.workflow_runtimes.evaluation.readonly_integrity import (
+        PlannedWaveRun,
         ReadonlyIntegrityManifest,
+        WaveCandidateDescriptor,
+        order_wave_candidates_by_affinity,
     )
     from forersi.workflow_runtimes.evaluation.report import (
         ExecutionMode,
@@ -37,11 +46,6 @@ if TYPE_CHECKING:
         MetricTarget,
         WarmStateHygieneReceipt,
     )
-    from forersi.workflow_runtimes.evaluation.wave_planning import (
-        PlannedWaveRun,
-        WaveCandidateDescriptor,
-        order_wave_candidates_by_affinity,
-    )
     from forersi.workflow_runtimes.exploration_pool import (
         ACTIVE_EXPLORATION_STATUSES,
         ExplorationItem,
@@ -49,9 +53,8 @@ if TYPE_CHECKING:
         ExplorationSubmission,
         validate_and_select_parent_anchors,
     )
-    from forersi.workflow_runtimes.exploration_pool.coordinator import BaseCoordinatorAgent
-    from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import LeadCheckerCheckpoint
     from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
+        LeadCheckerCheckpoint,
         LeadCheckerPoolWorkflow,
     )
     from forersi.workflow_runtimes.exploration_pool.task import (
@@ -62,7 +65,10 @@ if TYPE_CHECKING:
         TaskStop,
         TaskSubmission,
     )
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
+    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+        BaseCoordinatorAgent,
+        TaskPoolWorkflow,
+    )
     from forersi.workflow_runtimes.handoffs.briefing import (
         MAX_TURN1_BRIEFING_BYTES,
         AttributionCategory,
@@ -77,28 +83,11 @@ if TYPE_CHECKING:
         WORKING_REGISTER_FILENAME,
         append_working_register_reminder,
         build_and_persist_working_register,
-        working_register_path,
-    )
-    from forersi.workflow_runtimes.handoffs.register_projection import (
         format_working_register_reminder,
         match_sensitive_principle_paths,
+        working_register_path,
     )
     from forersi.workflow_runtimes.handoffs.turn_errors import AgentKickedTurnError
-    from forersi.workflow_runtimes.knowledge.markdown import (
-        knowledge_template_path,
-        validate_knowledge_markdown,
-    )
-    from forersi.workflow_runtimes.knowledge.publication import (
-        KnowledgeTurnDiff,
-        copy_knowledge_tree,
-        diff_knowledge_snapshots,
-        initialize_empty_knowledge_tree,
-        mirror_knowledge_tree,
-        rebuild_knowledge_index,
-        snapshot_knowledge_files,
-        validate_companion_overlay_tree,
-        validate_knowledge_tree,
-    )
     from forersi.workflow_runtimes.knowledge.resolver import (
         ResolvedKnowledge,
         SnapshottedKnowledge,
@@ -122,6 +111,18 @@ if TYPE_CHECKING:
         CompanionAsset,
         KnowledgeEntry,
         KnowledgeStore,
+        KnowledgeTurnDiff,
+        copy_knowledge_tree,
+        diff_knowledge_snapshots,
+        initialize_empty_knowledge_tree,
+        knowledge_template_path,
+        mirror_knowledge_tree,
+        rebuild_knowledge_index,
+        restore_knowledge_files,
+        snapshot_knowledge_files,
+        validate_companion_overlay_tree,
+        validate_knowledge_markdown,
+        validate_knowledge_tree,
     )
     from forersi.workflow_runtimes.monitoring.session_monitor import (
         InFlightPulseMonitor,
@@ -140,17 +141,6 @@ if TYPE_CHECKING:
         build_status_header,
     )
     from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-    from forersi.workflow_runtimes.runtime.agent_scheduler import (
-        AgentAllocation,
-        AgentScheduler,
-        Quota,
-    )
-    from forersi.workflow_runtimes.runtime.subworkflows import (
-        SubworkflowBinding,
-        SubworkflowResult,
-        delegate_subagent,
-    )
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.state_graph import (
         ExpectedToolCalls,
         InboxMessage,
@@ -159,13 +149,19 @@ if TYPE_CHECKING:
         StepSpec,
         TransitionRecord,
     )
-    from forersi.workflow_runtimes.types import AgentState, WorkflowState
+    from forersi.workflow_runtimes.subworkflows import (
+        SubworkflowBinding,
+        SubworkflowResult,
+        delegate_subagent,
+    )
+    from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workflow_check.hygiene import (
         WorkflowHygieneReport,
         check_workflow_hygiene,
     )
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
-    from forersi.workflow_runtimes.workspaces.diff_collector import collect_workspace_numstat_lines
+    from forersi.workflow_runtimes.workspaces.change_summary import collect_workspace_numstat_lines
     from forersi.workflow_runtimes.workspaces.provisioning import (
         provision_workspace_checkout,
         prune_git_worktrees,
@@ -174,13 +170,13 @@ if TYPE_CHECKING:
 
 LAZY_EXPORTS = {
     "ACTIVE_EXPLORATION_STATUSES": "forersi.workflow_runtimes.exploration_pool:ACTIVE_EXPLORATION_STATUSES",
-    "AgentAllocation": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentAllocation",
+    "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
     "AgentKickedTurnError": "forersi.workflow_runtimes.handoffs.turn_errors:AgentKickedTurnError",
-    "AgentScheduler": "forersi.workflow_runtimes.runtime.agent_scheduler:AgentScheduler",
-    "AgentState": "forersi.workflow_runtimes.types:AgentState",
+    "AgentScheduler": "forersi.workflow_runtimes.agent_scheduler:AgentScheduler",
+    "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
-    "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.coordinator:BaseCoordinatorAgent",
+    "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "BriefingKind": "forersi.workflow_runtimes.handoffs.briefing:BriefingKind",
     "CompanionAsset": "forersi.workflow_runtimes.knowledge.store:CompanionAsset",
@@ -202,8 +198,8 @@ LAZY_EXPORTS = {
     "KickDirective": "forersi.workflow_runtimes.handoffs.briefing:KickDirective",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge.store:KnowledgeEntry",
     "KnowledgeStore": "forersi.workflow_runtimes.knowledge.store:KnowledgeStore",
-    "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.publication:KnowledgeTurnDiff",
-    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.cycle_checkpoint:LeadCheckerCheckpoint",
+    "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.store:KnowledgeTurnDiff",
+    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MAX_TURN1_BRIEFING_BYTES": "forersi.workflow_runtimes.handoffs.briefing:MAX_TURN1_BRIEFING_BYTES",
     "MESSAGES_DIR_NAME": "forersi.workflow_runtimes.knowledge.shared_docs:MESSAGES_DIR_NAME",
@@ -211,10 +207,10 @@ LAZY_EXPORTS = {
     "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
     "MetricTarget": "forersi.workflow_runtimes.evaluation.report:MetricTarget",
     "ModelPricing": "forersi.agent_runtimes.usage.summary:ModelPricing",
-    "PlannedWaveRun": "forersi.workflow_runtimes.evaluation.wave_planning:PlannedWaveRun",
+    "PlannedWaveRun": "forersi.workflow_runtimes.evaluation.ladder:PlannedWaveRun",
     "PricingTier": "forersi.agent_runtimes.usage.summary:PricingTier",
-    "Quota": "forersi.workflow_runtimes.runtime.agent_scheduler:Quota",
-    "ReadonlyIntegrityManifest": "forersi.workflow_runtimes.evaluation.readonly_integrity:ReadonlyIntegrityManifest",
+    "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
+    "ReadonlyIntegrityManifest": "forersi.workflow_runtimes.evaluation.ladder:ReadonlyIntegrityManifest",
     "ReferenceBenchmark": "forersi.workflow_runtimes.exploration_pool.task:ReferenceBenchmark",
     "ReferenceSession": "forersi.workflow_runtimes.base_workflow:ReferenceSession",
     "ResolvedKnowledge": "forersi.workflow_runtimes.knowledge.resolver:ResolvedKnowledge",
@@ -230,8 +226,8 @@ LAZY_EXPORTS = {
     "StateGraph": "forersi.workflow_runtimes.state_graph:StateGraph",
     "StateTransitionError": "forersi.workflow_runtimes.state_graph:StateTransitionError",
     "StepSpec": "forersi.workflow_runtimes.state_graph:StepSpec",
-    "SubworkflowBinding": "forersi.workflow_runtimes.runtime.subworkflows:SubworkflowBinding",
-    "SubworkflowResult": "forersi.workflow_runtimes.runtime.subworkflows:SubworkflowResult",
+    "SubworkflowBinding": "forersi.workflow_runtimes.subworkflows:SubworkflowBinding",
+    "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
     "Task": "forersi.workflow_runtimes.exploration_pool.task:Task",
     "TaskBudgets": "forersi.workflow_runtimes.exploration_pool.task:TaskBudgets",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:TaskPoolWorkflow",
@@ -246,9 +242,9 @@ LAZY_EXPORTS = {
     "WORKING_REGISTER_FILENAME": "forersi.workflow_runtimes.handoffs.register:WORKING_REGISTER_FILENAME",
     "WarmStateHygieneReceipt": "forersi.workflow_runtimes.evaluation.report:WarmStateHygieneReceipt",
     "WatchdogReports": "forersi.workflow_runtimes.monitoring.watchdog_reports:WatchdogReports",
-    "WaveCandidateDescriptor": "forersi.workflow_runtimes.evaluation.wave_planning:WaveCandidateDescriptor",
+    "WaveCandidateDescriptor": "forersi.workflow_runtimes.evaluation.ladder:WaveCandidateDescriptor",
     "WorkflowHygieneReport": "forersi.workflow_runtimes.workflow_check.hygiene:WorkflowHygieneReport",
-    "WorkflowRunner": "forersi.workflow_runtimes.runtime.workflow_runner:WorkflowRunner",
+    "WorkflowRunner": "forersi.workflow_runtimes.workflow_runner:WorkflowRunner",
     "WorkflowState": "forersi.workflow_runtimes.types:WorkflowState",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
@@ -261,35 +257,36 @@ LAZY_EXPORTS = {
     "capture_session_snapshot": "forersi.workflow_runtimes.monitoring.session_monitor:capture_session_snapshot",
     "check_workflow_hygiene": "forersi.workflow_runtimes.workflow_check.hygiene:check_workflow_hygiene",
     "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
-    "collect_workspace_numstat_lines": "forersi.workflow_runtimes.workspaces.diff_collector:collect_workspace_numstat_lines",
-    "copy_knowledge_tree": "forersi.workflow_runtimes.knowledge.publication:copy_knowledge_tree",
-    "delegate_subagent": "forersi.workflow_runtimes.runtime.subworkflows:delegate_subagent",
-    "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.publication:diff_knowledge_snapshots",
+    "collect_workspace_numstat_lines": "forersi.workflow_runtimes.workspaces.change_summary:collect_workspace_numstat_lines",
+    "copy_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:copy_knowledge_tree",
+    "delegate_subagent": "forersi.workflow_runtimes.subworkflows:delegate_subagent",
+    "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.store:diff_knowledge_snapshots",
     "discover_available_knowledge": "forersi.workflow_runtimes.knowledge.resolver:discover_available_knowledge",
     "evaluate_wakeup_reasons": "forersi.workflow_runtimes.monitoring.session_monitor:evaluate_wakeup_reasons",
-    "format_working_register_reminder": "forersi.workflow_runtimes.handoffs.register_projection:format_working_register_reminder",
-    "initialize_empty_knowledge_tree": "forersi.workflow_runtimes.knowledge.publication:initialize_empty_knowledge_tree",
-    "knowledge_template_path": "forersi.workflow_runtimes.knowledge.markdown:knowledge_template_path",
+    "format_working_register_reminder": "forersi.workflow_runtimes.handoffs.register:format_working_register_reminder",
+    "initialize_empty_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:initialize_empty_knowledge_tree",
+    "knowledge_template_path": "forersi.workflow_runtimes.knowledge.store:knowledge_template_path",
     "load_snapshotted_session_knowledge": "forersi.workflow_runtimes.knowledge.resolver:load_snapshotted_session_knowledge",
-    "match_sensitive_principle_paths": "forersi.workflow_runtimes.handoffs.register_projection:match_sensitive_principle_paths",
-    "mirror_knowledge_tree": "forersi.workflow_runtimes.knowledge.publication:mirror_knowledge_tree",
-    "order_wave_candidates_by_affinity": "forersi.workflow_runtimes.evaluation.wave_planning:order_wave_candidates_by_affinity",
+    "match_sensitive_principle_paths": "forersi.workflow_runtimes.handoffs.register:match_sensitive_principle_paths",
+    "mirror_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:mirror_knowledge_tree",
+    "order_wave_candidates_by_affinity": "forersi.workflow_runtimes.evaluation.ladder:order_wave_candidates_by_affinity",
     "provision_workspace_checkout": "forersi.workflow_runtimes.workspaces.provisioning:provision_workspace_checkout",
     "prune_git_worktrees": "forersi.workflow_runtimes.workspaces.provisioning:prune_git_worktrees",
-    "rebuild_knowledge_index": "forersi.workflow_runtimes.knowledge.publication:rebuild_knowledge_index",
+    "rebuild_knowledge_index": "forersi.workflow_runtimes.knowledge.store:rebuild_knowledge_index",
     "remove_provisioned_workspace": "forersi.workflow_runtimes.workspaces.provisioning:remove_provisioned_workspace",
     "resolve_builtin_knowledge_dir": "forersi.workflow_runtimes.knowledge.resolver:resolve_builtin_knowledge_dir",
     "resolve_knowledge_output_target": "forersi.workflow_runtimes.knowledge.resolver:resolve_knowledge_output_target",
     "resolve_knowledge_specs": "forersi.workflow_runtimes.knowledge.resolver:resolve_knowledge_specs",
     "resolve_monitored_session_target": "forersi.workflow_runtimes.monitoring.session_monitor:resolve_monitored_session_target",
+    "restore_knowledge_files": "forersi.workflow_runtimes.knowledge.store:restore_knowledge_files",
     "session_knowledge_snapshots_root": "forersi.workflow_runtimes.knowledge.resolver:session_knowledge_snapshots_root",
-    "snapshot_knowledge_files": "forersi.workflow_runtimes.knowledge.publication:snapshot_knowledge_files",
+    "snapshot_knowledge_files": "forersi.workflow_runtimes.knowledge.store:snapshot_knowledge_files",
     "snapshot_session_knowledge": "forersi.workflow_runtimes.knowledge.resolver:snapshot_session_knowledge",
     "summarize_session_agent_conversations": "forersi.workflow_runtimes.monitoring.session_monitor:summarize_session_agent_conversations",
     "validate_and_select_parent_anchors": "forersi.workflow_runtimes.exploration_pool:validate_and_select_parent_anchors",
-    "validate_companion_overlay_tree": "forersi.workflow_runtimes.knowledge.publication:validate_companion_overlay_tree",
-    "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge.markdown:validate_knowledge_markdown",
-    "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge.publication:validate_knowledge_tree",
+    "validate_companion_overlay_tree": "forersi.workflow_runtimes.knowledge.store:validate_companion_overlay_tree",
+    "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge.store:validate_knowledge_markdown",
+    "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:validate_knowledge_tree",
     "working_register_path": "forersi.workflow_runtimes.handoffs.register:working_register_path",
 }
 
@@ -403,6 +400,7 @@ __all__ = [
     "resolve_knowledge_output_target",
     "resolve_knowledge_specs",
     "resolve_monitored_session_target",
+    "restore_knowledge_files",
     "session_knowledge_snapshots_root",
     "snapshot_knowledge_files",
     "snapshot_session_knowledge",

@@ -265,7 +265,9 @@ fn pane_scroll(
 }
 
 fn encoded_size(value: &impl serde::Serialize) -> Option<usize> {
-    super::encoded_bincode_size(value).ok()
+    let mut writer = bincode::enc::write::SizeWriter::default();
+    bincode::serde::encode_into_writer(value, &mut writer, bincode::config::standard()).ok()?;
+    Some(writer.bytes_written)
 }
 
 /// Encodes `patch` against the committed `last` surface as a scroll message

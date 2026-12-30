@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
@@ -25,7 +26,6 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskSubmission,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     provision_workspace_checkout,
@@ -155,6 +155,7 @@ def test_session_stores_and_git_lineage_lifecycle(
             description="Unmodified starting baseline",
             code_workspace_path=str(ws0),
             status="mature",
+            adopted_conditions=["c16"],
             measurements=[
                 ExperimentMetricResult(
                     condition="c16",
@@ -185,6 +186,7 @@ def test_session_stores_and_git_lineage_lifecycle(
             description="Kernel tiling optimization",
             parent_exploration_ids=[id0],
             status="mature",
+            adopted_conditions=["c16"],
             target_metrics=[
                 MetricTarget(
                     condition="c16",

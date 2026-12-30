@@ -40,10 +40,6 @@ __all__ = [
     "RetryEvaluationRecord",
     "StageEvaluationRecord",
     "WarmStateHygieneReceipt",
-    "split_evidence_locator",
-    "strip_evidence_locator",
-    "validate_local_evidence",
-    "validate_local_profile_path",
 ]
 
 type ExecutionMode = Literal["hot_reload", "warm_reuse", "cold_start"]
@@ -189,11 +185,10 @@ class WarmStateHygieneReceipt(BaseModel):
         )
     )
     flushed_surfaces: list[SingleLineText] = Field(
-        default_factory=list,
+        min_length=1,
         description=(
             "Concrete resident state surfaces flushed or reset before scoring (for example "
-            "`kv_cache`, `radix_prefix_cache`, `cudagraph_workspace`, or `query_plan_cache`; "
-            "may be empty for stateless resident workers)."
+            "`kv_cache`, `radix_prefix_cache`, `cudagraph_workspace`, or `query_plan_cache`)."
         ),
     )
     cached_hit_residual: FiniteFloat = Field(
@@ -225,10 +220,10 @@ class WarmStateHygieneReceipt(BaseModel):
     max_workload_drift_pct: FiniteFloat = Field(
         default=0.0,
         ge=0,
-        le=20.0,
+        le=5.0,
         description=(
             "Maximum permitted relative drift percentage between `observed_workload_units` and "
-            "`expected_workload_units` (`0.0` for exact counts; up to `20.0` only when stochastic "
+            "`expected_workload_units` (`0.0` for exact counts; up to `5.0` only when stochastic "
             "output length varies within `#0` parity rules)."
         ),
     )
@@ -442,11 +437,10 @@ class ExperimentReportSubmission(BaseModel):
     warm_state_hygiene: WarmStateHygieneReceipt | None = Field(
         default=None,
         description=(
-            "Optional structured state-flush and workload-conservation receipt for completed "
-            "non-`#0` `warm_reuse` and `hot_reload` evaluations on stateful resident services "
-            "(`mutable_state_flushed=true`, `flushed_surfaces=[...]`, `cached_hit_residual=0.0`, "
-            "`expected_workload_units`, `observed_workload_units`, and local `artifacts/...` "
-            "`evidence`); may be omitted by stateless resident workers."
+            "Required structured state-flush and workload-conservation receipt for completed "
+            "non-`#0` `warm_reuse` and `hot_reload` evaluations (`mutable_state_flushed=true`, "
+            "`flushed_surfaces=[...]`, `cached_hit_residual=0.0`, `expected_workload_units`, "
+            "`observed_workload_units`, and local `artifacts/...` `evidence`)."
         ),
     )
     experiment_summary: SingleLineText
@@ -472,7 +466,7 @@ class ExperimentReportSubmission(BaseModel):
             )
         if self.warm_state_hygiene is not None:
             hyg = self.warm_state_hygiene
-            surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces) or "none (stateless)"
+            surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
             lines.append(
                 f"- Warm-state hygiene: flushed {surfaces} (residual={hyg.cached_hit_residual:g}), "
                 f"workload {hyg.observed_workload_units:g}/{hyg.expected_workload_units:g} "
@@ -548,28 +542,23 @@ def validate_local_evidence(
     missing: Path | None = None
 
     for reference in evidence_path_candidates(evidence):
-        canonical_str = strip_evidence_locator(reference)
-        for variant_str, require_file in _evidence_locator_path_variants(reference):
-            if not variant_str:
-                continue
-            path = Path(variant_str)
-            try:
-                if path.is_absolute():
-                    candidate = path.resolve()
-                    if not any(candidate.is_relative_to(root) for root in resolved_roots):
-                        continue
-                elif resolved_base is not None and path.parts and path.parts[0] == "artifacts":
-                    candidate = (resolved_base / path).resolve()
-                    if not candidate.is_relative_to(resolved_base):
-                        raise ValueError(f"Evidence path escapes the item directory: {reference}")
-                else:
+        path = Path(strip_evidence_locator(reference))
+        try:
+            if path.is_absolute():
+                candidate = path.resolve()
+                if not any(candidate.is_relative_to(root) for root in resolved_roots):
                     continue
-                if candidate.is_file() if require_file else candidate.exists():
-                    return
-                if missing is None and variant_str == canonical_str:
-                    missing = candidate
-            except OSError:
+            elif resolved_base is not None and path.parts and path.parts[0] == "artifacts":
+                candidate = (resolved_base / path).resolve()
+                if not candidate.is_relative_to(resolved_base):
+                    raise ValueError(f"Evidence path escapes the item directory: {reference}")
+            else:
                 continue
+            if candidate.exists():
+                return
+            missing = candidate
+        except OSError:
+            continue
 
     if missing is not None:
         raise ValueError(f"Evidence path does not exist: {missing}")
@@ -585,32 +574,19 @@ def validate_local_profile_path(
     relative_base: Path | None = None,
 ) -> None:
     """Verify that local `profile_paths` entries (`artifacts/...`, `shared/...`, or local roots) exist."""
-    cleaned_input = profile_path.strip().strip("`\"'")
-    raw = strip_evidence_locator(cleaned_input)
+    raw = strip_evidence_locator(profile_path.strip().strip("`\"'"))
     if not raw or REMOTE_LOCATOR_RE.match(raw):
         return
     resolved_roots = tuple(root.resolve() for root in local_roots)
     resolved_base = relative_base.resolve() if relative_base is not None else None
-    variants = _evidence_locator_path_variants(cleaned_input)
-
-    canonical_path = Path(raw)
-    if canonical_path.is_absolute():
-        missing_abs: Path | None = None
-        for variant_str, require_file in variants:
-            if not variant_str:
-                continue
-            v_path = Path(variant_str)
-            if not v_path.is_absolute():
-                continue
-            candidate = v_path.resolve()
-            if not any(candidate.is_relative_to(root) for root in resolved_roots):
-                continue
-            if candidate.is_file() if require_file else candidate.exists():
-                return
-            if missing_abs is None and variant_str == raw:
-                missing_abs = candidate
-        if missing_abs is not None:
-            raise ValueError(f"Profile path does not exist: {missing_abs}")
+    path = Path(raw)
+    if path.is_absolute():
+        candidate = path.resolve()
+        if (
+            any(candidate.is_relative_to(root) for root in resolved_roots)
+            and not candidate.exists()
+        ):
+            raise ValueError(f"Profile path does not exist: {candidate}")
         return
 
     allowed_bases: list[Path] = []
@@ -622,31 +598,21 @@ def validate_local_profile_path(
     if not allowed_bases:
         return
 
-    if resolved_base is not None and canonical_path.parts and canonical_path.parts[0] == "artifacts":
-        missing_art: Path | None = None
-        for variant_str, require_file in variants:
-            if not variant_str:
-                continue
-            candidate = (resolved_base / Path(variant_str)).resolve()
-            if not candidate.is_relative_to(resolved_base):
-                raise ValueError(f"Profile path escapes the item directory: {profile_path}")
-            if candidate.is_file() if require_file else candidate.exists():
-                return
-            if missing_art is None and variant_str == raw:
-                missing_art = candidate
-        raise ValueError(f"Profile path does not exist: {missing_art or (resolved_base / canonical_path).resolve()}")
+    if resolved_base is not None and path.parts and path.parts[0] == "artifacts":
+        candidate = (resolved_base / path).resolve()
+        if not candidate.is_relative_to(resolved_base):
+            raise ValueError(f"Profile path escapes the item directory: {profile_path}")
+        if not candidate.exists():
+            raise ValueError(f"Profile path does not exist: {candidate}")
+        return
 
     in_bounds_candidates: list[Path] = []
     for base in allowed_bases:
-        for variant_str, require_file in variants:
-            if not variant_str:
-                continue
-            candidate = (base / Path(variant_str)).resolve()
-            if any(candidate.is_relative_to(b) for b in allowed_bases):
-                if candidate.is_file() if require_file else candidate.exists():
-                    return
-                if variant_str == raw:
-                    in_bounds_candidates.append(candidate)
+        candidate = (base / path).resolve()
+        if any(candidate.is_relative_to(b) for b in allowed_bases):
+            if candidate.exists():
+                return
+            in_bounds_candidates.append(candidate)
     if not in_bounds_candidates:
         raise ValueError(f"Profile path escapes session directories: {profile_path}")
     raise ValueError(f"Profile path does not exist: {in_bounds_candidates[0]}")
@@ -655,15 +621,6 @@ def validate_local_profile_path(
 # ------------------------------------------------------------------
 # Evidence string parsing helpers
 # ------------------------------------------------------------------
-
-_EXTENSION_FRAGMENT_RE = re.compile(
-    r"\.(?:json|jsonl|yaml|yml|toml|csv|tsv|md|txt|log|xml|html|htm|out|err)(#[^\s]+)$",
-    re.IGNORECASE,
-)
-
-
-def _strip_line_col_suffix(text: str) -> str:
-    return re.sub(r":\d+(?::\d+)?$", "", text.rstrip()).rstrip(":")
 
 
 def evidence_path_candidates(evidence: str) -> list[str]:
@@ -688,50 +645,7 @@ def evidence_path_candidates(evidence: str) -> list[str]:
     return candidates
 
 
-def split_evidence_locator(reference: str) -> tuple[str, str]:
-    """Split a citation into `(path_without_locator, trailing_fragment)` without truncating `#` in directory names."""
-    text = reference.strip()
-    if not text:
-        return "", ""
-    if "#" in text:
-        last_sep = max(text.rfind("/"), text.rfind("\\"))
-        if (tail_hash := text.rfind("#", last_sep + 1)) > last_sep + 1:
-            return _strip_line_col_suffix(text[:tail_hash]), text[tail_hash:]
-        if match := _EXTENSION_FRAGMENT_RE.search(text):
-            frag_start = match.start(1)
-            return _strip_line_col_suffix(text[:frag_start]), text[frag_start:]
-    return _strip_line_col_suffix(text), ""
-
-
 def strip_evidence_locator(reference: str) -> str:
-    """Strip trailing `#json_pointer` fragments and `:line[:col]` suffixes without truncating `#` in directory names."""
-    return split_evidence_locator(reference)[0]
-
-
-def _evidence_locator_path_variants(reference: str) -> list[tuple[str, bool]]:
-    """Return `(candidate_path, require_file)` pairs covering literal `#` filenames and trailing `#` fragments."""
-    text = reference.strip()
-    if not text:
-        return []
-    variants: list[tuple[str, bool]] = []
-    seen: set[str] = set()
-
-    def _add(path_str: str, *, require_file: bool) -> None:
-        cleaned = path_str.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            variants.append((cleaned, require_file))
-
-    unstripped = _strip_line_col_suffix(text)
-    canonical, frag = split_evidence_locator(text)
-    _add(unstripped, require_file=False)
-    # Any path that stripped a `#fragment` must resolve to an actual file, never an existing directory.
-    _add(canonical, require_file=bool(frag))
-    # Handle extensionless files followed by `#/json/pointer` fragments without matching parent directories.
-    if "#" in text:
-        search_end = len(text)
-        while (pos := text.rfind("#", 0, search_end)) > 0:
-            if text[pos - 1] not in ("/", "\\"):
-                _add(_strip_line_col_suffix(text[:pos]), require_file=True)
-            search_end = pos
-    return variants
+    """Strip trailing `#json_pointer` fragments and `:line[:col]` suffixes from a file citation."""
+    without_fragment = reference.partition("#")[0].rstrip()
+    return re.sub(r":\d+(?::\d+)?$", "", without_fragment).rstrip(":")

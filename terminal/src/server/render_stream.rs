@@ -4,7 +4,7 @@ use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::layout::{Position, Rect, Size};
 
 use crate::app::state::AppState;
-use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit, HostCursorMode};
+use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit};
 use crate::protocol::{
     CursorState, FrameData, PaneSurfaceFrame, PaneSurfacePatch, RenderEncoding, ServerMessage,
     SurfaceGraphicsAssetKey, SurfaceGraphicsScene, TerminalFrame,
@@ -125,8 +125,7 @@ impl ClientRenderState {
                     crate::ui::render_prof::event("prepare_frame.ansi.skip_current");
                     return None;
                 }
-                let mut encoded =
-                    blit_encoder.encode(&frame, *repaint_pending, HostCursorMode::Native);
+                let mut encoded = blit_encoder.encode(&frame, *repaint_pending);
                 crate::ui::render_prof::event("prepare_frame.ansi.changed");
                 crate::ui::render_prof::counter(
                     "prepare_frame.ansi.bytes",

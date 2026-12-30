@@ -13,13 +13,12 @@ Watchdog publication, or `timeout_seconds` elapsing).
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import shutil
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -35,7 +34,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.agent_runtimes.usage.summary import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import is_foreign_os_path
-from forersi.utils.paths import prune_covered_directories, safe_expanduser
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.evaluation.metrics import (
     FRONTIER_BRIEF_FILENAME,
     comparable_groups,
@@ -53,7 +52,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     count_trailing_zero_hardware_retirements,
     database_commit_token,
     is_unprobed_draft_retirement,
-    is_zero_hardware_local_retirement,
     item_settlement_order_key,
     measure_self_retire_escalation,
 )
@@ -73,13 +71,8 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     MemberInFlightPulse,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.runtime.session_records import (
-    host_log_path,
-    read_workflow_session,
-    runtime_directory,
-    session_directory,
-)
 from forersi.workflow_runtimes.types import BASELINE_ID
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "InFlightPulseMonitor",
@@ -99,7 +92,6 @@ __all__ = [
     "matches_workflow_source",
     "normalize_workflow_source_targets",
     "read_active_explorer_slot_count",
-    "resolve_inspected_primary_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
 ]
@@ -137,7 +129,6 @@ class PoolCounters:
     active_explorer_slots: int = 1
     reused_settled_items: int = 0
     mature_items: int = 0
-    non_baseline_mature_items: int = 0
     stage_evaluations_count: int = 0
     failed_attempts: int = 0
     non_advancing_streak: int = 0
@@ -181,7 +172,6 @@ class SessionSnapshot:
     active_explorer_slots: int = 1
     reused_settled_items: int = 0
     mature_items: int = 0
-    non_baseline_mature_items: int = 0
     stage_evaluations_count: int = 0
     failed_attempts: int = 0
     non_advancing_streak: int = 0
@@ -259,14 +249,12 @@ class SessionMonitor:
         session_ref: str | None,
         *,
         extra_session_refs: Sequence[str] = (),
-        baselines: Mapping[str, SessionSnapshot] | None = None,
         timeout_seconds: float | None = None,
         wake_after_events: int = 1,
         min_routine_interval_seconds: float = 0.0,
         wake_on_cold_start_files: bool = False,
         wake_on_upstream_graduation: bool = False,
         wake_on_stagnation_streaks: bool = False,
-        wake_on_mature_settlement: bool = False,
         stall_threshold: int = 3,
         wake_on_watchdog_reports: bool = True,
         wake_on_inflight_pulses: bool = True,
@@ -274,7 +262,7 @@ class SessionMonitor:
         overlay_workflow_dir: str | None = None,
         overlay_settled_baseline: int | None = None,
         interrupt_event: asyncio.Event | None = None,
-        on_poll: Callable[[], Awaitable[None] | None] | None = None,
+        on_poll: Callable[[], None] | None = None,
     ) -> tuple[SessionSnapshot | None, list[str]]:
         """Block with zero LLM spend until an urgent fault, causal milestone, pulse signal, or check window."""
         event_target = max(1, int(wake_after_events))
@@ -285,20 +273,16 @@ class SessionMonitor:
             if candidate and candidate.strip() and candidate.strip() not in targets:
                 targets.append(candidate.strip())
 
-        active_baselines: dict[str, SessionSnapshot] = {}
+        baselines: dict[str, SessionSnapshot] = {}
         primary_snap: SessionSnapshot | None = None
         overlay_base_count = max(0, int(overlay_settled_baseline or 0))
         last_overlay_checked_settled = -1
         for ref in targets:
-            snap = (
-                baselines[ref]
-                if (baselines is not None and ref in baselines)
-                else await self.snapshot_async(ref)
-            )
+            snap = await self.snapshot_async(ref)
             if snap is not None:
                 if primary_snap is None:
                     primary_snap = snap
-                active_baselines[ref] = snap
+                baselines[ref] = snap
                 if cleaned_overlay and ref == primary_ref:
                     last_overlay_checked_settled = snap.settled_items
                     if overlay_settled_baseline is None and snap.exists:
@@ -325,21 +309,24 @@ class SessionMonitor:
             resolved_timeout = float(derived) if derived is not None else None
 
         started_at = monotonic()
-        routine_ready_at = started_at + max(0.0, float(min_routine_interval_seconds))
+        routine_ready_at = started_at + max(
+            0.0,
+            min(float(min_routine_interval_seconds), resolved_timeout)
+            if resolved_timeout is not None
+            else float(min_routine_interval_seconds),
+        )
         deadline = started_at + resolved_timeout if resolved_timeout is not None else None
         while True:
             if on_poll is not None:
-                poll_result = on_poll()
-                if inspect.isawaitable(poll_result):
-                    await poll_result
+                on_poll()
             if interrupt_event is not None and interrupt_event.is_set():
                 return await self.snapshot_async(session_ref), ["operator_or_stop_signal"]
 
             now = monotonic()
             deadline_reached = deadline is not None and now >= deadline
-            allow_routine = now >= routine_ready_at
+            allow_routine = now >= routine_ready_at or deadline_reached
             for ref in targets:
-                baseline = active_baselines.get(ref)
+                baseline = baselines.get(ref)
                 current = await self.snapshot_async(ref)
                 if baseline is None or current is None:
                     continue
@@ -360,13 +347,13 @@ class SessionMonitor:
                     wake_on_cold_start_files=wake_on_cold_start_files,
                     wake_on_upstream_graduation=wake_on_upstream_graduation,
                     wake_on_stagnation_streaks=wake_on_stagnation_streaks,
-                    wake_on_mature_settlement=wake_on_mature_settlement,
                     stall_threshold=stall_threshold,
                     wake_on_watchdog_reports=wake_on_watchdog_reports,
                     include_stage_delta=include_stage_delta,
                 )
                 if (
                     cleaned_overlay
+                    and allow_routine
                     and ref == primary_ref
                     and current.exists
                     and current.settled_items != last_overlay_checked_settled
@@ -472,7 +459,6 @@ def evaluate_wakeup_reasons(
     wake_on_cold_start_files: bool = False,
     wake_on_upstream_graduation: bool = False,
     wake_on_stagnation_streaks: bool = False,
-    wake_on_mature_settlement: bool = False,
     stall_threshold: int = 3,
     wake_on_watchdog_reports: bool = True,
     include_stage_delta: bool = True,
@@ -500,13 +486,6 @@ def evaluate_wakeup_reasons(
 
     if not allow_routine:
         return reasons
-
-    if (
-        wake_on_mature_settlement
-        and current.non_baseline_mature_items > baseline.non_baseline_mature_items
-    ):
-        mature_delta = current.non_baseline_mature_items - baseline.non_baseline_mature_items
-        reasons.append(f"inner_mature_settled(mature=+{mature_delta})")
 
     if wake_on_cold_start_files:
         if (
@@ -593,9 +572,7 @@ def resolve_monitored_session_target(
         raise ValueError(f"Invalid monitored session reference: {session_ref!r}")
     normalized = cleaned.replace("\\", "/").rstrip("/")
     foreign_os_path = is_foreign_os_path(cleaned)
-    raw_path = safe_expanduser(cleaned) if not foreign_os_path else Path(normalized)
-    if raw_path is None:
-        raise ValueError(f"Invalid monitored session path: {session_ref!r}")
+    raw_path = Path(cleaned).expanduser() if not foreign_os_path else Path(normalized)
     looks_like_path = (
         foreign_os_path or "/" in normalized or raw_path.is_absolute() or len(raw_path.parts) > 1
     )
@@ -611,7 +588,7 @@ def resolve_monitored_session_target(
     if not leaf_name or leaf_name in {".", ".."} or (len(leaf_name) == 2 and leaf_name[1] == ":"):
         raise ValueError(f"Invalid monitored session path: {session_ref!r}")
     out_root = default_output_dir.resolve()
-    local_candidate = session_directory(out_root, leaf_name).resolve()
+    local_candidate = WorkflowRunner.session_directory(out_root, leaf_name).resolve()
     if local_candidate.is_dir():
         return leaf_name, out_root, local_candidate
     # Break import cycle with sessions.manager -> workflow_runner -> session_monitor.
@@ -620,7 +597,7 @@ def resolve_monitored_session_target(
     with suppress(OSError, sqlite3.Error):
         bound_root = resolve_session_storage(leaf_name, out_root).resolve()
         if bound_root != out_root:
-            bound_candidate = session_directory(bound_root, leaf_name).resolve()
+            bound_candidate = WorkflowRunner.session_directory(bound_root, leaf_name).resolve()
             if bound_candidate.is_dir():
                 return leaf_name, bound_root, bound_candidate
     if looks_like_path and not foreign_os_path:
@@ -773,7 +750,6 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         active_explorer_slots=counters.active_explorer_slots,
         reused_settled_items=counters.reused_settled_items,
         mature_items=counters.mature_items,
-        non_baseline_mature_items=counters.non_baseline_mature_items,
         stage_evaluations_count=counters.stage_evaluations_count,
         failed_attempts=counters.failed_attempts,
         non_advancing_streak=counters.non_advancing_streak,
@@ -853,7 +829,6 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     hardware_settled_items = 0
     reused_settled_items = 0
     mature_items = 0
-    non_baseline_mature_items = 0
     stage_evaluations_count = 0
     failed_attempts = 0
     baseline_settled = False
@@ -899,7 +874,6 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
             elif item.status == "mature":
                 mature_items += 1
                 if exploration_id != BASELINE_ID:
-                    non_baseline_mature_items += 1
                     settled_items += 1
                     hardware_settled_items += 1
                     if item.reused_from is not None:
@@ -909,17 +883,13 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                     settled_durations.append(float(dur))
             elif item.status in ("retired", "rejected"):
                 settled_items += 1
-                is_hw_settled = not is_unprobed_draft_retirement(
-                    item
-                ) and not is_zero_hardware_local_retirement(item)
-                if is_hw_settled:
+                if not is_unprobed_draft_retirement(item):
                     hardware_settled_items += 1
                 if item.reused_from is not None:
                     reused_settled_items += 1
-                if is_hw_settled:
-                    dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
-                    if dur is not None and dur > 0:
-                        settled_durations.append(float(dur))
+                dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
+                if dur is not None and dur > 0:
+                    settled_durations.append(float(dur))
             stage_evaluations_count += len(item.prior_stage_evaluations)
             if exploration_id:
                 failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
@@ -951,7 +921,6 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         active_explorer_slots=active_explorer_slots,
         reused_settled_items=reused_settled_items,
         mature_items=mature_items,
-        non_baseline_mature_items=non_baseline_mature_items,
         stage_evaluations_count=stage_evaluations_count,
         failed_attempts=failed_attempts,
         non_advancing_streak=non_advancing_streak,
@@ -981,13 +950,12 @@ def normalize_workflow_source_targets(workflow_dir: str) -> frozenset[str]:
     if not cleaned:
         return frozenset()
     targets = {cleaned}
-    if (expanded := safe_expanduser(cleaned)) is not None:
-        with suppress(OSError):
-            resolved = expanded.resolve()
-            if resolved.name == "workflow.py":
-                resolved = resolved.parent
-            targets.add(str(resolved))
-            targets.add(str(resolved / "workflow.py"))
+    with suppress(OSError):
+        resolved = Path(cleaned).expanduser().resolve()
+        if resolved.name == "workflow.py":
+            resolved = resolved.parent
+        targets.add(str(resolved))
+        targets.add(str(resolved / "workflow.py"))
     return frozenset(targets)
 
 
@@ -998,11 +966,10 @@ def matches_workflow_source(raw_source: str | None, targets: frozenset[str]) -> 
         return False
     if cleaned in targets:
         return True
-    if (expanded := safe_expanduser(cleaned)) is not None:
-        with suppress(OSError):
-            resolved = expanded.resolve()
-            package_dir = resolved.parent if resolved.name == "workflow.py" else resolved
-            return str(resolved) in targets or str(package_dir) in targets
+    with suppress(OSError):
+        resolved = Path(cleaned).expanduser().resolve()
+        package_dir = resolved.parent if resolved.name == "workflow.py" else resolved
+        return str(resolved) in targets or str(package_dir) in targets
     return False
 
 
@@ -1010,11 +977,7 @@ def count_settled_nodes_for_workflow_source(
     session_dir: Path | None,
     workflow_dir: str,
 ) -> int:
-    """Count substantive hardware-settled non-baseline items matching `workflow_dir`.
-
-    Excludes unprobed throwaway drafts, zero-hardware local retirements, and reused `--reference`
-    imports so overlay progress matches `hardware_settled_items` and `read_settled_non_baseline_count`.
-    """
+    """Count non-baseline settled (`mature`, `retired`, `rejected`) items matching `workflow_dir`."""
     if (
         session_dir is None
         or not (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
@@ -1026,12 +989,9 @@ def count_settled_nodes_for_workflow_source(
     with suppress(OSError, sqlite3.Error, ValueError):
         return sum(
             1
-            for item in ExplorationPool(session_dir, read_only=True).read_progress()[0]
+            for item in ExplorationPool(session_dir, read_only=True).list()
             if item.exploration_id != BASELINE_ID
-            and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
-            and not is_unprobed_draft_retirement(item)
-            and not is_zero_hardware_local_retirement(item)
             and matches_workflow_source(item.workflow_source, targets)
         )
     return 0
@@ -1060,12 +1020,7 @@ def count_settled_candidates_behind_external_reference(
     session_dir: Path,
     items: Sequence[ExplorationItem],
 ) -> int:
-    """Return formally evaluated settled candidate count while any comparable axis trails an external floor/target.
-
-    Excludes unprobed throwaway drafts and zero-hardware local mathematical/probe falsifications
-    (which never ran formal evaluation against the external reference and are tracked separately by
-    `count_trailing_zero_hardware_retirements`).
-    """
+    """Return substantive settled candidate count while any comparable axis trails an external floor/target."""
     item_list = list(items)
     settled_candidates = [
         item
@@ -1073,14 +1028,6 @@ def count_settled_candidates_behind_external_reference(
         if item.exploration_id != BASELINE_ID
         and item.status in ("mature", "retired", "rejected")
         and not is_unprobed_draft_retirement(item)
-        and not is_zero_hardware_local_retirement(item)
-        and (
-            bool(item.measurements)
-            or bool(item.prior_stage_evaluations)
-            or item.experiment_result is not None
-            or bool(item.experiment_commands)
-            or item.total_experiment_seconds() > 0
-        )
     ]
     if not settled_candidates:
         return 0
@@ -1129,66 +1076,6 @@ def is_derived_summary_report_path(candidate_path: str | Path) -> bool:
 def filter_non_report_primary_paths(paths: Sequence[str | Path]) -> list[str]:
     """Return entries from `paths` that point to raw primary sources rather than derived summary reports."""
     return [str(entry) for entry in paths if not is_derived_summary_report_path(entry)]
-
-
-def resolve_inspected_primary_path(
-    raw_path: str | Path,
-    *,
-    session_dirs: Sequence[Path | None] = (),
-    base_dir: Path | None = None,
-) -> Path | None:
-    """Resolve an audited primary path, tolerating node workspaces reclaimed during review.
-
-    Accepts any path that exists on disk, or any path under `<session>/workspaces/<name>/...`
-    whose workspace directory was reclaimed while its durable `<session>/explorations/<name>`
-    directory remains on disk. Pure disk stat check without opening SQLite.
-    """
-    expanded = safe_expanduser(str(raw_path).strip())
-    if expanded is None:
-        return None
-    if not expanded.is_absolute() and base_dir is not None:
-        expanded = base_dir / expanded
-    resolved = expanded.resolve(strict=False)
-    if expanded.exists():
-        return resolved
-
-    for session_dir in session_dirs:
-        if session_dir is None:
-            continue
-        try:
-            resolved_session = session_dir.expanduser().resolve()
-        except OSError:
-            continue
-        ws_root = (resolved_session / WorkflowConfig.WORKSPACES_DIR_NAME).resolve(strict=False)
-        if resolved == ws_root or not resolved.is_relative_to(ws_root):
-            continue
-        ws_name = resolved.relative_to(ws_root).parts[0]
-        if (ws_root / ws_name).exists():
-            return None
-        exp_dir = (resolved_session / EXPLORATIONS_DIR_NAME).resolve()
-        if not exp_dir.is_dir():
-            continue
-        base_name, sep, suffix = ws_name.rpartition("--")
-        canonical_name = base_name if (sep and suffix.isdigit() and base_name) else ws_name
-        for candidate_name in dict.fromkeys((ws_name, canonical_name)):
-            if (
-                not candidate_name
-                or candidate_name in (".", "..")
-                or "/" in candidate_name
-                or "\\" in candidate_name
-            ):
-                continue
-            cand_dir = exp_dir / candidate_name
-            try:
-                if (
-                    not cand_dir.is_symlink()
-                    and cand_dir.is_dir()
-                    and cand_dir.resolve().parent == exp_dir
-                ):
-                    return resolved
-            except OSError:
-                continue
-    return None
 
 
 def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, object]]:
@@ -1333,6 +1220,7 @@ def build_monitored_session_context(
                     "parents": list(item.parent_exploration_ids),
                     "reused_from": item.reused_from,
                     "stages": len(item.prior_stage_evaluations) + (1 if item.measurements else 0),
+                    "adopted_conditions": list(item.adopted_conditions),
                     "started_at_seconds": item.started_at_seconds,
                     "measured_at_seconds": item.measured_at_seconds,
                     "node_duration_seconds": item.node_duration_seconds(
@@ -1420,7 +1308,7 @@ def build_monitored_session_context(
             "coordinator_transcript_paths": coord_transcripts,
             "all_transcript_paths": all_transcript_paths,
             "knowledge_directory": str((session_dir / "knowledge").resolve()),
-            "workflow_log_path": str(host_log_path(session_dir).resolve()),
+            "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "report_path": str((session_dir / "report.md").resolve()),
             "report_assets_directory": str((session_dir / "report_assets").resolve()),
             "frontier_brief_path": str(
@@ -1491,11 +1379,6 @@ def collect_target_accessible_directories(
 
     resolved_target = target_dir.expanduser().resolve()
     directories: list[Path] = [resolved_target]
-    workspaces_root = resolved_target / WorkflowConfig.WORKSPACES_DIR_NAME
-    if workspaces_root.exists():
-        resolved_ws_root = workspaces_root.resolve()
-        if resolved_ws_root.is_dir() and not resolved_ws_root.is_relative_to(resolved_target):
-            directories.append(resolved_ws_root)
     skills_root = session_skills_root(resolved_target)
     if skills_root.is_dir():
         directories.append(skills_root.resolve())
@@ -1535,31 +1418,23 @@ def collect_target_accessible_directories(
             for item in pool_items:
                 if not item.code_workspace_path:
                     continue
-                workspace_path = Path(item.code_workspace_path).resolve()
-                if not workspace_path.is_dir() or workspace_path.is_relative_to(resolved_target):
-                    continue
-                # Collapse per-node worktree/checkout directories under a shared `workspaces/` or
-                # `worktrees/` parent into that stable parent so `--add-dir` never churns per node.
-                candidate_dir = workspace_path
+                workspace_path = Path(item.code_workspace_path).expanduser().resolve()
                 if (
-                    item.exploration_id
-                    and workspace_path.name.startswith(f"{item.exploration_id}-")
-                    and workspace_path.parent.name in ("workspaces", "worktrees")
-                    and workspace_path.parent.is_dir()
+                    workspace_path.is_dir()
+                    and not workspace_path.is_relative_to(resolved_target)
+                    and workspace_path not in directories
                 ):
-                    candidate_dir = workspace_path.parent
-                if candidate_dir not in directories:
-                    directories.append(candidate_dir)
+                    directories.append(workspace_path)
     return prune_covered_directories(directories)
 
 
 def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[str, object]]]:
     """Read `runtime/workflow.json`, `active_workflow.json`, and `agent_states.json` without mutating disk."""
-    runtime_dir = runtime_directory(session_dir)
+    runtime_dir = WorkflowRunner.runtime_directory(session_dir)
     session_info: dict[str, object] = {}
     record: dict[str, object] | None = None
     try:
-        record = read_workflow_session(session_dir)
+        record = WorkflowRunner.read_workflow_session(session_dir)
     except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
         raw_rec_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
         if raw_rec_file.is_file():

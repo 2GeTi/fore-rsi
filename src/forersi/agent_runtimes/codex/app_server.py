@@ -12,7 +12,7 @@ from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from secrets import token_urlsafe
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from loguru import logger
@@ -24,17 +24,13 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.codex.threads import CodexThread
-from forersi.agent_runtimes.ephemeral import spawn_headless_tree
 from forersi.agent_runtimes.lifecycle.context_window import infer_model_context_capacity
 from forersi.config import AgentConfig
-from forersi.utils.paths import safe_expanduser
 from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
     read_stream_line,
     terminate_process_tree,
 )
-
-if TYPE_CHECKING:
-    from forersi.agent_runtimes.lifecycle.windows_job import WindowsProcessJob
 
 __all__ = [
     "CodexAppServer",
@@ -106,7 +102,6 @@ class CodexAppServer:
         self.token = token_urlsafe(32)
         self.url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
-        self.process_job: WindowsProcessJob | None = None
         self.connection: ClientConnection | None = None
         self.reader: asyncio.Task[None] | None = None
         self.diagnostics: asyncio.Task[None] | None = None
@@ -167,8 +162,7 @@ class CodexAppServer:
                 --> RPC `initialize` --> notify `initialized` (or `close()` on any startup failure)
         """
         effective_dir = (
-            (safe_expanduser(codex_home) if codex_home else None)
-            or resolve_profile_config_dir("codex", ensure_links=True)
+            Path(codex_home).expanduser() if codex_home else resolve_profile_config_dir("codex")
         )
         child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
         child_env.pop("OPENAI_API_KEYS", None)
@@ -181,24 +175,24 @@ class CodexAppServer:
                     child_env.pop(key, None)
                 else:
                     child_env[key] = value
-        self.process, self.process_job = await spawn_headless_tree(
-            [
-                str(executable),
-                "app-server",
-                *settings,
-                "--listen",
-                "ws://127.0.0.1:0",
-                "--ws-auth",
-                "capability-token",
-                "--ws-token-sha256",
-                sha256(self.token.encode()).hexdigest(),
-            ],
-            cwd=(cwd or Path.cwd()).expanduser().resolve(),
+        self.process = await asyncio.create_subprocess_exec(
+            str(executable),
+            "app-server",
+            *settings,
+            "--listen",
+            "ws://127.0.0.1:0",
+            "--ws-auth",
+            "capability-token",
+            "--ws-token-sha256",
+            sha256(self.token.encode()).hexdigest(),
+            cwd=str((cwd or Path.cwd()).expanduser().resolve()),
             env=child_env,
-            stdin_mode=asyncio.subprocess.DEVNULL,
-            stdout_mode=asyncio.subprocess.DEVNULL,
-            stderr_mode=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             limit=self.STDERR_STREAM_LIMIT_BYTES,
+            start_new_session=(os.name != "nt"),
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         # Port 0 lets the OS assign a free port atomically; read the bound port from stderr, then
         # drain remaining stderr lines asynchronously into debug logs.
@@ -502,13 +496,7 @@ class CodexAppServer:
         """
         thread_id = self.thread_id
         pending = self.pending_inputs.copy()
-        if (
-            thread_id is None
-            or self.connection is None
-            or not pending
-            or self.in_flight_items
-            or self.active_subagents_count() > 0
-        ):
+        if thread_id is None or self.connection is None or not pending or self.in_flight_items:
             return
         reconcile = None in pending.values()
         for turn_id in set(pending.values()):
@@ -517,11 +505,7 @@ class CodexAppServer:
             if turn_id in self.completed_step_turns:
                 reconcile = True
                 continue
-            if (
-                self.pending_inputs != pending
-                or self.in_flight_items
-                or self.active_subagents_count() > 0
-            ):
+            if self.pending_inputs != pending or self.in_flight_items:
                 return
             self.completed_step_turns.add(turn_id)
             try:
@@ -622,7 +606,6 @@ class CodexAppServer:
         connection, self.connection = self.connection, None
         reader, self.reader = self.reader, None
         process, self.process = self.process, None
-        job, self.process_job = self.process_job, None
         diagnostics, self.diagnostics = self.diagnostics, None
         try:
             if connection is not None:
@@ -633,15 +616,7 @@ class CodexAppServer:
         finally:
             try:
                 if process is not None:
-                    await terminate_process_tree(
-                        process,
-                        timeout=self.TERMINATE_TIMEOUT_SECONDS,
-                        job=job,
-                        assume_pgrp_leader=(os.name != "nt"),
-                    )
-                elif job is not None:
-                    with suppress(OSError):
-                        job.close()
+                    await terminate_process_tree(process, timeout=self.TERMINATE_TIMEOUT_SECONDS)
             finally:
                 if diagnostics is not None:
                     # Descendant processes can retain stderr after the app-server exits on Windows.
@@ -775,7 +750,9 @@ class CodexAppServer:
                 self.clear_turn_items(parameters["turnId"])
             if self.on_activity is not None:
                 self.on_activity(item_type == "agentMessage")
-            if item_type not in (None, "userMessage", "agentMessage") and item.get("id"):
+            if item_type not in (None, "userMessage", "agentMessage", "reasoning") and item.get(
+                "id"
+            ):
                 self.in_flight_items[str(item["id"])] = parameters["turnId"]
             client_id = item.get("clientId")
             if item_type == "userMessage" and client_id in self.pending_inputs:
@@ -1083,10 +1060,8 @@ def resolve_codex_model_window_spec(
     active_model: str | None,
 ) -> tuple[int | None, int, bool]:
     """Return `(max_context_window, effective_context_window_percent, allow_window_unlock)`."""
-    if (
-        (catalog_setting := native.get("model_catalog_json"))
-        and (catalog_path := safe_expanduser(str(catalog_setting))) is not None
-    ):
+    if catalog_setting := native.get("model_catalog_json"):
+        catalog_path = Path(str(catalog_setting)).expanduser()
         if not catalog_path.is_absolute():
             catalog_path = codex_home / catalog_path
         effective_slug = active_model or default_catalog_model_slug(catalog_path)

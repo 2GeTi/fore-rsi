@@ -27,6 +27,8 @@ pub(super) const INNER_CATALOG_TOKEN: &str = "forersi_inner_catalog";
 pub(super) const INNER_SESSION_TOKEN: &str = "forersi_inner_session";
 pub(super) const INNER_SESSIONS_GROUP_KEY: &str = "forersi_inner_sessions";
 pub(super) const AGENT_STATE_METADATA_KEY: &str = "forersi_state";
+pub(super) const AGENT_TOOL_CALLS_METADATA_KEY: &str = "forersi_tool_calls";
+pub(super) const AGENT_SEAT_TOOL_CALLS_METADATA_KEY: &str = "forersi_seat_tool_calls";
 pub(super) const AGENT_WAIT_TARGET_METADATA_KEY: &str = "forersi_wait_target";
 pub(super) const BUDGET_ATTENTION_TOKEN: &str = "forersi_budget_attention";
 pub(super) const ALERT_KIND_TOKEN: &str = "forersi_alert_kind";
@@ -206,7 +208,9 @@ pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShel
 }
 
 /// Return the workflow lifecycle status token advertised by `Work progress`, if any.
-pub(super) fn workflow_status_token(snapshot: &ClientShellSnapshot) -> Option<&str> {
+pub(in crate::client::shell) fn workflow_status_token(
+    snapshot: &ClientShellSnapshot,
+) -> Option<&str> {
     let pane = progress_pane(snapshot)?;
     token(&pane.tokens, WORKFLOW_STATUS_TOKEN).filter(|value| !value.is_empty())
 }
@@ -612,7 +616,7 @@ pub(in crate::client::shell) fn request_fore_rsi_view_switch(
     Ok(())
 }
 
-pub(super) fn is_inner_session_expanded(
+pub(in crate::client::shell) fn is_inner_session_expanded(
     collapsed_groups: &HashSet<String>,
     name: &str,
     default_open: bool,

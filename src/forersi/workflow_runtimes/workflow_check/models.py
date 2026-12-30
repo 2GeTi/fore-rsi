@@ -118,7 +118,7 @@ class LifecycleEntrypoint:
 
 @dataclass(frozen=True, slots=True)
 class PromptCrossSection:
-    """100% unfolded rendered prompt view for one workflow role template."""
+    """100% unfolded rendered prompt view bound to real call-site overrides."""
 
     role_name: str
     template_name: str
@@ -126,6 +126,7 @@ class PromptCrossSection:
     step_name: str | None
     expected_tools: tuple[str, ...]
     rendered_text: str
+    call_site_location: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

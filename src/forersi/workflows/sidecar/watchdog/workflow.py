@@ -17,12 +17,12 @@ from pydantic import BaseModel
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes import HandoffSection
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
-from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import has_active_role_quota
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.exploration_pool.operator_intent import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     ExplorationCadencePolicy,
@@ -33,9 +33,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_task_revision_by_number,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.handoffs.intent_projection import (
-    build_operator_intent_pointer_lines,
-)
+from forersi.workflow_runtimes.handoffs.register import build_operator_intent_pointer_lines
 from forersi.workflow_runtimes.knowledge.resolver import (
     SnapshottedKnowledge,
     load_snapshotted_session_knowledge,
@@ -55,8 +53,7 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
-from forersi.workflow_runtimes.runtime.subworkflows import (
+from forersi.workflow_runtimes.subworkflows import (
     publish_attached_sidecar_submission,
     resolve_session_sibling_root,
     resolve_sidecar_target_session_dir,
@@ -188,7 +185,7 @@ class SidecarWatchdogWorkflow(
 
     async def after_lead_subflow(self) -> None:
         """Retire `watchdog-*` seats cleanly if disabled on the parent session mid-turn."""
-        if self.attached_parent is not None and not has_active_role_quota(self, AuditorAgent):
+        if self.attached_parent is not None and not self._has_active_role_quota(AuditorAgent):
             await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, AuditorAgent)
             self.publish_agent_states()
             await sync_workflow_sidebar_panes(self)
@@ -386,48 +383,28 @@ class SidecarWatchdogWorkflow(
         inner_dir = self.resolve_managed_inner_session_dir(target_root)
         skills_dir, target_skills = self.target_session_skills(target_root, inner_dir=inner_dir)
         kbs_dir, target_kbs = self.target_session_knowledge(target_root, inner_dir=inner_dir)
-        target_kb_store = self.target_knowledge_store()
-        shadowed_relpaths = set(target_kb_store.shadowed_package_map())
         target_kb_entries: list[dict[str, Any]] = []
-        active_target_kbs: list[SnapshottedKnowledge] = []
         for kb in target_kbs:
-            kb_root_resolved = kb.directory.resolve()
-            pkg_cards = KnowledgeStore(
-                target_root,
-                directory=kb_root_resolved,
-                package_roots=(),
-            ).list_session()
-            if not pkg_cards or (
-                shadowed_relpaths
-                and all(entry.relative_path in shadowed_relpaths for entry in pkg_cards)
-            ):
-                continue
-            active_target_kbs.append(kb)
             comp_files = list_knowledge_companion_files(kb.directory)
-            active_comp_files: list[str] = []
-            for comp_file in comp_files:
-                resolved_comp = comp_file.resolve()
-                if resolved_comp.is_relative_to(kb_root_resolved):
-                    rel_parts = resolved_comp.relative_to(kb_root_resolved).parts
-                    if (
-                        len(rel_parts) >= 2
-                        and f"{rel_parts[0]}/{rel_parts[1]}.md" in shadowed_relpaths
-                    ):
-                        continue
-                    active_comp_files.append(resolved_comp.relative_to(kb_root_resolved).as_posix())
-                else:
-                    active_comp_files.append(resolved_comp.as_posix())
+            kb_root_resolved = kb.directory.resolve()
+            rel_comp_files = tuple(
+                (
+                    comp_file.resolve().relative_to(kb_root_resolved).as_posix()
+                    if comp_file.resolve().is_relative_to(kb_root_resolved)
+                    else comp_file.resolve().as_posix()
+                )
+                for comp_file in comp_files[:12]
+            )
             target_kb_entries.append(
                 {
                     "slug": kb.slug,
                     "directory": kb.directory,
                     "index_path": kb.index_path,
                     "description": kb.description,
-                    "companion_files": tuple(active_comp_files[:12]),
-                    "companion_total": len(active_comp_files),
+                    "companion_files": rel_comp_files,
+                    "companion_total": len(comp_files),
                 }
             )
-        target_kbs = tuple(active_target_kbs)
         intent_path = operator_intent_file_path(target_root)
         local_intent = operator_intent_file_path(self.session_directory)
         local_intent_path = (
@@ -647,7 +624,10 @@ class SidecarWatchdogWorkflow(
         if prompts_changed:
             self.parent_prompts_dirs = prompts_dirs
             self.synced_parent_prompts = prompts_dirs
-        for member in tuple(self.agent_scheduler.active_agents):
+        for member in (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        ):
             if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
                 member.sync_extra_role_tools(self.extra_role_tools(member))
                 if prompts_changed:
