@@ -30,6 +30,7 @@ from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     split_member_reference,
 )
+from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
@@ -366,13 +367,18 @@ def reconcile_checkpoint_seat_rosters(
                     active_pairs.add(("explorers", ex_name))
 
         leased_owners: set[str] = set()
+        leased_logical_seats: set[str] = set()
         if isinstance(raw_runs := raw_checkpoint.get("interrupted_runs"), Mapping):
             for run_entry in raw_runs.values():
                 if isinstance(run_entry, Mapping):
                     raw_owner = str(run_entry.get("owner") or "").strip()
                     if raw_owner:
-                        _, bare_owner = split_member_reference(raw_owner)
-                        leased_owners.add(bare_owner or raw_owner)
+                        owner_wg, bare_owner = split_member_reference(raw_owner)
+                        clean_owner = bare_owner or raw_owner
+                        leased_owners.add(clean_owner)
+                        leased_logical_seats.add(
+                            resolve_logical_seat_identity(owner_wg or "", clean_owner)[0]
+                        )
         unit_cap: int | None = None
         if (
             isinstance(raw_units := raw_checkpoint.get("experiment_resource_units"), Mapping)
@@ -406,7 +412,11 @@ def reconcile_checkpoint_seat_rosters(
                 clean_ag = str(raw_ag or "").strip()
                 if not clean_ag or (wg_name, clean_ag) in retired_pairs:
                     continue
-                if desired_cap is not None and idx >= desired_cap and clean_ag not in leased_owners:
+                ag_logical_seat = resolve_logical_seat_identity(wg_name, clean_ag)[0]
+                owns_inflight_run = (
+                    clean_ag in leased_owners or ag_logical_seat in leased_logical_seats
+                )
+                if desired_cap is not None and idx >= desired_cap and not owns_inflight_run:
                     retired_pairs.add((wg_name, clean_ag))
                 else:
                     active_pairs.add((wg_name, clean_ag))

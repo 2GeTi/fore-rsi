@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from forersi.config import Config
+from forersi.utils.paths import safe_expanduser
 
 NEW_SESSION_ONLY_OPTIONS = frozenset(
     {
@@ -180,7 +181,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         if not cleaned_session:
             print("forersi: --session cannot be empty.", file=sys.stderr)
             raise SystemExit(2)
-        expanded_session = Path(cleaned_session).expanduser()
+        expanded_session = safe_expanduser(cleaned_session)
         leaf_session_name = expanded_session.resolve().name
         if not leaf_session_name:
             print(
@@ -239,7 +240,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 raise SystemExit(2) from None
         for reference_name in config.workflow.references:
             cleaned_reference = reference_name.strip()
-            if not cleaned_reference or not Path(cleaned_reference).expanduser().resolve().name:
+            if not cleaned_reference or not safe_expanduser(cleaned_reference).resolve().name:
                 print(
                     f"forersi: Invalid --reference session target {reference_name!r}.",
                     file=sys.stderr,

@@ -821,8 +821,8 @@ def collect_seat_lineage_transcripts(
             )
             if not has_settled:
                 continue
-        earliest_mtime = min((_safe_mtime(f) for f in files), default=0.0)
-        matched_generations.append((cand_gen, earliest_mtime, cand_agent, files))
+        latest_mtime = max((_safe_mtime(f) for f in files), default=0.0)
+        matched_generations.append((cand_gen, latest_mtime, cand_agent, files))
 
     matched_generations.sort(key=lambda row: (row[0], row[1], row[2]))
     if not matched_generations:
@@ -870,8 +870,9 @@ def list_saved_member_transcript_files(
 
     discovered: list[Path] = []
     index_by_key: dict[str, int] = {}
+    active_keys: set[str] = set()
 
-    def add_path(candidate: Path) -> None:
+    def add_path(candidate: Path, *, is_active: bool = False) -> None:
         try:
             if not candidate.is_file():
                 return
@@ -880,6 +881,8 @@ def list_saved_member_transcript_files(
         except OSError:
             return
         dedup_key = _transcript_dedup_key(resolved)
+        if is_active:
+            active_keys.add(dedup_key)
         existing_idx = index_by_key.get(dedup_key)
         if existing_idx is None:
             index_by_key[dedup_key] = len(discovered)
@@ -946,6 +949,7 @@ def list_saved_member_transcript_files(
                     for owned_dir in owned_dirs:
                         if owned_dir.name not in root_conversation_ids:
                             root_conversation_ids.append(owned_dir.name)
+            active_id = ""
             with suppress(OSError):
                 if id_path.is_file():
                     active_id = id_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -958,7 +962,7 @@ def list_saved_member_transcript_files(
                     if transcript_path := find_agy_transcript(
                         conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
                     ):
-                        add_path(transcript_path)
+                        add_path(transcript_path, is_active=(conversation_id == active_id))
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
             with suppress(OSError):
@@ -969,8 +973,8 @@ def list_saved_member_transcript_files(
                     )
                     for path in archived:
                         add_path(path)
-                    add_path(member_dir / "session.jsonl")
-                    for path in sorted(member_dir.glob("*.jsonl")):
+                    add_path(member_dir / "session.jsonl", is_active=True)
+                    for path in sorted(member_dir.glob("*.jsonl"), key=_safe_mtime):
                         add_path(path)
         elif runtime_cls.harness_name == "claude":
             from forersi.agent_runtimes.account_profiles import (
@@ -1090,6 +1094,14 @@ def list_saved_member_transcript_files(
             for rollout in merge_codex_rollout_files(native_rollouts, mirrored_rollouts):
                 add_path(rollout)
 
+    # Return trajectories in strict chronological order (oldest -> newest) so `[-1]` is always latest.
+    discovered.sort(
+        key=lambda path: (
+            _safe_mtime(path),
+            1 if _transcript_dedup_key(path) in active_keys else 0,
+            path.name,
+        )
+    )
     return discovered
 
 

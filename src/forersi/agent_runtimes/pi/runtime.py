@@ -447,13 +447,29 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--model", effective_model])
         if self.agent_config.effort is not None:
             launch_arguments.extend(["--thinking", self.agent_config.effort])
-        instructions = self.get_agent_file_path(".instructions.md")
-        if system_prompt is not None:
-            write_private_text(instructions, system_prompt)
+        instructions = self._write_instructions_unless_frozen(system_prompt)
         if instructions.is_file():
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
         self.acknowledge_profile_reload()
         return [str(executable), *launch_arguments, *self.tool_mcp_args()]
+
+    def read_persisted_system_prompt_prefix(self) -> str | None:
+        """Return existing `.instructions.md` contents when present on disk."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if not instructions.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            return instructions.read_text(encoding="utf-8", errors="replace").strip()
+        return None
+
+    def _write_instructions_unless_frozen(self, system_prompt: str | None) -> Path:
+        """Write `.instructions.md` unless a saved conversation already froze its prefix on disk."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if system_prompt is not None and not (
+            instructions.is_file() and self.has_saved_conversation()
+        ):
+            write_private_text(instructions, system_prompt)
+        return instructions
 
     def has_live_headless_process(self) -> bool:
         """Return whether the pi daemon can accept another turn."""
@@ -535,11 +551,10 @@ class PiAgentRuntime(AgentRuntime):
             await process.wait()
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
-        """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
+        """Persist `.instructions.md` (unless frozen) and session directory before dormant mount."""
         self.harness_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.session_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        if system_prompt is not None:
-            write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
+        self._write_instructions_unless_frozen(system_prompt)
 
     async def archive_active_conversation(self) -> bool:
         """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
@@ -637,7 +652,7 @@ class PiAgentRuntime(AgentRuntime):
             self.on_session_credentials_updated()
         instructions = self.get_agent_file_path(".instructions.md")
         prompt = self.effective_system_prompt()
-        if instructions.is_file() and prompt is not None:
+        if instructions.is_file() and not self.has_saved_conversation() and prompt is not None:
             write_private_text(instructions, prompt)
         if self.launched_skill_directories != self.skill_directories or (
             self.headless_active and self.launched_system_prompt != prompt

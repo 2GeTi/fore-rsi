@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationErr
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import task_state
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
@@ -348,7 +349,7 @@ class AuditorAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         for raw_path in decision.inspected_paths:
-            if not Path(raw_path).expanduser().exists():
+            if not safe_expanduser(raw_path).exists():
                 raise ToolError(f"`inspected_paths` entry `{raw_path}` does not exist on disk.")
         if not filter_non_report_primary_paths(decision.inspected_paths):
             raise ToolError(

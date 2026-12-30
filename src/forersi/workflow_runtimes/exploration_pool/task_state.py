@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 
 if TYPE_CHECKING:
@@ -1425,9 +1425,7 @@ def enqueue_knowledge_curation_request(
         "reason": clean_reason,
     }
     queue_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging_file = queue_file.with_name(f".{KNOWLEDGE_CURATION_REQUESTS_FILENAME}.tmp")
-    write_private_text(staging_file, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-    replace_path(staging_file, queue_file)
+    write_private_text(queue_file, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     return queue_file
 
 

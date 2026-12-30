@@ -21,25 +21,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
+from uuid import uuid4
 
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.account_profiles import (
-    ISOLATED_PROFILE_HARNESSES,
-    resolve_member_session_oauth_profile_id,
-    resolve_profile_config_dir,
-    select_member_session_api_key,
-)
 from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
     default_harness_model,
 )
 from forersi.agent_runtimes.base_runtime import AgentRuntime
-from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
-    EndpointCacheSamplePool,
-    resolve_vendor_cache_profile,
-)
 from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     resolve_canonical_member_target,
@@ -57,14 +48,18 @@ from forersi.agent_runtimes.usage.summary import (
     read_saved_session_usage,
     save_session_usage,
 )
-from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
+from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig, user_state_dir
 from forersi.sessions.location import (
+    SESSION_CWDS_DIR_NAME,
+    ensure_isolated_session_cwd,
+    is_isolated_session_cwd,
     read_session_workflow_record,
-    resolve_session_agent_working_directory,
+    resolve_enclosing_git_root,
 )
 from forersi.utils.paths import (
     prune_covered_directories,
     read_json_object,
+    remove_directory_tree,
     resolve_project_path,
     write_private_text,
 )
@@ -321,8 +316,7 @@ class BaseWorkflow(ABC):
             self.session_uuid,
             self.agent_working_directory,
             self.context_scope_root,
-        ) = resolve_session_agent_working_directory(
-            self.session_directory,
+        ) = self._compute_session_agent_working_directory(
             binds_launch_repository_cwd=self.binds_launch_repository_cwd,
             launch_working_directory=self.working_directory,
             record=saved_record,
@@ -382,8 +376,6 @@ class BaseWorkflow(ABC):
         self.member_usage_watermarks: dict[str, TokenUsage] = {}
         self.cached_member_usages: dict[tuple[str, str, str], MemberUsage] = {}
         self.cached_usage_summary: SessionUsageSummary | None = None
-        self._endpoint_cache_sample_pool: EndpointCacheSamplePool = EndpointCacheSamplePool()
-        self._endpoint_cache_samples_hydrated: bool = False
         self.pending_usage_summary: SessionUsageSummary | None = None
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
@@ -403,6 +395,124 @@ class BaseWorkflow(ABC):
         self.active_subworkflows: dict[str, BaseWorkflow] = {}
         self.auth_required_harnesses: set[str] = set()
         self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
+
+    @staticmethod
+    def _compute_session_agent_working_directory(
+        *,
+        binds_launch_repository_cwd: bool,
+        launch_working_directory: Path,
+        record: Mapping[str, object] | None = None,
+        existing_uuid: str | None = None,
+    ) -> tuple[str, Path, Path]:
+        """Compute `(session_uuid, agent_working_directory, context_scope_root)` in memory without disk writes."""
+        safe_uuid_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+        session_uuid = ""
+        if record is not None:
+            raw_uuid = record.get("session_uuid")
+            if isinstance(raw_uuid, str) and safe_uuid_re.fullmatch(raw_uuid.strip()):
+                session_uuid = raw_uuid.strip()
+            if not session_uuid:
+                raw_agent_cwd = record.get("agent_working_directory")
+                if isinstance(raw_agent_cwd, str) and raw_agent_cwd.strip():
+                    normalized = raw_agent_cwd.strip().replace("\\", "/").rstrip("/")
+                    marker = f"/{SESSION_CWDS_DIR_NAME}/"
+                    if marker in normalized:
+                        tail = normalized.rsplit(marker, 1)[-1]
+                        if safe_uuid_re.fullmatch(tail):
+                            session_uuid = tail
+        if not session_uuid and existing_uuid and safe_uuid_re.fullmatch(existing_uuid.strip()):
+            session_uuid = existing_uuid.strip()
+        if not session_uuid:
+            session_uuid = uuid4().hex
+
+        if not binds_launch_repository_cwd:
+            isolated = (user_state_dir() / SESSION_CWDS_DIR_NAME / session_uuid).resolve()
+            return session_uuid, isolated, isolated
+
+        if record is not None:
+            raw_saved = record.get("agent_working_directory")
+            if isinstance(raw_saved, str) and raw_saved.strip():
+                saved_candidate = Path(raw_saved.strip()).expanduser()
+                if saved_candidate.is_dir():
+                    resolved_saved = saved_candidate.resolve()
+                    raw_scope = record.get("context_scope_root")
+                    scope_root = (
+                        Path(raw_scope.strip()).expanduser().resolve()
+                        if isinstance(raw_scope, str)
+                        and raw_scope.strip()
+                        and Path(raw_scope.strip()).expanduser().is_dir()
+                        else resolved_saved
+                    )
+                    return session_uuid, resolved_saved, scope_root
+
+        repo_root = resolve_enclosing_git_root(launch_working_directory)
+        return session_uuid, repo_root, repo_root
+
+    def ensure_agent_working_directory(self) -> Path:
+        """Materialize `<user_state_dir>/session-cwds/<session_uuid>` and `.owner.json` on actual launch."""
+        if not self.binds_launch_repository_cwd:
+            isolated = ensure_isolated_session_cwd(self.session_uuid)
+            self.agent_working_directory = isolated
+            self.context_scope_root = isolated
+            owner_file = isolated / ".owner.json"
+            with suppress(OSError):
+                write_private_text(
+                    owner_file,
+                    json.dumps(
+                        {
+                            "session_dir": str(self.session_directory.resolve()),
+                            "session_name": self.session_directory.name,
+                            "pid": os.getpid(),
+                            "created_at": time.time(),
+                        }
+                    )
+                    + "\n",
+                )
+            return isolated
+        return self.agent_working_directory
+
+    @staticmethod
+    def cleanup_orphaned_session_cwds(
+        active_session_uuid: str | None = None,
+        *,
+        stale_unowned_seconds: float = 86_400.0,
+    ) -> int:
+        """Prune orphaned `session-cwds/<uuid>` directories whose owning session no longer exists."""
+        cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
+        if not cwds_root.is_dir():
+            return 0
+        now = time.time()
+        removed = 0
+        with suppress(OSError):
+            entries = list(cwds_root.iterdir())
+        for entry in entries:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if active_session_uuid and entry.name == active_session_uuid:
+                continue
+            if not is_isolated_session_cwd(entry):
+                continue
+            owner_file = entry / ".owner.json"
+            if owner_file.is_file():
+                payload = read_json_object(owner_file)
+                raw_session_dir = payload.get("session_dir") if isinstance(payload, dict) else None
+                if (
+                    isinstance(raw_session_dir, str)
+                    and raw_session_dir.strip()
+                    and not Path(raw_session_dir).expanduser().exists()
+                ):
+                    remove_directory_tree(entry, ignore_errors=True)
+                    removed += 1
+                continue
+            with suppress(OSError):
+                st = entry.stat()
+                if (now - st.st_mtime) < stale_unowned_seconds:
+                    continue
+                children = [child.name for child in entry.iterdir()]
+                if not children or children == [".git"]:
+                    remove_directory_tree(entry, ignore_errors=True)
+                    removed += 1
+        return removed
 
     def _workflow_skill_base_dir(self) -> Path:
         """Return the base directory used to resolve relative paths in `cls.skills`."""
@@ -889,101 +999,6 @@ class BaseWorkflow(ABC):
                 names.append(wg)
         return tuple(names)
 
-    @property
-    def endpoint_cache_sample_pool(self) -> EndpointCacheSamplePool:
-        """Return the root workflow's single-owner `EndpointCacheSamplePool` across team & sidecars."""
-        return self.team_root_workflow()._endpoint_cache_sample_pool
-
-    def ensure_endpoint_cache_samples_hydrated(self) -> None:
-        """Hydrate session-wide `CacheGapSample` observations once from saved/retired member transcripts."""
-        root = self.team_root_workflow()
-        if root._endpoint_cache_samples_hydrated:
-            return
-        root._endpoint_cache_samples_hydrated = True
-        if root.storage_abandoned:
-            return
-        for wf in root.iter_team_workflows():
-            harnesses_dir = wf.runtime_directory / WorkflowConfig.HARNESSES_DIR_NAME
-            if harnesses_dir.is_dir():
-                with suppress(OSError, ValueError):
-                    wf.collect_usage()
-
-    def _ingest_member_cache_samples(self, members: Sequence[MemberUsage]) -> None:
-        """Merge historical & active root-conversation `CacheGapSample` traces into `endpoint_cache_sample_pool`."""
-        if not members or self.storage_abandoned:
-            return
-        pool = self.endpoint_cache_sample_pool
-        base_env: dict[str, str] = dict(os.environ)
-        task_store = getattr(self, "task", None)
-        cur_rev = getattr(task_store, "current_task", None) if task_store is not None else None
-        if cur_rev is not None:
-            for k, v in cur_rev.task_submission.environment_variables.items():
-                if isinstance(k, str) and isinstance(v, str):
-                    base_env[k] = v
-        live_profiles_by_pair: dict[tuple[str, str], str] = {}
-        for wg in self.workgroups.values():
-            for live_agent in wg.agents.values():
-                with suppress(OSError, ValueError, RuntimeError):
-                    live_profiles_by_pair[(wg.workgroup_name, live_agent.agent_name)] = (
-                        live_agent.agent_runtime.vendor_cache_profile().vendor_family
-                    )
-
-        for member in members:
-            if member.harness.startswith("ephemeral:"):
-                continue
-            traces = member.root_prompt_traces or (
-                (member.active_prompt_trace,) if member.active_prompt_trace is not None else ()
-            )
-            if not traces:
-                continue
-            fallback_model = member.models[-1] if member.models else None
-            live_vendor = live_profiles_by_pair.get((member.workgroup, member.agent))
-            seat_profile_dir: Path | None = None
-            seat_key_entry = None
-            if live_vendor is None:
-                with suppress(OSError, ValueError):
-                    norm_h = canonical_harness_name(member.harness)
-                    norm_key = "antigravity" if norm_h == "agy" else norm_h
-                    seat_key_entry = select_member_session_api_key(
-                        norm_key,
-                        self.session_directory,
-                        member.workgroup,
-                        member.agent,
-                        default_model=fallback_model,
-                    )
-                    if seat_key_entry is None and norm_key in ISOLATED_PROFILE_HARNESSES:
-                        seat_pid = resolve_member_session_oauth_profile_id(
-                            norm_key,
-                            self.session_directory,
-                            member.workgroup,
-                            member.agent,
-                            default_model=fallback_model,
-                        )
-                        seat_profile_dir = resolve_profile_config_dir(norm_key, seat_pid)
-            for trace in traces:
-                if not trace.cache_gap_samples:
-                    continue
-                trace_model = trace.root_model or fallback_model
-                vendor_family = (
-                    live_vendor
-                    if live_vendor is not None
-                    else resolve_vendor_cache_profile(
-                        member.harness,
-                        trace_model,
-                        session_directory=self.session_directory,
-                        profile_dir=seat_profile_dir,
-                        member_key_entry=seat_key_entry,
-                        env=base_env,
-                    ).vendor_family
-                )
-                pool.record_samples(
-                    harness=member.harness,
-                    vendor_family=vendor_family,
-                    model=trace_model,
-                    conversation_key=trace.conversation_key,
-                    samples=trace.cache_gap_samples,
-                )
-
     def team_root_workflow(self) -> BaseWorkflow:
         """Return the enclosing root workflow owning shared team messaging across attached sidecars."""
         root: BaseWorkflow = self
@@ -1460,7 +1475,6 @@ class BaseWorkflow(ABC):
             self.by_node_usage = dict(summary.by_node)
             self.member_usage_watermarks = dict(summary.member_watermarks)
         self.cached_usage_summary = summary
-        self._ingest_member_cache_samples(summary.members)
         return summary
 
     def ensure_node_usage_loaded(self) -> None:
@@ -1725,13 +1739,6 @@ class BaseWorkflow(ABC):
             self.cached_member_usages[member_key] = matched
             self.seed_runtime_model_from_usage(agent, matched.active_prompt_trace)
             trace = matched.active_prompt_trace
-            for root_trace in matched.root_prompt_traces or ((trace,) if trace is not None else ()):
-                if root_trace is not None and root_trace.cache_gap_samples:
-                    agent.agent_runtime.record_cache_gap_samples(
-                        root_trace.conversation_key,
-                        root_trace.cache_gap_samples,
-                        model_override=root_trace.root_model,
-                    )
             observe_prompt = getattr(agent, "observe_turn_prompt_tokens", None)
             if callable(observe_prompt):
                 if trace is not None and (
@@ -1851,7 +1858,6 @@ class BaseWorkflow(ABC):
         """Seed `agent`'s active conversation prompt metrics and model verification from disk on resume."""
         if self.storage_abandoned:
             return
-        self.ensure_endpoint_cache_samples_hydrated()
         with suppress(OSError, ValueError):
             matched = collect_single_member_usage(
                 self.session_directory,
@@ -1862,16 +1868,6 @@ class BaseWorkflow(ABC):
             )
             trace = matched.active_prompt_trace if matched is not None else None
             self.seed_runtime_model_from_usage(agent, trace)
-            if matched is not None:
-                for root_trace in matched.root_prompt_traces or (
-                    (trace,) if trace is not None else ()
-                ):
-                    if root_trace is not None and root_trace.cache_gap_samples:
-                        agent.agent_runtime.record_cache_gap_samples(
-                            root_trace.conversation_key,
-                            root_trace.cache_gap_samples,
-                            model_override=root_trace.root_model,
-                        )
             if (
                 matched is not None
                 and matched.usage.total_tokens > 0
@@ -3029,7 +3025,7 @@ class BaseWorkflow(ABC):
                     prior_tokens = agent.last_observed_prompt_tokens
                     prior_calls = agent.observed_call_count
                     with suppress(OSError, ValueError, sqlite3.Error):
-                        self.record_member_turn_usage(agent)
+                        await asyncio.to_thread(self.record_member_turn_usage, agent)
                     if (
                         agent.observed_compaction_events != prior_compactions
                         or agent.last_observed_prompt_tokens != prior_tokens

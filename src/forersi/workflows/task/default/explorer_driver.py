@@ -27,7 +27,6 @@ from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
 )
 from forersi.workflow_runtimes.handoffs import briefing as _br
 from forersi.workflow_runtimes.handoffs import turn_errors as _te
-from forersi.workflow_runtimes.handoffs.history import refresh_seat_live_heritage
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
@@ -227,7 +226,6 @@ class ExplorerPoolDriver:
             with suppress(OSError, ValueError):
                 ids = agent.active_usage_node_ids() or agent.temporary_bound_node_ids
                 wf.record_member_turn_usage(agent, node_ids=ids)
-                await asyncio.to_thread(refresh_seat_live_heritage, agent)
             tag = f"explorer_transient_fault_paused(node=#{slot.active_item_id or 'unbound'},step={slot.state})"
             wf.request_watchdog_review(tag, urgent=True)
             wf.save_checkpoint()

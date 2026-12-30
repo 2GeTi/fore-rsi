@@ -523,12 +523,23 @@ class CodexAgentRuntime(AgentRuntime):
             await self.open_conversation()
         return True
 
+    def read_persisted_system_prompt_prefix(self) -> str | None:
+        """Return the frozen `.instructions.md` prefix persisted when this Codex thread started."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if not instructions.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            return instructions.read_text(encoding="utf-8", errors="replace").strip()
+        return None
+
     def _clear_thread_handles(self) -> None:
         self.thread = None
         self.saved_thread_id = None
         self.launched_auto_compact_tokens = None
         with suppress(OSError):
             self.get_agent_file_path(".workspace-scope").unlink(missing_ok=True)
+        with suppress(OSError):
+            self.get_agent_file_path(".instructions.md").unlink(missing_ok=True)
 
     def _prepare_cross_workspace_resume_if_needed(
         self,
@@ -988,14 +999,23 @@ class CodexAgentRuntime(AgentRuntime):
         Binding flow:
             open thread --> register ownership --> name and persist history --> attach-ready
         """
+        instructions_path = self.get_agent_file_path(".instructions.md")
+        # Freeze `developerInstructions` across `thread/resume` so resumed Codex seats keep
+        # their original cloud KV prompt prefix intact (deltas arrive as tail input instead).
+        resume_developer_instructions = self.launched_system_prompt if existing is None else None
         thread = await server.open_member(
             thread_id=existing,
-            developer_instructions=self.launched_system_prompt,
+            developer_instructions=resume_developer_instructions,
             model=self.agent_config.model,
             effort=self.agent_config.effort,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
             working_directory=self.agent_working_directory,
         )
+        if self.launched_system_prompt is not None and not (
+            existing is not None and instructions_path.is_file()
+        ):
+            with suppress(OSError):
+                write_private_text(instructions_path, self.launched_system_prompt)
         self.last_native_config = server.native_config
         self.last_codex_home = server.codex_home
         self.launched_auto_compact_tokens = server.last_auto_compact_tokens

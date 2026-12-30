@@ -34,6 +34,7 @@ __all__ = [
     "remove_directory_tree",
     "replace_path",
     "resolve_project_path",
+    "safe_expanduser",
     "stage_runtime_asset",
     "try_lock_file_nonblocking",
     "unlink_link_or_junction",
@@ -46,12 +47,18 @@ WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 
 
-def expand_user_path(path: Path | str) -> Path:
-    """Expand leading `~` or `~/` (`~\\` on Windows) only; never expand `~user` or prose like `~50` (#68)."""
+def safe_expanduser(path: Path | str) -> Path:
+    """Expand only `~`, `~/...`, or `~\\...` without querying passwd for free text like `~50%` (#68)."""
     raw = os.fspath(path)
-    if raw == "~" or raw.startswith("~/") or (os.name == "nt" and raw.startswith("~\\")):
-        return Path(raw).expanduser()
+    if raw == "~" or raw.startswith(("~/", "~\\")):
+        try:
+            return Path(raw).expanduser()
+        except RuntimeError:
+            return path if isinstance(path, Path) else Path(raw)
     return path if isinstance(path, Path) else Path(raw)
+
+
+expand_user_path = safe_expanduser
 
 
 def resolve_project_path(path: Path) -> Path:
@@ -61,7 +68,7 @@ def resolve_project_path(path: Path) -> Path:
     and local workflow module paths so commands invoked from repository subdirectories address the
     same project root. Absolute paths (after `~` expansion) are returned unchanged.
     """
-    path = expand_user_path(path)
+    path = safe_expanduser(path)
     if path.is_absolute():
         return path
     startup_dir = Path.cwd()
@@ -80,7 +87,7 @@ def prune_covered_directories(directories: Sequence[Path]) -> tuple[Path, ...]:
     """Deduplicate resolved directories and drop entries already covered by an ancestor in `directories`."""
     unique: list[Path] = []
     for directory in directories:
-        resolved = expand_user_path(directory).resolve()
+        resolved = safe_expanduser(directory).resolve()
         if resolved not in unique:
             unique.append(resolved)
     kept: list[Path] = []
@@ -488,6 +495,24 @@ _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_FILE_LOCKS: dict[Path, tuple[threading.RLock, list[int], list[BinaryIO | None]]] = {}
 
 
+def _open_lock_file_handle(canonical: Path) -> BinaryIO:
+    """Open `canonical` read-write without append-mode offset drift on Windows `msvcrt.locking`."""
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(canonical), flags, 0o600)
+    try:
+        if os.name == "nt" and os.fstat(fd).st_size == 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+        return os.fdopen(fd, "r+b", buffering=0)
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+
+
 @contextmanager
 def exclusive_file_lock(
     lock_path: Path,
@@ -514,7 +539,7 @@ def exclusive_file_lock(
         raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
     try:
         if depth_cell[0] == 0:
-            handle = canonical.open("a+b")
+            handle = _open_lock_file_handle(canonical)
             locked = False
             try:
                 while not (locked := try_lock_file_nonblocking(handle)):
@@ -547,15 +572,16 @@ def exclusive_file_lock(
 def try_lock_file_nonblocking(handle: BinaryIO) -> bool:
     """Attempt a non-blocking exclusive OS lock on `handle`, returning `False` when contended."""
     try:
+        fd = handle.fileno()
         if os.name == "nt":
             import msvcrt
 
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl
 
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError as error:
         if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
@@ -568,12 +594,13 @@ def try_lock_file_nonblocking(handle: BinaryIO) -> bool:
 def unlock_file(handle: BinaryIO) -> None:
     """Release an exclusive OS lock previously acquired by `try_lock_file_nonblocking`."""
     with suppress(OSError):
+        fd = handle.fileno()
         if os.name == "nt":
             import msvcrt
 
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl
 
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)

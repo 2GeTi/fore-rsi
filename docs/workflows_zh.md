@@ -203,12 +203,12 @@ super().__init__(
 
 跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。回环 MCP 工具、`delegate_subagent` 与 Pi 原生工具钩子会自动将超过 16 KB 的超长输出折叠为头部、关键诊断行与尾部摘要，并将完整原始输出写入 `<session>/runtime/tool_outputs/`（自动按 128 个文件或 64 MB 上限滚动回收）；Codex、Claude Code 与 Antigravity 则由回环 MCP 折叠配合各自原生 CLI 的终端输出限长。
 
-当工作单元在小步干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 统一满 512K Token 触发自动压缩，在未压缩与第 1 次压缩后保留热对话窗口（第 1 次压缩仅走同窗 `_live_heritage.md` 轻量重锚）以最大化服务端 KV 缓存命中，仅在满 2 次自动压缩且上下文回涨达到 55% 水位时，才于干净边界带着四维无损交接档案切换到 `-2`、`-3` 继任席位（并将席位已换班与候选方案未采纳在模型、调度和界面文案上完全解耦）。首轮、满 2 次压缩后 55% 水位换班、跨模型配额切换、同席位压缩与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报，配合最新世代倒序置顶并附全世代目录的跨棒次记录（完整保留无人工发言期间 `Coordinator` 的自治轮次）以及完整多流工作记录；同模型原地换号与 `preempt_steer` 则保持在途会话不重置且不重复注入 `Turn1Briefing`。中途纠偏 `kick_and_respawn` 物理隔离偏航推理，独立盲审 `Checker` 始终保持零历史白纸状态：
+当工作单元在小步干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 统一满 512K Token 触发自动压缩，在未压缩与第 1 次压缩后保留热对话窗口（绝不因 TTL 过期中途切窗）以最大化服务端 KV 缓存命中，仅在满 2 次自动压缩且上下文回涨达到 55% 水位时，才于干净边界带着无损原始档案切换到 `-2`、`-3` 继任席位（将席位换班与候选方案未采纳完全解耦，并保证活跃节点、工作树与在途实验始终绑定逻辑席位名）。同窗发生原生压缩但尚未达到换班线时，系统在不修改系统前缀的前提下，于下回合正常输入末尾用自然语言指向本班完整一手原始对话文件与核心锚点文件，提示其从头到尾读回关键脉络。首轮、满 2 次压缩后 55% 水位换班、跨模型配额切换与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报，直接指向最近 3 班完整原始对话记录、全部历史班次目录索引以及完整多流工作记录；同模型原地换号与 `preempt_steer` 则保持在途会话不重置且不重复注入 `Turn1Briefing`。中途纠偏 `kick_and_respawn` 物理隔离偏航推理，独立盲审 `Checker` 始终保持零历史白纸状态：
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
-| 第 1 次同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 原窗口轻量同窗重锚，附压缩前最后一次定案问答或步骤结论、跨棒次行号跨度、激活态 `operator_intent.md` 与完整工作记录 |
-| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `workflow/heritage/<workgroup>--<seat_base>/shift_<NN>_<gen>.md`、`workflow/heritage/<workgroup>--<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 跨棒 4D 无损交接：上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录与关键决策和已证伪死路、完整席位持久工作记录（含底部受保护持久手记区块）及小于 12 KB 的单一信息源现场指针 |
+| 同窗自动压缩（未满 2 次或回涨不足 55%） | `harnesses/` 下本班完整原始记录 + `workflow/heritage/<workgroup>--<seat_base>_index.md` | 零改动系统前缀、不毁 KV 缓存；下回合队尾自然语言提醒其从头到尾重读本班一手原文、`operator_intent.md` 与当前工作记录 |
+| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `harnesses/` 下最近 3 班原始记录、`workflow/heritage/<workgroup>--<seat_base>_index.md`、`registers/<seat>.md` | 零有损交接单：直读最近 3 班完整原始对话档案（从头到尾看全脉络），可按目录索引按需翻阅更早班次原档，配合完整席位持久工作记录（含底部受保护持久手记区块）与小于 12 KB 的单一信息源现场指针 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 

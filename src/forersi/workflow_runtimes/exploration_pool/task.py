@@ -556,8 +556,14 @@ class Task:
         clear_knowledge_curation_interval: bool = False,
         watchdog_reflection_interval: int | None = None,
         team_roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
+        time_budget: float | None = None,
+        cost_budget: float | None = None,
+        token_budget: int | None = None,
+        add_time_budget_seconds: float | None = None,
+        add_cost_budget_usd: float | None = None,
+        clear_stop_if_extended: bool = True,
     ) -> TaskRevision | None:
-        """Persist updated runtime preferences, cadence policy, or team role allocations."""
+        """Persist updated runtime preferences, cadence policy, hot budget/timeout extensions, or roles."""
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with exclusive_file_lock(self.directory / ".task-revision.lock"):
             self.reload_external_revisions()
@@ -573,6 +579,42 @@ class Task:
                 and current_constraints.auto_resume_on_quota_reset != auto_resume_on_quota_reset
             ):
                 constraint_updates["auto_resume_on_quota_reset"] = auto_resume_on_quota_reset
+            if add_time_budget_seconds is not None:
+                delta_t = float(add_time_budget_seconds)
+                if delta_t <= 0.0:
+                    raise ValueError("`add_time_budget_seconds` must be > 0.")
+                base_t = max(
+                    float(current_constraints.time_budget or 0.0),
+                    float(self.elapsed_seconds),
+                )
+                time_budget = base_t + delta_t
+            if time_budget is not None:
+                clean_tb = float(time_budget)
+                if clean_tb <= 0.0:
+                    raise ValueError("`time_budget` must be > 0.")
+                if current_constraints.time_budget != clean_tb:
+                    constraint_updates["time_budget"] = clean_tb
+            if add_cost_budget_usd is not None:
+                delta_c = float(add_cost_budget_usd)
+                if delta_c <= 0.0:
+                    raise ValueError("`add_cost_budget_usd` must be > 0.")
+                base_c = max(
+                    float(current_constraints.cost_budget or 0.0),
+                    float(self.used_cost_usd),
+                )
+                cost_budget = round(base_c + delta_c, 6)
+            if cost_budget is not None:
+                clean_cb = float(cost_budget)
+                if clean_cb <= 0.0:
+                    raise ValueError("`cost_budget` must be > 0.")
+                if current_constraints.cost_budget != clean_cb:
+                    constraint_updates["cost_budget"] = clean_cb
+            if token_budget is not None:
+                clean_tok = int(token_budget)
+                if clean_tok <= 0:
+                    raise ValueError("`token_budget` must be > 0.")
+                if current_constraints.token_budget != clean_tok:
+                    constraint_updates["token_budget"] = clean_tok
             if max_inflight_syntheses is not None:
                 clean_max = int(max_inflight_syntheses)
                 if clean_max < 0:
@@ -661,6 +703,9 @@ class Task:
                 )
             if not updates:
                 return current
+            budget_extended = bool(
+                {"time_budget", "cost_budget", "token_budget"} & set(constraint_updates)
+            )
             revision = self.write_task_revision(
                 len(self.task_revisions) + 1,
                 current.task_submission.model_copy(update=updates),
@@ -668,6 +713,20 @@ class Task:
             if explicit_cadence:
                 self._record_explicit_cadence_revisions(revision.revision_number, explicit_cadence)
             self.task_revisions.append(revision)
+            if (
+                clear_stop_if_extended
+                and budget_extended
+                and self.recorded_stop is not None
+                and self.recorded_stop.is_budget_limit
+            ):
+                c = revision.task_submission.constraints
+                time_ok = c.time_budget is None or self.elapsed_seconds < c.time_budget
+                tok_ok = c.token_budget is None or self.used_tokens < c.token_budget
+                cost_ok = c.cost_budget is None or self.used_cost_usd < c.cost_budget
+                if time_ok and tok_ok and cost_ok:
+                    self.clear_stop()
+                    if self.auto_start_clock and self.recorded_stop is None:
+                        self.start_clock()
         self.notify_observers()
         return revision
 

@@ -141,8 +141,7 @@ CONTEXT_OVERFLOW_RE = re.compile(
     r"|request too large"
     r"|input(?: is)? too long"
     r"|context window[^\n]{0,60}(?:exceeded|full|limit)"
-    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b"
-    r"|\b400\b[^\n]{0,40}invalid input received",
+    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b",
     re.IGNORECASE,
 )
 
@@ -288,9 +287,9 @@ def classify_turn_error(
     Error taxonomy:
       1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
          invalid API key, excluding per-minute/per-second burst rate limits.
-      2. `AgentContextOverflowError` (`0.0s`): prompt/context window overflow (`context_length_exceeded`,
-         `prompt is too long`, `turn ended: MAX_TOKENS`) or poisoned-transcript `400 Invalid input
-         received` rejections eligible for bounded automatic conversation rotation.
+      2. `AgentContextOverflowError` (`0.0s`): true prompt/context window overflow
+         (`context_length_exceeded`, `prompt is too long`, `turn ended: MAX_TOKENS`) eligible for
+         bounded automatic conversation rotation (never triggered by generic `400 invalid input`).
       3. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
          safety/recitation stop, unsupported region/location `400` blocks, missing
          conversation/thread ID, or explicit invalid/unknown model error before `model_verified`

@@ -9,12 +9,12 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import psutil
 from loguru import logger
+
+from forersi.utils.process import terminate_process_tree
 
 __all__ = ["find_installed_cli", "get_or_install_cli", "resolve_cli_executable"]
 
@@ -179,22 +179,7 @@ async def _run_installation_command(command: Sequence[str], environment: Mapping
             sys.stderr.buffer.flush()
         returncode = await process.wait()
     except BaseException:
-        # Shell/PowerShell installers spawn child downloaders and unpackers; terminate the
-        # entire descendant tree before reaping the parent process.
-        children: list[psutil.Process] = []
-        try:
-            if process.returncode is None:
-                with suppress(psutil.NoSuchProcess):
-                    children = psutil.Process(process.pid).children(recursive=True)
-            for child in children:
-                with suppress(psutil.NoSuchProcess):
-                    child.terminate()
-        finally:
-            if process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.terminate()
-            await process.wait()
-            await asyncio.to_thread(psutil.wait_procs, children)
+        await terminate_process_tree(process, timeout=1.5)
         raise
 
     if returncode != 0:

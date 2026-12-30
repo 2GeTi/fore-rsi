@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
+from forersi.utils.paths import safe_expanduser
+
 if TYPE_CHECKING:
     from tyro.conf import Positional, arg
 
@@ -130,7 +132,7 @@ class WorkflowConfig:
         for entry in self.references:
             parts = (
                 (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
+                if "," not in entry or safe_expanduser(entry).exists()
                 else entry.split(",")
             )
             for part in parts:
@@ -142,7 +144,7 @@ class WorkflowConfig:
         for entry in self.skills:
             parts = (
                 (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
+                if "," not in entry or safe_expanduser(entry).exists()
                 else entry.split(",")
             )
             for part in parts:
@@ -154,7 +156,7 @@ class WorkflowConfig:
         for entry in self.knowledge:
             parts = (
                 (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
+                if "," not in entry or safe_expanduser(entry).exists()
                 else entry.split(",")
             )
             for part in parts:

@@ -579,6 +579,8 @@ class AgentScheduler:
 
         # Stage 2: launch the native pane outside the lock while holding the slot reservation.
         startup_transient_failures = 0
+        startup_quota_failovers = 0
+        max_startup_quota_failovers = 8
         startup_retry_limit = min(
             max(1, workflow.config.max_attempts),
             BaseAgent.TRANSIENT_TURN_RETRY_LIMIT,
@@ -632,13 +634,17 @@ class AgentScheduler:
                     if (
                         is_quota_error
                         and not workflow.shutting_down
+                        and startup_quota_failovers < max_startup_quota_failovers
                         and await self.try_failover_member_account_in_place(
                             agent,
                             reason=str(classified_error or error),
                         )
                         is not None
                     ):
+                        startup_quota_failovers += 1
                         agent.agent_runtime.sync_profile_reload_if_needed()
+                        if startup_quota_failovers > 1:
+                            await asyncio.sleep(min(5.0, 0.5 * startup_quota_failovers))
                         continue
 
                     if (
@@ -647,11 +653,10 @@ class AgentScheduler:
                         and startup_transient_failures + 1 < startup_retry_limit
                     ):
                         startup_transient_failures += 1
-                        delay = (
-                            retry_delay
-                            * (2 ** (startup_transient_failures - 1))
-                            * random.uniform(0.80, 1.25)
-                        )
+                        effective_base = max(1.0, retry_delay)
+                        delay = min(
+                            45.0, effective_base * (2 ** (startup_transient_failures - 1))
+                        ) * random.uniform(0.80, 1.25)
                         logger.warning(
                             "Retrying transient startup error on {} (attempt {}/{}, backoff {:.1f}s): {}",
                             agent.get_full_name(),

@@ -39,7 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.agent_runtimes.usage.summary import format_token_count, format_usd
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -259,17 +259,15 @@ def _write_coordinator_events_atomic(
     session_directory: Path,
     events: Sequence[CoordinatorEvent],
 ) -> Path | None:
-    """Atomically rewrite or unlink `coordinator_events.jsonl`."""
+    """Atomically rewrite or unlink `coordinator_events.jsonl` using a unique temp file."""
     queue_file = coordinator_events_path(session_directory)
     if not events:
         with suppress(OSError):
             queue_file.unlink(missing_ok=True)
         return None
     queue_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging_file = queue_file.with_name(f".{COORDINATOR_EVENTS_FILENAME}.tmp")
     serialized = "".join(event.model_dump_json() + "\n" for event in events)
-    write_private_text(staging_file, serialized)
-    replace_path(staging_file, queue_file)
+    write_private_text(queue_file, serialized)
     return queue_file
 
 
@@ -494,7 +492,8 @@ async def run_resident_coordinator_loop(
         CoordinatorStep.RESIDENT_WATCH,
         trigger="submit_task" if needs_parse else "preseeded_or_resumed_task",
     ).next_state
-    write_coordinator_register(
+    await asyncio.to_thread(
+        write_coordinator_register,
         workflow,
         active_state=state,
         recent_decisions=tuple(workflow.coordinator_decision_log),
@@ -524,9 +523,13 @@ async def run_resident_coordinator_loop(
     ):
         # Re-hydrate any crash/pause-interrupted closeout verification directly from checkpoint.
         if workflow.has_pending_closeout_request():
-            pending_events = read_pending_coordinator_events(workflow.session_directory)
+            pending_events = await asyncio.to_thread(
+                read_pending_coordinator_events,
+                workflow.session_directory,
+            )
             if not any(ev.kind == "closeout_request" for ev in pending_events):
-                enqueue_coordinator_event(
+                await asyncio.to_thread(
+                    enqueue_coordinator_event,
                     workflow.session_directory,
                     kind="closeout_request",
                     source="resume_recovery",
@@ -536,7 +539,8 @@ async def run_resident_coordinator_loop(
                 )
 
         # 1. Drain zero-token `intent_notice` events immediately without interrupting the operator.
-        intent_events = pop_coordinator_events(
+        intent_events = await asyncio.to_thread(
+            pop_coordinator_events,
             workflow.session_directory,
             kind="intent_notice",
             coalesce_all_of_kind=True,
@@ -553,7 +557,10 @@ async def run_resident_coordinator_loop(
                     sender=ev.source,
                 )
 
-        pending_events = read_pending_coordinator_events(workflow.session_directory)
+        pending_events = await asyncio.to_thread(
+            read_pending_coordinator_events,
+            workflow.session_directory,
+        )
         next_kind: CoordinatorEventKind | None = None
         for priority_kind in (
             "closeout_request",
@@ -573,7 +580,8 @@ async def run_resident_coordinator_loop(
                 continue
 
             coalesce_batch = next_kind in ("checkpoint_review", "closeout_request")
-            batch = pop_coordinator_events(
+            batch = await asyncio.to_thread(
+                pop_coordinator_events,
                 workflow.session_directory,
                 kind=next_kind,
                 coalesce_all_of_kind=coalesce_batch,
@@ -595,23 +603,18 @@ async def run_resident_coordinator_loop(
                 target_state,
                 trigger=next_kind,
             ).next_state
-            write_coordinator_register(
+            await asyncio.to_thread(
+                write_coordinator_register,
                 workflow,
                 active_state=state,
                 recent_decisions=tuple(workflow.coordinator_decision_log),
                 open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
             )
 
-            try:
-                await _dispatch_coordinator_event_turn(
-                    workflow,
-                    coordinator,
-                    step=state,
-                    events=batch,
-                )
-            except AgentKickedTurnError:
-                for ev in batch:
-                    enqueue_coordinator_event(
+            async def _requeue_batch(items: Sequence[CoordinatorEvent]) -> None:
+                for ev in items:
+                    await asyncio.to_thread(
+                        enqueue_coordinator_event,
                         workflow.session_directory,
                         kind=ev.kind,
                         source=ev.source,
@@ -621,31 +624,21 @@ async def run_resident_coordinator_loop(
                         relay_to_team=ev.relay_to_team,
                         metadata=ev.metadata,
                     )
+
+            try:
+                await _dispatch_coordinator_event_turn(
+                    workflow,
+                    coordinator,
+                    step=state,
+                    events=batch,
+                )
+            except AgentKickedTurnError:
+                await _requeue_batch(batch)
             except AgentQuotaExhaustedError as quota_err:
                 if await coordinator.try_recover_coordinator_quota(quota_err):
-                    for ev in batch:
-                        enqueue_coordinator_event(
-                            workflow.session_directory,
-                            kind=ev.kind,
-                            source=ev.source,
-                            summary=ev.summary,
-                            candidate_id=ev.candidate_id,
-                            coalesce_key=ev.coalesce_key,
-                            relay_to_team=ev.relay_to_team,
-                            metadata=ev.metadata,
-                        )
+                    await _requeue_batch(batch)
                 elif target_state == CoordinatorStep.VERIFY_CLOSEOUT:
-                    for ev in batch:
-                        enqueue_coordinator_event(
-                            workflow.session_directory,
-                            kind=ev.kind,
-                            source=ev.source,
-                            summary=ev.summary,
-                            candidate_id=ev.candidate_id,
-                            coalesce_key=ev.coalesce_key,
-                            relay_to_team=ev.relay_to_team,
-                            metadata=ev.metadata,
-                        )
+                    await _requeue_batch(batch)
                     raise
                 else:
                     logger.warning(
@@ -655,17 +648,7 @@ async def run_resident_coordinator_loop(
                     )
             except TURN_RUNTIME_EXCEPTIONS as turn_err:
                 if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
-                    for ev in batch:
-                        enqueue_coordinator_event(
-                            workflow.session_directory,
-                            kind=ev.kind,
-                            source=ev.source,
-                            summary=ev.summary,
-                            candidate_id=ev.candidate_id,
-                            coalesce_key=ev.coalesce_key,
-                            relay_to_team=ev.relay_to_team,
-                            metadata=ev.metadata,
-                        )
+                    await _requeue_batch(batch)
                     raise
                 logger.warning(
                     "Resident Coordinator background turn `{}` failed; returning to RESIDENT_WATCH: {}",
@@ -678,7 +661,8 @@ async def run_resident_coordinator_loop(
                     CoordinatorStep.RESIDENT_WATCH,
                     trigger="turn_settled",
                 ).next_state
-                write_coordinator_register(
+                await asyncio.to_thread(
+                    write_coordinator_register,
                     workflow,
                     active_state=state,
                     recent_decisions=tuple(workflow.coordinator_decision_log),
@@ -691,7 +675,7 @@ async def run_resident_coordinator_loop(
 
         # 3. Zero-token sleep until in-process wake, stop signal, or cross-process file poll.
         workflow.coordinator_wake_event.clear()
-        if read_pending_coordinator_events(workflow.session_directory):
+        if await asyncio.to_thread(read_pending_coordinator_events, workflow.session_directory):
             continue
         wake_task = asyncio.create_task(workflow.coordinator_wake_event.wait())
         stop_task = asyncio.create_task(workflow.stop_requested.wait())

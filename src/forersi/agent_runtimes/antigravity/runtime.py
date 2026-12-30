@@ -1501,13 +1501,30 @@ class AntigravityAgentRuntime(AgentRuntime):
                 return not bool(ANSI_DIM_COMPOSER_RE.search(raw_lines[idx - 1]))
         return False
 
+    def read_persisted_system_prompt_prefix(self) -> str | None:
+        """Return the frozen on-disk `.agents/rules/forersi-role.md` body if already materialized."""
+        rule_path = self.member_workspace / ".agents" / "rules" / "forersi-role.md"
+        if not rule_path.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            text = rule_path.read_text(encoding="utf-8", errors="replace")
+            if text.startswith("---\n"):
+                parts = text.split("---\n", 2)
+                if len(parts) == 3:
+                    return parts[2].strip()
+            return text.strip()
+        return None
+
     def prepare_member_customizations(self, *, system_prompt: str | None) -> bool:
         """Materialize member-private `.agents/` files (`mcp_config.json`, rules, `hooks.json`) and settings.
 
+        Freezes existing `.agents/rules/forersi-role.md` bytes whenever this member already has a
+        saved conversation so cross-process resume never invalidates cloud KV-cache prefixes.
         Returns `True` when at least one valid leaf skill was written to `.agents/skills.json`.
         """
         if not self.server_name:
             self.server_name = self.ensure_mcp_server_name()
+        freeze_role_rule = bool(self.native_session_id() or self.has_saved_conversation())
         self.user_statusline_command, self.has_mounted_skills = materialize_agy_member_workspace(
             member_workspace=self.member_workspace,
             settings_file=self.settings_file,
@@ -1518,21 +1535,24 @@ class AntigravityAgentRuntime(AgentRuntime):
             skill_directories=self.skill_directories,
             effective_prompt=self.effective_system_prompt(system_prompt),
             use_gemini_api_key=(self.resolve_member_api_key_entry() is not None),
+            freeze_existing_role_rule=freeze_role_rule,
         )
         return self.has_mounted_skills
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/rules/forersi-role.md` and schedule pane restart when dirs, skills, or keys change."""
+        """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on drift."""
         if (
             self.launched_directories != self.accessible_directories()
             or self.launched_skill_directories != self.skill_directories
         ):
             self.config_restart_pending = True
         self.sync_profile_reload_if_needed()
+        freeze_role_rule = bool(self.native_session_id() or self.has_saved_conversation())
         refresh_agy_member_rules_and_skills(
             self.member_workspace,
             skill_directories=self.skill_directories,
             effective_prompt=self.effective_system_prompt(),
+            freeze_existing_role_rule=freeze_role_rule,
         )
 
     def ensure_mcp_server_name(self) -> str:

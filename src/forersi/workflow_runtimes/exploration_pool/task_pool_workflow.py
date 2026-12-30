@@ -65,7 +65,7 @@ from forersi.sessions.snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
@@ -2676,7 +2676,7 @@ class BaseCoordinatorAgent(BaseAgent):
             "complete_closeout_verification", summary, followup_directions
         )
         for raw_path in (p.strip() for p in (inspected_primary_paths or ()) if p and p.strip()):
-            resolved = Path(raw_path).expanduser()
+            resolved = safe_expanduser(raw_path)
             if not resolved.is_absolute():
                 resolved = (self.workflow.session_directory / resolved).resolve()
             if not resolved.exists():

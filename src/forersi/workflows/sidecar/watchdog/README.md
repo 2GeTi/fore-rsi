@@ -17,7 +17,7 @@ forersi --session watchdog-forensics \
   --reference my-session
 ```
 
-When attached in-process, `sidecar-watchdog` sleeps at zero idle tokens until `#0` produces its first result (running an immediate opening reality check on baseline authenticity, `runtime/eval/workers/`, and `runtime/private_eval/` isolation), then patrols gently on self-scheduled intervals (`next_check_after_seconds`) without publishing routine peace-day reports when work is healthy. Every N-th check-in runs a periodic strategic reflection and Watchdog self-audit.
+When attached in-process, `sidecar-watchdog` sleeps at zero idle tokens until `#0` produces its first result (running an immediate opening reality check on baseline authenticity, `runtime/eval/workers/`, and `runtime/private_eval/` isolation), then patrols gently on self-scheduled intervals (`next_check_after_seconds`) without publishing routine peace-day reports when work is healthy. Every N-th check-in runs a periodic strategic reflection and Watchdog self-audit. `Watchdog` keeps one continuous KV-cached conversation across wakeups and hands off the latest 3 shifts' lossless raw transcripts plus shift index (`workflow/heritage/<workgroup>--<seat_base>_index.md`) across post-2-compaction `55%` context-watermark rotations and model-quota failovers (`-1..-k`).
 
 ## Minimal action set (`submit_watchdog_audit`)
 

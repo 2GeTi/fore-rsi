@@ -65,7 +65,11 @@ from forersi.sessions.location import (
     read_session_workflow_record,
 )
 from forersi.utils.paths import read_json_object, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    process_create_time,
+    terminate_local_pid_tree_sync,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
     read_latest_task_revision,
@@ -351,24 +355,7 @@ def stop_detached_recovery_helpers(session_directory: Path) -> None:
                 and raw_pid != os.getpid()
             ):
                 with suppress(psutil.Error, OSError):
-                    helper_process = psutil.Process(raw_pid)
-                    descendants: list[psutil.Process] = []
-                    with suppress(psutil.Error, OSError):
-                        descendants = helper_process.children(recursive=True)
-                    targets = [
-                        candidate
-                        for candidate in (*descendants, helper_process)
-                        if candidate.pid != os.getpid()
-                    ]
-                    for target in targets:
-                        with suppress(psutil.Error, OSError):
-                            target.terminate()
-                    _, alive_targets = psutil.wait_procs(targets, timeout=2.0)
-                    for survivor in alive_targets:
-                        with suppress(psutil.Error, OSError):
-                            survivor.kill()
-                    if alive_targets:
-                        psutil.wait_procs(alive_targets, timeout=1.0)
+                    terminate_local_pid_tree_sync(raw_pid, grace_seconds=2.0)
         with suppress(OSError):
             lock_path.unlink(missing_ok=True)
 

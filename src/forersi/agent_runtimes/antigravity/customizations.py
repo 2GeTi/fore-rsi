@@ -663,6 +663,7 @@ def materialize_agy_member_workspace(
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
     use_gemini_api_key: bool,
+    freeze_existing_role_rule: bool = False,
 ) -> tuple[str | None, bool]:
     """Materialize member-private `.agents/` (`mcp_config.json`, rules, skills, hooks) and `settings.json`.
 
@@ -692,7 +693,12 @@ def materialize_agy_member_workspace(
         mcp_path.unlink(missing_ok=True)
 
     has_mounted_skills = write_agy_skills_manifest(agents_root, skill_directories)
-    _write_agy_role_rule(agents_root, effective_prompt, has_tools=has_tools)
+    _write_agy_role_rule(
+        agents_root,
+        effective_prompt,
+        has_tools=has_tools,
+        freeze_existing=freeze_existing_role_rule,
+    )
 
     hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
     matcher = (
@@ -738,13 +744,19 @@ def refresh_agy_member_rules_and_skills(
     *,
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
+    freeze_existing_role_rule: bool = False,
 ) -> None:
     """Update `.agents/skills.json` and `.agents/rules/forersi-role.md` in place."""
     agents_root = member_workspace / ".agents"
     if not agents_root.is_dir():
         return
     write_agy_skills_manifest(agents_root, skill_directories)
-    _write_agy_role_rule(agents_root, effective_prompt, has_tools=True)
+    _write_agy_role_rule(
+        agents_root,
+        effective_prompt,
+        has_tools=True,
+        freeze_existing=freeze_existing_role_rule,
+    )
 
 
 def materialize_agy_ephemeral_workspace(
@@ -830,11 +842,14 @@ def _write_agy_role_rule(
     effective_prompt: str | None,
     *,
     has_tools: bool,
+    freeze_existing: bool = False,
 ) -> None:
-    """Write or remove `.agents/rules/forersi-role.md` (`trigger: always_on`)."""
+    """Write or remove `.agents/rules/forersi-role.md` (`trigger: always_on`), freezing resumed bytes."""
     rules_dir = agents_root / "rules"
     (rules_dir / "fore-rsi-role.md").unlink(missing_ok=True)
     rule_path = rules_dir / "forersi-role.md"
+    if freeze_existing and rule_path.is_file():
+        return
     if effective_prompt:
         body = effective_prompt.strip()
         if has_tools:

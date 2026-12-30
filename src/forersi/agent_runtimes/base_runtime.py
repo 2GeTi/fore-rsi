@@ -58,10 +58,7 @@ from forersi.agent_runtimes.ephemeral import (
     unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
-    CacheGapSample,
-    EndpointCacheSamplePool,
     VendorCacheProfile,
-    calibrate_effective_cache_horizon,
     resolve_vendor_cache_profile,
 )
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
@@ -74,8 +71,12 @@ from forersi.agent_runtimes.tools.tool_mcp import (
 )
 from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
-from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
-from forersi.utils.paths import prune_covered_directories
+from forersi.sessions.location import (
+    CONTEXT_SCOPE_ROOT_ENV,
+    ensure_isolated_session_cwd,
+    is_isolated_session_cwd,
+)
+from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.utils.terminal import (
     PaneLocation,
     call_terminal_rpc,
@@ -98,6 +99,12 @@ AGENT_WAIT_TARGET_METADATA_KEY = "forersi_wait_target"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
 _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
 _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
+_MAX_EPHEMERAL_FAILOVER_ATTEMPTS = 12
+_MIN_EPHEMERAL_BURST_BACKOFF_SECONDS = 1.0
+_LINGERING_TURN_POLL_SECONDS = 0.2
+_LINGERING_POST_REPLY_QUIESCENT_SECONDS = 1.0
+_LINGERING_NO_REPLY_WEDGED_SECONDS = 5.0
+_LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 1.0
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
 PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
@@ -325,12 +332,11 @@ class AgentRuntime(ABC):
         self.config_restart_pending = False
         self.profile_reload_pending = False
         self.pending_missing_session_briefing_reason: str | None = None
-        self._cache_sample_pool: EndpointCacheSamplePool = EndpointCacheSamplePool()
         self._headless_keepalive_task: asyncio.Task[None] | None = None
 
-    def bind_cache_sample_pool(self, pool: EndpointCacheSamplePool) -> None:
-        """Bind this runtime to the shared session-wide `EndpointCacheSamplePool`."""
-        self._cache_sample_pool = pool
+    def read_persisted_system_prompt_prefix(self) -> str | None:
+        """Return the frozen on-disk role/instructions prefix for this member if already persisted."""
+        return None
 
     def consume_missing_session_briefing_reason(self) -> str | None:
         """Pop and return any proactive missing-conversation rotation reason queued for Turn 1."""
@@ -395,6 +401,28 @@ class AgentRuntime(ABC):
                 system_prompt=system_prompt,
             )
 
+    def _ensure_agent_working_directory_exists(self) -> None:
+        """Materialize an isolated `session-cwds/<uuid>` folder (plus `.owner.json`) on real launch."""
+        cwd = self.agent_working_directory
+        if not is_isolated_session_cwd(cwd):
+            return
+        materialized = ensure_isolated_session_cwd(cwd.name)
+        owner_file = materialized / ".owner.json"
+        if not owner_file.is_file():
+            with suppress(OSError):
+                write_private_text(
+                    owner_file,
+                    json.dumps(
+                        {
+                            "session_dir": str(self.workflow_directory.resolve()),
+                            "session_name": self.workflow_directory.name,
+                            "pid": os.getpid(),
+                            "created_at": time.time(),
+                        }
+                    )
+                    + "\n",
+                )
+
     async def open_runtime(
         self,
         workspace_id: str,
@@ -431,6 +459,7 @@ class AgentRuntime(ABC):
 
         # Step 1: Remove any pane left by an aborted startup and mount standby/non-entry/headless members dormant.
         await self.remove_failed_pane()
+        await asyncio.to_thread(self._ensure_agent_working_directory_exists)
         if headless_only or dormant or not self.is_entry_pane:
             try:
                 await self._prepare_member_oauth_lease_and_quotas()
@@ -438,7 +467,10 @@ class AgentRuntime(ABC):
                     self.tool_mcp,
                     address_file=self.get_agent_file_path(".mcp-url"),
                 )
-                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                await asyncio.to_thread(
+                    self.prepare_dormant_identity,
+                    system_prompt=self.effective_system_prompt(),
+                )
                 if headless_only:
                     self.pane_id = None
                     self.terminal_id = None
@@ -594,6 +626,7 @@ class AgentRuntime(ABC):
             self._cancel_headless_keepalive_timer()
             self.turn_in_progress = True
             try:
+                await asyncio.to_thread(self._ensure_agent_working_directory_exists)
                 if not self.dormant:
                     if self.headless_active:
                         if (
@@ -660,6 +693,7 @@ class AgentRuntime(ABC):
         prior_pane_state = self.current_pane_state
         promoted_entry = self.is_entry_pane and prior_pane_state in STANDBY_ENTRY_PANE_STATES
         try:
+            await asyncio.to_thread(self._ensure_agent_working_directory_exists)
             await self._prepare_member_oauth_lease_and_quotas()
             await self.open_conversation()
             command = self.build_launch_command(
@@ -1215,7 +1249,7 @@ class AgentRuntime(ABC):
         started_mono = time.monotonic()
         await self.step_completed_event.wait()
         while not self.closed:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(_LINGERING_TURN_POLL_SECONDS)
             completed_at = self.step_completed_at
             if not self.step_completed or completed_at is None:
                 await self.step_completed_event.wait()
@@ -1224,11 +1258,22 @@ class AgentRuntime(ABC):
             if self.has_active_foreground_work():
                 continue
             now = time.monotonic()
-            latest_any, latest_output = self.latest_stream_activity(
-                started_wall=started_wall, started_mono=started_mono
+            if self.last_stream_activity_at > 0.0:
+                latest_any = self.last_stream_activity_at
+                latest_output = self.last_assistant_activity_at
+            else:
+                latest_any, latest_output = await asyncio.to_thread(
+                    self.latest_stream_activity,
+                    started_wall=started_wall,
+                    started_mono=started_mono,
+                )
+            post_reply_quiescent = (
+                latest_output > completed_at + 0.1
+                and (now - latest_any) >= _LINGERING_POST_REPLY_QUIESCENT_SECONDS
             )
-            post_reply_quiescent = latest_output > completed_at + 0.25 and (now - latest_any) >= 4.0
-            no_reply_wedged = (now - max(completed_at, latest_any)) >= 30.0
+            no_reply_wedged = (
+                now - max(completed_at, latest_any)
+            ) >= _LINGERING_NO_REPLY_WEDGED_SECONDS
             if post_reply_quiescent or no_reply_wedged:
                 logger.info(
                     "{} settling lingering native turn in place after completed step",
@@ -1236,7 +1281,7 @@ class AgentRuntime(ABC):
                 )
                 with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
                     await self.interrupt_completed_turn()
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(_LINGERING_POST_INTERRUPT_SLEEP_SECONDS)
 
     async def close(
         self,
@@ -1472,13 +1517,19 @@ class AgentRuntime(ABC):
                         return False
                     if self.headless_active and not self.dormant:
                         await self.suspend_to_dormant_pane()
-                self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                await asyncio.to_thread(
+                    self.prepare_dormant_identity,
+                    system_prompt=self.effective_system_prompt(),
+                )
                 self.acknowledge_profile_reload()
                 return True
             self.config_restart_pending = True
             self.profile_reload_pending = True
             return await self.reconnect(initial_state=self.current_pane_state)
-        self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+        await asyncio.to_thread(
+            self.prepare_dormant_identity,
+            system_prompt=self.effective_system_prompt(),
+        )
         self.acknowledge_profile_reload()
         return True
 
@@ -1536,7 +1587,10 @@ class AgentRuntime(ABC):
                 async with self.message_lock:
                     await self.suspend_to_dormant_pane()
                 if target_dormant:
-                    self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                    await asyncio.to_thread(
+                        self.prepare_dormant_identity,
+                        system_prompt=self.effective_system_prompt(),
+                    )
                     self.acknowledge_profile_reload()
                 else:
                     await self.attach_live_pane_runtime()
@@ -1846,46 +1900,9 @@ class AgentRuntime(ABC):
             env=merged_env,
         )
 
-    def record_cache_gap_samples(
-        self,
-        conversation_key: str,
-        samples: Sequence[CacheGapSample],
-        *,
-        model_override: str | None = None,
-    ) -> None:
-        """Record `(idle_gap_seconds, cache_read_ratio)` observations into the shared endpoint pool."""
-        if not samples:
-            return
-        profile = self.vendor_cache_profile()
-        eff_model = (model_override or "").strip() or self.active_model_identifier()
-        self._cache_sample_pool.record_samples(
-            harness=self.harness_name,
-            vendor_family=profile.vendor_family,
-            model=eff_model,
-            conversation_key=conversation_key,
-            samples=samples,
-        )
-
-    def cache_gap_samples(self) -> tuple[CacheGapSample, ...]:
-        """Return empirical `(idle_gap_seconds, cache_read_ratio)` samples shared on this endpoint."""
-        profile = self.vendor_cache_profile()
-        return self._cache_sample_pool.get_samples(
-            harness=self.harness_name,
-            vendor_family=profile.vendor_family,
-            model=self.active_model_identifier(),
-        )
-
     def _calibrated_cache_horizon_seconds(self) -> float:
-        """Return the empirically calibrated KV-cache retention horizon (`seconds`) on this backend."""
-        profile = self.vendor_cache_profile()
-        return calibrate_effective_cache_horizon(
-            profile,
-            self._cache_sample_pool.get_samples(
-                harness=self.harness_name,
-                vendor_family=profile.vendor_family,
-                model=self.active_model_identifier(),
-            ),
-        ).effective_horizon_seconds
+        """Return the nominal keepalive horizon (`seconds`) for idle warm headless daemons."""
+        return self.vendor_cache_profile().nominal_horizon_seconds
 
     def tool_output_spill_directory(self) -> Path:
         """Return `<session>/runtime/tool_outputs` storing unfiltered oversized tool/command logs."""
@@ -2612,7 +2629,14 @@ class AgentRuntime(ABC):
                     model=model,
                 )
 
+        total_attempts = 0
         while True:
+            total_attempts += 1
+            if total_attempts > _MAX_EPHEMERAL_FAILOVER_ATTEMPTS:
+                raise RuntimeError(
+                    f"Ephemeral {harness_name} subagent exceeded maximum failover attempts "
+                    f"({_MAX_EPHEMERAL_FAILOVER_ATTEMPTS})."
+                )
             if supports_profiles and (
                 describe_session_auth(harness_key, inferred_session, default_model=model).mode
                 != "api_key"
@@ -2767,10 +2791,15 @@ class AgentRuntime(ABC):
                 detail = str(error)
                 if is_burst_rate_limit_fault(detail) and burst_retries < 4:
                     burst_retries += 1
-                    base_retry_delay = parse_burst_retry_delay_seconds(detail) or min(
-                        45.0, 10.0 * (2 ** (burst_retries - 1))
+                    base_retry_delay = max(
+                        _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS,
+                        parse_burst_retry_delay_seconds(detail)
+                        or min(45.0, 10.0 * (2 ** (burst_retries - 1))),
                     )
-                    retry_delay = base_retry_delay * random.uniform(0.85, 1.30)
+                    retry_delay = max(
+                        _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS,
+                        base_retry_delay * random.uniform(0.85, 1.30),
+                    )
                     if (
                         timeout_seconds is None
                         or (time.monotonic() - started_at) + retry_delay < timeout_seconds
@@ -2807,6 +2836,8 @@ class AgentRuntime(ABC):
                         if report.healthy_entries:
                             key_failover_retries += 1
                             tried_profiles.discard(current_profile)
+                            if key_failover_retries > 1:
+                                await asyncio.sleep(0.5)
                             continue
                     if (
                         supports_profiles
@@ -2863,6 +2894,8 @@ class AgentRuntime(ABC):
                             and next_profile != SIGNED_OUT_PROFILE_ID
                             and next_profile not in tried_profiles
                         ):
+                            if len(tried_profiles) > 1:
+                                await asyncio.sleep(0.5)
                             continue
                         for expired_pid, recorded_now in auth_expired_records:
                             await asyncio.to_thread(
