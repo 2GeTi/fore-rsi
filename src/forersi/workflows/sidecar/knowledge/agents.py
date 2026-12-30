@@ -358,7 +358,15 @@ def collect_primary_node_coordinates(
             if p.exists():
                 coords.append(f"{label} `{p.resolve()}`")
         if coords:
-            primary_lines.append(f"- `#{eid}` `{item.name}` ({item.status}): " + ", ".join(coords))
+            verdict_clause = ""
+            if item.checker_conclusion and item.checker_conclusion.strip():
+                conc = " ".join(item.checker_conclusion.split())
+                if len(conc) > 280:
+                    conc = conc[:277].rstrip() + "..."
+                verdict_clause = f"; verified Checker conclusion: {conc}"
+            primary_lines.append(
+                f"- `#{eid}` `{item.name}` ({item.status}): " + ", ".join(coords) + verdict_clause
+            )
         rec_path = item_dir / item.exploration_record_path
         if rec_path.is_file():
             record_lines.append(f"- `#{eid}` `{item.name}` claim note: `{rec_path.resolve()}`")
@@ -1096,6 +1104,18 @@ class KnowledgeWorkflowBase[
             meta_path,
             json.dumps(meta.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
         )
+
+    def has_unfinished_draft(self) -> bool:
+        """Return `True` when a prior interrupted turn left an unpublished draft (`in_progress=True`)."""
+        draft_root = self.draft_root_directory()
+        meta_path = draft_root / DRAFT_META_FILENAME
+        draft_kb_dir = draft_root / DRAFT_KNOWLEDGE_SUBDIR
+        if not (meta_path.is_file() and draft_kb_dir.is_dir()):
+            return False
+        with suppress(OSError, UnicodeError, ValidationError):
+            meta = _DraftWorkspaceMeta.model_validate_json(meta_path.read_text(encoding="utf-8"))
+            return bool(meta.in_progress)
+        return False
 
     def prepare_draft_workspace_sync(
         self,

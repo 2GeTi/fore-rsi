@@ -605,10 +605,7 @@ def select_card_measurements(
     measurements: Sequence[ExperimentMetricResult],
     baselines: Mapping[ComparisonKey, MeasuredBaseline],
     *,
-    is_baseline: bool,
     max_rows: int = MAX_CARD_METRIC_ROWS,
-    allow_reference: bool = False,
-    condition_priority: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[ExperimentMetricResult]:
     if not measurements or max_rows <= 0:
         return []
@@ -622,18 +619,7 @@ def select_card_measurements(
     ord_c = sorted(enumerate(by_c.items()), key=lambda p: (c_rk.get(p[1][0], len(c_rk)), p[0]))
 
     if len(ord_c) >= 2:
-        cands = [
-            (idx, _lead_metric(cms, baselines))
-            for idx, (_, (_, cms)) in enumerate(ord_c)
-        ]
-        if is_baseline and len(cands) > max_rows and condition_priority:
-            top = sorted(
-                cands,
-                key=lambda e: (*condition_priority.get(_cond_key(e[1].condition), (0, 0)), -e[0]),
-                reverse=True,
-            )[:max_rows]
-            return [m for _, m in sorted(top, key=lambda e: e[0])]
-        return [m for _, m in cands[:max_rows]]
+        return [_lead_metric(cms, baselines) for _, (_, cms) in ord_c[:max_rows]]
 
     ord_ms = [
         m
@@ -805,23 +791,21 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
         val, [m for m in item.measurements if m.status == "reference" and m.value is not None]
     )
     if item.exploration_id == BASELINE_ID:
-        vc = len(select_card_measurements(val, {}, is_baseline=True, max_rows=5)) if val else 0
+        vc = len(select_card_measurements(val, {}, max_rows=5)) if val else 0
         pr = [m for m in ref if m.metric in {m.metric for m in val}] if val else ref
         rc = (
             len(
                 select_card_measurements(
                     pr or ref,
                     {},
-                    is_baseline=True,
                     max_rows=max(0, MAX_BASELINE_CARD_METRIC_ROWS - vc),
-                    allow_reference=True,
                 )
             )
             if ref
             else 0
         )
         return (vc + rc + p_ex) if (vc + rc) else 1
-    vc = len(select_card_measurements(val, {}, is_baseline=True)) if val else 0
+    vc = len(select_card_measurements(val, {})) if val else 0
     if vc >= MAX_CARD_METRIC_ROWS or not ref:
         return (vc + p_ex) if vc else 1
     dr = [m for m in ref if _cond_key(m.condition) not in {_cond_key(m.condition) for m in val}]
@@ -830,9 +814,7 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
             select_card_measurements(
                 dr or ref,
                 {},
-                is_baseline=True,
                 max_rows=MAX_CARD_METRIC_ROWS - min(vc, 1),
-                allow_reference=True,
             )
         )
         if (dr or not val)

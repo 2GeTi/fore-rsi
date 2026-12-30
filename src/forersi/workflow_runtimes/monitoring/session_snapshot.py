@@ -334,7 +334,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
 
     rec = read_session_workflow_record(resolved) or {}
     state = str(rec.get("state") or "unknown")
-    workflow_spec = str(rec.get("workflow") or "")
+    workflow_spec = str(rec.get("workflow_spec") or rec.get("workflow_name") or "").strip()
     stop_reason = str(rec.get("stop_reason") or "")
 
     active_wf_status: str | None = None

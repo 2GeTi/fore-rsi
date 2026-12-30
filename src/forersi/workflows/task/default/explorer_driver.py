@@ -22,9 +22,6 @@ from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.exploration_pool import task_state as _ts
-from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
-    select_starting_anchor_entries,
-)
 from forersi.workflow_runtimes.handoffs import briefing as _br
 from forersi.workflow_runtimes.handoffs import turn_errors as _te
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
@@ -728,10 +725,7 @@ class ExplorerPoolDriver:
                 active_workspace_path=str(ws) if ws else None,
             )
         elif slot.state == ExplorerStep.SELECT_DIRECTION:
-            ctx.update(
-                starting_anchors=select_starting_anchor_entries(pool, items),
-                suggested_direction=slot.suggested_direction,
-            )
+            ctx.update(suggested_direction=slot.suggested_direction)
         elif slot.state == ExplorerStep.WORK and active and slot.active_item_id:
             item_dir = pool.item_directory(slot.active_item_id, active.name)
             by_id = {i.exploration_id: i for i in items if i.exploration_id}

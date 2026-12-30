@@ -181,11 +181,20 @@ class SidecarKnowledgeLiveWorkflow(
                     >= DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS
                 )
             )
-            if has_message or opening_due or periodic_due:
+            resumed_draft_due = self.has_unfinished_draft()
+            if has_message or resumed_draft_due or opening_due or periodic_due:
                 wake_reason = (
                     "teammate_or_watchdog_message"
                     if has_message
-                    else ("opening_pioneer_after_baseline" if opening_due else "periodic_curation")
+                    else (
+                        "resumed_unfinished_draft"
+                        if resumed_draft_due
+                        else (
+                            "opening_pioneer_after_baseline"
+                            if opening_due
+                            else "periodic_curation"
+                        )
+                    )
                 )
                 await self.curate_live_turn(
                     workspace_id,

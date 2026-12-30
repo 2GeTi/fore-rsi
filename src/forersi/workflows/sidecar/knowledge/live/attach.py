@@ -358,18 +358,31 @@ class AttachedKnowledgeLiveSidecar:
             periodic_due = (
                 periodic_enabled
                 and sub_wf.checkpoint.opening_pioneer_done
-                and nodes_ready
-                and interval_elapsed
+                and has_new_settled
+                and (nodes_ready or interval_elapsed)
             )
+            resumed_draft_due = sub_wf.has_unfinished_draft()
             closeout_due = not allow_proactive_scouting and explicit_flush and has_new_settled
 
-            if not (has_message or explicit_flush or opening_due or periodic_due or closeout_due):
-                # Arm timer only when periodic curation is enabled and enough settled nodes await the gentle interval.
+            if not (
+                has_message
+                or explicit_flush
+                or resumed_draft_due
+                or opening_due
+                or periodic_due
+                or closeout_due
+            ):
+                # Arm timer whenever periodic curation is enabled and new settled nodes await the gentle interval.
                 self._periodic_wait_pending = (
-                    periodic_enabled and sub_wf.checkpoint.opening_pioneer_done and nodes_ready
+                    periodic_enabled and sub_wf.checkpoint.opening_pioneer_done and has_new_settled
                 )
                 return False
-            if not allow_proactive_scouting and not closeout_due and not has_message:
+            if (
+                not allow_proactive_scouting
+                and not closeout_due
+                and not has_message
+                and not resumed_draft_due
+            ):
                 self._periodic_wait_pending = False
                 return False
 
@@ -378,12 +391,16 @@ class AttachedKnowledgeLiveSidecar:
                 "teammate_or_watchdog_message"
                 if has_message
                 else (
-                    "opening_pioneer_after_baseline"
-                    if opening_due
+                    "resumed_unfinished_draft"
+                    if resumed_draft_due
                     else (
-                        "closeout_flush"
-                        if closeout_due
-                        else ("explicit_flush" if explicit_flush else "periodic_curation")
+                        "opening_pioneer_after_baseline"
+                        if opening_due
+                        else (
+                            "closeout_flush"
+                            if closeout_due
+                            else ("explicit_flush" if explicit_flush else "periodic_curation")
+                        )
                     )
                 )
             )

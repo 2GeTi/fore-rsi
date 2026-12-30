@@ -99,8 +99,8 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             template="explorer/select_direction.j2",
             exit_tools=frozenset(
                 {
-                    "submit_exploration_item",
                     "enter_study",
+                    "submit_exploration_item",
                     "report_no_viable_direction",
                 }
             ),

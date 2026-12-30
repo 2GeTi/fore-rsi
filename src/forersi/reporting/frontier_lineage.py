@@ -177,16 +177,29 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
         ]
         if not valid_obs:
             continue
-        best_obs = max(
-            valid_obs,
-            key=lambda o: (
-                float(o.measurement.value or 0.0)
-                if direction == "higher"
-                else -float(o.measurement.value or 0.0),
-                1 if (it := items_by_id.get(o.exploration_id)) and it.status == "mature" else 0,
-            ),
+        best_candidates = [
+            o
+            for o in valid_obs
+            if (it := items_by_id.get(o.exploration_id)) is None
+            or it.status not in ("retired", "rejected")
+        ]
+        best_obs = (
+            max(
+                best_candidates,
+                key=lambda o: (
+                    float(o.measurement.value or 0.0)
+                    if direction == "higher"
+                    else -float(o.measurement.value or 0.0),
+                    1
+                    if (it := items_by_id.get(o.exploration_id)) and it.status == "mature"
+                    else 0,
+                ),
+            )
+            if best_candidates
+            else None
         )
-        best_id, best_val = best_obs.exploration_id, best_obs.measurement.value
+        best_id = best_obs.exploration_id if best_obs is not None else None
+        best_val = best_obs.measurement.value if best_obs is not None else None
         for obs in valid_obs:
             val = obs.measurement.value
             assert val is not None

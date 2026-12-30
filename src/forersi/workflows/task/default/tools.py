@@ -87,7 +87,7 @@ __all__ = [
 
 DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
 _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
-    "Branch from a single settled anchor (current leader, earlier branch, or `#0`) "
+    "Branch from a single settled anchor (a mature branch, an earlier branch, or `#0`) "
     "and submit a fresh-mechanism exploration instead."
 )
 

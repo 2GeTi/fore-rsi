@@ -23,6 +23,7 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import socket
@@ -904,7 +905,7 @@ def _rank_candidates(
     home: Path | None,
     now: float,
 ) -> list[ProfileRunwayAssessment]:
-    """Waterfall drain: earliest `min(weekly_reset_at, membership_expires_at)` first, non-desktop first."""
+    """Waterfall drain: earliest `min(weekly_reset_at, membership_expires_at)` day first, balancing same-day seats, non-desktop first."""
     desktop_identity = (
         _desktop_agy_identity_fingerprint(home=home) if normalized == "antigravity" else ("", "")
     )
@@ -934,13 +935,15 @@ def _rank_candidates(
         deadline = (
             item.effective_deadline_at if item.effective_deadline_at is not None else float("inf")
         )
+        deadline_day = int(deadline // 86400) if math.isfinite(deadline) else float("inf")
         return (
             item.pi_tier,
             0 if (item.needs_long_ignition or item.needs_urgent_short_ignition) else 1,
             1 if item.is_desktop_active else 0,
-            deadline,
+            deadline_day,
             int(item.active_seat_count),
             item.active_seat_count,
+            deadline,
             -(item.long_remaining_fraction or item.short_remaining_fraction or 0.0),
             (order_index[item.profile.profile_id] - (slot_hash % count)) % count,
         )

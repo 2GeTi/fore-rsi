@@ -65,7 +65,6 @@ __all__ = [
     "item_settlement_order_key",
     "map_superseded_parents",
     "measure_self_retire_escalation",
-    "select_starting_anchor_entries",
     "summarize_research_grounding",
     "summarize_synthesis_cadence",
     "validate_and_select_parent_anchors",
@@ -1580,42 +1579,3 @@ def item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, f
     if item.evaluation_step is not None:
         return (1, float(item.evaluation_step), index)
     return (2, float(index), index)
-
-
-def select_starting_anchor_entries(
-    pool: ExplorationPool,
-    items: Sequence[ExplorationItem],
-    *,
-    max_frontier_leaders: int = 4,
-) -> list[dict[str, str]]:
-    """Build a ranked menu of top mature frontier leaders and `#0` for `SELECT_DIRECTION`."""
-    from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
-
-    ranked = rank_mature_frontier_nodes(items, include_baseline=True)
-    selected: list[tuple[ExplorationItem, str]] = [
-        (cand, "current leader" if idx == 0 else "mature frontier branch")
-        for idx, cand in enumerate(
-            it for it in ranked if it.exploration_id and it.exploration_id != BASELINE_ID
-        )
-        if idx < max_frontier_leaders
-    ]
-    if base := next((it for it in ranked if it.exploration_id == BASELINE_ID), None):
-        selected.append((base, "clean #0 baseline root"))
-    return [
-        {
-            "exploration_id": it.exploration_id or "",
-            "name": it.name,
-            "role": role,
-            "mechanism_family": it.mechanism_family,
-            "reusable_contributions": "; ".join(it.reusable_contributions),
-            "code_workspace_path": (
-                it.code_workspace_path
-                if it.code_workspace_path and Path(it.code_workspace_path).is_dir()
-                else "archived snapshot (auto-restored on branch)"
-            ),
-            "record_path": str(
-                pool.item_directory(it.exploration_id or "", it.name) / it.exploration_record_path
-            ),
-        }
-        for it, role in selected
-    ]

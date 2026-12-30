@@ -751,6 +751,22 @@ def ensure_project_import_paths() -> None:
             sys.path.insert(0, raw_path)
 
 
+def _workflow_transition_target_key(
+    spec: str | Path,
+    *,
+    base_dir: Path,
+) -> str:
+    """Normalize a workflow transition endpoint into a comparable directory or canonical spec key."""
+    resolved_dir = resolve_local_workflow_directory(spec, base_dir=base_dir)
+    if resolved_dir is not None:
+        return str(resolved_dir)
+    cleaned = str(spec).strip()
+    if cleaned:
+        with suppress(OSError, ValueError):
+            return canonicalize_workflow_spec(cleaned)
+    return cleaned
+
+
 def archive_prior_session_workflow(
     session_dir: Path,
     next_workflow_spec: str | Path,
@@ -763,7 +779,8 @@ def archive_prior_session_workflow(
     Inspects `<session>/runtime/active_workflow.json` and `<session>/runtime/workflow.json` to
     locate the previously active workflow spec. When that spec differs from `next_workflow_spec`,
     snapshots any local workflow directory under `<session>/runtime/workflow_archive/<seq>-<slug>/`
-    and appends provenance to `<session>/runtime/workflow_archive/history.jsonl`.
+    and appends provenance to `<session>/runtime/workflow_archive/history.jsonl`. Deduplicates
+    consecutive identical transitions so a hot-switch followed by host reload logs only once.
     """
     if not session_dir.is_dir():
         return None
@@ -776,22 +793,34 @@ def archive_prior_session_workflow(
         return None
     prev_dir = resolve_local_workflow_directory(prev_spec, base_dir=session_dir)
     next_dir = resolve_local_workflow_directory(next_workflow_spec, base_dir=session_dir)
-    if prev_dir is not None and next_dir is not None and prev_dir == next_dir:
-        return None
-    if prev_dir is None and next_dir is None and prev_spec == next_spec_str:
+    prev_key = _workflow_transition_target_key(prev_spec, base_dir=session_dir)
+    next_key = _workflow_transition_target_key(next_workflow_spec, base_dir=session_dir)
+    if prev_key == next_key:
         return None
 
     runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
     archive_root = runtime_dir / "workflow_archive"
-    archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     history_path = archive_root / "history.jsonl"
+    history_entries = read_jsonl_objects(history_path)
+    if history_entries:
+        last = history_entries[-1]
+        last_prev = str(last.get("previous_workflow_spec") or "").strip()
+        last_next = str(last.get("next_workflow_dir") or "").strip()
+        if (
+            last_prev
+            and last_next
+            and _workflow_transition_target_key(last_prev, base_dir=session_dir) == prev_key
+            and _workflow_transition_target_key(last_next, base_dir=session_dir) == next_key
+        ):
+            return None
 
+    archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     existing_archives = sorted(
         (entry for entry in archive_root.iterdir() if entry.is_dir() and not entry.is_symlink()),
         key=lambda entry: (parse_archive_sequence(entry.name), entry.name),
     )
     max_seq = max((parse_archive_sequence(entry.name) for entry in existing_archives), default=0)
-    for parsed in read_jsonl_objects(history_path):
+    for parsed in history_entries:
         raw_seq = parsed.get("sequence")
         if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
             max_seq = max(max_seq, raw_seq)

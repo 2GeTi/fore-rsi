@@ -1621,9 +1621,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 lead = select_card_measurements(
                     ms,
                     self.app.baselines,
-                    is_baseline=False,
                     max_rows=1,
-                    allow_reference=sn == "reference",
                 )[0]
                 row, _ = self._metric_row(item, lead, by_id, False, self.app.language)
                 return (
@@ -1800,7 +1798,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                         select_card_measurements(
                             val,
                             bases,
-                            is_baseline=True,
                             max_rows=5,
                         )
                         if val
@@ -1814,16 +1811,14 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                         for m in select_card_measurements(
                             pr or ref,
                             bases,
-                            is_baseline=True,
                             max_rows=MAX_BASELINE_CARD_METRIC_ROWS - len(out),
-                            allow_reference=True,
                         )
                     )
                 return tuple(out)
 
             entries: list[tuple[tuple[int, int], CardMetricRow]] = []
             seq = 0
-            for m in select_card_measurements(val, bases, is_baseline=False) if val else ():
+            for m in select_card_measurements(val, bases) if val else ():
                 row, _ = self._metric_row(item, m, by_id, multi_c, lang)
                 entries.append(
                     (
@@ -1845,9 +1840,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 )
                 rb = MAX_CARD_METRIC_ROWS - len(entries)
                 if cr and rb > 0:
-                    for m in select_card_measurements(
-                        cr, bases, is_baseline=False, max_rows=rb, allow_reference=True
-                    ):
+                    for m in select_card_measurements(cr, bases, max_rows=rb):
                         entries.append(
                             (
                                 (
