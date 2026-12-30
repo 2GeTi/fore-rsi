@@ -153,6 +153,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
 
     wake_reasons = _drain_wake_reasons(workflow, ("initial_supervision_entry",))
     feedback, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
+    last_pre_paused_alert: tuple[str, str] | None = None
     if feedback is not None:
         workflow.save_checkpoint()
 
@@ -185,7 +186,14 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     None,
                 )
             else:
-                wake_reasons, rollback_note = await _sleep_until_macro_wakeup(workflow)
+                (
+                    wake_reasons,
+                    rollback_note,
+                    last_pre_paused_alert,
+                ) = await _sleep_until_macro_wakeup(
+                    workflow,
+                    last_pre_paused_alert=last_pre_paused_alert,
+                )
                 if (
                     workflow.shutting_down
                     or workflow.stop_requested.is_set()
@@ -597,7 +605,11 @@ def compute_remaining_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
     return max(0.0, configured - max(0.0, workflow.task.elapsed_seconds - float(started)))
 
 
-async def _sleep_until_macro_wakeup(workflow: RsiDefaultWorkflow) -> tuple[list[str], str | None]:
+async def _sleep_until_macro_wakeup(
+    workflow: RsiDefaultWorkflow,
+    *,
+    last_pre_paused_alert: tuple[str, str] | None = None,
+) -> tuple[list[str], str | None, tuple[str, str] | None]:
     """Sleep at 0 tokens preserving elapsed time across pauses, waking on timer, wave, or fault."""
     workflow.checkpoint.current_stage = RsiStep.SLEEP_MONITOR_INNER.value
     workflow.save_checkpoint()
@@ -611,19 +623,25 @@ async def _sleep_until_macro_wakeup(workflow: RsiDefaultWorkflow) -> tuple[list[
         workflow.default_outer_wave_events(), workflow.checkpoint.wake_after_inner_events
     )
     was_running = workflow.has_live_running_inner_session()
+    if was_running:
+        last_pre_paused_alert = None
 
     while not (
         workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop
     ):
         workflow.refresh_combined_budget_usage()
         if workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop:
-            return [], None
+            return [], None, last_pre_paused_alert
         if workflow.operator_interrupt.is_set() or workflow.has_pending_lead_wakeup():
             workflow.operator_interrupt.clear()
-            return _drain_wake_reasons(workflow, ("operator_steering",)), None
+            return (
+                _drain_wake_reasons(workflow, ("operator_steering",)),
+                None,
+                last_pre_paused_alert,
+            )
         inner_dir = _resolve_active_inner_dir(workflow)
         if _inner_issues_bytes(inner_dir) > workflow.checkpoint.last_reviewed_issues_bytes:
-            return ["inner_upstream_issues_updated"], None
+            return ["inner_upstream_issues_updated"], None, last_pre_paused_alert
         snap = (
             await workflow.inner_monitor.snapshot_async(workflow.checkpoint.active_inner_session)
             if workflow.checkpoint.active_inner_session
@@ -654,23 +672,41 @@ async def _sleep_until_macro_wakeup(workflow: RsiDefaultWorkflow) -> tuple[list[
                         return (
                             ["switched_workflow_crashed_rolled_back"],
                             f"Switched workflow `{hyp.switched_workflow_dir}` crashed ({snap.stop_reason or snap.state}) and rolled back to `{prev_dir}`.",
+                            None,
                         )
                     return (
                         ["switched_workflow_crash_rollback_failed"],
                         f"Switched workflow `{hyp.switched_workflow_dir}` crashed ({snap.stop_reason or snap.state}) and rollback to `{prev_dir}` failed: {rb_err}",
+                        None,
                     )
             if was_running and snap.state != WorkflowState.RUNNING.value:
-                return [f"inner_session_{snap.state}"], None
-            was_running = was_running or snap.state == WorkflowState.RUNNING.value
+                return [f"inner_session_{snap.state}"], None, None
+            if snap.state == WorkflowState.RUNNING.value:
+                was_running = True
+                last_pre_paused_alert = None
+            elif (
+                not was_running
+                and inner_dir is not None
+                and snap.state
+                in (
+                    WorkflowState.STOPPED.value,
+                    WorkflowState.INTERRUPTED.value,
+                    WorkflowState.FAILED.value,
+                )
+                and read_task_stop(inner_dir) is None
+            ):
+                alert_key = (str(inner_dir), snap.state)
+                if alert_key != last_pre_paused_alert:
+                    return [f"inner_session_pre_{snap.state}"], None, alert_key
         if (_settled_non_baseline_count(inner_dir) - pre_settled) >= wave_target:
-            return [f"inner_wave_settled(+{wave_target})"], None
+            return [f"inner_wave_settled(+{wave_target})"], None, last_pre_paused_alert
         if (remaining := compute_remaining_sleep_seconds(workflow)) <= 0.5:
-            return ["scheduled_check_window"], None
+            return ["scheduled_check_window"], None, last_pre_paused_alert
         with suppress(TimeoutError):
             await asyncio.wait_for(
                 workflow.operator_interrupt.wait(), timeout=min(_GENTLE_POLL_SECONDS, remaining)
             )
-    return [], None
+    return [], None, last_pre_paused_alert
 
 
 def _resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
@@ -719,6 +755,38 @@ def _drain_wake_reasons(workflow: RsiDefaultWorkflow, base: Sequence[str]) -> li
     return list(dict.fromkeys([*base, *queued]))
 
 
+def _inner_domain_knowledge_specs(workflow: RsiDefaultWorkflow) -> list[str]:
+    """Collect deduplicated domain `--knowledge` specs for inner task runs (excluding outer `workflows`)."""
+    specs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: object) -> None:
+        if not isinstance(raw, str):
+            return
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        low = cleaned.lower()
+        if low == "workflows" or low.startswith("workflows/"):
+            return
+        if cleaned not in seen:
+            seen.add(cleaned)
+            specs.append(cleaned)
+
+    for entry in workflow.config.knowledge:
+        _add(entry)
+    if (rev := workflow.task.current_task) is not None:
+        for entry in rev.task_submission.extra_knowledge:
+            _add(entry)
+    for allocs in workflow.checkpoint.staged_inner_roles.values():
+        for alloc in allocs:
+            raw_kbs = alloc.get("knowledge")
+            if isinstance(raw_kbs, list | tuple):
+                for entry in raw_kbs:
+                    _add(entry)
+    return specs
+
+
 def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
     out_dir = str(workflow.session_directory.parent.resolve())
     cache_dir = str(workflow.cache_directory.resolve())
@@ -748,6 +816,18 @@ def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
         tokens.extend(["--model", workflow.config.entry_model])
     if workflow.config.entry_effort:
         tokens.extend(["--effort", str(workflow.config.entry_effort)])
+    seen_refs: set[Path] = set()
+    outer_root = workflow.session_directory.resolve()
+    ref_dirs = [ref.directory for ref in workflow.reference_sessions] or sorted(
+        workflow.reference_session_directories()
+    )
+    for raw_ref_dir in ref_dirs:
+        resolved_ref = raw_ref_dir.expanduser().resolve()
+        if resolved_ref != outer_root and resolved_ref not in seen_refs:
+            seen_refs.add(resolved_ref)
+            tokens.extend(["--reference", str(resolved_ref)])
+    for kb_spec in _inner_domain_knowledge_specs(workflow):
+        tokens.extend(["--knowledge", kb_spec])
     return tokens
 
 

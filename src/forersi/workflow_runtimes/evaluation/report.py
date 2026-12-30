@@ -6,7 +6,7 @@
 Owns `ExperimentResultRecord`, the universal, verdict-free record an `Experimenter` submits for
 a candidate under any free-form `label` (such as `"fast"`, `"dev_150"`, `"blind_90"`, `"cuda_fp8"`,
 or `"ablation_1"`), together with role-scoped visibility redaction for `hidden_detail_paths`
-(`runtime/private_eval/`), local file-citation validation, and transitional structured metric
+(`.private_eval/<session>/`), local file-citation validation, and transitional structured metric
 models still read by saved sessions and viewers.
 """
 
@@ -30,11 +30,13 @@ from pydantic import (
     model_validator,
 )
 
+from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
     "EXPERIMENT_REPORT_FILENAME",
     "EXPERIMENT_REPORT_MARKDOWN_FILENAME",
+    "PRIVATE_EVAL_CONTAINER_NAME",
     "PRIVILEGED_RESULT_ROLES",
     "ExecutionMode",
     "ExperimentMetricResult",
@@ -48,6 +50,8 @@ __all__ = [
     "StageEvaluationRecord",
     "evidence_path_candidates",
     "format_explorer_result_block",
+    "private_eval_directory_for_session",
+    "resolve_existing_private_eval_directory",
     "strip_evidence_locator",
     "validate_local_evidence",
     "validate_local_profile_path",
@@ -63,19 +67,37 @@ PRIVILEGED_RESULT_ROLES: frozenset[ResultVisibilityRole] = frozenset(
 
 EXPERIMENT_REPORT_FILENAME = "experiment_report.json"
 EXPERIMENT_REPORT_MARKDOWN_FILENAME = "experiment_report.md"
+PRIVATE_EVAL_CONTAINER_NAME = ".private_eval"
 MAX_EXPERIMENT_REPORT_MARKDOWN_BYTES = 1024 * 1024
 _REMOTE_LOCATOR_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|[A-Za-z0-9._@-]{2,}:(?![\\/]))")
 
 
+def private_eval_directory_for_session(session_directory: Path) -> Path:
+    """Return `<session_root.parent>/.private_eval/<session_name>`, physically outside `<session>`."""
+    resolved = session_directory.expanduser().resolve()
+    return (resolved.parent / PRIVATE_EVAL_CONTAINER_NAME / resolved.name).resolve()
+
+
+def resolve_existing_private_eval_directory(session_directory: Path) -> Path | None:
+    """Return the active isolated `private_eval` directory if present, falling back to legacy `<session>/runtime/private_eval`."""
+    isolated = private_eval_directory_for_session(session_directory)
+    if isolated.is_dir():
+        return isolated
+    legacy = (
+        session_directory.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval"
+    ).resolve()
+    return legacy if legacy.is_dir() else None
+
+
 def _is_private_eval_path(raw_path: str) -> bool:
-    """Return True when `raw_path` references ForeRSI's physical `runtime/private_eval/` directory."""
+    """Return True when `raw_path` references ForeRSI's isolated `.private_eval/` or legacy `runtime/private_eval/` directory."""
     normalized = posixpath.normpath(strip_evidence_locator(raw_path).replace("\\", "/"))
     parts = [segment.lower() for segment in normalized.split("/") if segment and segment != "."]
     while parts and parts[0] == "..":
         parts.pop(0)
     if not parts:
         return False
-    if parts[0] == "private_eval":
+    if PRIVATE_EVAL_CONTAINER_NAME in parts or parts[0] == "private_eval":
         return True
     return any(
         parts[idx] == "runtime" and parts[idx + 1] == "private_eval"
@@ -92,7 +114,7 @@ class ExperimentResultRecord(BaseModel):
     `"ablation_1"`) or repeated re-runs.
 
     Visibility invariant:
-        `hidden_detail_paths` (for example per-item holdout logs under `runtime/private_eval/`)
+        `hidden_detail_paths` (for example per-item holdout logs under `.private_eval/<session>/`)
         are visible only to `Experimenter`, `Checker`, and `Watchdog`. Calling
         `for_viewer("explorer")` (the fail-closed default) strips `hidden_detail_paths` to `[]`
         while preserving `metrics`, `checks`, `artifacts`, `summary`, and `elapsed_seconds`.
@@ -132,8 +154,8 @@ class ExperimentResultRecord(BaseModel):
     hidden_detail_paths: list[RequiredText] = Field(
         default_factory=list,
         description=(
-            "Paths inside `runtime/private_eval/` visible only to `Experimenter`, `Checker`, "
-            "and `Watchdog`; never exposed to `Explorer`."
+            "Paths inside `.private_eval/<session>/` (`private_eval_dir`) visible only to "
+            "`Experimenter`, `Checker`, and `Watchdog`; never exposed to `Explorer`."
         ),
     )
     submitted_by: str = Field(
@@ -166,8 +188,8 @@ class ExperimentResultRecord(BaseModel):
             return value
         if leaked := [path for path in value if _is_private_eval_path(path)]:
             raise ValueError(
-                "Paths under `runtime/private_eval/` must go in `hidden_detail_paths`, "
-                f"not public `artifacts`: {', '.join(leaked)}."
+                "Paths under the isolated private holdout directory (`.private_eval/<session>/`) "
+                f"must go in `hidden_detail_paths`, not public `artifacts`: {', '.join(leaked)}."
             )
         return value
 
@@ -206,7 +228,7 @@ def format_explorer_result_block(record: ExperimentResultRecord) -> str:
         lines.append("- Artifacts: " + ", ".join(f"`{p}`" for p in public_artifacts))
     if record.hidden_detail_paths:
         lines.append(
-            "- Hidden holdout logs stored in `runtime/private_eval/` (Checker/Watchdog only)."
+            "- Hidden holdout logs stored in the restricted private holdout directory (Checker/Watchdog only)."
         )
     if safe.submitted_by:
         lines.append(f"- Submitted by: {safe.submitted_by}")

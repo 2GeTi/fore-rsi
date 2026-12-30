@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -30,6 +31,7 @@ __all__ = [
     "EXPLORERS_WORKGROUP_NAME",
     "EvaluationMode",
     "InboxNoticeCheckpoint",
+    "PendingCheckCheckpoint",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
     "is_canonical_evaluation_mode",
@@ -47,6 +49,18 @@ type EvaluationMode = str
 def is_canonical_evaluation_mode(mode: str | None) -> bool:
     """Return `True` when `mode` requests full/canonical evaluation."""
     return (mode or "").strip().lower() in ("", "full", "canonical")
+
+
+class PendingCheckCheckpoint(BaseModel):
+    """Serializable in-flight `BLIND_CHECK` submission preserved across pause/resume."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    exploration_id: str
+    intent: Literal["accept", "retire", "finish"] = "accept"
+    summary: str = ""
+    adopted_conditions: list[str] = Field(default_factory=list)
+    reusable_contributions: list[str] | None = None
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):
@@ -71,6 +85,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     experimenter_pool_agents: list[str] = Field(default_factory=list)
     experimenter_checkins: dict[str, str] = Field(default_factory=dict)
     queued_experiments: list[tuple[str, EvaluationMode]] = Field(default_factory=list)
+    pending_checks: dict[str, PendingCheckCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
     pending_closeout_candidate_id: str | None = None

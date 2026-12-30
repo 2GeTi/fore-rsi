@@ -53,7 +53,7 @@ ForeRSI 会在真实内层任务运行中验证改版效果，并将通过盲审
 对于持续数小时的可复现长跑任务，在 Markdown 任务书中写清下面四件事并通过 `--task my-task.md` 传入：
 
 1. 目标与公平边界：写清基线参考值、达标线与冲刺目标，同时注明不可妥协的硬约束及其保护目的（例如保持 BF16 精度、上下文长度、留出集标签只读或生成质量一致）。
-2. 评测命令与指标优先级：给出把结果写进 `$ARTIFACTS_DIR` 的完整评测命令，写明快筛与正式评测口径以及多指标并存时的主判据。`Experimenter` 在各自 `runtime/eval/workers/<seat>/` 目录下自主编排单跑、并发批跑与分层评测，通过 `submit_result` 提交客观 `ExperimentResultRecord` 事实；有防过拟合隐藏测集的任务将原题、答案与逐题日志物理隔离在 `runtime/private_eval/`（仅 `Experimenter`、`Checker` 与 `Watchdog` 可见）。
+2. 评测命令与指标优先级：给出把结果写进 `$ARTIFACTS_DIR` 的完整评测命令，写明快筛与正式评测口径以及多指标并存时的主判据。`Experimenter` 在各自 `runtime/eval/workers/<seat>/` 目录下自主编排单跑、并发批跑与分层评测，通过 `submit_result` 提交客观 `ExperimentResultRecord` 事实；有防过拟合隐藏测集的任务将原题、答案与逐题日志物理隔离在会话目录之外的 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `Experimenter`、`Checker` 与 `Watchdog` 可见）。
 3. 硬件配额与远端机器连接方式：写明本机 CPU 或显卡限制，或说明本机 ForeRSI 如何驱动远端集群。常见实用范式是在本机开发机运行 `forersi`，由 Agent 通过 `rsync` 将候选代码同步到远端 GPU 机器，再经免密 `ssh` 在远端常驻容器内执行评测（写清 SSH 主机别名、常驻容器名、预挂载的只读权重与持久编译缓存路径，以及可用卡号与端口）。
 4. 团队并发与预算上限：给出各角色并发数与模型（通常设 2 到 4 名 `Explorer`、每条独立评测队列 1 名 `Experimenter`、1 名跨模型家族 `Checker` 与 1 名 `Watchdog`）；多条探索分支共用单条实验队列时开启 `--elastic-slots`；把代表最终达标的指标写进停止条件，把时长、Token 与美元限额（默认 `$80`）写进预算，后续追加预算不会改变优化目标。
 

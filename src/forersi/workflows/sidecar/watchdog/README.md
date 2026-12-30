@@ -17,7 +17,7 @@ forersi --session watchdog-forensics \
   --reference my-session
 ```
 
-When attached in-process, `sidecar-watchdog` sleeps at zero idle tokens until `#0` produces its first result (running an immediate opening reality check on baseline authenticity, `runtime/eval/workers/`, and `runtime/private_eval/` isolation), then patrols gently on self-scheduled intervals (`next_check_after_seconds`) without publishing routine peace-day reports when work is healthy. Every N-th check-in runs a periodic strategic reflection and Watchdog self-audit. `Watchdog` keeps one continuous KV-cached conversation across wakeups and hands off the latest 3 shifts' lossless raw transcripts plus shift index (`workflow/heritage/<workgroup>--<seat_base>_index.md`) across post-2-compaction `55%` context-watermark rotations and model-quota failovers (`-1..-k`).
+When attached in-process, `sidecar-watchdog` sleeps at zero idle tokens until `#0` produces its first result (running an immediate opening reality check on baseline authenticity, `runtime/eval/workers/`, and `.private_eval/<session>/` holdout isolation), then patrols gently on self-scheduled intervals (`next_check_after_seconds`) without publishing routine peace-day reports when work is healthy. Every N-th check-in runs a periodic strategic reflection and Watchdog self-audit. `Watchdog` keeps one continuous KV-cached conversation across wakeups and hands off the latest 3 shifts' lossless raw transcripts plus shift index (`workflow/heritage/<workgroup>--<seat_base>_index.md`) across post-2-compaction `55%` context-watermark rotations and model-quota failovers (`-1..-k`).
 
 ## Minimal action set (`submit_watchdog_audit`)
 
@@ -25,5 +25,5 @@ When attached in-process, `sidecar-watchdog` sleeps at zero idle tokens until `#
 - `invalidate_nodes` / `restore_node_ids`: invalidate cheating, fake-artifact, or bug-inflated nodes with firsthand evidence saved reversibly so false positives can be undone cleanly.
 - `restart_seats`: reset stuck or looping seats cleanly.
 - `role_quotas`: set `quota=0` to halt low-ROI sidecars or repair broken capacity (never shrink `Explorer` concurrency to micromanage frontline formations).
-- `upstream_graduation_note`: log verified platform bugs or gaps to `upstream_graduation.md`.
+- `upstream_graduation_note`: log verified platform bugs or gaps to `upstream_issues.md`.
 - `pause_session_reason`: pause the session cleanly (without killing running background experiments) and alert the human operator on severe anomalies.

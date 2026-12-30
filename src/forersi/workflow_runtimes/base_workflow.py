@@ -1064,7 +1064,12 @@ class BaseWorkflow(ABC):
             self.cache_directory.expanduser().resolve(),
         ]
         for reference in self.reference_sessions:
-            candidates.extend(collect_target_accessible_directories(reference.directory))
+            candidates.extend(
+                collect_target_accessible_directories(
+                    reference.directory,
+                    exclude_private_eval=True,
+                )
+            )
         return prune_covered_directories(candidates)
 
     @classmethod

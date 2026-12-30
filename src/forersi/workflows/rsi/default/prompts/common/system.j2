@@ -10,7 +10,7 @@ In this `rsi-default` Workflow-layer session, roles supervise inner task runs an
 - Watchdog: monitors both inner execution and outer `Supervisor` (preventing over-meddling, blind rules, or wasted spend).
 {% block workflow_focus %}{% endblock %}
 {% if (role_name | default("")) != "Checker" %}Key paths on disk:
-- Outer shared docs: `{{ shared_directory }}/` | Platform bug list: `{{ shared_directory }}/upstream_issues.md`.
+- Outer shared docs: `{{ shared_directory }}/` | Platform bug list: `{{ upstream_issues_path | default(session_directory ~ "/upstream_issues.md") }}`.
 - Immutable workflow versions: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
 - Managed inner session `<inner>`: `<inner>/runtime/harnesses/` (raw transcripts), `<inner>/workspaces/<node>/`, `<inner>/explorations/<node>/artifacts/`, `<inner>/explorations/lineage.sqlite3`, and `<inner>/shared/`.
 {% endif %}Run commands non-interactively without pop-up questionnaire tools. Pair plain-language causal reasoning in the same turn with your next tool call.

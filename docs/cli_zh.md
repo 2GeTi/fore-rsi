@@ -179,8 +179,10 @@ forersi --session multi-acct --harness agy \
 ├── knowledge/               # 本场会话经核验产出的九小节领域与机制知识条目
 ├── watchdog/                # 已发布的巡查报告与 published.json 索引
 ├── subworkflows/            # 内嵌 Sidecar 与子工作流（rsi-default 内层在同级目录）
-└── runtime/                 # eval/workers/<seat>/、private_eval/、messages/、交接档案与日志
+└── runtime/                 # eval/workers/<seat>/、messages/、交接档案与日志
 ```
+
+需要隐藏留出集的任务会将原题与逐题日志物理隔离在会话目录之外的 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `Experimenter`、`Checker` 与 `Watchdog` 可见）。
 
 跨会话共享的用户级配置与状态保存在系统标准路径下。Linux 与 macOS 默认位于 `~/.config/forersi/` 和 `~/.local/state/forersi/`，Windows 默认位于 `%APPDATA%\forersi` 和 `%LOCALAPPDATA%\forersi`：
 

@@ -1650,6 +1650,13 @@ class WorkflowRunner:
                 await runtime_class.remove_workflow_storage(target_dir)
         cleanup_session_agent_working_directories(session_dir)
         remove_directory_tree(session_dir)
+        from forersi.workflow_runtimes.evaluation.report import (
+            private_eval_directory_for_session,
+        )
+
+        priv_dir = private_eval_directory_for_session(session_dir)
+        if priv_dir.exists():
+            remove_directory_tree(priv_dir, ignore_errors=True)
         for common_dir in external_git_common_dirs:
             prune_git_common_dir(common_dir)
         if owned_cleanup_targets:

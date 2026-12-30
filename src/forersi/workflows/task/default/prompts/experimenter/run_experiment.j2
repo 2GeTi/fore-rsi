@@ -10,7 +10,7 @@ Your working directory: `{{ eval_worker_dir }}` (peers can read it; never overwr
 {% endif %}{% if comparison_catalog %}- Current scoreboard: {{ comparison_catalog | human_catalog }}.
 {% endif %}{% block extra_run_context %}{% endblock %}
 {% if queue_entries %}### Open Evaluation Queue ({{ queue_entries | length }} candidate{{ 's' if (queue_entries | length) != 1 else '' }})
-{% for entry in queue_entries %}- `#{{ entry.candidate_id }}` ({{ entry.name }}) [status: `{{ entry.status }}`, requested: `{{ entry.requested_label }}`]: author `{{ entry.author or "?" }}`, parents {{ entry.parents | human_list(prefix="#", code=true) }}
+{% for entry in queue_entries %}- `#{{ entry.candidate_id }}` ({{ entry.name }}) [status: `{{ entry.status }}`, requested: `{{ entry.requested_label }}`{% if entry.claimed_by %}, claimed_by: `{{ entry.claimed_by }}`{% endif %}]: author `{{ entry.author or "?" }}`, parents {{ entry.parents | human_list(prefix="#", code=true) }}
   Workspace (read-only): `{{ entry.code_workspace_path }}` | Artifacts: `{{ entry.artifacts_directory }}` | Record: `{{ entry.record_path }}`
 {% if entry.experiment_spec %}  Spec: {{ entry.experiment_spec }}
 {% endif %}{% endfor %}{% else %}No new candidates are currently queued. Check any running background jobs or inbox messages.

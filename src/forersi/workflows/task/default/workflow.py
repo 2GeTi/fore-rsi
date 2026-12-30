@@ -42,6 +42,7 @@ from forersi.reporting import (
 from forersi.sessions.location import (
     read_session_workflow_record,
 )
+from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes._run_settlement import (
@@ -53,7 +54,10 @@ from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.evaluation.metrics import evaluate_landmark_gaps
-from forersi.workflow_runtimes.evaluation.report import ExperimentReport
+from forersi.workflow_runtimes.evaluation.report import (
+    ExperimentReport,
+    private_eval_directory_for_session,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
@@ -182,7 +186,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.session_directory / self.REFERENCE_LANDMARKS_FILENAME
         ).resolve()
         self.eval_directory = (self.runtime_directory / "eval").resolve()
-        self.private_eval_directory = (self.runtime_directory / "private_eval").resolve()
+        self.private_eval_directory = private_eval_directory_for_session(self.session_directory)
         self.checkpoint = TaskDefaultWorkflowCheckpoint()
         self.coordinator: CoordinatorAgent | None = None
 
@@ -624,8 +628,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         retire: bool = False,
     ) -> None:
         """Run optional `runtime/eval/workers/<seat>/cleanup.sh` scripts on explicit stop or delete."""
-        _ = retire
         await cleanup_eval_workers_on_stop(session_directory, reason=reason)
+        if retire:
+            priv_dir = private_eval_directory_for_session(session_directory)
+            if priv_dir.exists():
+                await asyncio.to_thread(remove_directory_tree, priv_dir, ignore_errors=True)
 
     @classmethod
     def _reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
@@ -1404,6 +1411,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experimenter_checkins": self.experiments.snapshot_checkins(),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
                 "queued_experiments": self.experiments.snapshot_queue(),
+                "pending_checks": self.explorers.snapshot_pending_checks(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
                 "coordinator_decision_log": list(self.coordinator_decision_log),
@@ -2129,7 +2137,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     briefing=briefing,
                 )
             )
-            self.experiments.notify_queue()
+            self.experiments.notify_queue(force_recheck=True)
             return kicked
 
         experimenter_short = self._match_watchdog_experimenter_seat(target)
@@ -2158,7 +2166,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.save_checkpoint()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
-        self.experiments.notify_queue()
+        self.experiments.notify_queue(force_recheck=True)
         return True
 
     async def execute_watchdog_pool_repair(

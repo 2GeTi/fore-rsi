@@ -266,7 +266,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 with suppress(OSError, ValueError, RuntimeError):
                     await stop_session(inner_dir.name, inner_dir.parent, honor_binding=False)
             await cls._cleanup_cls(inner_dir, rec).cleanup_stopped_session_resources(
-                inner_dir, reason=reason, retire=retire
+                inner_dir, reason=reason, retire=False
             )
 
     @classmethod
@@ -597,6 +597,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         inner_dir,
                         timeout_seconds=20.0,
                         silent=self._silent_operator_pause,
+                        clear_request_on_timeout=False,
                     )
                 elif state == WorkflowState.RUNNING.value:
                     await stop_session(inner_dir.name, inner_dir.parent)

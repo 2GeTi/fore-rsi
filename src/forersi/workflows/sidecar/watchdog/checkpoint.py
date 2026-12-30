@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -63,6 +63,7 @@ class WatchdogInterventionRecord(BaseModel):
     kind: str
     target: str
     summary: str
+    layer: Literal["inner", "outer"] = "outer"
     baseline_step: str = ""
     baseline_tool_calls: int = 0
     baseline_turn_started_at: float | None = None
@@ -74,6 +75,7 @@ class InvalidatedNodeBackup(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     node_id: str
+    layer: Literal["inner", "outer"] = "outer"
     review_number: int
     timestamp_utc: str
     evidence: str
@@ -165,18 +167,25 @@ def reconcile_pending_interventions(
     records: Sequence[WatchdogInterventionRecord],
     *,
     snapshot: SessionSnapshot,
+    inner_snapshot: SessionSnapshot | None = None,
 ) -> tuple[list[str], list[WatchdogInterventionRecord]]:
-    """Check whether prior Watchdog actions landed on disk against the live `SessionSnapshot`."""
+    """Check whether prior Watchdog actions landed on disk against outer and managed inner snapshots."""
     if not records:
         return [], []
-    members_by_name = {m.member: m for m in snapshot.members}
-    nodes_by_id = {n.exploration_id: n for n in snapshot.nodes}
+    outer_members = {m.member: m for m in snapshot.members}
+    inner_members = {m.member: m for m in inner_snapshot.members} if inner_snapshot else {}
+    outer_nodes = {n.exploration_id: n for n in snapshot.nodes}
+    inner_nodes = {n.exploration_id: n for n in inner_snapshot.nodes} if inner_snapshot else {}
     followups: list[str] = []
     still_open: list[WatchdogInterventionRecord] = []
 
     for rec in records:
         if rec.kind in ("message", "urgent_message", "restart"):
-            member = members_by_name.get(rec.target)
+            member = (
+                inner_members.get(rec.target)
+                if rec.layer == "inner"
+                else (outer_members.get(rec.target) or inner_members.get(rec.target))
+            )
             if member is None:
                 followups.append(
                     f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
@@ -202,10 +211,14 @@ def reconcile_pending_interventions(
                 f"seat is now {member.state} on {member.step or 'idle'} (+{delta_tools} tool calls)."
             )
         elif rec.kind == "invalidate":
-            node = nodes_by_id.get(rec.target.lstrip("#"))
+            raw_target = rec.target
+            nid = raw_target.split(":", 1)[-1].lstrip("#")
+            node_map = inner_nodes if rec.layer == "inner" else outer_nodes
+            node = node_map.get(nid)
             status = node.status if node is not None else "missing"
+            layer_tag = f"{rec.layer} " if inner_snapshot is not None else ""
             followups.append(
-                f"Check-in #{rec.review_number} invalidation of #{rec.target.lstrip('#')} "
+                f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
                 f"({rec.summary}): current status={status}."
             )
         else:

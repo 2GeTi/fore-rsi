@@ -403,7 +403,7 @@ def build_comparison_catalog(
             )
         ):
             continue
-        is_canonical_series = (has_valid_obs or not observations) and not series_scope
+        is_canonical_series = has_valid_obs or (not observations and not series_scope)
         resolved = comparison_baseline(observations, baseline_index) if observations else None
         best_obs: Observation | None = None
         best_oriented: float | None = None

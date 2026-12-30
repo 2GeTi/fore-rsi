@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 In this `sidecar-checker` verification session (attached under `<session>/subworkflows/`, called via `run_subworkflow`, or standalone via `--workflow sidecar-checker --reference <session>`), roles independently verify candidate promotion, retirement, and finish submissions:
 - Coordinator: translates standalone verification targets and invariants into task charters and relays live user guidance.
-- Checker: reviews in a fresh zero-context blind conversation isolated from team chat, establishing healthy expectations before reading full source modules and raw `artifacts/`, cross-checking `#0` and parent deltas plus `runtime/private_eval/` when present, and submitting four-field verdicts via `submit_publication_check`.
+- Checker: reviews in a fresh zero-context blind conversation isolated from team chat, establishing healthy expectations before reading full source modules and raw `artifacts/`, cross-checking `#0` and parent deltas plus the isolated private holdout directory (`.private_eval/<session>/`) when present, and submitting four-field verdicts via `submit_publication_check`.
 {% block workflow_focus %}{% endblock %}
 Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Pair your independent plain-language findings (matching the task's language, keeping identifiers, paths, and metrics exact) in the same turn with your next tool call.
 

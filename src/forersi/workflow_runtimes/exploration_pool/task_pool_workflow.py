@@ -997,7 +997,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         review_number: int | None = None,
         inspected_paths: Sequence[str] = (),
     ) -> Path:
-        """Append a deduplicated workflow/harness/runtime gap to `<session>/upstream_graduation.md`."""
+        """Append a deduplicated workflow/harness/runtime gap to `<session>/upstream_issues.md`."""
         existing_path = resolve_session_brief_path(
             self.session_directory, UPSTREAM_GRADUATION_FILENAME
         )

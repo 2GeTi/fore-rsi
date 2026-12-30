@@ -222,6 +222,7 @@ class SidecarCheckerWorkflow(
                             specs.append(
                                 PublicationCandidateSpec(
                                     exploration_id=item.exploration_id,
+                                    submission_intent="promote",
                                     is_baseline=(item.exploration_id == BASELINE_ID),
                                     publish=True,
                                     is_finish=False,
@@ -324,14 +325,18 @@ class SidecarCheckerWorkflow(
         return super().extra_role_tools(agent)
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Grant read access to `<session>`, attached parent roots, `<target_session>`, and checkouts."""
+        """Grant read access to `<session>`, attached parent roots, `<target_session>`, checkouts, and isolated `private_eval`."""
         dirs: list[Path] = [*super().workflow_accessible_directories()]
         if self.attached_parent is not None:
             dirs.extend(self.attached_parent.workflow_accessible_directories())
+            parent_priv = getattr(self.attached_parent, "private_eval_directory", None)
+            if isinstance(parent_priv, Path) and parent_priv.is_dir():
+                dirs.append(parent_priv.resolve())
         dirs.extend(
             collect_target_accessible_directories(
                 self.resolve_target_session_dir(),
                 pool=self.effective_target_pool(),
+                include_private_eval=True,
             )
         )
         return prune_covered_directories(dirs)

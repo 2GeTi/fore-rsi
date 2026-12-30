@@ -108,7 +108,7 @@ class PublicationCandidateSpec:
     exploration_id: str
     submission_intent: SubmissionIntent = "promote"
     is_baseline: bool = False
-    publish: bool = False
+    publish: bool = True
     is_finish: bool = False
     requested_adopted_conditions: tuple[str, ...] = ()
     author_claim_headline: str = ""
@@ -120,6 +120,8 @@ class PublicationCandidateSpec:
         """Resolve effective intent across `promote`, `retire`, and `finish`."""
         if self.is_finish:
             return "finish"
+        if not self.publish and self.submission_intent == "promote":
+            return "retire"
         return self.submission_intent
 
 
@@ -147,7 +149,7 @@ class PublicationVerdict(BaseModel):
         description=(
             "Actionable feedback persisted to disk for the Explorer and later Checker rounds. "
             "Never leak raw hidden holdout items, answers, or per-item failure logs from "
-            "`runtime/private_eval/`."
+            "the isolated private holdout directory (`.private_eval/<session>/`)."
         ),
     )
     reason: RequiredText = Field(
@@ -155,7 +157,7 @@ class PublicationVerdict(BaseModel):
             "Official objective conclusion, causal attribution, and expectation reconciliation for "
             "this node written into `record.md` and `exploration_map.md`: cite firsthand on-disk "
             "evidence (full source modules, start-to-finish raw logs, per-slice/per-domain metrics, "
-            "`#0` & parent deltas, and any `runtime/eval/workers/` or `runtime/private_eval/` "
+            "`#0` & parent deltas, and any `runtime/eval/workers/` or `.private_eval/<session>/` "
             "checks), and state plainly whether the author's original plan expectation held up and "
             "why any discrepancy occurred."
         ),

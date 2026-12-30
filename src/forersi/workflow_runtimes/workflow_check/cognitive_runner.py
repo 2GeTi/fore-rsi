@@ -23,6 +23,7 @@ from forersi.agent_runtimes.usage.pricing import estimate_call_cost
 from forersi.config import AgentConfig, CanonicalHarness, Config
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.agent_scheduler import infer_model_family
+from forersi.workflow_runtimes.evaluation.report import resolve_existing_private_eval_directory
 
 from .models import (
     WorkflowCheckBundle,
@@ -44,7 +45,6 @@ _REFERENCE_ARTIFACT_CANDIDATES: tuple[str, ...] = (
     "explorations/exploration_map.md",
     "explorations/lineage.sqlite3",
     "report.md",
-    "runtime/private_eval",
     "knowledge/index.md",
     "watchdog",
     "subworkflows/watchdog/watchdog",
@@ -103,8 +103,16 @@ async def run_workflow_cognitive_check(
     source_roots = _collapse_nested_directories(
         (*bundle.source_dirs, Path(__file__).resolve().parents[1])
     )
+    private_eval_dirs = tuple(
+        private_eval
+        for ref in resolved_references
+        if (private_eval := resolve_existing_private_eval_directory(ref)) is not None
+        and not private_eval.is_relative_to(ref)
+    )
     task_dirs = (task_file.resolve().parent,) if (task_file and task_file.is_file()) else ()
-    extra_directories = tuple(dict.fromkeys((*source_roots, *resolved_references, *task_dirs)))
+    extra_directories = tuple(
+        dict.fromkeys((*source_roots, *resolved_references, *private_eval_dirs, *task_dirs))
+    )
     prompt = build_source_walkthrough_prompt(
         bundle, task_file=task_file, reference_directories=resolved_references
     )
@@ -219,6 +227,8 @@ def _discover_reference_session(ref_dir: Path) -> dict[str, object]:
         for rel_path in _REFERENCE_ARTIFACT_CANDIDATES
         if (candidate := resolved / rel_path).exists()
     ]
+    if (private_eval := resolve_existing_private_eval_directory(resolved)) is not None:
+        artifacts.append(str(private_eval))
     return {"root": str(resolved), "artifacts": artifacts}
 
 

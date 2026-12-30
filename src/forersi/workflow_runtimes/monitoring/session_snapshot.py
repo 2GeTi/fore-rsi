@@ -43,6 +43,10 @@ from forersi.workflow_runtimes.evaluation.metrics import (
     evaluate_landmark_gaps,
     group_measurements,
 )
+from forersi.workflow_runtimes.evaluation.report import (
+    PRIVATE_EVAL_CONTAINER_NAME,
+    resolve_existing_private_eval_directory,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -428,7 +432,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
     usage = collect_session_usage(resolved)
     runtime_dir = resolved / WorkflowConfig.RUNTIME_DIR_NAME
     eval_workers = runtime_dir / "eval" / "workers"
-    private_eval = runtime_dir / "private_eval"
+    private_eval = resolve_existing_private_eval_directory(resolved)
     checker_hist = (
         resolved
         / "subworkflows"
@@ -461,7 +465,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         members=tuple(members),
         usage=usage,
         eval_workers_dir=eval_workers.resolve() if eval_workers.is_dir() else None,
-        private_eval_dir=private_eval.resolve() if private_eval.is_dir() else None,
+        private_eval_dir=private_eval,
         checker_review_history_dir=checker_hist.resolve() if checker_hist.is_dir() else None,
         session_knowledge_dir=kb_dir.resolve() if kb_dir.is_dir() else None,
         watchdog_reports_count=wd_count,
@@ -771,12 +775,30 @@ def collect_target_accessible_directories(
     target_dir: Path | None,
     *,
     pool: ExplorationPool | None = None,
+    exclude_private_eval: bool = False,
+    include_private_eval: bool = False,
 ) -> tuple[Path, ...]:
-    """Collect safe readable directories inside `target_dir`, skipping foreign-OS saved paths."""
+    """Collect safe readable directories inside `target_dir`, skipping foreign-OS paths and optionally isolating `private_eval`."""
     if target_dir is None or not target_dir.is_dir():
         return ()
     resolved_target = target_dir.resolve()
-    dirs: list[Path] = [resolved_target]
+    legacy_private = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval"
+    dirs: list[Path] = []
+    if exclude_private_eval and legacy_private.exists():
+        # Historical reference session contains `<ref>/runtime/private_eval`; expose non-private
+        # subdirectories individually instead of mounting `<ref>` as one covering root.
+        with suppress(OSError):
+            for child in sorted(resolved_target.iterdir()):
+                if child.is_dir() and child.name != WorkflowConfig.RUNTIME_DIR_NAME:
+                    dirs.append(child.resolve())
+            runtime_root = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+            if runtime_root.is_dir():
+                for rt_child in sorted(runtime_root.iterdir()):
+                    if rt_child.is_dir() and rt_child.name != "private_eval":
+                        dirs.append(rt_child.resolve())
+    else:
+        dirs.append(resolved_target)
+
     items = pool.list() if pool is not None else read_pool_items_safe(resolved_target)
     for item in items:
         raw_ws = (item.code_workspace_path or "").strip()
@@ -784,7 +806,19 @@ def collect_target_accessible_directories(
             continue
         ws_path = Path(raw_ws)
         if ws_path.is_dir():
-            dirs.append(ws_path.resolve())
+            resolved_ws = ws_path.resolve()
+            if exclude_private_eval and (
+                PRIVATE_EVAL_CONTAINER_NAME in resolved_ws.parts
+                or resolved_ws.is_relative_to(legacy_private.resolve())
+            ):
+                continue
+            dirs.append(resolved_ws)
+    if (
+        include_private_eval
+        and not exclude_private_eval
+        and (priv_dir := resolve_existing_private_eval_directory(resolved_target)) is not None
+    ):
+        dirs.append(priv_dir)
     return prune_covered_directories(dirs)
 
 

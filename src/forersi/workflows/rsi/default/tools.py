@@ -66,6 +66,10 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     scrub_unauthorized_quota_switches,
 )
 from forersi.workflow_runtimes.handoffs.quota_recovery import detached_recovery_process_env
+from forersi.workflow_runtimes.knowledge.resolver import (
+    resolve_knowledge_specs,
+    snapshot_session_knowledge,
+)
 from forersi.workflow_runtimes.loader import (
     append_workflow_transition_history,
     archive_prior_session_workflow,
@@ -459,7 +463,7 @@ class SupervisorAgent(BaseAgent):
     async def record_upstream_issue(
         self, location: RequiredText, summary: RequiredText, evidence_path: str = ""
     ) -> dict[str, str]:
-        """Log a verified platform/runtime bug into plain Markdown `shared/upstream_issues.md` instead of patching around it."""
+        """Log a verified platform/runtime bug into plain Markdown `<session>/upstream_issues.md` instead of patching around it."""
         return {
             "upstream_issues_path": str(
                 await asyncio.to_thread(
@@ -698,15 +702,18 @@ def read_inner_workflow_dir(inner_dir: Path) -> str | None:
 
 
 async def pause_inner_session(
-    inner_dir: Path, *, timeout_seconds: float = 45.0, silent: bool = False
+    inner_dir: Path,
+    *,
+    timeout_seconds: float = 45.0,
+    silent: bool = False,
+    clear_request_on_timeout: bool = True,
 ) -> bool:
     """Request cooperative clean-boundary pause without killing background experiments."""
     rec = WorkflowRunner.read_workflow_session(inner_dir)
     if not rec or str(rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value:
         return True
-    write_private_text(
-        WorkflowRunner.stop_request_path(inner_dir), "silent_pause\n" if silent else "pause\n"
-    )
+    stop_req_path = WorkflowRunner.stop_request_path(inner_dir)
+    write_private_text(stop_req_path, "silent_pause\n" if silent else "pause\n")
     deadline = monotonic() + timeout_seconds
     while monotonic() < deadline:
         cur = WorkflowRunner.read_workflow_session(inner_dir)
@@ -717,10 +724,14 @@ async def pause_inner_session(
             return True
         await asyncio.sleep(1.0)
     final_rec = WorkflowRunner.read_workflow_session(inner_dir)
-    return (
+    paused = (
         final_rec is None
         or str(final_rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
     )
+    if not paused and clear_request_on_timeout:
+        with suppress(OSError):
+            stop_req_path.unlink(missing_ok=True)
+    return paused
 
 
 async def run_detached_inner_cli(
@@ -812,7 +823,7 @@ async def reload_inner_session_with_workflow(
         return (
             False,
             "Timed out waiting for inner session to pause at clean step boundary "
-            "(`.stop-request=pause` was already issued; verify inner session state before retrying).",
+            "(removed any unread `.stop-request`; check inner session status before retrying).",
         )
     with suppress(OSError):
         await asyncio.to_thread(
@@ -1030,11 +1041,20 @@ async def stage_managed_inner_session_files(
         )
 
     inner_rev_path: str | None = None
+    inner_knowledge_specs: list[str] = []
     if base_sub is not None:
         sub, scrubbed = await _validate_inner_submission(workflow, base_sub)
+        filtered_extra_kb = [
+            spec.strip()
+            for spec in sub.extra_knowledge
+            if spec.strip()
+            and spec.strip().lower() != "workflows"
+            and not spec.strip().lower().startswith("workflows/")
+        ]
         prepared = sub.model_copy(
             update={
                 "agent_team": sub.agent_team.model_copy(update={"roles": scrubbed}),
+                "extra_knowledge": filtered_extra_kb,
                 "constraints": sub.constraints.model_copy(
                     update={
                         "cost_budget": None,
@@ -1053,6 +1073,31 @@ async def stage_managed_inner_session_files(
         if prepared.reference_benchmarks:
             with suppress(OSError):
                 write_discovered_landmarks(inner_dir, prepared.reference_benchmarks)
+        inner_knowledge_specs.extend(filtered_extra_kb)
+
+    for raw_cli_kb in workflow.config.knowledge:
+        cleaned_kb = raw_cli_kb.strip()
+        if (
+            cleaned_kb
+            and cleaned_kb.lower() != "workflows"
+            and not cleaned_kb.lower().startswith("workflows/")
+            and cleaned_kb not in inner_knowledge_specs
+        ):
+            inner_knowledge_specs.append(cleaned_kb)
+    if inner_knowledge_specs:
+        with suppress(OSError, ValueError):
+            resolved_kbs = await asyncio.to_thread(
+                resolve_knowledge_specs,
+                inner_knowledge_specs,
+                working_directory=workflow.working_directory,
+            )
+            if resolved_kbs:
+                await asyncio.to_thread(
+                    snapshot_session_knowledge,
+                    inner_dir,
+                    resolved_kbs,
+                    additive=True,
+                )
 
     if register_managed:
         workflow.register_managed_inner_session(target_inner_session.strip(), make_active=True)
@@ -1067,6 +1112,8 @@ async def stage_managed_inner_session_files(
         "session_directory": str(inner_dir),
         "parent_outer_session_file": str(pointer),
         "inner_task_file": str(explicit_task) if explicit_task else None,
+        "inner_references": [str(ref.directory.resolve()) for ref in workflow.reference_sessions],
+        "inner_knowledge": inner_knowledge_specs,
         "revision_file": inner_rev_path,
         "budget_owner": str(workflow.session_directory),
     }

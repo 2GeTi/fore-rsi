@@ -28,12 +28,12 @@ Follow-through on prior interventions:
 `#0` just produced its first result before full exploration fans out. Before reading files, state what a healthy `#0` baseline and evaluation setup should look like, then inspect directly on disk:
 1. Baseline `#0` authenticity: open raw `artifacts/` and code to confirm outputs and metrics are real (not all-zero, placeholder, or broken).
 2. Evaluation speed and hygiene: inspect `runtime/eval/workers/` scripts and logs (if present) for reasonable turnaround and clean worker isolation.
-3. Private holdout isolation: if `runtime/private_eval/` exists, confirm hidden items, answers, and per-item logs stay isolated from Explorer workspaces while aggregate metrics remain visible.
+3. Private holdout isolation: if `private_eval_dir` (`.private_eval/<session>/`) exists, confirm hidden items, answers, and per-item logs stay isolated from Explorer workspaces while aggregate metrics remain visible.
 {% elif is_reflection -%}
 {% include "auditor/owner_reflection.j2" %}
 {%- else -%}
 1. State your healthy expectation for this moment BEFORE opening files.
-2. Inspect firsthand primary files from start to finish (never only tail lines or final summaries): active seats' full `transcript.jsonl`, recent code diffs, full raw `artifacts/` logs and per-slice outputs, `runtime/eval/workers/`, `runtime/private_eval/` (if present), and spot-check recently accepted or retired `Checker` nodes (`review_history/`) plus `<session>/knowledge/` cards.
+2. Inspect firsthand primary files from start to finish (never only tail lines or final summaries): active seats' full `transcript.jsonl`, recent code diffs, full raw `artifacts/` logs and per-slice outputs, `runtime/eval/workers/`, `private_eval_dir` (`.private_eval/<session>/`, if present), and spot-check recently accepted or retired `Checker` nodes (`review_history/`) plus `<session>/knowledge/` cards.
 3. Compare reality against your expectation across both incremental parent delta and cumulative `#0 -> #N` trajectory. Verify whether prior interventions landed on disk. If the team is spinning in place or micro-tweaking homogeneously, call out the exact firsthand facts directly to wake everyone up (or pause for human review on sustained empty burn) without shrinking concurrency to micromanage frontline formations.
 {%- endif %}
 

@@ -32,13 +32,14 @@ from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reacha
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces import reclamation as _reclaim
-from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec
+from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec, SubmissionIntent
 
-from .checkpoint import EXPLORERS_WORKGROUP_NAME
+from .checkpoint import EXPLORERS_WORKGROUP_NAME, PendingCheckCheckpoint
 from .state_machine import (
     EXPLORER_STATE_GRAPH,
     ExplorerSlot,
     ExplorerStep,
+    PendingCheckSubmission,
     collect_peer_slot_activities,
     compute_desired_active_explorers,
 )
@@ -314,8 +315,12 @@ class ExplorerPoolDriver:
         item = pool.get(eid)
         is_base = eid == BASELINE_ID
         is_retire, is_finish = pending.intent == "retire", pending.intent == "finish"
+        submission_intent: SubmissionIntent = (
+            "finish" if is_finish else ("retire" if is_retire else "promote")
+        )
         spec = PublicationCandidateSpec(
             exploration_id=eid,
+            submission_intent=submission_intent,
             is_baseline=is_base,
             publish=not is_retire,
             is_finish=is_finish,
@@ -427,10 +432,33 @@ class ExplorerPoolDriver:
                 "pending_confirmation",
             ):
                 continue
+            saved_pending = (
+                wf.checkpoint.pending_checks.get(eid)
+                if item.status == "pending_confirmation"
+                else None
+            )
+            restored_pending: PendingCheckSubmission | None = None
             if item.status == "pending_confirmation":
-                pool.update(eid, status="exploring")
-            waiting = item.status in ("queued_for_experiment", "experimenting")
-            step = ExplorerStep.AWAIT_EXPERIMENT if waiting else ExplorerStep.WORK
+                if saved_pending is not None:
+                    restored_pending = PendingCheckSubmission(
+                        exploration_id=eid,
+                        intent=saved_pending.intent,
+                        summary=saved_pending.summary,
+                        adopted_conditions=tuple(saved_pending.adopted_conditions),
+                        reusable_contributions=(
+                            tuple(saved_pending.reusable_contributions)
+                            if saved_pending.reusable_contributions is not None
+                            else None
+                        ),
+                    )
+                    step = ExplorerStep.BLIND_CHECK
+                else:
+                    pool.update(eid, status="exploring")
+                    step = ExplorerStep.WORK
+            elif item.status in ("queued_for_experiment", "experimenting"):
+                step = ExplorerStep.AWAIT_EXPERIMENT
+            else:
+                step = ExplorerStep.WORK
             free = [s for s in self.slots if s.active_item_id is None]
             matched = [
                 s for s in free if item.explorer_name and s.saved_agent_name == item.explorer_name
@@ -439,12 +467,36 @@ class ExplorerPoolDriver:
             if target is None:
                 target = ExplorerSlot(slot_index=len(self.slots), state=step)
                 self.slots.append(target)
-            target.active_item_id, target.state = eid, step
+            target.active_item_id, target.state, target.pending_check = eid, step, restored_pending
             if not target.saved_agent_name:
                 target.saved_agent_name = self.resolve_slot_seat_name(
                     target.slot_index, item.explorer_name
                 )
         self._trim_idle_slots(wf.authorized_explorer_slots())
+
+    def snapshot_pending_checks(self) -> dict[str, PendingCheckCheckpoint]:
+        """Serialize active in-flight `BLIND_CHECK` submissions for pause/resume continuity."""
+        out: dict[str, PendingCheckCheckpoint] = {}
+        for slot in self.slots:
+            pending = slot.pending_check
+            if (
+                pending is None
+                or slot.active_item_id is None
+                or slot.state != ExplorerStep.BLIND_CHECK
+            ):
+                continue
+            out[pending.exploration_id] = PendingCheckCheckpoint(
+                exploration_id=pending.exploration_id,
+                intent=pending.intent,
+                summary=pending.summary,
+                adopted_conditions=list(pending.adopted_conditions),
+                reusable_contributions=(
+                    list(pending.reusable_contributions)
+                    if pending.reusable_contributions is not None
+                    else None
+                ),
+            )
+        return out
 
     def snapshot_agent_names(self) -> list[str]:
         """Serialize ordered Explorer seat names for `checkpoint.json` (zero shadow slot state)."""

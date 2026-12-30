@@ -182,22 +182,31 @@ class SidecarWatchdogWorkflow(
         return None
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Grant read access to `<session>`, `<target_session>`, parent scope, and inner checkouts."""
+        """Grant read access to `<session>`, `<target_session>`, parent scope, inner checkouts, and isolated `private_eval`."""
         target_dir = self.resolve_target_session_dir()
         dirs: list[Path] = [*super().workflow_accessible_directories()]
         if self.attached_parent is not None:
             dirs.extend(self.attached_parent.workflow_accessible_directories())
+            parent_priv = getattr(self.attached_parent, "private_eval_directory", None)
+            if isinstance(parent_priv, Path) and parent_priv.is_dir():
+                dirs.append(parent_priv.resolve())
         dirs.extend(
             collect_target_accessible_directories(
                 target_dir,
                 pool=self.attached_parent.exploration_pool
                 if self.attached_parent is not None
                 else None,
+                include_private_eval=True,
             )
         )
         inner_dir = self.resolve_managed_inner_session_dir(target_dir)
         if inner_dir is not None:
-            dirs.extend(collect_target_accessible_directories(inner_dir))
+            dirs.extend(
+                collect_target_accessible_directories(
+                    inner_dir,
+                    include_private_eval=True,
+                )
+            )
         return prune_covered_directories(dirs)
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:

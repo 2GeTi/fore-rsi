@@ -17,7 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.utils.paths import prune_covered_directories
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentResultRecord,
     MetricTarget,
@@ -1186,6 +1187,8 @@ class ExperimenterAgent(BaseAgent):
     ) -> None:
         self.workflow = workflow
         self.made_progress_in_turn: bool = False
+        self._turn_candidate_ids: list[str] = []
+        self._turn_fallback_candidate_ids: tuple[str, ...] = ()
 
         tools = [
             register_agent_tool(self.complete_environment_study),
@@ -1197,14 +1200,41 @@ class ExperimenterAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
-    def reset_turn_tracking(self) -> None:
-        """Reset per-turn progress flags before starting a `RUN_EXPERIMENT` turn."""
+    def reset_turn_tracking(self, fallback_candidate_ids: Sequence[str] = ()) -> None:
+        """Reset per-turn progress flags and candidate usage attribution before a turn."""
         self.made_progress_in_turn = False
+        self._turn_candidate_ids.clear()
+        self._turn_fallback_candidate_ids = tuple(
+            dict.fromkeys(
+                clean for raw in fallback_candidate_ids if (clean := str(raw).strip().lstrip("#"))
+            )
+        )
+
+    def extra_accessible_directories(self) -> tuple[Path, ...]:
+        """Grant `Experimenter` direct access to the isolated `private_eval` directory outside `<session>`."""
+        private_dir = self.workflow.experiments.private_eval_dir()
+        with suppress(OSError):
+            private_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return prune_covered_directories((*super().extra_accessible_directories(), private_dir))
+
+    def _record_turn_candidate_id(self, candidate_id: str) -> None:
+        clean = candidate_id.strip().lstrip("#")
+        if clean and clean not in self._turn_candidate_ids:
+            self._turn_candidate_ids.append(clean)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose queued/active evaluation candidate IDs for usage attribution."""
-        queue = self.workflow.experiments.fifo_queue
-        return (queue[0],) if queue else ()
+        """Expose candidate IDs handled in this turn (even after popping `fifo_queue`)."""
+        if self._turn_candidate_ids:
+            return tuple(self._turn_candidate_ids)
+        if self._turn_fallback_candidate_ids:
+            return self._turn_fallback_candidate_ids
+        if self.state == AgentState.SLEEPING:
+            return ()
+        if claimed := self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name):
+            return claimed
+        if self.state == AgentState.RUNNING and (queue := self.workflow.experiments.fifo_queue):
+            return (queue[0],)
+        return ()
 
     def has_inflight_external_wait(self) -> bool:
         """Return `True` when this seat has a self-scheduled background check-in timer."""
@@ -1249,7 +1279,7 @@ class ExperimenterAgent(BaseAgent):
         attached command is advisory only. Experimenter holds full authority to optimize, batch,
         tier, warm-reuse, or replace execution commands (using `label` + `#0` re-run if criteria change).
         """
-        entries = self.workflow.experiments.list_queue()
+        entries = self.workflow.experiments.list_queue(observer_seat=self.agent_name)
         return {
             "count": len(entries),
             "queue": entries,
@@ -1280,6 +1310,7 @@ class ExperimenterAgent(BaseAgent):
 
         settled: list[dict[str, object]] = []
         for entry in batch:
+            self._record_turn_candidate_id(entry.candidate_id)
             try:
                 outcome = await asyncio.to_thread(
                     self.workflow.experiments.record_result,
@@ -1297,13 +1328,22 @@ class ExperimenterAgent(BaseAgent):
         self,
         wake_after_seconds: float,
         note: str = "",
+        candidate_ids: list[str] | None = None,
     ) -> dict[str, object]:
         """Schedule a simple check-in timer to inspect running background jobs (`<= 0` clears timer and sleeps at $0)."""
         self.require_tool_submission("schedule_checkin", allow_multiple=True)
+        tracked = (
+            candidate_ids
+            if candidate_ids is not None
+            else self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name)
+        )
+        for cid in tracked:
+            self._record_turn_candidate_id(cid)
         return self.workflow.experiments.schedule_checkin(
             self.agent_name,
             wake_after_seconds=wake_after_seconds,
             note=note,
+            candidate_ids=candidate_ids,
         )
 
     async def return_experiment(
@@ -1313,6 +1353,7 @@ class ExperimenterAgent(BaseAgent):
     ) -> dict[str, object]:
         """Return a crashing or unrunnable candidate (including greenfield `#0`) to its Explorer for fixing."""
         self.require_tool_submission("return_experiment", allow_multiple=True)
+        self._record_turn_candidate_id(exploration_id)
         try:
             outcome = await asyncio.to_thread(
                 self.workflow.experiments.return_experiment,

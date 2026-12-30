@@ -85,7 +85,7 @@ Start by stating what healthy execution requires, then read the complete real Py
 
 ## Long-Run Session Forensics (`--reference`)
 
-Read the real session artifacts listed above (`explorations/exploration_map.md`, `explorations/lineage.sqlite3`, raw `transcript.jsonl` logs under `runtime/harnesses/`, `runtime/private_eval/`, `knowledge/`, and Watchdog/Checker records) firsthand before trusting summaries, and hunt for emergent long-run pathologies:
+Read the real session artifacts listed above (`explorations/exploration_map.md`, `explorations/lineage.sqlite3`, raw `transcript.jsonl` logs under `runtime/harnesses/`, the isolated holdout directory `.private_eval/<session>/` when present, `knowledge/`, and Watchdog/Checker records) firsthand before trusting summaries, and hunt for emergent long-run pathologies:
 1. Prolonged plateaus or high-rejection churn: trace why consecutive nodes failed to advance the frontier and whether root causes were diagnosed or repeated blindly.
 2. Local-tweak drift vs architecture leaps: check whether later rounds slid into tiny incremental patches instead of clean subtractive rebuilds or structural breakthroughs from clean parents.
 3. Evaluation latency, cost slope & hidden overfitting: check whether evaluation duration or cost per net gain degraded over time, or whether dev gains failed to transfer to held-out splits or masked metric noise.
