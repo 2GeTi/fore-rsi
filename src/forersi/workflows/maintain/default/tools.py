@@ -18,20 +18,20 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.coordinator_agent import (
+    BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationNameInput,
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
+from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
-)
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
-    SubmissionFileInput,
-    TaskSubmissionInput,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.types import RequiredText

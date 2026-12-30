@@ -48,11 +48,11 @@ from forersi.agent_runtimes.usage.store import infer_role_name, localize_role_no
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
-    collect_session_usage,
     format_token_count,
     format_usd,
 )
 from forersi.config import AgentConfig, UiLanguage, WorkflowConfig
+from forersi.sessions.controls import persist_session_budget_revision
 from forersi.sessions.location import owns_native_harness_storage, resolve_remote_ssh_mirror
 from forersi.ui.tui.work_progress.budget.accounts import (
     DesktopAgyActionButton,
@@ -109,12 +109,6 @@ from forersi.ui.tui.work_progress.i18n import (
     PauseDiagnostic,
     display_harness_badge,
 )
-from forersi.ui.tui.work_progress.session.pause_recovery import (
-    OperatorPauseState,
-    read_operator_pause_state,
-    sync_task_store_usage,
-    write_operator_pause_state,
-)
 from forersi.ui.tui.work_progress.session.team_snapshot import QuotaNoticeSnapshot
 from forersi.utils.paths import read_json_object
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
@@ -123,15 +117,14 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     HarnessBudget,
     Task,
     TaskRevision,
-    TaskSubmission,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import record_operator_intent
 from forersi.workflow_runtimes.handoffs.quota_recovery import (
     effective_quota_auto_resume_enabled,
     read_saved_paused_at_epoch,
-    spawn_detached_host_guardian,
-    spawn_detached_quota_resume_watcher,
-    stop_detached_recovery_helpers,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    OperatorPauseState,
+    read_operator_pause_state,
 )
 from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
@@ -288,7 +281,7 @@ class BudgetModalSnapshot:
     desktop_in_pool: bool
     pi_providers_by_profile: Mapping[str, tuple[str, ...]]
     remote_pools_mtime_ns: int
-    pause_state: OperatorPauseState
+    pause_state: OperatorPauseState | None
 
 
 def _read_recorded_pool_counts(session_directory: Path) -> dict[str, int]:
@@ -1052,11 +1045,12 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     )
                     with Horizontal(classes="section-header-row"):
                         yield Static(sec3, classes="section-title")
-                    pv = (
-                        f"{self._pause_state.pause_at_cost_usd:g}"
-                        if self._pause_state.pause_at_cost_usd is not None
-                        else ""
+                    pa = (
+                        self._pause_state.active_target_cost_usd
+                        if self._pause_state is not None
+                        else None
                     )
+                    pv = f"{pa:g}" if pa is not None else ""
                     for lbl, iid, ival, bumps, cid in (
                         (
                             "运行时间上限" if zh else "Time limit",
@@ -1709,7 +1703,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 ),
             }
             rev = await asyncio.to_thread(
-                persist_budget_modal_revision,
+                persist_session_budget_revision,
                 session_directory=self.session_directory,
                 output_dir=self.output_dir,
                 updated_submission=upd_sub,
@@ -1718,7 +1712,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 auto_resume_on_quota=self.auto_resume_on_quota,
                 workflow_state=self.workflow_state,
                 resume_after=resume_after,
-                pause_diag=self.pause_diag,
+                pause_diag_kind=(self.pause_diag.kind if self.pause_diag else None),
                 pause_at_cost_usd=new_pause,
                 intent_note=intent,
             )
@@ -1739,44 +1733,3 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 target_session_dir=self.session_directory,
             )
         )
-
-
-def persist_budget_modal_revision(
-    *,
-    session_directory: Path,
-    output_dir: Path,
-    updated_submission: TaskSubmission,
-    record_updates: dict[str, object],
-    is_remote_ssh: bool,
-    auto_resume_on_quota: bool,
-    workflow_state: WorkflowState | None,
-    resume_after: bool,
-    pause_diag: PauseDiagnostic | None,
-    pause_at_cost_usd: float | None = None,
-    intent_note: str = "",
-) -> TaskRevision:
-    """Sync usage, publish `updated_submission`, persist `--pause-after-cost` and incremental intent."""
-    fresh_task = Task(session_directory, auto_start_clock=False)
-    sync_task_store_usage(fresh_task, collect_session_usage(session_directory))
-    revision = fresh_task.publish_task(updated_submission, allow_clear_stop=True)
-    WorkflowRunner.update_session_record_fields(
-        session_directory, record_updates, output_dir=output_dir
-    )
-    write_operator_pause_state(
-        session_directory,
-        pause_at_cost_usd=pause_at_cost_usd,
-        preserve_triggered=(pause_at_cost_usd is not None),
-    )
-    if intent_note:
-        record_operator_intent(
-            session_directory, source="Operator intent update (TUI)", note=intent_note
-        )
-    if not is_remote_ssh:
-        if auto_resume_on_quota:
-            if workflow_state == WorkflowState.RUNNING:
-                spawn_detached_host_guardian(session_directory.name, session_directory)
-            elif not resume_after and pause_diag and pause_diag.kind == "quota":
-                spawn_detached_quota_resume_watcher(session_directory.name, session_directory)
-        else:
-            stop_detached_recovery_helpers(session_directory)
-    return revision

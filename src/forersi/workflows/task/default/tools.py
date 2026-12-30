@@ -19,6 +19,15 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.coordinator_agent import (
+    BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
+    build_default_healthy_role_skeleton,
+    commit_coordinator_task_submission,
+    record_operator_intent,
+    resolve_coordinator_task_submission,
+)
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentResultRecord,
     MetricTarget,
@@ -35,15 +44,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     validate_and_select_parent_anchors,
 )
 from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
-    SubmissionFileInput,
-    TaskSubmissionInput,
-    build_default_healthy_role_skeleton,
-    commit_coordinator_task_submission,
-    record_operator_intent,
-    resolve_coordinator_task_submission,
-)
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmark,
     read_reference_landmarks,

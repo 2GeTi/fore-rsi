@@ -14,9 +14,9 @@ from loguru import logger
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,

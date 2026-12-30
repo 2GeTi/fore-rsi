@@ -21,11 +21,11 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.handoffs.briefing import DeadEndAutopsy, Turn1Briefing, VerifiedFact
 from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
 from forersi.workflow_runtimes.handoffs.register import (
@@ -67,7 +67,7 @@ from .checkpoint import (
 from .tools import AuditorAgent, WatchdogDecision, resolve_target_task_declaration_path
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
+    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
     from .workflow import SidecarWatchdogWorkflow
 

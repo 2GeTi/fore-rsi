@@ -14,8 +14,8 @@ from typing import ClassVar, Literal
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled, run_teardown_sequence
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.handoffs.briefing import KickDirective, Turn1Briefing
+from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
 from . import KNOWLEDGE_DIR, PROMPTS_DIR

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         ReferenceSession,
         SharedCache,
     )
+    from forersi.workflow_runtimes.coordinator_agent import BaseCoordinatorAgent
     from forersi.workflow_runtimes.evaluation.report import (
         ExecutionMode,
         ExperimentMetricResult,
@@ -45,10 +46,6 @@ if TYPE_CHECKING:
         ExplorationSubmission,
         validate_and_select_parent_anchors,
     )
-    from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-        LeadCheckerCheckpoint,
-        LeadCheckerPoolWorkflow,
-    )
     from forersi.workflow_runtimes.exploration_pool.task import (
         ReferenceBenchmark,
         Task,
@@ -56,10 +53,6 @@ if TYPE_CHECKING:
         TaskRevision,
         TaskStop,
         TaskSubmission,
-    )
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-        BaseCoordinatorAgent,
-        TaskPoolWorkflow,
     )
     from forersi.workflow_runtimes.handoffs.briefing import (
         MAX_TURN1_BRIEFING_BYTES,
@@ -116,6 +109,10 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from forersi.workflow_runtimes.lead_checker_workflow import (
+        LeadCheckerCheckpoint,
+        LeadCheckerPoolWorkflow,
+    )
     from forersi.workflow_runtimes.monitoring.session_snapshot import (
         SessionMonitor,
         SessionSnapshot,
@@ -140,6 +137,7 @@ if TYPE_CHECKING:
         SubworkflowResult,
         delegate_subagent,
     )
+    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workflow_check.hygiene import (
         WorkflowHygieneReport,
@@ -162,7 +160,7 @@ LAZY_EXPORTS = {
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
-    "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:BaseCoordinatorAgent",
+    "BaseCoordinatorAgent": "forersi.workflow_runtimes.coordinator_agent:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "BriefingKind": "forersi.workflow_runtimes.handoffs.briefing:BriefingKind",
     "CompanionAsset": "forersi.workflow_runtimes.knowledge.store:CompanionAsset",
@@ -182,8 +180,8 @@ LAZY_EXPORTS = {
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge.store:KnowledgeEntry",
     "KnowledgeStore": "forersi.workflow_runtimes.knowledge.store:KnowledgeStore",
     "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.store:KnowledgeTurnDiff",
-    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerCheckpoint",
-    "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerPoolWorkflow",
+    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerCheckpoint",
+    "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MAX_TURN1_BRIEFING_BYTES": "forersi.workflow_runtimes.handoffs.briefing:MAX_TURN1_BRIEFING_BYTES",
     "MESSAGES_DIR_NAME": "forersi.workflow_runtimes.knowledge.shared_docs:MESSAGES_DIR_NAME",
     "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
@@ -211,7 +209,7 @@ LAZY_EXPORTS = {
     "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
     "Task": "forersi.workflow_runtimes.exploration_pool.task:Task",
     "TaskBudgets": "forersi.workflow_runtimes.exploration_pool.task:TaskBudgets",
-    "TaskPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:TaskPoolWorkflow",
+    "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TaskRevision": "forersi.workflow_runtimes.exploration_pool.task:TaskRevision",
     "TaskStop": "forersi.workflow_runtimes.exploration_pool.task:TaskStop",
     "TaskSubmission": "forersi.workflow_runtimes.exploration_pool.task:TaskSubmission",

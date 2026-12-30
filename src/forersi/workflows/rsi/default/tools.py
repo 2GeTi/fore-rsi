@@ -36,6 +36,15 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.prompt_renderer import build_prompt_environment, merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.coordinator_agent import (
+    BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
+    normalize_and_validate_team_allocations,
+    record_task_submission_intent,
+    resolve_coordinator_task_submission,
+    scrub_unauthorized_quota_switches,
+)
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -43,10 +52,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationNameInput,
     ExplorationSubmission,
     validate_and_select_parent_anchors,
-)
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-    steer_lead_member_tool,
-    submit_lead_checker_task,
 )
 from forersi.workflow_runtimes.exploration_pool.task import (
     AgentAllocation,
@@ -56,19 +61,14 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     find_unpriced_budget_models,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
-    SubmissionFileInput,
-    TaskSubmissionInput,
-    normalize_and_validate_team_allocations,
-    record_task_submission_intent,
-    resolve_coordinator_task_submission,
-    scrub_unauthorized_quota_switches,
-)
 from forersi.workflow_runtimes.handoffs.quota_recovery import detached_recovery_process_env
 from forersi.workflow_runtimes.knowledge.resolver import (
     resolve_knowledge_specs,
     snapshot_session_knowledge,
+)
+from forersi.workflow_runtimes.lead_checker_workflow import (
+    steer_lead_member_tool,
+    submit_lead_checker_task,
 )
 from forersi.workflow_runtimes.loader import (
     append_workflow_transition_history,

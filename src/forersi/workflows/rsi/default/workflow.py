@@ -24,16 +24,12 @@ from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled, run_teardown_sequence
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-    LeadCheckerPoolWorkflow,
-    load_pool_checkpoint,
-)
-from forersi.workflow_runtimes.exploration_pool.task import Task
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.coordinator_agent import (
     bump_operator_intent_revision,
-    enqueue_coordinator_event,
     operator_intent_file_path,
 )
+from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
+from forersi.workflow_runtimes.exploration_pool.task import Task
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.handoffs.quota_recovery import (
@@ -44,6 +40,10 @@ from forersi.workflow_runtimes.handoffs.turn_errors import first_recoverable_fau
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
+)
+from forersi.workflow_runtimes.lead_checker_workflow import (
+    LeadCheckerPoolWorkflow,
+    load_pool_checkpoint,
 )
 from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,

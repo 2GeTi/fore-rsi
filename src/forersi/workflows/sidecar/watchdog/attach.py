@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from forersi.agent_runtimes.tools.tool_mcp import AgentTool
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
+    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
     "ATTACHED_WATCHDOG_SIDECAR_NAME",

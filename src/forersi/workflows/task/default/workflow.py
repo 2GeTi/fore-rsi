@@ -52,6 +52,7 @@ from forersi.workflow_runtimes._run_settlement import (
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
+from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
 from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.evaluation.metrics import evaluate_landmark_gaps
 from forersi.workflow_runtimes.evaluation.report import (
@@ -67,11 +68,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     record_markdown as render_exploration_record_markdown,
 )
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    SESSION_RECOVERY_COALESCE_KEY,
-    TaskPoolWorkflow,
-    record_operator_intent,
-)
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ExplorationCadencePolicy,
     read_reference_landmarks,
@@ -96,6 +92,10 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 )
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.task_pool_workflow import (
+    SESSION_RECOVERY_COALESCE_KEY,
+    TaskPoolWorkflow,
+)
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workspaces.change_summary import (
     collect_workspace_numstat_lines,

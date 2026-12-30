@@ -59,7 +59,6 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
     OAuthPoolSummarySnapshot,
     format_oauth_pool_family_counts,
 )
-from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import (
     call_terminal_rpc,
     list_terminal_panes,
@@ -67,23 +66,15 @@ from forersi.utils.terminal import (
     run_terminal,
     terminal_session_snapshot,
 )
-from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     SessionProgress,
     format_seconds,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, TaskStop
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
-    effective_quota_auto_resume_enabled,
-    spawn_detached_session_resume,
-)
-from forersi.workflow_runtimes.subworkflows import (
-    resolve_enclosing_parent_session_dir,
-    resolve_root_owning_session_dir,
-)
+from forersi.workflow_runtimes.handoffs.quota_recovery import effective_quota_auto_resume_enabled
+from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "MastheadTabLabelsSig",
@@ -103,11 +94,7 @@ __all__ = [
     "render_pause_action_bar",
     "resolve_inner_target_directory",
     "resolve_viewed_inner_session_name",
-    "resume_child_session",
-    "resume_root_session",
     "sync_masthead_tab_labels",
-    "terminate_root_session",
-    "write_coordinator_rotate_request",
 ]
 
 type SidebarControlTuple = tuple[bool, bool, bool, str, str, str, str, str, str]
@@ -444,79 +431,6 @@ async def publish_sidebar_resume_metadata(
         return prior_controls
 
 
-async def resume_child_session(target_directory: Path) -> bool:
-    rt = target_directory.resolve()
-    if resolve_enclosing_parent_session_dir(rt) is not None:
-        return False
-    rec = await asyncio.to_thread(WorkflowRunner.read_workflow_session, rt)
-    if rec is not None and rec.get("state") == WorkflowState.RUNNING.value:
-        return False
-    if rec is not None and (rec.get("remote_ssh_target") or rec.get("standby_live")):
-        await asyncio.to_thread(
-            write_private_text, WorkflowRunner.resume_request_path(rt), "resume\n"
-        )
-    else:
-        await asyncio.to_thread(spawn_detached_session_resume, rt.name, rt.parent)
-    return True
-
-
-async def resume_root_session(root_session_directory: Path, *, root_standby_live: bool) -> float:
-    existing = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
-    if root_standby_live or (existing is not None and bool(existing.get("remote_ssh_target"))):
-        await asyncio.to_thread(
-            write_private_text,
-            WorkflowRunner.resume_request_path(root_session_directory),
-            "resume\n",
-        )
-        return 0.3
-
-    from forersi.cli.parser import parse_args
-    from forersi.sessions.host import start_interactive_host
-    from forersi.sessions.manager import session_startup
-
-    sname, wid, odir = (
-        root_session_directory.name,
-        os.environ.get("HERDR_WORKSPACE_ID") or "w1",
-        root_session_directory.parent,
-    )
-    hargs = ["--session", sname, "--output-dir", str(odir)]
-    cfg = parse_args(["resume", *hargs])
-    cfg.output_dir = odir
-    rec_path = WorkflowRunner.session_record_path(odir, sname)
-    with session_startup(sname):
-        cur = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
-        if cur is not None and cur.get("state") == WorkflowState.RUNNING.value:
-            return 0.1
-        if cur is not None and (cur.get("standby_live") or cur.get("remote_ssh_target")):
-            await asyncio.to_thread(
-                write_private_text,
-                WorkflowRunner.resume_request_path(root_session_directory),
-                "resume\n",
-            )
-            return 0.3
-        await start_interactive_host(cfg, rec_path, wid, hargs, mode="resume")
-    return 0.3
-
-
-async def terminate_root_session(
-    root_session_directory: Path,
-    *,
-    root_workflow_state: WorkflowState | None,
-    root_standby_live: bool,
-) -> None:
-    existing = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
-    is_live = root_workflow_state == WorkflowState.RUNNING or root_standby_live
-    if is_live or (existing is not None and bool(existing.get("remote_ssh_target"))):
-        await asyncio.to_thread(
-            write_private_text, WorkflowRunner.stop_request_path(root_session_directory), "finish\n"
-        )
-        return
-    wf_cls = await asyncio.to_thread(
-        WorkflowRunner.resolve_saved_workflow_class, root_session_directory
-    )
-    await wf_cls.finalize_paused_session_stop(root_session_directory, "Stopped from UI")
-
-
 async def build_budget_settings_modal(
     *,
     active_target: Path,
@@ -597,13 +511,6 @@ def build_coordinator_refresh_modal(
         confirm_label=translate("Refresh now [R]", language),
         cancel_label=translate("Cancel [Esc]", language),
     )
-
-
-def write_coordinator_rotate_request(session_directory: Path, agent_name: str) -> None:
-    rf = BaseWorkflow.coordinator_rotate_request_path(session_directory)
-    with suppress(OSError):
-        rf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(rf, f"{agent_name}\n")
 
 
 def render_pause_action_bar(

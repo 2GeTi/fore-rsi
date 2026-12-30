@@ -6,12 +6,11 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import os
 import re
 import shutil
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -27,24 +26,23 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
-from forersi.agent_runtimes.usage.summary import SessionUsageSummary, normalize_harness_usage_map
+from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import UiLanguage, WorkflowConfig
+from forersi.sessions.controls import set_session_quota_auto_resume
 from forersi.ui.tui.work_progress import i18n as _i18n
 from forersi.ui.tui.work_progress.panels import detail_widgets as _dw
 from forersi.ui.tui.work_progress.session.subworkflows import (
     InnerSessionSummary,
     file_stat_signature,
-    read_json_object,
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import (
     OAuthPoolSummarySnapshot,
     QuotaNoticeSnapshot,
 )
-from forersi.workflow_runtimes.exploration_pool.task import HarnessBudget, Task
+from forersi.workflow_runtimes.exploration_pool.task import Task
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     TaskBudgets,
     TaskStop,
-    normalize_budget_harness_key,
     read_task_stop,
 )
 from forersi.workflow_runtimes.handoffs import quota_recovery as _qr
@@ -53,14 +51,11 @@ from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-OPERATOR_PAUSE_RECORD_NAME = "operator_pause.json"
 _ACTIONABLE = ("quota", "auth", "budget", "deadline", "spend_pause", "fault")
 _LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [^|]+\|\s*([A-Z]+)\s*\|")
 _ACTOR_BY_KIND = {"fault": "failed", "quota": "quota_exhausted", "auth": "auth_required"}
 
 __all__ = [
-    "OPERATOR_PAUSE_RECORD_NAME",
-    "OperatorPauseState",
     "PauseAlertResolution",
     "PauseAlertTarget",
     "PauseDetailModal",
@@ -69,32 +64,13 @@ __all__ = [
     "build_pause_detail_modal",
     "copy_to_clipboard_nonblocking",
     "diagnose_session_pause",
-    "extend_paused_session_budget",
     "format_global_alert_metadata",
-    "read_operator_pause_state",
     "render_overview_pause_card",
     "resolve_pause_alert_targets",
     "resolve_pause_detail_target",
     "resolve_sidebar_budget_attention",
-    "sync_task_store_usage",
     "toggle_pause_alert_autoresume",
-    "write_operator_pause_state",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class OperatorPauseState:
-    pause_at_cost_usd: float | None = None
-    armed_for_next_resume: bool = False
-    triggered_spent_usd: float | None = None
-    triggered_target_usd: float | None = None
-    rev: int = 0
-
-    @property
-    def triggered_pause(self) -> tuple[float, float] | None:
-        if self.triggered_spent_usd is not None and self.triggered_target_usd is not None:
-            return (self.triggered_spent_usd, self.triggered_target_usd)
-        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,90 +109,6 @@ class _PauseDetailContext:
     log_excerpt: str
 
 
-def _parse_usd(raw: object, *, allow_zero: bool = False) -> float | None:
-    if isinstance(raw, bool) or not isinstance(raw, int | float):
-        return None
-    v = float(raw)
-    return round(v, 6) if math.isfinite(v) and (v >= 0.0 if allow_zero else v > 0.0) else None
-
-
-def read_operator_pause_state(session_directory: Path) -> OperatorPauseState:
-    """Read operator pause state from the canonical user-state store (with legacy fallback)."""
-    if (bp := _bp.read_operator_pause_state(session_directory)) is not None:
-        return OperatorPauseState(
-            pause_at_cost_usd=None if bp.triggered else bp.target_cost_usd,
-            armed_for_next_resume=not bp.triggered,
-            triggered_spent_usd=bp.triggered_at_cost_usd if bp.triggered else None,
-            triggered_target_usd=bp.target_cost_usd if bp.triggered else None,
-            rev=1,
-        )
-    raw = read_json_object(
-        WorkflowRunner.runtime_directory(session_directory) / OPERATOR_PAUSE_RECORD_NAME
-    )
-    if not isinstance(raw, Mapping):
-        return OperatorPauseState()
-    pa = _parse_usd(raw.get("pause_at_cost_usd"))
-    t_sp, t_tg = None, None
-    if isinstance(rt := raw.get("triggered_pause"), Mapping):
-        sp, tg = _parse_usd(rt.get("spent_usd"), allow_zero=True), _parse_usd(rt.get("target_usd"))
-        if sp is not None and tg is not None:
-            t_sp, t_tg = sp, tg
-    rev = raw.get("rev")
-    return OperatorPauseState(
-        pa,
-        bool(raw.get("armed_for_next_resume")) and pa is not None,
-        t_sp,
-        t_tg,
-        max(0, int(rev)) if isinstance(rev, int) and not isinstance(rev, bool) else 0,
-    )
-
-
-def write_operator_pause_state(
-    session_directory: Path,
-    *,
-    pause_at_cost_usd: float | None,
-    armed_for_next_resume: bool = False,
-    triggered_pause: tuple[float, float] | None = None,
-    preserve_triggered: bool = False,
-) -> OperatorPauseState:
-    """Persist operator pause target to the canonical user-state `--pause-after-cost` store."""
-    legacy_path = WorkflowRunner.runtime_directory(session_directory) / OPERATOR_PAUSE_RECORD_NAME
-    with suppress(OSError):
-        legacy_path.unlink(missing_ok=True)
-    bp_path = _bp.operator_pause_state_path(session_directory)
-    prev = read_operator_pause_state(session_directory)
-    target = _parse_usd(pause_at_cost_usd)
-    trig = (
-        prev.triggered_pause
-        if (preserve_triggered and triggered_pause is None)
-        else triggered_pause
-    )
-    rev = prev.rev + 1
-    if target is None:
-        with suppress(OSError):
-            bp_path.unlink(missing_ok=True)
-        return OperatorPauseState(rev=rev)
-    resolved = session_directory.resolve()
-    spent = (
-        _bp.resolve_effective_session_budget_and_usage(resolved).combined_usage.total.cost_usd
-        if resolved.is_dir()
-        else 0.0
-    )
-    if target > spent:
-        armed = _bp.arm_operator_pause_after_cost(
-            session_directory, target - spent, current_cost_usd=spent
-        )
-    else:
-        armed = _bp.arm_operator_pause_after_cost(session_directory, target, current_cost_usd=0.0)
-    return OperatorPauseState(
-        armed.target_cost_usd,
-        True,
-        trig[0] if trig else None,
-        trig[1] if trig else None,
-        rev,
-    )
-
-
 def diagnose_session_pause(
     session_directory: Path | None,
     *,
@@ -227,7 +119,7 @@ def diagnose_session_pause(
     language: UiLanguage,
     auto_resume_enabled: bool = False,
     ssh_disconnect_error: str | None = None,
-    operator_pause_state: OperatorPauseState | None = None,
+    operator_pause_state: _bp.OperatorPauseState | None = None,
 ) -> _i18n.PauseDiagnostic | None:
     if not (ssh_disconnect_error and ssh_disconnect_error.strip()) and state_value in (
         None,
@@ -258,12 +150,12 @@ def diagnose_session_pause(
         q_insp = (det, sw)
     spend: tuple[float, float] | None = None
     if task_stop is None and state_value in ("stopped", "paused") and (not compact or is_op):
-        op = operator_pause_state or (
-            read_operator_pause_state(session_directory)
-            if session_directory
-            else OperatorPauseState()
+        op = (
+            operator_pause_state
+            if operator_pause_state is not None
+            else (_bp.read_operator_pause_state(session_directory) if session_directory else None)
         )
-        spend = op.triggered_pause
+        spend = op.triggered_pause if op is not None else None
     return _i18n.summarize_pause_reason(
         state_value=state_value,
         stop_reason=stop_reason,
@@ -317,7 +209,7 @@ def resolve_pause_alert_targets(
         axes = (True, False)
         if diag.kind == "budget":
             if viewed_usage and viewed_budgets and tdir.resolve() == v_res:
-                axes = _exhausted_axes(viewed_budgets, viewed_usage)
+                axes = _bp.exhausted_budget_axes(viewed_budgets, viewed_usage)
             elif rev := Task(tdir, auto_start_clock=False).current_task:
                 c = rev.task_submission.constraints
                 axes = (
@@ -392,90 +284,6 @@ def build_pause_bar_spec(target: PauseAlertTarget, *, language: UiLanguage) -> _
     sett = ("账号与预算" if zh else "Accounts & budgets") if d.kind != "auth" else None
     det = ("详情" if zh else "Details") if (d.has_more_detail or target.is_delegated) else None
     return _PauseBarSpec(head, detail, prim, auto, sett, det)
-
-
-def _extend_budget_sync(
-    tdir: Path, diag_kind: str, vdir: Path, vusage: SessionUsageSummary
-) -> str | None:
-    from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
-
-    tres = tdir.resolve()
-    eff = _bp.resolve_effective_session_budget_and_usage(
-        tres, own_usage=vusage if tres == vdir.resolve() else None
-    )
-    adir = eff.authoritative_session_directory
-    store = Task(adir, auto_start_clock=False)
-    rev = store.current_task
-    if rev is None and adir != tres:
-        adir, store = tres, Task(tres, auto_start_clock=False)
-        rev = store.current_task
-    if rev is None:
-        return None
-    cons, usage, step = (
-        rev.task_submission.constraints,
-        eff.combined_usage,
-        _bp.DEFAULT_COMBINED_COST_BUDGET_USD,
-    )
-    if diag_kind == "deadline":
-        new_t = round(
-            max(cons.time_budget or 0.0, store.elapsed_seconds, eff.effective_elapsed_seconds)
-            + 7200.0,
-            1,
-        )
-        upd = cons.model_copy(update={"time_budget": new_t})
-    else:
-        tc, tt = usage.total.cost_usd, usage.total.total_tokens
-        ce, te = _exhausted_axes(eff.budgets, usage)
-        ups: dict[str, object] = {}
-        if cons.cost_budget is not None and (tc >= cons.cost_budget or ce):
-            ups["cost_budget"] = round(max(cons.cost_budget, tc) + step, 2)
-        if cons.token_budget is not None and (tt >= cons.token_budget or te):
-            ups["token_budget"] = max(cons.token_budget, tt) + 500_000_000
-        nu = normalize_harness_usage_map(usage.by_harness)
-        hb: dict[str, HarnessBudget] = {}
-        mut = False
-        for hk, sp in cons.normalized_harness_budgets().items():
-            hu = nu.get(hk)
-            uc, ut = (hu.cost_usd, hu.total_tokens) if hu else (0.0, 0)
-            nc, nt = sp.cost_budget, sp.token_budget
-            if nc is not None and uc >= nc:
-                mut, nc = True, round(max(nc, uc) + step, 2)
-            if nt is not None and ut >= nt:
-                mut, nt = True, max(nt, ut) + 500_000_000
-            hb[hk] = HarnessBudget(token_budget=nt, cost_budget=nc)
-        if mut:
-            ups["harness_budgets"] = hb
-        if not ups:
-            if cons.token_budget is not None and cons.cost_budget is None:
-                ups["token_budget"] = max(cons.token_budget, tt) + 500_000_000
-            else:
-                ups["cost_budget"] = round(max(cons.cost_budget or 0.0, tc) + step, 2)
-        upd = cons.model_copy(update=ups)
-    sync_task_store_usage(store, usage)
-    try:
-        store.publish_task(
-            rev.task_submission.model_copy(update={"constraints": upd}), allow_clear_stop=True
-        )
-    except ValueError as err:
-        return str(err)
-    for idir in eff.managed_inner_directories:
-        if idir != adir and idir.is_dir():
-            itask = Task(idir, auto_start_clock=False)
-            if itask.recorded_stop and itask.recorded_stop.is_budget_limit:
-                itask.clear_stop()
-    return None
-
-
-async def extend_paused_session_budget(
-    target_directory: Path,
-    *,
-    diagnostic_kind: str,
-    viewed_directory: Path,
-    viewed_usage: SessionUsageSummary,
-) -> str | None:
-    return await asyncio.to_thread(
-        _extend_budget_sync, target_directory, diagnostic_kind, viewed_directory, viewed_usage
-    )
 
 
 def resolve_sidebar_budget_attention(
@@ -559,36 +367,6 @@ def _child_pause(
     return None
 
 
-def sync_task_store_usage(task_store: Task, usage: SessionUsageSummary) -> None:
-    t = usage.total
-    task_store.sync_usage(
-        total_tokens=t.total_tokens,
-        cost_usd=t.cost_usd,
-        by_harness=usage.by_harness,
-        priced_tokens=t.priced_tokens,
-        unpriced_tokens=t.unpriced_tokens,
-    )
-
-
-def _exhausted_axes(budgets: TaskBudgets, usage: SessionUsageSummary) -> tuple[bool, bool]:
-    ce = budgets.cost_budget is not None and usage.total.cost_usd >= budgets.cost_budget
-    te = budgets.token_budget is not None and usage.total.total_tokens >= budgets.token_budget
-    nu = normalize_harness_usage_map(usage.by_harness)
-    for rk, cap in budgets.harness_budgets.items():
-        hu = nu.get(normalize_budget_harness_key(rk))
-        ce = ce or (cap.cost_budget is not None and (hu.cost_usd if hu else 0.0) >= cap.cost_budget)
-        te = te or (
-            cap.token_budget is not None and (hu.total_tokens if hu else 0) >= cap.token_budget
-        )
-    if not ce and not te:
-        return (
-            (False, True)
-            if (budgets.token_budget is not None and budgets.cost_budget is None)
-            else (True, False)
-        )
-    return (ce, te)
-
-
 def resolve_pause_detail_target(
     resolution: PauseAlertResolution,
     *,
@@ -630,7 +408,7 @@ async def toggle_pause_alert_autoresume(
     tgt = resolution.active_bar_target
     tdir = (tgt.session_directory if tgt else viewed_directory).resolve()
     enabled = not (tgt.auto_resume_enabled if tgt else viewed_auto_resume)
-    await asyncio.to_thread(_qr.set_quota_auto_resume_enabled, tdir, enabled)
+    await asyncio.to_thread(set_session_quota_auto_resume, tdir, enabled)
     if tgt is None:
         return (tdir, enabled, resolution)
     upd = replace(tgt, auto_resume_enabled=enabled)

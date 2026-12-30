@@ -31,26 +31,20 @@ from forersi.utils.paths import (
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
-from forersi.workflow_runtimes.exploration_pool import (
-    EXPLORATION_DB_FILENAME,
-    EXPLORATIONS_DIR_NAME,
-    ExplorationItem,
-    ExplorationPool,
-)
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-    LeadCheckerCheckpoint,
-    LeadCheckerPoolWorkflow,
-    steer_lead_member_tool,
-    submit_lead_checker_task,
-)
-from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     format_operator_steering_directive,
     operator_intent_file_path,
     record_operator_intent,
 )
+from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    ExplorationItem,
+    ExplorationPool,
+)
+from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.knowledge.resolver import (
@@ -91,6 +85,12 @@ from forersi.workflow_runtimes.knowledge.store import (
     stat_knowledge_files,
     validate_companion_overlay_tree,
     validate_knowledge_tree,
+)
+from forersi.workflow_runtimes.lead_checker_workflow import (
+    LeadCheckerCheckpoint,
+    LeadCheckerPoolWorkflow,
+    steer_lead_member_tool,
+    submit_lead_checker_task,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_target_accessible_directories,

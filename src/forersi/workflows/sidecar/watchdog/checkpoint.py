@@ -12,7 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
+from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
 )

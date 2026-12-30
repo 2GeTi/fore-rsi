@@ -50,8 +50,8 @@ from .workflow import (
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
+    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
     "ATTACHED_KNOWLEDGE_LIVE_SIDECAR_NAME",

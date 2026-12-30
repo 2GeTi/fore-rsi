@@ -17,10 +17,9 @@ from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     read_latest_task_revision_with_number,
@@ -33,6 +32,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     UPSTREAM_GRADUATION_FILENAME,
     resolve_session_brief_path,
 )
+from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,

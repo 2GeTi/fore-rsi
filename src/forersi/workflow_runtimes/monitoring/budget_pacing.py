@@ -27,6 +27,7 @@ from forersi.agent_runtimes.usage.summary import (
     collect_session_usage,
     format_token_count,
     format_usd,
+    normalize_harness_usage_map,
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig, user_state_dir
@@ -40,6 +41,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TaskBudgets,
+    normalize_budget_harness_key,
     read_task_budgets,
 )
 
@@ -74,6 +76,7 @@ __all__ = [
     "collect_richer_session_usage",
     "compute_oversight_spend_breakdown",
     "compute_proportional_pacing",
+    "exhausted_budget_axes",
     "find_managed_inner_directories",
     "format_oversight_split_clause",
     "is_outer_supervising_session",
@@ -97,6 +100,47 @@ class OperatorPauseState:
     triggered: bool = False
     triggered_at_cost_usd: float | None = None
     triggered_at_utc: str | None = None
+
+    @property
+    def active_target_cost_usd(self) -> float | None:
+        """Return the armed cumulative USD target while untriggered, or `None` once triggered."""
+        return None if self.triggered else self.target_cost_usd
+
+    @property
+    def triggered_pause(self) -> tuple[float, float] | None:
+        """Return `(triggered_at_cost_usd, target_cost_usd)` when latched, else `None`."""
+        if self.triggered and self.triggered_at_cost_usd is not None:
+            return (self.triggered_at_cost_usd, self.target_cost_usd)
+        return None
+
+
+def exhausted_budget_axes(
+    budgets: TaskBudgets,
+    usage: SessionUsageSummary,
+) -> tuple[bool, bool]:
+    """Return `(cost_exhausted, token_exhausted)` across overall and per-harness caps."""
+    cost_exhausted = budgets.cost_budget is not None and usage.total.cost_usd >= budgets.cost_budget
+    token_exhausted = (
+        budgets.token_budget is not None and usage.total.total_tokens >= budgets.token_budget
+    )
+    normalized_usage = normalize_harness_usage_map(usage.by_harness)
+    for raw_key, cap in budgets.harness_budgets.items():
+        harness_usage = normalized_usage.get(normalize_budget_harness_key(raw_key))
+        cost_exhausted = cost_exhausted or (
+            cap.cost_budget is not None
+            and (harness_usage.cost_usd if harness_usage else 0.0) >= cap.cost_budget
+        )
+        token_exhausted = token_exhausted or (
+            cap.token_budget is not None
+            and (harness_usage.total_tokens if harness_usage else 0) >= cap.token_budget
+        )
+    if not cost_exhausted and not token_exhausted:
+        return (
+            (False, True)
+            if (budgets.token_budget is not None and budgets.cost_budget is None)
+            else (True, False)
+        )
+    return (cost_exhausted, token_exhausted)
 
 
 def operator_pause_state_path(session_dir: Path) -> Path:

@@ -31,22 +31,22 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
-from forersi.workflow_runtimes.evaluation.report import (
-    EXPERIMENT_REPORT_FILENAME,
-    ExperimentReportSubmission,
-)
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-    steer_lead_member_tool,
-    submit_lead_checker_task,
-)
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
     operator_intent_file_path,
 )
+from forersi.workflow_runtimes.evaluation.report import (
+    EXPERIMENT_REPORT_FILENAME,
+    ExperimentReportSubmission,
+)
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.lead_checker_workflow import (
+    steer_lead_member_tool,
+    submit_lead_checker_task,
+)
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     READ_TOOL_TOKENS,
     capture_session_snapshot,

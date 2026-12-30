@@ -56,6 +56,13 @@ from forersi.workflow_runtimes.agent_scheduler import (
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
+from forersi.workflow_runtimes.coordinator_agent import (
+    BaseCoordinatorAgent,
+    commit_coordinator_task_submission,
+    format_operator_steering_directive,
+    record_operator_intent,
+    resolve_coordinator_task_submission,
+)
 from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -65,14 +72,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop, TaskSubmission
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-    BaseCoordinatorAgent,
-    TaskPoolWorkflow,
-    commit_coordinator_task_submission,
-    format_operator_steering_directive,
-    record_operator_intent,
-    resolve_coordinator_task_submission,
-)
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
     Turn1Briefing,
@@ -83,7 +82,6 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     finalize_quota_failover_handoff,
     prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
-    utf8_clip,
 )
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 from forersi.workflow_runtimes.handoffs.turn_errors import (
@@ -100,6 +98,7 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import write_workflow
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.state_graph import StepModelValidator
+from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint, Workgroup
 from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
@@ -2883,65 +2882,7 @@ class ResumableCycleSession:
         self.started_steering_revision = started_steering_revision
         self.review_number = review_number
         self.review_path = review_path
-        self.state_card_path = (
-            workflow.session_directory
-            / workflow.config.RUNTIME_DIR_NAME
-            / workflow.config.WORKFLOW_RUNTIME_DIR_NAME
-            / "cycle_state_card.md"
-        ).resolve()
         self.header_emitted = False
-
-    def read_carryover_items(self) -> list[str]:
-        """Parse persisted `## Carryover Open Items` bullets from `self.state_card_path` if present."""
-        if not self.state_card_path.is_file():
-            return []
-        try:
-            text = self.state_card_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return []
-        items: list[str] = []
-        in_carryover = False
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip()
-            if stripped.startswith("## "):
-                in_carryover = stripped == "## Carryover Open Items"
-                continue
-            if in_carryover and stripped.startswith("- "):
-                cleaned = stripped[2:].strip()
-                if cleaned and cleaned not in items:
-                    items.append(cleaned)
-        return items
-
-    def write_state_card(
-        self,
-        lines: Sequence[str],
-        *,
-        carryover_items: Sequence[str] | None = None,
-        max_bytes: int = 2500,
-    ) -> Path:
-        """Persist `<=2.5 KB` `cycle_state_card.md` keeping `## Active Cycle` and `## Carryover Open Items`."""
-        resolved_carryover = (
-            self.read_carryover_items()
-            if carryover_items is None
-            else list(
-                dict.fromkeys(
-                    " ".join(str(entry).split())[:180]
-                    for entry in carryover_items
-                    if str(entry).strip()
-                )
-            )
-        )
-        active_lines = [line.rstrip() for line in lines if line is not None and line.strip()]
-        if not active_lines:
-            active_lines = ["- (no active cycle details)"]
-        rendered = format_bounded_state_card(
-            active_lines=active_lines,
-            carryover_items=resolved_carryover,
-            max_bytes=max(256, max_bytes),
-        )
-        self.state_card_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(self.state_card_path, rendered)
-        return self.state_card_path
 
     async def run_step[ModelT: BaseModel](
         self,
@@ -3137,82 +3078,3 @@ async def steer_lead_member_tool(
         expanded_checks=expanded_checks,
     )
     return {"steered": note}
-
-
-def format_bounded_state_card(
-    *,
-    active_lines: Sequence[str],
-    carryover_items: Sequence[str],
-    max_bytes: int,
-) -> str:
-    """Format `## Active Cycle` and `## Carryover Open Items` within `max_bytes` without losing tail fields."""
-
-    def render_sections(active_section_lines: Sequence[str], carry_lines: Sequence[str]) -> str:
-        blocks = ["## Active Cycle", *active_section_lines]
-        if carry_lines:
-            blocks.extend(["", "## Carryover Open Items", *(f"- {item}" for item in carry_lines)])
-        return "\n".join(blocks).rstrip() + "\n"
-
-    active_list = list(active_lines)
-    carry_list = list(carryover_items[:12])
-    full_text = render_sections(active_list, carry_list)
-    if len(full_text.encode("utf-8")) <= max_bytes:
-        return full_text
-
-    carry_budget = int(max_bytes * 0.45) if carry_list else 0
-    kept_carry: list[str] = []
-    if carry_list:
-        used_carry = len(b"\n\n## Carryover Open Items\n")
-        for item in carry_list:
-            clipped = utf8_clip(item, 140)
-            line_bytes = len(f"- {clipped}\n".encode())
-            if used_carry + line_bytes > carry_budget and kept_carry:
-                break
-            kept_carry.append(clipped)
-            used_carry += line_bytes
-
-    carry_block_bytes = (
-        len(
-            ("\n\n## Carryover Open Items\n" + "\n".join(f"- {c}" for c in kept_carry)).encode(
-                "utf-8"
-            )
-        )
-        if kept_carry
-        else 0
-    )
-    active_budget = max(128, max_bytes - carry_block_bytes - len(b"## Active Cycle\n\n"))
-    if len(active_list) <= 2:
-        per_line = max(48, active_budget // max(1, len(active_list)))
-        kept_active = [utf8_clip(line, per_line) for line in active_list]
-    else:
-        head_line = utf8_clip(active_list[0], min(220, active_budget // 3))
-        tail_line = utf8_clip(active_list[-1], min(220, active_budget // 3))
-        middle_budget = active_budget - len(f"{head_line}\n{tail_line}\n".encode())
-        kept_middle: list[str] = []
-        used_middle = 0
-        omitted_middle = False
-        for mid_line in active_list[1:-1]:
-            clipped = utf8_clip(mid_line, 200)
-            line_bytes = len(f"{clipped}\n".encode())
-            if used_middle + line_bytes + 24 > middle_budget:
-                omitted_middle = True
-                break
-            kept_middle.append(clipped)
-            used_middle += line_bytes
-        kept_active = [
-            head_line,
-            *kept_middle,
-            *(["- ...(middle lines omitted)"] if omitted_middle else []),
-            tail_line,
-        ]
-
-    result = render_sections(kept_active, kept_carry)
-    while len(result.encode("utf-8")) > max_bytes and len(kept_carry) > 1:
-        kept_carry.pop()
-        result = render_sections(kept_active, kept_carry)
-    while len(result.encode("utf-8")) > max_bytes and len(kept_active) > 1:
-        kept_active.pop(max(0, len(kept_active) - 2))
-        result = render_sections(kept_active, kept_carry)
-    if len(result.encode("utf-8")) > max_bytes:
-        result = utf8_clip(result.rstrip(), max_bytes - 1) + "\n"
-    return result

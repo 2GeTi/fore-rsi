@@ -36,14 +36,7 @@ if TYPE_CHECKING:
         BaseAgent,
     )
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
-    from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-        LeadCheckerCheckpoint,
-        LeadCheckerPoolWorkflow,
-    )
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-        BaseCoordinatorAgent,
-        TaskPoolWorkflow,
-    )
+    from forersi.workflow_runtimes.coordinator_agent import BaseCoordinatorAgent
     from forersi.workflow_runtimes.handoffs.briefing import (
         AttributionCategory,
         DeadEndAutopsy,
@@ -84,6 +77,10 @@ if TYPE_CHECKING:
         validate_knowledge_markdown,
         validate_knowledge_tree,
     )
+    from forersi.workflow_runtimes.lead_checker_workflow import (
+        LeadCheckerCheckpoint,
+        LeadCheckerPoolWorkflow,
+    )
     from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
     from forersi.workflow_runtimes.state_graph import (
         ExpectedToolCalls,
@@ -93,6 +90,7 @@ if TYPE_CHECKING:
         SubworkflowBinding,
         SubworkflowResult,
     )
+    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
     from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
@@ -124,7 +122,7 @@ LAZY_EXPORTS = {
     "AgentTool": "forersi.agent_runtimes.tools.tool_mcp:AgentTool",
     "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
-    "BaseCoordinatorAgent": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:BaseCoordinatorAgent",
+    "BaseCoordinatorAgent": "forersi.workflow_runtimes.coordinator_agent:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "CompanionAsset": "forersi.workflow_runtimes.knowledge.store:CompanionAsset",
     "DeadEndAutopsy": "forersi.workflow_runtimes.handoffs.briefing:DeadEndAutopsy",
@@ -138,8 +136,8 @@ LAZY_EXPORTS = {
     "KnowledgeSearchSyncStats": "forersi.workflow_runtimes.knowledge.search:KnowledgeSearchSyncStats",
     "KnowledgeStore": "forersi.workflow_runtimes.knowledge.store:KnowledgeStore",
     "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.store:KnowledgeTurnDiff",
-    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerCheckpoint",
-    "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.lead_checker_workflow:LeadCheckerPoolWorkflow",
+    "LeadCheckerCheckpoint": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerCheckpoint",
+    "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
     "ModelPricing": "forersi.agent_runtimes.usage.pricing:ModelPricing",
     "PricingTier": "forersi.agent_runtimes.usage.pricing:PricingTier",
@@ -162,7 +160,7 @@ LAZY_EXPORTS = {
     "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
     "TaskDefaultWorkflow": "forersi.workflows.task.default.workflow:TaskDefaultWorkflow",
     "TaskInferenceWorkflow": "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow",
-    "TaskPoolWorkflow": "forersi.workflow_runtimes.exploration_pool.task_pool_workflow:TaskPoolWorkflow",
+    "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TokenUsage": "forersi.agent_runtimes.usage.summary:TokenUsage",
     "Turn1Briefing": "forersi.workflow_runtimes.handoffs.briefing:Turn1Briefing",
     "VerifiedFact": "forersi.workflow_runtimes.handoffs.briefing:VerifiedFact",

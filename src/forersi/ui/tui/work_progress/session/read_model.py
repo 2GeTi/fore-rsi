@@ -74,6 +74,8 @@ from forersi.workflow_runtimes.monitoring.activity_log import (
     read_activity_records,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    OperatorPauseState,
+    read_operator_pause_state,
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
@@ -207,7 +209,7 @@ class _TickBag:
         self._w: dict[Path, Mapping[str, object] | None] = {}
         self._s: dict[Path, _tst.TaskStop | None] = {}
         self._sub: dict[Path, tuple[SubworkflowBinding, ...]] = {}
-        self._op: dict[Path, _pr.OperatorPauseState] = {}
+        self._op: dict[Path, OperatorPauseState | None] = {}
 
     def json_obj(self, p: Path) -> dict[str, object] | None:
         return self._j.setdefault(p, _sw.read_json_object(p)) if p not in self._j else self._j[p]
@@ -229,9 +231,9 @@ class _TickBag:
             else self._sub[d]
         )
 
-    def op_pause(self, d: Path) -> _pr.OperatorPauseState:
+    def op_pause(self, d: Path) -> OperatorPauseState | None:
         return (
-            self._op.setdefault(d, _pr.read_operator_pause_state(d))
+            self._op.setdefault(d, read_operator_pause_state(d))
             if d not in self._op
             else self._op[d]
         )
@@ -504,15 +506,13 @@ class SessionReadModel:
         )
         v_op = bag.op_pause(sdir)
         r_op = v_op if is_root_view else bag.op_pause(rdir)
+        v_pa = v_op.active_target_cost_usd if v_op is not None else None
+        r_pa = r_op.active_target_cost_usd if r_op is not None else None
         is_managed_inner = not is_root_view and any(
             c.managed and c.directory.resolve() == sdir for c in r_inner
         )
-        inherited_root_pause = (
-            v_op.pause_at_cost_usd is None
-            and is_managed_inner
-            and r_op.pause_at_cost_usd is not None
-        )
-        pa_usd = r_op.pause_at_cost_usd if inherited_root_pause else v_op.pause_at_cost_usd
+        inherited_root_pause = v_pa is None and is_managed_inner and r_pa is not None
+        pa_usd = r_pa if inherited_root_pause else v_pa
         pa_spent = (
             resolve_effective_session_budget_and_usage(
                 rdir if inherited_root_pause else sdir,

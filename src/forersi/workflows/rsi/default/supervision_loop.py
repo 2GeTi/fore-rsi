@@ -30,13 +30,13 @@ from forersi.sessions.manager import (
 from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.terminal import run_terminal
+from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,

@@ -31,6 +31,13 @@ from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import UiLanguage, WorkflowConfig, read_ui_language, ui_language_path
 from forersi.reporting import ComparisonKey, MeasuredBaseline, Observation
+from forersi.sessions.controls import (
+    extend_paused_session_budget,
+    resume_child_session,
+    resume_root_session,
+    terminate_root_session,
+    write_coordinator_rotate_request,
+)
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal, BudgetModalOutcome
 from forersi.ui.tui.work_progress.graphs.agent_team_graph import AgentTeamGraph
@@ -76,11 +83,7 @@ from forersi.ui.tui.work_progress.panels.sidebar_controls import (
     render_pause_action_bar,
     resolve_inner_target_directory,
     resolve_viewed_inner_session_name,
-    resume_child_session,
-    resume_root_session,
     sync_masthead_tab_labels,
-    terminate_root_session,
-    write_coordinator_rotate_request,
 )
 from forersi.ui.tui.work_progress.session.inner_panes import InnerSessionPaneRegistry
 from forersi.ui.tui.work_progress.session.node_timing import (
@@ -97,7 +100,6 @@ from forersi.ui.tui.work_progress.session.pause_recovery import (
     build_pause_detail_copy_text,
     build_pause_detail_modal,
     copy_to_clipboard_nonblocking,
-    extend_paused_session_budget,
     resolve_pause_detail_target,
     resolve_sidebar_budget_attention,
     toggle_pause_alert_autoresume,

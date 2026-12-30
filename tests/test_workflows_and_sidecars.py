@@ -32,9 +32,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import load_pool_checkpoint
 from forersi.workflow_runtimes.exploration_pool.task import read_task_active_windows
 from forersi.workflow_runtimes.knowledge.store import validate_knowledge_tree
+from forersi.workflow_runtimes.lead_checker_workflow import load_pool_checkpoint
 from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
     copy_workflow_tree,

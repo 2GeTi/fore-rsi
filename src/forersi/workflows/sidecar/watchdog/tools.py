@@ -26,16 +26,16 @@ from forersi.agent_runtimes.usage.store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.exploration_pool import task_state
-from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
-    LeadCheckerPoolWorkflow,
-    steer_lead_member_tool,
-    submit_lead_checker_task,
-)
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
+)
+from forersi.workflow_runtimes.exploration_pool import task_state
+from forersi.workflow_runtimes.lead_checker_workflow import (
+    LeadCheckerPoolWorkflow,
+    steer_lead_member_tool,
+    submit_lead_checker_task,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     filter_non_report_primary_paths,
