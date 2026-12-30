@@ -371,6 +371,7 @@ def _collect_agy_member_with_status(
             for subagent_id in discover_agy_descendant_ids(
                 root_conversation_ids,
                 agy_dir=agy_dir,
+                member_stem=member_stem,
                 pricing_overrides=pricing_overrides,
                 pricing_sig=pricing_sig,
                 strict_io=True,
@@ -535,6 +536,7 @@ def discover_agy_descendant_ids(
     root_ids: Iterable[str],
     *,
     agy_dir: Path | None = None,
+    member_stem: str | None = None,
     pricing_overrides: Mapping[str, ModelPricing] | None = None,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
     strict_io: bool = False,
@@ -547,7 +549,7 @@ def discover_agy_descendant_ids(
     frontier = [cid for cid in root_ids if cid]
     while frontier:
         current = frontier.pop(0)
-        tp = find_agy_transcript(current, agy_dir=agy_dir)
+        tp = find_agy_transcript(current, agy_dir=agy_dir, member_stem=member_stem)
         if tp is None:
             continue
         snap = update_incremental_jsonl_ledger(
@@ -669,11 +671,21 @@ def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -
     if (
         rec_type == "GENERIC"
         and isinstance(content := parsed.get("content"), str)
-        and "Created the following subagent:" in content
+        and _is_direct_subagent_creation_output(content)
     ):
         ids = AGY_SUBAGENT_CREATED_RE.findall(content)
         if ids:
             ledger.add_subagent_ids(ids)
+
+
+def _is_direct_subagent_creation_output(content: str) -> bool:
+    """Return True only for direct `invoke_subagent` outputs, ignoring quoted/read-file excerpts."""
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("Created At:", "Completed At:")):
+            continue
+        return line.startswith("Created the following subagent:")
+    return False
 
 
 def build_agy_member_usage(

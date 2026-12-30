@@ -947,8 +947,9 @@ def consume_pending_turn1_briefing(
 
     if kind == "overflow":
         headline = (
-            "Context overflow reset: read the raw original transcript files below from start to "
-            "finish before continuing."
+            "Context overflow reset: anchor on the live on-disk files below and selectively "
+            "inspect the compact transcript across the full arc (early decisions through recent "
+            "turns, never tail-only and never dumping multi-megabyte raw logs verbatim)."
         )
     elif kind == "kick":
         headline = (
@@ -958,9 +959,10 @@ def consume_pending_turn1_briefing(
     else:
         headline = (
             f"Clean-boundary shift handoff ({reason or 'post_compaction_55pct_watermark'}): "
-            "read the latest 3 shifts' complete raw original transcript files from start to finish "
-            "(do not skim only the tail or rely on secondary summaries) along with the seat "
-            "register and active workspace files below before continuing."
+            "anchor on the seat register and active workspace files below, then strategically and "
+            "selectively inspect the latest 3 shifts' compact transcript files across the full "
+            "causal arc (never skim only the tail, and never dump multi-megabyte raw logs or "
+            "`transcript_full.jsonl` verbatim into context) before continuing."
         )
 
     seat_continuity_lines: list[str] = []

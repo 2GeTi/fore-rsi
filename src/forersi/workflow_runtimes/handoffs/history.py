@@ -295,10 +295,13 @@ def _render_raw_shift_directory_index(
         f"# Raw Shift Archive Index ({qualified_seat})",
         f"- Active member: `{current_label}` | Logical seat: `{qualified_seat}` | Recorded shifts: `{len(shifts)}`",
         (
-            f"- Reading rule: read the latest {RECENT_FULL_READ_SHIFTS} shifts' complete raw "
-            "original transcript files from start to finish in parallel `<42KB` `read_file` "
-            "slices (never skim only the tail or rely on secondary summaries); open earlier "
-            "shifts below on demand whenever prior context is needed."
+            f"- Reading rule: anchor first on live on-disk files (`operator_intent.md`, "
+            f"`exploration_map.md`, active `record.md`, workspace code, and seat register), then "
+            f"strategically and selectively inspect the latest {RECENT_FULL_READ_SHIFTS} shifts' "
+            "compact `transcript.jsonl` across the full arc from early decisions to recent turns "
+            "(never skim only the tail, and never dump multi-megabyte raw logs or "
+            "`transcript_full.jsonl` verbatim into context; open a specific line in "
+            "`transcript_full.jsonl` only when `truncated_fields` hides a needed detail)."
         ),
         "",
         "## Shifts (Newest First)",
@@ -308,7 +311,7 @@ def _render_raw_shift_directory_index(
         reversed(list(enumerate(shifts, start=1))), start=1
     ):
         tag = (
-            "(latest 3 shifts; read in full from start to finish)"
+            "(latest 3 shifts; inspect strategically across full arc, never tail-only)"
             if rev_idx <= RECENT_FULL_READ_SHIFTS
             else "(earlier shift; open on demand)"
         )
@@ -503,8 +506,10 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
     if active_raw:
         plans = "; ".join(format_read_file_slice_plan(p) for p in active_raw[-2:])
         rows.append(
-            f"- Complete raw transcript of this shift (read from start to finish in `<42KB` "
-            f"slices; do not rely only on the compaction summary or the tail): {plans}"
+            f"- Compact transcript of this shift (inspect strategically across the full arc from "
+            f"early decisions to recent turns—never only the tail, and never dump multi-megabyte "
+            f"`transcript_full.jsonl` verbatim; open a specific `_full` line only when "
+            f"`truncated_fields` matters): {plans}"
         )
     from forersi.workflow_runtimes.knowledge.shared_docs import (
         OPERATOR_INTENT_FILENAME,

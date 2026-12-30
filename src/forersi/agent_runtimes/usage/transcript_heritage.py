@@ -593,17 +593,17 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
 
 
 def resolve_heritage_transcript_paths(paths: Iterable[Path]) -> list[Path]:
-    """Deduplicate existing JSONL paths, upgrading `transcript.jsonl` to `transcript_full.jsonl`."""
+    """Deduplicate existing JSONL paths while preserving compact `transcript.jsonl` over `_full`."""
     result: list[Path] = []
     seen: set[Path] = set()
     for candidate in paths:
         if not candidate.is_file():
             continue
         target = candidate
-        if candidate.name == "transcript.jsonl":
-            full_sibling = candidate.with_name("transcript_full.jsonl")
-            if full_sibling.is_file():
-                target = full_sibling
+        if candidate.name == "transcript_full.jsonl":
+            compact_sibling = candidate.with_name("transcript.jsonl")
+            if compact_sibling.is_file():
+                target = compact_sibling
         resolved = target.resolve()
         if resolved not in seen:
             seen.add(resolved)
