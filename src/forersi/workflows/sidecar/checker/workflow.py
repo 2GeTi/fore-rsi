@@ -336,16 +336,6 @@ class SidecarCheckerWorkflow(
                 pool=self.effective_target_pool(),
             )
         )
-        checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
-        if checker_group is not None:
-            for checker in checker_group.members_of_role(CheckerAgent):
-                active_kb_req = checker._active_knowledge_request
-                if active_kb_req is not None:
-                    kb_dir = active_kb_req.spec.target_knowledge_dir
-                    dirs.append(kb_dir if kb_dir.is_dir() else kb_dir.parent)
-                    ov_dir = active_kb_req.spec.overlay_knowledge_dir
-                    if ov_dir is not None and (ov_dir.is_dir() or ov_dir.parent.is_dir()):
-                        dirs.append(ov_dir if ov_dir.is_dir() else ov_dir.parent)
         return prune_covered_directories(dirs)
 
     def extra_prompt_context(self) -> dict[str, Any]:

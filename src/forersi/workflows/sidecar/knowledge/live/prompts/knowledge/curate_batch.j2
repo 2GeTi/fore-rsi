@@ -5,24 +5,31 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 {% include "principles/periodic_principles_refresh.j2" -%}
 {% if steering_feedback %}
-Operator steering update:
+Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
-Live knowledge turn #{{ curation_turn_number }} for `{{ target_session_directory }}` targeting `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}; network: `{{ network_reachability | default("open") }}`; guides: {{ principle_paths | human_list(code=true) }}).
-
-{% if batch_node_ids %}- Newly settled nodes for Duty-1 curation & belief revision: {{ batch_node_ids | human_list(code=true) }} (previously curated: `{{ processed_node_ids | length }}`)
-{% elif proactive_scouting_active or scout_focuses %}- Newly settled nodes: none on this wake (proactive blind-spot scouting turn)
-{% else %}- Newly settled nodes: none on this wake (operator-steered pass; previously curated: `{{ processed_node_ids | length }}`)
-{% endif %}{% if proactive_scouting_active %}- Active Duty-2 scouting triggers (details in `{{ dossier_path }}`): {{ scout_trigger_descriptions | length }} trigger(s) active.
-{% endif %}{% if scout_focuses %}- Explicit blind-spot focus from `Watchdog` / `Coordinator` (details in `{{ dossier_path }}`):
-{% for foc in scout_focuses[:2] %}  - {{ foc }}
-{% endfor %}{% if (scout_focuses | length) > 2 %}  - (+{{ (scout_focuses | length) - 2 }} more in `{{ dossier_path }}`)
-{% endif %}{% endif %}- External caches: literature `{{ literature_cache_dir }}`, repos `{{ repos_cache_dir }}`
-- Full-lifecycle `0..N` dossier: `{{ dossier_path }}`
-{% if paired_overlay_dir %}- Paired local companion overlay (private `<category>/<slug>/` only; keep `.md` and `index.md` in `{{ target_knowledge_dir }}`): `{{ paired_overlay_dir }}`
+Live wiki turn #{{ curation_turn_number }} (`wake_reason={{ wake_reason | default("periodic_curation") }}`) for `{{ target_session_directory }}` (network: `{{ network_reachability | default("open") }}`).
+- Edit inside private draft directory: `{{ draft_knowledge_dir }}` (index: `{{ draft_index_path }}`; published atomically to `{{ target_knowledge_dir }}` on `{{ tool }}`){% if resumed_draft | default(false) %} — resumed unfinished draft from prior interrupted turn{% endif %}
+{% if draft_overlay_dir %}- Private local overlay draft: `{{ draft_overlay_dir }}` (published atomically to `{{ paired_overlay_dir }}`; never create `index.md` here)
+{% endif %}- Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}
+{% if focus_notes %}- Requested focus from teammate / Watchdog / Coordinator:
+{% for foc in focus_notes %}  - {{ foc }}
+{% endfor %}{% endif %}{% if active_teammates %}- Active teammates you can message 1-to-1 via `send_team_message(scope="member", target=...)` when you find a high-leverage lead or shared pitfall: {{ active_teammates | human_list(code=true) }}
 {% endif %}
-1. Open mounted `general/research-and-learning` cards (on Turn 1, post-compaction, or when scouting/refactoring) alongside `{{ operator_intent_path }}`, `{{ target_index_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}, `{{ local_operator_intent_path }}`{% endif %}, mounted domain indexes in `{{ dossier_path }}`, overlapping cards in `{{ target_knowledge_dir }}`, `{{ dossier_path }}`{% if target_profile_exists | default(true) %}, `{{ target_session_directory }}/shared/target_profile.md` (when present){% endif %}, and `{{ target_session_directory }}/explorations/frontier_brief.md` (when present).
-2. Duty 1 (settled nodes, steering updates, or counter-evidence): read `0..N` transcripts, complete owning modules, `experiment_report.json`, and raw `artifacts/` in parallel; revise or `rm` disproved/narrowed cards (upgrading benchmarked priors and fixing `../<category>/<slug>.md` links); author or merge atomic 9-section cards per the shared contract.
-3. Duty 2 (active scouting triggers or uncovered dominant bottlenecks): compare `{{ operator_intent_path }}`, `#0`/frontier hotspots, `target_profile.md`, and mounted + session indexes to scout the top {% if (knowledge_scope_max_cards | default(3)) <= 1 %}1 highest-leverage missing mechanism or trap (keep this turn compact and surgical: 1 atomic card + 1 fast `<15s` probe, zero multi-topic sprawl){% else %}1 to {{ knowledge_scope_max_cards | default(3) }} missing mechanism(s)/trap(s) proportional to remaining session capacity{% endif %} ({% if (network_reachability | default("open")) == "open" %}cloning repos into `{{ repos_cache_dir }}` and saving genuine full-text papers/tutorials/PDFs into `{{ literature_cache_dir }}`—never abstract-only `/abs/` HTML landing pages{% else %}grounding in local sources and caches while `{{ network_reachability }}`{% endif %}), passing an exit-`0` `<15s` `verify_probe.py` (`python3 -B`, cleaning `./tmp` scratch afterward) with explicit Sections 5-6 pre-benchmark disclosure.
-4. Explain your primary-evidence findings and probe verification plainly in visible prose, then call `{{ tool }}` in this same turn.
+Primary evidence coordinates (inspect FIRST before reading any author narrative):
+- Raw transcripts: `{{ transcripts_dir }}`
+- External primary cache: repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
+- Shared context: {% if target_profile_exists | default(false) %}`{{ target_profile_path }}`, {% endif %}`{{ frontier_brief_path }}`, `{{ target_session_directory }}/explorations/lineage.sqlite3`
+{% if primary_node_lines %}- Baseline and recent settled workspaces / patches / raw `artifacts/` / `experiment_report.json`:
+{% for line in primary_node_lines %}{{ line }}
+{% endfor %}{% endif %}
+1. Start with primary evidence and existing wiki state: open `{{ operator_intent_path }}`, `{{ draft_index_path }}` (and relevant `<category>/index.md` or `rg` matches in `{{ draft_knowledge_dir }}/`), and inspect raw workspace code, `artifacts/`, `experiment_report.json`, and `{{ transcripts_dir }}` directly.
+2. {% if is_opening_pioneer | default(false) %}Opening pioneer round after `#0` baseline settled: analyze `#0`'s real bottlenecks in code and `artifacts/`, then {% if (network_reachability | default("open")) == "open" %}actively search external tutorials, top open-source repos, full-text papers/specs, and post-mortems into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}` (never abstract-only `/abs/` HTML stubs){% else %}mine local sources and caches while `{{ network_reachability }}`{% endif %} to produce 1 to 3 crisp, high-leverage cards (marking unbenchmarked external leads plainly in Sections 5 and 6).{% else %}Curate verified empirical breakthroughs, reconcile any teammate/Watchdog messages, and {% if (network_reachability | default("open")) == "open" %}proactively scout uncovered external blind spots into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}` (full texts and cloned code, never `/abs/` stubs){% else %}check local sources and caches while `{{ network_reachability }}`{% endif %} wherever the team is missing high-ceiling mechanisms.{% endif %}
+3. Write-time maintenance FIRST: before adding a card, merge or rewrite overlapping cards in `{{ draft_knowledge_dir }}/`, overwrite any `<category>/<slug>/code_refs.md` in place (NEVER append), and revise or `rm` obsolete, baseline-drifted, or disproved cards while repairing `../<category>/<slug>.md` links. Keep `<category>/<slug>/` optional for real long code examples or `code_refs.md`, and write every failure boundary strictly as a conditioned hypothesis under exact premise P (never a permanent dead wall).
+4. If you uncovered a high-leverage external technique or a shared pitfall relevant to an active explorer, send that explorer a natural one-line heads-up via `send_team_message(scope="member", target="<workgroup>/<member>")` with the card path and takeaway.
+5. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
+{% if record_claim_lines %}
+Author `record.md` summaries (unverified claim list — inspect ONLY AFTER checking primary code and `artifacts/` above):
+{% for line in record_claim_lines %}{{ line }}
+{% endfor %}{% endif %}

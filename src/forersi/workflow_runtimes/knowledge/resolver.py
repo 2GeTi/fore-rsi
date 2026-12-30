@@ -3,10 +3,12 @@
 
 """Single-track knowledge-package discovery, five-tier resolution, subtopic slicing, and snapshotting.
 
-Supports public and private flat 9-section knowledge packages across five priority tiers alongside
-each session's writable `<session>/knowledge/` directory:
-- Any directory containing a flat root `index.md` + `<category>/<slug>.md` articles is treated
-  as a leaf knowledge package and verified via `validate_knowledge_tree(..., source="builtin")`.
+Supports public and private two-level hierarchical (and legacy flat) 9-section knowledge packages
+across five priority tiers alongside each session's writable `<session>/knowledge/` directory
+(session `<session>/knowledge/` is never auto-mounted into future tasks by default):
+- Any package root containing `index.md` + `<category>/<slug>.md` articles (with two-level
+  `<category>/index.md` or legacy flat `index.md`) is treated as a leaf knowledge package and
+  verified via `validate_knowledge_tree(..., source="builtin")`.
 - Passing `<pkg>/<category>` mounts the `<pkg>` package snapshot once (preserving cross-category
   `../<other>/<slug>.md` links on disk) while recording `subtopic="<category>"` so specific seats
   focus directly on their assigned subtopic slice.
@@ -48,6 +50,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeEntry,
     copy_knowledge_tree,
     is_companion_overlay_only_dir,
+    is_multi_package_collection_dir,
     locate_public_knowledge_anchor,
     read_snapshot_package_provenance,
     resolve_sibling_local_overlay_dir,
@@ -324,11 +327,31 @@ def candidate_knowledge_roots(
     return ordered
 
 
+def _is_category_index_dir(directory: Path) -> bool:
+    """Return `True` when `directory` is a `<pkg>/<category>/` subfolder inside an enclosing package."""
+    parent_index = directory.parent / INDEX_FILENAME
+    if not parent_index.is_file() or parent_index.is_symlink():
+        return False
+    with suppress(OSError):
+        for child in directory.iterdir():
+            if (
+                child.is_file()
+                and not child.is_symlink()
+                and child.suffix == ".md"
+                and child.name != INDEX_FILENAME
+            ):
+                return True
+    return False
+
+
 def is_knowledge_package_dir(directory: Path) -> bool:
-    """Return `True` when `directory` is a flat knowledge package root containing `index.md`."""
+    """Return `True` for a leaf knowledge package root (excluding `<pkg>/<category>/` and multi-package collections)."""
     if not directory.is_dir() or directory.is_symlink() or directory.parent.name == "templates":
         return False
-    return (directory / INDEX_FILENAME).is_file() and not (directory / INDEX_FILENAME).is_symlink()
+    index_file = directory / INDEX_FILENAME
+    if not index_file.is_file() or index_file.is_symlink():
+        return False
+    return not _is_category_index_dir(directory) and not is_multi_package_collection_dir(directory)
 
 
 def parse_knowledge_slice_spec(raw_spec: str) -> tuple[str, str | None]:
@@ -672,9 +695,7 @@ def resolve_knowledge_output_target(
     if output_scope == "session":
         if sess_kb is None:
             raise ValueError("Cannot resolve `output_scope='session'` without a session directory.")
-        cand_raw = (
-            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
-        )
+        cand_raw = expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
         if cand_raw == sess_kb:
             return ("session", sess_kb)
         raise ValueError(
@@ -719,9 +740,7 @@ def resolve_knowledge_output_target(
 
     # Auto-detect scope (`output_scope is None`).
     if sess_kb is not None:
-        cand_raw = (
-            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
-        )
+        cand_raw = expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
         if cand_raw == sess_kb:
             return ("session", sess_kb)
 

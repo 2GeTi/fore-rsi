@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-distill`
 
-`sidecar-knowledge-distill` runs a one-shot distillation pass over one or more `--reference` sessions, merging generalizable mechanisms and verified failure boundaries into a target 5-tier knowledge package and exiting `COMPLETED`.
+`sidecar-knowledge-distill` runs a one-shot distillation pass over one or more `--reference` sessions, merging generalizable primary mechanisms and conditioned failure boundaries into a target 5-tier knowledge package and exiting `COMPLETED`.
 
 ## Launch
 
@@ -17,5 +17,5 @@ forersi run --workflow sidecar-knowledge-distill \
 
 ## Responsibilities
 
-- Deep primary-source synthesis: Mounts `general/research-and-learning` meta-knowledge plus any domain packages snapshotted on `--reference` sessions, inspecting full-lifecycle trajectories across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside complete owning workspace modules, official specifications, cached papers or repositories, and raw `artifacts/` rather than summarizing `record.md` prose, while stripping single-session hyperparameter constants and chronological node diaries.
-- Write-time belief revision and verified package updates: Edits the target knowledge directory declared via `submit_task(output_dir=...)` across private, public, user-level, or session scopes (including evolving meta-knowledge packages when targeted). It keeps `<category>/<slug>.md` purely cognitive while placing `code_refs.md` coordinates and optional 15-second `verify_probe.py` probes in companion folders, blocks machine-local path leaks on public packages, supports split `local/knowledge/<pkg>/<cat>/<slug>/` private companion overlays, revises or deletes disproved cards in place while updating dependent links, runs deterministic nine-section, link, citation-range, zero-bytecode, and `< 15 s` `verify_probe.py` pre-checks in-turn, and verifies atomically with any paired local overlay through `sidecar-checker` with sub-millisecond memory rollback on rejection.
+- Primary-source synthesis: Mounts `general/research-and-learning` meta-knowledge plus any domain packages snapshotted on `--reference` sessions, inspecting workspace source modules, patches, raw `artifacts/`, `experiment_report.json`, raw transcripts, and cached repos/papers first before cross-checking `<ref>/knowledge/` cards or `record.md` summaries.
+- Private-draft atomic publishing and two-level indexing: Edits inside `runtime/workflow/draft/` targeting the 5-tier directory declared via `submit_task(output_dir=...)`, prioritizes merging/rewriting overlapping cards and deleting obsolete/disproved ones (overwriting `code_refs.md` in place), blocks machine-local path leaks on public packages while supporting `local/knowledge/<pkg>/<cat>/<slug>/` companion overlays, rebuilds two-level `index.md` + `<category>/index.md`, verifies path safety and relative link existence, and atomically mirrors into the target package.

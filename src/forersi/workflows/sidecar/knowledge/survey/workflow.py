@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-knowledge-survey` workflow for multi-source deep survey and credibility probing."""
+"""Built-in `sidecar-knowledge-survey` workflow for multi-source deep survey and wiki authoring."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ class SidecarKnowledgeSurveyCheckpoint(KnowledgeCheckpointBase):
     screened_topics: list[str] = Field(default_factory=list)
     cached_repos: list[str] = Field(default_factory=list)
     cached_literature: list[str] = Field(default_factory=list)
-    credibility_and_probe_plan: str = ""
+    credibility_plan: str = ""
 
 
 class SurveyStep(StrEnum):
@@ -57,8 +57,8 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             SurveyStep.SURVEY_AND_SCREEN,
             template="knowledge/survey_and_screen.j2",
             purpose=(
-                "Pull full papers, cloned open-source repositories, and failure-boundary Issues/PRs "
-                "into `cache/{literature,repos}/`, audit weak-baseline inflation, and plan `<15s` probes."
+                "Pull full papers, official docs, cloned open-source repositories, and failure-boundary "
+                "Issues/PRs into `cache/{literature,repos}/` and audit credibility."
             ),
             exit_tools=frozenset({"complete_survey_screening"}),
             allowed_next=frozenset({SurveyStep.AUTHOR_KNOWLEDGE}),
@@ -67,8 +67,8 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             SurveyStep.AUTHOR_KNOWLEDGE,
             template="knowledge/author_knowledge.j2",
             purpose=(
-                "Run `<15s` verification probes, author/merge/revise 9-section Markdown cards in place "
-                "on `target_knowledge_dir`, and pass single-owner `sidecar-checker` blind review."
+                "Merge, rewrite, retire, or author 9-section Markdown cards in the private draft "
+                "workspace and publish atomically with two-level hierarchical indexes."
             ),
             exit_tools=frozenset({"submit_knowledge_turn"}),
             allowed_next=frozenset({SurveyStep.SURVEY_AND_SCREEN}),
@@ -80,7 +80,7 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
 class SidecarKnowledgeSurveyWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeSurveyCheckpoint, SurveyKnowledgeAgent]
 ):
-    """Run one-shot multi-source literature + OSS code survey into a verified 9-section knowledge package."""
+    """Run one-shot multi-source literature + OSS code survey into a 9-section knowledge package."""
 
     workflow_name = "sidecar-knowledge-survey"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
@@ -91,15 +91,10 @@ class SidecarKnowledgeSurveyWorkflow(
     checkpoint_cls = SidecarKnowledgeSurveyCheckpoint
     lead_role_cls = SurveyKnowledgeAgent
     checker_role_cls = SurveyKnowledgeAgent
-    knowledge_review_mode = "survey"
     session_concluded_reason = "Multi-source knowledge survey completed."
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` + `sidecar-checker` review, then exit."""
-        if (resumed := await self.resume_pending_blind_review()) is not None:
-            _, resumed_outcome = resumed
-            if resumed_outcome.approved:
-                return
+        """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` (private-draft atomic publish), then exit."""
         agent = await self.ensure_lead_member(workspace_id)
         target_kb_dir = self.resolve_target_knowledge_dir()
 
@@ -108,16 +103,7 @@ class SidecarKnowledgeSurveyWorkflow(
         if await self.rotate_lead_if_needed(agent):
             agent = await self.ensure_lead_member(workspace_id)
 
-        evidence_paths = [
-            Path(raw).expanduser().resolve()
-            for raw in (*self.checkpoint.cached_repos, *self.checkpoint.cached_literature)
-            if Path(raw).expanduser().exists()
-        ]
-        for cache_sub in (self.shared_cache.repos_dir, self.shared_cache.literature_dir):
-            if cache_sub.is_dir() and cache_sub.resolve() not in evidence_paths:
-                evidence_paths.append(cache_sub.resolve())
-
-        await self.execute_knowledge_turn_with_review(
+        await self.execute_knowledge_turn(
             agent,
             template_name="knowledge/author_knowledge.j2",
             expected_tools=agent.curation_tools,
@@ -125,11 +111,10 @@ class SidecarKnowledgeSurveyWorkflow(
                 "screened_topics": list(self.checkpoint.screened_topics),
                 "cached_repos": list(self.checkpoint.cached_repos),
                 "cached_literature": list(self.checkpoint.cached_literature),
-                "credibility_and_probe_plan": self.checkpoint.credibility_and_probe_plan,
+                "credibility_plan": self.checkpoint.credibility_plan,
                 "literature_cache_dir": self.shared_cache.literature_dir.resolve(),
                 "repos_cache_dir": self.shared_cache.repos_dir.resolve(),
             },
-            evidence_paths=tuple(evidence_paths),
             register_lines=(
                 f"- Screened topics (`{len(self.checkpoint.screened_topics)}`): "
                 + ", ".join(self.checkpoint.screened_topics[:6]),
@@ -161,6 +146,8 @@ class SidecarKnowledgeSurveyWorkflow(
             tool_name="complete_survey_screening",
             active_step=SurveyStep.SURVEY_AND_SCREEN.value,
             target_dir=target_kb_dir,
+            draft_dir=target_kb_dir,
+            draft_overlay_dir=paired_overlay_dir,
             paired_overlay_dir=paired_overlay_dir,
             prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
             section_title="Multi-Source Survey & Credibility Screening",
@@ -189,6 +176,6 @@ class SidecarKnowledgeSurveyWorkflow(
             self.checkpoint.screened_topics = list(sc.topics)
             self.checkpoint.cached_repos = list(sc.cached_repos)
             self.checkpoint.cached_literature = list(sc.cached_literature)
-            self.checkpoint.credibility_and_probe_plan = sc.credibility_and_probe_plan
+            self.checkpoint.credibility_plan = sc.credibility_plan
             self.save_checkpoint()
         await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True)

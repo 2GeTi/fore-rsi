@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# State a Vendor-Neutral Parameterized Mechanism and Verified Payoff in the Title
+# State a Parameterized Mechanism and Verified Payoff in the Title
 
-Write one or two plain sentences summarizing the problem, core cross-platform mechanism, and three-tier applicability boundary so `rebuild_knowledge_index()` can build `index.md` directly from this opening paragraph (name a single vendor SKU in the title only when the entire card addresses a vendor-exclusive defect).
+Write one or two plain sentences summarizing the problem, core mechanism, and applicability boundary so `rebuild_knowledge_index()` can build `<category>/index.md` and top-level `index.md` directly from this opening paragraph.
 
 ## Motivation
 
@@ -13,7 +13,7 @@ Explain why this problem matters in real workloads, where naive or prior approac
 
 ## Applicability
 
-Stratify applicability into three clear layers: (1) the core mathematical, algorithmic, or systems invariant that holds across hardware vendors, frameworks, or isomorphic domains; (2) the hardware or workload parameters (such as warp/wavefront width, compute-unit count, cache bytes, Roofline ridge point, or batch scale) requiring recalibration via a sub-15-second probe on new targets; and (3) any true vendor, driver, compiler, or version-specific constraints plus negative-transfer counterexamples.
+Stratify applicability into three clear layers: (1) the core mathematical, algorithmic, or systems invariant that holds across hardware, frameworks, or isomorphic domains; (2) the hardware or workload parameters (such as warp/wavefront width, compute-unit count, cache bytes, Roofline ridge point, or batch scale) requiring recalibration on new targets; and (3) any true vendor, driver, compiler, or version-specific constraints plus negative-transfer counterexamples.
 
 ## Principles and Analysis
 
@@ -21,7 +21,7 @@ Open with a two-to-four-sentence mental model before introducing equations, fact
 
 ## Method and Implementation
 
-State module integration boundaries, hard correctness invariants, and a concise core interface skeleton of roughly 60 to 80 lines (exposing hardware or scale quantities as explicit function parameters rather than hardcoded single-machine literals) without dumping multi-hundred-line production source files or long file-path tables into this article. Store structured code coordinates in `./<slug>/code_refs.md` with pinned commits, relative paths, and symbol names on public packages, or workspace-relative paths and digests on private or session packages. Place multi-module reference code, operator kernels, or standalone probes under 15 seconds such as `./<slug>/verify_probe.py` in `./<slug>/` (with Apache-2.0 SPDX headers on public source files, zero filler stubs, and zero OS symlinks), and place private local companion files for a public card under Git-ignored `local/knowledge/<pkg>/<category>/<slug>/`.
+State module integration boundaries, hard correctness invariants, and a concise core interface skeleton of roughly 60 to 80 lines (exposing hardware or scale quantities as explicit parameters rather than hardcoded single-machine literals) without dumping multi-hundred-line production source files into this article. Store structured code coordinates in optional `./<slug>/code_refs.md` (always overwritten in place, never appended) with pinned commits, relative paths, and symbol names on public packages, or workspace-relative paths on private or session packages. Use `./<slug>/` optionally when a card benefits from real multi-module reference code, kernels, or standalone examples (with Apache-2.0 SPDX headers on public source files, zero filler stubs, and zero OS symlinks), and place private local companion files for a public card under Git-ignored `local/knowledge/<pkg>/<category>/<slug>/`.
 
 ```python
 def tiled_prefix_sum(values: list[float], tile_size: int) -> list[float]:
@@ -34,35 +34,19 @@ def tiled_prefix_sum(values: list[float], tile_size: int) -> list[float]:
             running += item
             out.append(running)
     return out
-
-
-def verify_invariants() -> None:
-    sample = [1.5, -0.5, 2.25, 0.75, -1.0]
-    assert tiled_prefix_sum(sample, tile_size=2) == [1.5, 1.0, 3.25, 4.0, 3.0]
-    assert tiled_prefix_sum([], tile_size=4) == []
-    try:
-        tiled_prefix_sum(sample, tile_size=0)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Expected ValueError on non-positive tile_size")
-
-
-if __name__ == "__main__":
-    verify_invariants()
 ```
 
 ## Experimental Setup
 
-Record the bounded empirical provenance where reported numbers were actually measured (task objective, dataset or load profile, problem scale, exact hardware SKU and software versions, and strong comparison baseline [1, 2]) without fabricating unmeasured platforms and without chronological node run logs.
+Record the bounded empirical provenance where reported numbers were actually measured (task objective, dataset or load profile, problem scale, exact hardware and software versions, and strong comparison baseline [1, 2]) without fabricating unmeasured platforms and without chronological node run logs. If a card is scouted from external primary sources before full session benchmarking, state that plainly here.
 
 ## Results and Boundaries
 
-Report quantitative deltas against strong baselines (distinguishing local empirical measurements from upstream paper or benchmark figures [1]), overhead costs, parameter recalibration rules across hardware or scale shifts, and regime crossover bounds.
+Report quantitative deltas against strong baselines (distinguishing local empirical measurements from upstream paper or benchmark figures [1]), overhead costs, parameter recalibration rules across hardware or scale shifts, and crossover bounds. State every failure boundary strictly as a conditioned hypothesis ("Under premise P, observed failure X because of mechanism Y; re-probe if P changes"), never as a permanent dead wall.
 
 ## Pitfalls and Troubleshooting
 
-Document subtle engineering failure modes [2], boundary guards, and physical disproof causes of falsified sibling variants.
+Document subtle engineering failure modes [2], boundary guards, and physical causes observed under specific premises for failed sibling variants so future runs know which premise must change before revisiting an idea.
 
 ## Related Work
 

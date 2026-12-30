@@ -257,38 +257,21 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_knowledge_turn' in tools:\n"
-        "            card_file = SESS_DIR / 'knowledge' / 'kernels' / 'tiled-sm80-ceiling.md'\n"
+        "            draft_dir = SESS_DIR / 'subworkflows' / 'sidecar-knowledge-live' / 'runtime' / 'workflow' / 'draft' / 'knowledge'\n"
+        "            card_file = draft_dir / 'kernels' / 'tiled-sm80-ceiling.md'\n"
         "            card_file.parent.mkdir(parents=True, exist_ok=True)\n"
         "            card_file.write_text(KB_BODY, encoding='utf-8')\n"
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
-        "            eval_json = pool.item_directory('1', pool.get('1').name) / 'artifacts' / 'eval.json'\n"
+        "            items = pool.list()\n"
+        "            target_item = next((it for it in reversed(items) if it.exploration_id == '1'), pool.get('0'))\n"
+        "            eval_json = pool.item_directory(str(target_item.exploration_id), target_item.name) / 'artifacts' / 'eval.json'\n"
         "            res = await client.call_tool('submit_knowledge_turn', {\n"
-        "                'summary': 'Distilled verified c16 shared-memory tiled epilogue card from node #1.',\n"
+        "                'summary': 'Distilled verified c16 shared-memory tiled epilogue card.',\n"
         "                'inspected_primary_paths': [str(eval_json)],\n"
         "            })\n"
         "            assert not tool_err(res), res\n"
         "            return\n\n"
-        "        if 'submit_knowledge_check' in tools and 'submit_publication_check' not in tools:\n"
-        "            card_file = SESS_DIR / 'knowledge' / 'kernels' / 'tiled-sm80-ceiling.md'\n"
-        "            res = await client.call_tool('submit_knowledge_check', {\n"
-        "                'approved': True,\n"
-        "                'independent_reconstruction': 'Verified 9-section card against node #1 raw artifacts/eval.json.',\n"
-        "                'inspected_primary_paths': [str(card_file)],\n"
-        "                'reason': 'Card prose, runnable code probe, and failure boundary match primary evidence.',\n"
-        "            })\n"
-        "            assert not tool_err(res), res\n"
-        "            return\n\n"
         "        if 'submit_publication_check' in tools:\n"
-        "            if 'submit_knowledge_check' in prompt and 'submit_knowledge_check' in tools:\n"
-        "                card_file = SESS_DIR / 'knowledge' / 'kernels' / 'tiled-sm80-ceiling.md'\n"
-        "                res = await client.call_tool('submit_knowledge_check', {\n"
-        "                    'approved': True,\n"
-        "                    'independent_reconstruction': 'Verified 9-section card against node #1 raw artifacts/eval.json.',\n"
-        "                    'inspected_primary_paths': [str(card_file)],\n"
-        "                    'reason': 'Card prose, runnable code probe, and failure boundary match primary evidence.',\n"
-        "                })\n"
-        "                assert not tool_err(res), res\n"
-        "                return\n"
         "            assert 'Here is the live on-disk picture for session' in prompt\n"
         "            assert 'Task Requirements (`shared/operator_intent.md`)' in prompt\n"
         "            assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
@@ -584,6 +567,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
 
         kb_dir = sess_dir / "knowledge"
         assert (kb_dir / "index.md").is_file()
+        assert (kb_dir / "kernels" / "index.md").is_file()
         assert (kb_dir / "kernels" / "tiled-sm80-ceiling.md").is_file()
         validate_knowledge_tree(kb_dir, source="session")
 
@@ -1341,9 +1325,7 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             assert lap_summary is not None
             assert lap_summary["slots_pinned_to_legacy_workflow"] == 1
             assert lap_summary["slots_on_active_workflow"] == 1
-            first_lap_hdr = build_status_header(
-                sess_dir, first_lap_summary=lap_summary
-            )
+            first_lap_hdr = build_status_header(sess_dir, first_lap_summary=lap_summary)
             assert "Active workflow-switch first-lap hypothesis" in first_lap_hdr
             assert "1 slot(s) currently run the new workflow" in first_lap_hdr
         finally:

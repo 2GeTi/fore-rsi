@@ -43,8 +43,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import remove_provisioned
 from .checker import (
     CheckerAgent,
     ConclusionValidator,
-    KnowledgeCheckVerdict,
-    KnowledgeReviewSpec,
     PublicationCandidateSpec,
     PublicationCheck,
     provision_verification_workspace,
@@ -190,22 +188,6 @@ class AttachedCheckerSidecar:
             checker.get_full_name(),
             checker.agent_runtime.agent_config.model,
         )
-
-    async def review_knowledge_turn(
-        self,
-        spec: KnowledgeReviewSpec,
-        *,
-        author: BaseAgent | None = None,
-    ) -> tuple[KnowledgeCheckVerdict, str, str | None]:
-        """Run a fresh cross-family blind `Checker` verification on a `knowledge-1` turn diff."""
-        await self.ensure_started(allow_natural_completion=True)
-        await self.sync_with_parent(self.parent.task.current_task)
-        checker, verdict = await self.execute_with_failover(
-            author=author,
-            run_fn=lambda c: c.verify_knowledge_turn(spec),
-            allow_natural_completion=True,
-        )
-        return verdict, checker.get_full_name(), checker.agent_runtime.agent_config.model
 
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
@@ -428,9 +410,7 @@ class AttachedCheckerSidecar:
     async def release_checker(self, checker: CheckerAgent) -> None:
         """Release a leased `CheckerAgent` and reclaim the sidecar if disabled."""
         sub_wf = self.subworkflow
-        became_idle = (
-            await sub_wf.release_checker_seat(checker) if sub_wf is not None else True
-        )
+        became_idle = await sub_wf.release_checker_seat(checker) if sub_wf is not None else True
         if (
             became_idle
             and not self.closing

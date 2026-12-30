@@ -414,9 +414,7 @@ def read_companion_sidecar_bundle(
         ckpt = read_json_object(
             sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
         )
-        states = read_json_object(
-            sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-        )
+        states = read_json_object(sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
         raw_mem_entries: list[Mapping[str, Any]] = [
             raw_m
             for raw_m in (
@@ -549,12 +547,13 @@ def read_companion_sidecar_bundle(
         elif family == "knowledge":
             kb_entries = KnowledgeStore(session_directory).list_session()
             card_count = len(kb_entries)
-            processed_ids: list[object] = (
-                raw_proc
-                if isinstance(ckpt, Mapping)
-                and isinstance(raw_proc := ckpt.get("processed_node_ids"), list)
-                else []
-            )
+            archived_count = 0
+            if isinstance(ckpt, Mapping):
+                raw_seen = ckpt.get("last_seen_settled_count")
+                if isinstance(raw_seen, int) and not isinstance(raw_seen, bool):
+                    archived_count = max(0, raw_seen)
+                elif isinstance(raw_proc := ckpt.get("processed_node_ids"), list):
+                    archived_count = len(raw_proc)
             settled_candidates = sum(
                 1
                 for it in items
@@ -564,7 +563,7 @@ def read_companion_sidecar_bundle(
             )
             deliveries["knowledge"] = card_count
             if settled_candidates > 0:
-                done_n = min(settled_candidates, len(processed_ids))
+                done_n = min(settled_candidates, archived_count)
                 notes["knowledge"] = (
                     f"已归档 {done_n}/{settled_candidates}"
                     if is_zh
@@ -791,12 +790,13 @@ class SidecarGraphPollCache:
                 )
             )
 
-        processed_ids = (
-            [str(x) for x in raw_ckpt.get("processed_node_ids", ()) if x is not None]
-            if isinstance(raw_ckpt, Mapping)
-            and isinstance(raw_ckpt.get("processed_node_ids"), list)
-            else []
-        )
+        archived_count = 0
+        if isinstance(raw_ckpt, Mapping):
+            raw_seen = raw_ckpt.get("last_seen_settled_count")
+            if isinstance(raw_seen, int) and not isinstance(raw_seen, bool):
+                archived_count = max(0, raw_seen)
+            elif isinstance(raw_proc := raw_ckpt.get("processed_node_ids"), list):
+                archived_count = len(raw_proc)
         settled_nodes = [
             it
             for it in target_items
@@ -805,7 +805,7 @@ class SidecarGraphPollCache:
             and it.status in ("mature", "retired", "rejected")
         ]
         mature_nodes = [it for it in settled_nodes if it.status == "mature"]
-        pending_batch = max(0, len(settled_nodes) - len(processed_ids))
+        pending_batch = max(0, len(settled_nodes) - archived_count)
 
         if origin_literal == "live":
             src_title = target_name or translate("Parent session", language)
@@ -816,10 +816,10 @@ class SidecarGraphPollCache:
                 else f"{len(target_items)} {translate('nodes', language)}"
             )
             src_status = (
-                f"已归档 {min(len(settled_nodes), len(processed_ids))}/{len(settled_nodes)} 节点"
+                f"已归档 {min(len(settled_nodes), archived_count)}/{len(settled_nodes)} 节点"
                 + (f"  待整理 {pending_batch}" if pending_batch > 0 else "")
                 if is_zh
-                else f"Curated {min(len(settled_nodes), len(processed_ids))}/{len(settled_nodes)} nodes"
+                else f"Curated {min(len(settled_nodes), archived_count)}/{len(settled_nodes)} nodes"
                 + (f"  {pending_batch} new" if pending_batch > 0 else "")
             )
             src_action = target_click_action

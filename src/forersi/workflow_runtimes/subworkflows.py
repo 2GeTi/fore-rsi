@@ -401,10 +401,17 @@ def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
             if isinstance(ckpt, Mapping):
-                for counter_key in ("review_number", "verification_number", "curation_turn_number"):
+                for counter_key in (
+                    "review_number",
+                    "verification_number",
+                    "curation_turn_number",
+                    "last_seen_settled_count",
+                ):
                     val = ckpt.get(counter_key)
                     if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                         return True
+                if ckpt.get("opening_pioneer_done") is True:
+                    return True
                 for list_key in ("processed_node_ids", "retired_records"):
                     raw_col = ckpt.get(list_key)
                     if raw_col:

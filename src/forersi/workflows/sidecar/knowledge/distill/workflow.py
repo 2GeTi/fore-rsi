@@ -17,8 +17,8 @@ from ..agents import (
     KnowledgeAgent,
     KnowledgeCheckpointBase,
     KnowledgeWorkflowBase,
+    collect_primary_node_coordinates,
 )
-from ..dossier import write_empirical_dossier
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
 __all__ = ["SidecarKnowledgeDistillCheckpoint", "SidecarKnowledgeDistillWorkflow"]
@@ -33,12 +33,11 @@ class SidecarKnowledgeDistillCheckpoint(KnowledgeCheckpointBase):
 class SidecarKnowledgeDistillWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeDistillCheckpoint, KnowledgeAgent]
 ):
-    """Distill `--reference` session `0..N` all-role evidence into a 5-tier knowledge package and exit."""
+    """Distill `--reference` session primary evidence into a 5-tier knowledge package and exit."""
 
     workflow_name = "sidecar-knowledge-distill"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
     checkpoint_cls = SidecarKnowledgeDistillCheckpoint
-    knowledge_review_mode = "distill"
     session_concluded_reason = "Reference knowledge distillation completed."
 
     def __init__(
@@ -55,44 +54,38 @@ class SidecarKnowledgeDistillWorkflow(
         super().__init__(config, session_directory, cache_directory=cache_directory)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Distill `--reference` sessions once into `target_knowledge_dir`, verify via `Checker`, and exit."""
+        """Distill `--reference` sessions once via private draft into `target_knowledge_dir` and exit."""
         ref_dirs = self.resolve_all_reference_session_dirs()
-        if (resumed := await self.resume_pending_blind_review()) is not None:
-            _, resumed_outcome = resumed
-            if resumed_outcome.approved:
-                async with self._steering_lock:
-                    self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
-                    self.save_checkpoint()
-                return
-        target_kb_dir = self.resolve_target_knowledge_dir()
-        dossier_file = self.workflow_runtime_directory / "dossiers" / "distill-reference-dossier.md"
-        dossier_path, evidence_paths = await asyncio.to_thread(
-            write_empirical_dossier,
-            dossier_file,
-            target_sessions=ref_dirs,
-            target_knowledge_dir=target_kb_dir,
-            mode_label="distill",
-        )
         ref_kb_dirs = [
             (rdir / "knowledge").resolve() for rdir in ref_dirs if (rdir / "knowledge").is_dir()
         ]
+        primary_lines: list[str] = []
+        record_lines: list[str] = []
+        for rdir in ref_dirs:
+            p_lines, r_lines = await asyncio.to_thread(
+                collect_primary_node_coordinates,
+                rdir,
+                max_recent=20,
+            )
+            if p_lines:
+                primary_lines.append(f"Session `{rdir.name}` (`{rdir}`):")
+                primary_lines.extend(p_lines)
+            if r_lines:
+                record_lines.append(f"Session `{rdir.name}`:")
+                record_lines.extend(r_lines)
+
         agent = await self.ensure_lead_member(workspace_id)
-        outcome = await self.execute_knowledge_turn_with_review(
+        await self.execute_knowledge_turn(
             agent,
             template_name="knowledge/distill_reference.j2",
             prompt_context={
                 "reference_session_dirs": list(ref_dirs),
                 "reference_knowledge_dirs": ref_kb_dirs,
-                "dossier_path": dossier_path,
+                "primary_node_lines": primary_lines,
+                "record_claim_lines": record_lines,
             },
-            dossier_path=dossier_path,
-            evidence_paths=(*evidence_paths, *ref_kb_dirs),
-            register_lines=(
-                f"- Reference session(s): {', '.join(f'`{d}`' for d in ref_dirs)}",
-                f"- Dossier on disk: `{dossier_path}`",
-            ),
+            register_lines=(f"- Reference session(s): {', '.join(f'`{d}`' for d in ref_dirs)}",),
         )
-        if outcome.approved:
-            async with self._steering_lock:
-                self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
-                self.save_checkpoint()
+        async with self._steering_lock:
+            self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
+            self.save_checkpoint()

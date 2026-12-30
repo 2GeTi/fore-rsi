@@ -293,10 +293,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
             ),
         )
-        self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(
-            self,
-            checker_sidecar=self.checker_sidecar,
-        )
+        self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(self)
         self.experiments = ExperimentLeaseTable(self)
         self.explorers = ExplorerPoolDriver(self)
         self._active_pool_workspace_id: str | None = None
@@ -850,7 +847,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         ckpt_data = self.checkpoint.model_dump(mode="json")
         policy = resolve_exploration_cadence_policy(
             self.session_directory,
-            revision_payload=rev.task_submission.model_dump(mode="json") if rev is not None else None,
+            revision_payload=rev.task_submission.model_dump(mode="json")
+            if rev is not None
+            else None,
             revision_number=rev.revision_number if rev is not None else 0,
             checkpoint_data=ckpt_data,
         )
@@ -3123,8 +3122,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         eff_exec_mode = report.execution_mode or item.execution_mode
         has_comparable_rows = any(
-            m.status in ("valid", "reference") and m.value is not None
-            for m in report.measurements
+            m.status in ("valid", "reference") and m.value is not None for m in report.measurements
         )
         has_failed_rows = any(m.status == "failed" for m in report.measurements)
         if (

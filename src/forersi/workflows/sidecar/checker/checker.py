@@ -42,13 +42,6 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
-from forersi.workflow_runtimes.knowledge.store import (
-    IGNORED_KNOWLEDGE_ASSET_NAMES,
-    LOCAL_OVERLAY_SNAPSHOT_PREFIX,
-    KnowledgeTurnDiff,
-    cleanup_knowledge_bytecode_artifacts,
-    verify_knowledge_turn_precheck,
-)
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
     READ_TOOL_TOKENS,
     count_member_tool_breakdown,
@@ -70,7 +63,6 @@ if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
 type RejectionKind = Literal["none", "prose_only", "premise_or_bloat"]
-type KnowledgeReviewMode = Literal["live", "distill", "survey"]
 type ConclusionValidator = Callable[[ExplorationItem, Sequence[str], bool, str], None]
 
 __all__ = [
@@ -80,9 +72,6 @@ __all__ = [
     "CheckerAgent",
     "ConclusionValidator",
     "CoordinatorAgent",
-    "KnowledgeCheckVerdict",
-    "KnowledgeReviewMode",
-    "KnowledgeReviewSpec",
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
@@ -117,19 +106,6 @@ class PublicationCandidateSpec:
     requested_adopted_conditions: tuple[str, ...]
     author_claim_headline: str
     verification_workspace: Path | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class KnowledgeReviewSpec:
-    """Immutable inputs describing one in-place `knowledge-1` turn submitted for blind `Checker` review."""
-
-    mode: KnowledgeReviewMode
-    target_knowledge_dir: Path
-    turn_diff: KnowledgeTurnDiff
-    author_summary: str
-    evidence_paths: tuple[Path, ...] = ()
-    dossier_path: Path | None = None
-    overlay_knowledge_dir: Path | None = None
 
 
 class PublicationVerdict(BaseModel):
@@ -208,23 +184,6 @@ class ReferenceCheckDecision(BaseModel):
     reason: RequiredText
 
 
-class KnowledgeCheckVerdict(BaseModel):
-    """Blind verification verdict on a `knowledge-1` add/edit/merge/delete turn."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    approved: bool
-    inspected_primary_paths: list[RequiredText] = Field(min_length=1)
-    independent_reconstruction: RequiredText = Field(
-        description=(
-            "Concise summary of the primary artifacts/sources verified on disk, whether Sections 4-6 "
-            "and prose craft met `code_quality.md` and `ui_and_copy.md`, and whether any disproved "
-            "existing cards were revised or deleted accurately."
-        )
-    )
-    reason: RequiredText
-
-
 @dataclass(slots=True)
 class _PublicationReviewRequest:
     """Request-scoped immutable candidate specs and verdict sink for one `verify_publication_batch` call."""
@@ -239,16 +198,6 @@ class _ReferenceReviewRequest:
     """Request-scoped verdict sink for one `verify_reference_adoption` call."""
 
     decision: ReferenceCheckDecision | None = None
-
-
-@dataclass(slots=True)
-class _KnowledgeReviewRequest:
-    """Request-scoped spec and verdict sink for one `verify_knowledge_turn` call."""
-
-    spec: KnowledgeReviewSpec
-    verdict: KnowledgeCheckVerdict | None = None
-    probe_precheck_error: str = ""
-    executed_companion_probes: tuple[str, ...] = ()
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -335,10 +284,6 @@ class CheckerAgent(BaseAgent):
         step="check_publication",
         tools=frozenset({"submit_publication_check"}),
     )
-    knowledge_tools = ExpectedToolCalls(
-        step="check_knowledge",
-        tools=frozenset({"submit_knowledge_check"}),
-    )
 
     def __init__(
         self,
@@ -352,12 +297,10 @@ class CheckerAgent(BaseAgent):
         self._review_lock = asyncio.Lock()
         self._active_publication_request: _PublicationReviewRequest | None = None
         self._active_reference_request: _ReferenceReviewRequest | None = None
-        self._active_knowledge_request: _KnowledgeReviewRequest | None = None
 
         tools = [
             register_agent_tool(self.submit_reference_check),
             register_agent_tool(self.submit_publication_check),
-            register_agent_tool(self.submit_knowledge_check),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
@@ -380,16 +323,13 @@ class CheckerAgent(BaseAgent):
         timeout_int = max(1, round(timeout_seconds))
         if self._active_publication_request is not None or step == self.publication_tools.step:
             tool_name = "submit_publication_check"
-            ids = sorted(self._active_publication_request.specs) if self._active_publication_request else []
+            ids = (
+                sorted(self._active_publication_request.specs)
+                if self._active_publication_request
+                else []
+            )
             target_clause = (
                 f" for candidate(s) {', '.join(f'`#{cid}`' for cid in ids)}" if ids else ""
-            )
-        elif self._active_knowledge_request is not None or step == self.knowledge_tools.step:
-            tool_name = "submit_knowledge_check"
-            target_clause = (
-                f" for `{self._active_knowledge_request.spec.target_knowledge_dir}`"
-                if self._active_knowledge_request is not None
-                else ""
             )
         elif self._active_reference_request is not None or step == self.reference_tools.step:
             tool_name = "submit_reference_check"
@@ -466,18 +406,6 @@ class CheckerAgent(BaseAgent):
                         for cid, spec in self._active_publication_request.specs.items()
                         if spec.verification_workspace is not None
                     },
-                }
-            )
-        elif self._active_knowledge_request is not None:
-            kb_spec = self._active_knowledge_request.spec
-            target_summary.update(
-                {
-                    "review_kind": "knowledge",
-                    "mode": kb_spec.mode,
-                    "target_knowledge_dir": str(kb_spec.target_knowledge_dir),
-                    "added": list(kb_spec.turn_diff.added),
-                    "modified": list(kb_spec.turn_diff.modified),
-                    "removed": list(kb_spec.turn_diff.removed),
                 }
             )
         elif self._active_reference_request is not None:
@@ -678,9 +606,7 @@ class CheckerAgent(BaseAgent):
                     "parent_coordinates": diff_coords["parent_coordinates"],
                     "changed_files_summary": diff_coords["changed_files_summary"],
                     "changed_file_coordinates": diff_coords["changed_file_coordinates"],
-                    "baseline_changed_files_summary": diff_coords[
-                        "baseline_changed_files_summary"
-                    ],
+                    "baseline_changed_files_summary": diff_coords["baseline_changed_files_summary"],
                     "baseline_changed_file_coordinates": diff_coords[
                         "baseline_changed_file_coordinates"
                     ],
@@ -864,129 +790,6 @@ class CheckerAgent(BaseAgent):
                 if self._active_reference_request is request:
                     self._active_reference_request = None
 
-    async def verify_knowledge_turn(self, spec: KnowledgeReviewSpec) -> KnowledgeCheckVerdict:
-        """Run a fresh zero-context blind check on an in-place `knowledge-1` add/edit/merge/delete turn."""
-        async with self._review_lock:
-            target_dir = self.workflow.resolve_target_session_dir()
-            local_intent_path, steering_feedback = await self.workflow.acquire_steering_context(
-                self,
-                target_dir,
-            )
-            await self._prepare_fresh_blind_conversation()
-            request = _KnowledgeReviewRequest(spec=spec)
-            self._active_knowledge_request = request
-            self.refresh_system_prompt()
-            self.sync_accessible_directories()
-            try:
-                claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
-                claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                safe_agent = (
-                    "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in self.agent_name)
-                    or "checker"
-                )
-                claim_file = (claims_dir / f"knowledge-{spec.mode}-{safe_agent}-claim.md").resolve()
-                write_private_text(
-                    claim_file,
-                    (
-                        f"# Untrusted Knowledge Turn Summary (`{spec.mode}`)\n\n"
-                        "Verify every modified or deleted card directly against raw `artifacts/`, "
-                        "workspace diffs, or primary cached papers/repositories before reading this summary.\n\n"
-                        f"{spec.author_summary.strip() or '(none supplied)'}\n"
-                    ),
-                )
-                diff_file = (claims_dir / f"knowledge-{spec.mode}-{safe_agent}-turn.diff").resolve()
-                write_private_text(diff_file, (spec.turn_diff.unified_diff or "").rstrip() + "\n")
-                standards = ", ".join(
-                    f"`{p}`"
-                    for p in resolve_principle_paths(
-                        ("code_review", "ui_copy", "code_style", "eval")
-                    )
-                )
-                touched_files = await asyncio.to_thread(
-                    _collect_touched_knowledge_files,
-                    spec.target_knowledge_dir,
-                    (*spec.turn_diff.added, *spec.turn_diff.modified),
-                    overlay_knowledge_dir=spec.overlay_knowledge_dir,
-                )
-                active_overlay_dir = (
-                    spec.overlay_knowledge_dir.resolve()
-                    if (
-                        spec.overlay_knowledge_dir is not None
-                        and spec.overlay_knowledge_dir.is_dir()
-                    )
-                    else None
-                )
-                changed_rels = (*spec.turn_diff.added, *spec.turn_diff.modified)
-                executed_probes: tuple[str, ...] = ()
-                probe_precheck_error = ""
-                if spec.target_knowledge_dir.is_dir() and changed_rels:
-                    try:
-                        _, executed_probes = await asyncio.to_thread(
-                            verify_knowledge_turn_precheck,
-                            spec.target_knowledge_dir,
-                            overlay_root=active_overlay_dir,
-                            changed_rel_paths=changed_rels,
-                        )
-                    except ValueError as precheck_err:
-                        probe_precheck_error = str(precheck_err)
-                request.probe_precheck_error = probe_precheck_error
-                request.executed_companion_probes = executed_probes
-                prompt = self.workflow.render_role_prompt(
-                    "checker/verify_knowledge.j2",
-                    {
-                        "mode": spec.mode,
-                        "target_session_directory": target_dir,
-                        "target_knowledge_dir": spec.target_knowledge_dir.resolve(),
-                        "overlay_knowledge_dir": active_overlay_dir,
-                        "operator_intent_path": operator_intent_file_path(target_dir),
-                        "local_operator_intent_path": local_intent_path,
-                        "steering_feedback": steering_feedback,
-                        "standards_text": standards,
-                        "added_paths": list(spec.turn_diff.added),
-                        "modified_paths": list(spec.turn_diff.modified),
-                        "deleted_paths": list(spec.turn_diff.removed),
-                        "touched_files": touched_files,
-                        "executed_companion_probes": list(executed_probes),
-                        "probe_precheck_error": probe_precheck_error,
-                        "diff_file_path": diff_file,
-                        "dossier_path": spec.dossier_path,
-                        "evidence_paths": [p.resolve() for p in spec.evidence_paths if p.exists()],
-                        "claim_file_path": claim_file,
-                        "tool": "submit_knowledge_check",
-                    },
-                )
-                ok = await self.request_submission(
-                    prompt,
-                    self.knowledge_tools,
-                    retry_prompt=(
-                        "Your visible blind-review analysis is already in context: call "
-                        "`submit_knowledge_check` directly now without repeating your prose."
-                    ),
-                )
-                if not ok or request.verdict is None:
-                    raise AgentStepSubmissionError(
-                        f"{self.get_full_name()} did not call `submit_knowledge_check`.",
-                        agent=self,
-                        step=self.knowledge_tools.step,
-                    )
-                await self.workflow.commit_consumed_steering_feedback(
-                    steering_feedback,
-                    checker=self,
-                )
-                return request.verdict
-            finally:
-                if self._active_knowledge_request is request:
-                    self._active_knowledge_request = None
-                await asyncio.to_thread(
-                    cleanup_knowledge_bytecode_artifacts,
-                    spec.target_knowledge_dir,
-                )
-                if spec.overlay_knowledge_dir is not None and spec.overlay_knowledge_dir.is_dir():
-                    await asyncio.to_thread(
-                        cleanup_knowledge_bytecode_artifacts,
-                        spec.overlay_knowledge_dir,
-                    )
-
     async def submit_reference_check(
         self,
         *,
@@ -1004,65 +807,6 @@ class CheckerAgent(BaseAgent):
             raise ToolError(str(error)) from error
         active_req.decision = decision
         return {"recorded": True, "approved": decision.approved}
-
-    async def submit_knowledge_check(
-        self,
-        *,
-        approved: bool,
-        inspected_primary_paths: list[str],
-        independent_reconstruction: str,
-        reason: str,
-    ) -> dict[str, object]:
-        """Submit the blind verification decision for an in-place `knowledge-1` turn."""
-        self.require_tool_submission("submit_knowledge_check")
-        active_req = self._active_knowledge_request
-        if active_req is None:
-            raise ToolError("No active knowledge verification turn is bound on this Checker.")
-        try:
-            verdict = KnowledgeCheckVerdict(
-                approved=approved,
-                inspected_primary_paths=inspected_primary_paths,
-                independent_reconstruction=independent_reconstruction,
-                reason=reason,
-            )
-        except ValidationError as error:
-            raise ToolError(str(error)) from error
-        for raw_path in verdict.inspected_primary_paths:
-            if not Path(raw_path).expanduser().exists():
-                raise ToolError(
-                    f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
-                )
-        if verdict.approved:
-            if active_req.probe_precheck_error:
-                raise ToolError(
-                    "Cannot approve knowledge turn while deterministic `<15s` probe or tree "
-                    f"verification failed: {active_req.probe_precheck_error}"
-                )
-            spec = active_req.spec
-            changed_rels = (*spec.turn_diff.added, *spec.turn_diff.modified)
-            if spec.target_knowledge_dir.is_dir() and changed_rels:
-                active_overlay_dir = (
-                    spec.overlay_knowledge_dir.resolve()
-                    if (
-                        spec.overlay_knowledge_dir is not None
-                        and spec.overlay_knowledge_dir.is_dir()
-                    )
-                    else None
-                )
-                try:
-                    await asyncio.to_thread(
-                        verify_knowledge_turn_precheck,
-                        spec.target_knowledge_dir,
-                        overlay_root=active_overlay_dir,
-                        changed_rel_paths=changed_rels,
-                    )
-                except ValueError as precheck_err:
-                    raise ToolError(
-                        "Cannot approve knowledge turn: `<15s` companion probe or tree check "
-                        f"failed ({precheck_err})."
-                    ) from precheck_err
-        active_req.verdict = verdict
-        return {"recorded": True, "approved": verdict.approved}
 
     async def submit_publication_check(
         self,
@@ -1140,7 +884,10 @@ class CheckerAgent(BaseAgent):
                             "mutable cache/KV flush and workload output conservation."
                         )
                     local_roots = [cand_dir, target_dir]
-                    if cand_item.code_workspace_path and Path(cand_item.code_workspace_path).is_dir():
+                    if (
+                        cand_item.code_workspace_path
+                        and Path(cand_item.code_workspace_path).is_dir()
+                    ):
                         local_roots.append(Path(cand_item.code_workspace_path).resolve())
                     try:
                         validate_local_evidence(
@@ -1329,7 +1076,9 @@ def extract_inspected_file_clues(
         try:
             text = tx_path.read_text(encoding="utf-8", errors="replace")
         except OSError as error:
-            logger.warning("Could not read Checker transcript {} for timeout clues: {}", tx_path, error)
+            logger.warning(
+                "Could not read Checker transcript {} for timeout clues: {}", tx_path, error
+            )
             continue
         for raw_line in text.splitlines():
             if len(clues) >= limit:
@@ -1365,66 +1114,13 @@ def extract_inspected_file_clues(
                 for block in blocks:
                     if not isinstance(block, dict):
                         continue
-                    if block.get("type") in {"tool_use", "toolCall", "function_call"} and isinstance(
-                        block.get("name"), str
-                    ):
+                    if block.get("type") in {
+                        "tool_use",
+                        "toolCall",
+                        "function_call",
+                    } and isinstance(block.get("name"), str):
                         _inspect_tool_call(
                             block["name"],
                             block.get("input") or block.get("arguments"),
                         )
     return tuple(clues)
-
-
-def _append_companion_tree_files(
-    companion_dir: Path,
-    touched_map: dict[Path, None],
-) -> None:
-    if not companion_dir.is_dir() or companion_dir.is_symlink():
-        return
-    for asset in sorted(companion_dir.rglob("*")):
-        rel_parts = asset.relative_to(companion_dir).parts
-        if any(
-            part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc") for part in rel_parts
-        ):
-            continue
-        if asset.is_file() and not asset.is_symlink():
-            touched_map[asset.resolve()] = None
-
-
-def _collect_touched_knowledge_files(
-    target_knowledge_dir: Path,
-    relative_paths: Sequence[str],
-    *,
-    overlay_knowledge_dir: Path | None = None,
-) -> list[Path]:
-    """Resolve touched knowledge articles plus companion files across `<slug>/` and `local/` overlay."""
-    resolved_kb_dir = target_knowledge_dir.resolve()
-    resolved_overlay_dir = (
-        overlay_knowledge_dir.resolve(strict=False) if overlay_knowledge_dir is not None else None
-    )
-    touched_map: dict[Path, None] = {}
-    for rel in relative_paths:
-        if rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
-            if resolved_overlay_dir is None:
-                continue
-            ov_rel = rel.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
-            ov_candidate = (resolved_overlay_dir / ov_rel).resolve()
-            if ov_candidate.is_file() and not ov_candidate.is_symlink():
-                touched_map[ov_candidate] = None
-            ov_parts = Path(ov_rel).parts
-            if len(ov_parts) >= 2:
-                paired_card = (resolved_kb_dir / ov_parts[0] / f"{ov_parts[1]}.md").resolve()
-                if paired_card.is_file() and not paired_card.is_symlink():
-                    touched_map[paired_card] = None
-            continue
-
-        candidate = (resolved_kb_dir / rel).resolve()
-        if not candidate.is_file() or candidate.is_symlink():
-            continue
-        touched_map[candidate] = None
-        if candidate.suffix == ".md" and candidate.parent != resolved_kb_dir:
-            _append_companion_tree_files(candidate.with_suffix(""), touched_map)
-            if resolved_overlay_dir is not None:
-                rel_stem = candidate.relative_to(resolved_kb_dir).with_suffix("")
-                _append_companion_tree_files(resolved_overlay_dir / rel_stem, touched_map)
-    return list(touched_map)

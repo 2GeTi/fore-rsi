@@ -94,8 +94,8 @@ from forersi.workflow_runtimes.monitoring.session_monitor import (
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
 from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
+from forersi.workflows.sidecar.knowledge.live.workflow import count_settled_nodes
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
 from . import KNOWLEDGE_DIR, PROMPTS_DIR
@@ -1818,14 +1818,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         return tuple(live_dirs) if live_dirs else (managed[-1],)
 
     def _has_unprocessed_outer_empirical_nodes(self) -> bool:
-        """Return `True` when outer `RsiDefaultWorkflow` has settled non-baseline workflow candidates awaiting curation."""
-        settled_ids = collect_settled_empirical_node_ids(self.exploration_pool.list())
-        if not settled_ids:
+        """Return `True` when outer `RsiDefaultWorkflow` has newly settled candidates awaiting curation."""
+        settled_count = count_settled_nodes(self.exploration_pool.list())
+        if settled_count <= 0:
             return False
         sub_wf = self.knowledge_live_sidecar.subworkflow
         if sub_wf is not None:
-            done_ids = set(sub_wf.checkpoint.processed_node_ids)
-            return any(nid not in done_ids for nid in settled_ids)
+            return settled_count > sub_wf.checkpoint.last_seen_settled_count
         ckpt_file = (
             self.session_directory
             / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
@@ -1837,11 +1836,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         if ckpt_file.is_file():
             with suppress(OSError, ValueError, TypeError):
                 raw = json.loads(ckpt_file.read_text(encoding="utf-8"))
-                if isinstance(raw, Mapping) and isinstance(
-                    proc := raw.get("processed_node_ids"), list
-                ):
-                    done_ids = {str(x).strip() for x in proc if str(x).strip()}
-                    return any(nid not in done_ids for nid in settled_ids)
+                if isinstance(raw, Mapping):
+                    seen = raw.get("last_seen_settled_count")
+                    if isinstance(seen, int) and not isinstance(seen, bool):
+                        return settled_count > seen
+                    if isinstance(proc := raw.get("processed_node_ids"), list):
+                        return settled_count > len(proc)
         return True
 
     def request_knowledge_curation_flush(

@@ -548,16 +548,24 @@ class WorkflowRunner:
             )
             checkpoint = read_json_object(checkpoint_file)
             if checkpoint is not None:
-                if (
-                    "active_inner_session" in checkpoint
-                    or "managed_inner_sessions" in checkpoint
-                ):
+                if "active_inner_session" in checkpoint or "managed_inner_sessions" in checkpoint:
                     return "rsi-default"
-                if "processed_node_ids" in checkpoint and "knowledge_name" in checkpoint:
+                if (
+                    "opening_pioneer_done" in checkpoint
+                    or "last_seen_settled_count" in checkpoint
+                    or "processed_node_ids" in checkpoint
+                ) and "knowledge_name" in checkpoint:
                     return "sidecar-knowledge-live"
-                if "survey_screening_completed" in checkpoint:
+                if (
+                    "screening_completed" in checkpoint
+                    or "survey_screening_completed" in checkpoint
+                ):
                     return "sidecar-knowledge-survey"
-                if "target_knowledge_dir" in checkpoint and "knowledge_name" in checkpoint:
+                if (
+                    "distilled_session_dirs" in checkpoint
+                    or "output_target_dir" in checkpoint
+                    or "target_knowledge_dir" in checkpoint
+                ) and "knowledge_name" in checkpoint:
                     return "sidecar-knowledge-distill"
                 if "active_candidate_id" in checkpoint:
                     return "forersi-maintain"
