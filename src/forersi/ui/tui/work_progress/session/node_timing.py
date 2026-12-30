@@ -102,6 +102,7 @@ class ActivityIndex:
     closed_exploring: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     multi_exploring: Mapping[str, float] = field(default_factory=dict)
     closed_measuring: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
+    closed_lead_measuring: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     closed_inline_measuring: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     closed_review: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     multi_review: Mapping[str, float] = field(default_factory=dict)
@@ -150,6 +151,7 @@ class SessionPhaseTimingContext:
     closed_exploring_by_node: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     multi_exploring_credit_by_node: Mapping[str, float] = field(default_factory=dict)
     closed_measuring_by_node: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
+    closed_lead_measuring_by_node: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     closed_inline_measuring_by_node: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     closed_review_by_node: Mapping[str, tuple[_Iv, ...]] = field(default_factory=dict)
     multi_review_credit_by_node: Mapping[str, float] = field(default_factory=dict)
@@ -251,6 +253,7 @@ def index_activity_records(
     exp_iv: dict[str, list[_Iv]] = defaultdict(list)
     exp_m: dict[str, float] = defaultdict(float)
     meas_iv: dict[str, list[_Iv]] = defaultdict(list)
+    lead_meas_iv: dict[str, list[_Iv]] = defaultdict(list)
     in_iv: dict[str, list[_Iv]] = defaultdict(list)
     rev_iv: dict[str, list[_Iv]] = defaultdict(list)
     rev_m: dict[str, float] = defaultdict(float)
@@ -277,6 +280,10 @@ def index_activity_records(
                 tgt[r.node_ids[0]] = merge_closed_active_work_interval(
                     tgt[r.node_ids[0]], r.start_seconds, r.end_seconds
                 )
+            elif r.step != "inline_fast_screen":
+                lead_meas_iv[r.node_ids[0]] = merge_closed_active_work_interval(
+                    lead_meas_iv[r.node_ids[0]], r.start_seconds, r.end_seconds
+                )
             continue
         elif kind in _EXP_KINDS:
             iv_map, m_map = exp_iv, exp_m
@@ -295,6 +302,7 @@ def index_activity_records(
         {k: tuple(v) for k, v in exp_iv.items()},
         dict(exp_m),
         {k: tuple(v) for k, v in meas_iv.items()},
+        {k: tuple(v) for k, v in lead_meas_iv.items()},
         {k: tuple(v) for k, v in in_iv.items()},
         {k: tuple(v) for k, v in rev_iv.items()},
         dict(rev_m),
@@ -414,6 +422,7 @@ def build_phase_timing_context(
         activity_index.closed_exploring,
         activity_index.multi_exploring,
         activity_index.closed_measuring,
+        activity_index.closed_lead_measuring,
         activity_index.closed_inline_measuring,
         activity_index.closed_review,
         activity_index.multi_review,
@@ -765,6 +774,7 @@ def resolve_node_phase_timings(
 
     c_exp = list(context.closed_exploring_by_node.get(eid, ()))
     c_meas = context.closed_measuring_by_node.get(eid, ())
+    c_lead_meas = context.closed_lead_measuring_by_node.get(eid, ())
     c_in = context.closed_inline_measuring_by_node.get(eid, ())
     c_rev = list(context.closed_review_by_node.get(eid, ()))
     lease, live_s = context.active_leases_by_node.get(eid), live_active_seconds
@@ -861,7 +871,16 @@ def resolve_node_phase_timings(
     if item.status == "experimenting" and not standby:
         prior = _completed_round_secs(item, c_exp, c_meas, c_in, exclude_open=True)
         run = _live_lease_elapsed(
-            lease, item, c_exp, c_meas, turns, context, show_live_progress, live_s, now_epoch
+            lease,
+            item,
+            c_exp,
+            c_meas,
+            c_lead_meas,
+            turns,
+            context,
+            show_live_progress,
+            live_s,
+            now_epoch,
         )
         run_f = prior + run
         est_exp = (
@@ -1041,6 +1060,7 @@ def _live_lease_elapsed(
     item: ExplorationItem,
     c_exp: Sequence[_Iv],
     c_meas: Sequence[_Iv],
+    c_lead_meas: Sequence[_Iv],
     turns: Sequence[tuple[ActiveNodePhase, float]],
     ctx: SessionPhaseTimingContext,
     live: bool,
@@ -1057,12 +1077,17 @@ def _live_lease_elapsed(
         is not None
     ):
         return v
-    if (ms := [ts for ph, ts in turns if ph == "experimenting"]) and live_s is not None:
-        return max(0.0, live_s - min(ms))
-    if c_meas:
-        last_e = c_exp[-1][1] if c_exp else 0.0
-        if post := [(s, e) for s, e in c_meas if s >= last_e - 1.0]:
-            return max(0.0, (live_s if (live and live_s is not None) else post[-1][1]) - post[0][0])
+    last_e = c_exp[-1][1] if c_exp else 0.0
+    post = [iv for iv in (*c_meas, *c_lead_meas) if iv[0] >= last_e - 1.0]
+    starts = [ts for ph, ts in turns if ph == "experimenting"]
+    if post:
+        starts.append(min(s for s, _ in post))
+    if starts and live and live_s is not None:
+        return max(0.0, live_s - min(starts))
+    if post:
+        return max(0.0, max(e for _, e in post) - min(s for s, _ in post))
+    if starts and live_s is not None:
+        return max(0.0, live_s - min(starts))
     if live and live_s is not None:
         fb = (
             float(item.active_work_started_at_seconds)
