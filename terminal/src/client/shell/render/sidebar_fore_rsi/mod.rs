@@ -33,10 +33,9 @@ pub(in crate::client::shell) use controls::{
 };
 use controls::{
     effective_viewed_inner_session, parse_inner_catalog, root_session_dir_for, token,
-    InnerCatalogEntry, AGENT_SEAT_TOOL_CALLS_METADATA_KEY, AGENT_STATE_METADATA_KEY,
-    AGENT_TOOL_CALLS_METADATA_KEY, AGENT_WAIT_TARGET_METADATA_KEY, ENTRY_TOKEN, GROUP_ORDER_TOKEN,
-    GROUP_TOKEN, INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY, INNER_SESSION_TOKEN,
-    LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
+    InnerCatalogEntry, AGENT_STATE_METADATA_KEY, AGENT_WAIT_TARGET_METADATA_KEY, ENTRY_TOKEN,
+    GROUP_ORDER_TOKEN, GROUP_TOKEN, INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY,
+    INNER_SESSION_TOKEN, LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
     brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
@@ -63,8 +62,9 @@ const MEMBER_STATE_GAP: u16 = 1;
 /// Sidebar-wide column that every member's state word (`运行中`, `paused`) starts at.
 ///
 /// Appending the state right after each name made the words jump left and right with name
-/// length. One shared column keeps them aligned; full words are used when every name still fits
-/// beside them, otherwise the compact words (`运行`, `quota out`) leave more room for names.
+/// length. One shared column keeps them aligned; Chinese states use uniform 3-character (6-cell)
+/// words across all widths, while English switches from full words to compact words (`quota out`)
+/// when needed to leave more room for names.
 #[derive(Clone, Copy, Default)]
 struct MemberStateColumn {
     width: u16,
@@ -105,13 +105,10 @@ impl MemberStateColumn {
             let min_w = u16::try_from(min_member_label_budget(label))
                 .unwrap_or(4)
                 .min(label_w);
-            let steps_extra = member_tool_calls(*member).map_or(0, |steps| {
-                1u16.saturating_add(display_width(&steps.to_string()))
-            });
             if !*inner_rail {
                 min_names.push((name_x, min_w));
             }
-            names.push((name_x, label_w.saturating_add(steps_extra)));
+            names.push((name_x, label_w));
         }
         let fits_all = |items: &[(u16, u16)], column_width: u16| {
             let reserved = column_width.saturating_add(MEMBER_STATE_GAP);
@@ -181,7 +178,6 @@ struct Member<'a> {
     agent: Option<&'a ClientShellAgent>,
     tab_label: Option<&'a str>,
     seat_label_override: Option<&'a str>,
-    accumulated_steps: Option<u64>,
 }
 
 impl<'a> Member<'a> {
@@ -913,7 +909,6 @@ fn navigation_rows<'a>(
             agent: agents.get(pane.pane_id.as_str()).copied(),
             tab_label: None,
             seat_label_override: None,
-            accumulated_steps: None,
         };
         if let Some(inner_name) = member.token(INNER_SESSION_TOKEN).filter(|s| !s.is_empty()) {
             if member.token(VIEW_TOKEN) == Some("progress") {
@@ -1296,15 +1291,9 @@ fn render_row(
             );
             let status_icon_width = display_width(status_icon);
             let name_x = content.x.saturating_add(status_icon_width + 1);
-            let step_badge = member_tool_calls(*member).map(|steps| steps.to_string());
-            let full_label_and_steps_w = display_width(label).saturating_add(
-                step_badge
-                    .as_deref()
-                    .map_or(0, |b| 1u16.saturating_add(display_width(b))),
-            );
             let free_after_full_name = rect.right().saturating_sub(
                 name_x
-                    .saturating_add(full_label_and_steps_w)
+                    .saturating_add(display_width(label))
                     .saturating_add(MEMBER_STATE_GAP),
             );
             // The state word sits in the sidebar-wide column so every row shares one left edge;
@@ -1355,17 +1344,7 @@ fn render_row(
                 status_icon,
                 icon_style,
             );
-            let step_style = if agent_state == Some("retired") {
-                Style::default()
-                    .fg(palette.overlay0)
-                    .add_modifier(Modifier::DIM)
-            } else {
-                Style::default()
-                    .fg(palette.overlay1)
-                    .add_modifier(Modifier::DIM)
-            };
-            let (trunc_name, shown_badge) =
-                fit_member_label_and_steps(label, step_badge.as_deref(), usize::from(name_width));
+            let trunc_name = truncate_member_label_preserving_seat(label, usize::from(name_width));
             let drawn_name_w = display_width(&trunc_name).min(name_width);
             put_text(
                 buffer,
@@ -1375,17 +1354,6 @@ fn render_row(
                 &trunc_name,
                 name_style,
             );
-            if let Some(badge) = shown_badge {
-                let badge_x = name_x.saturating_add(drawn_name_w).saturating_add(1);
-                put_text(
-                    buffer,
-                    badge_x,
-                    content.y,
-                    name_limit.saturating_sub(badge_x),
-                    badge,
-                    step_style,
-                );
-            }
             if let Some(ref state_text) = state_text.filter(|_| show_state) {
                 put_text(
                     buffer,
@@ -1696,29 +1664,6 @@ fn member_agent_state<'a>(
     }
 }
 
-fn raw_member_tool_calls(member: Member<'_>) -> Option<u64> {
-    member
-        .token(AGENT_TOOL_CALLS_METADATA_KEY)?
-        .trim()
-        .parse::<u64>()
-        .ok()
-}
-
-fn raw_member_seat_tool_calls(member: Member<'_>) -> Option<u64> {
-    member
-        .token(AGENT_SEAT_TOOL_CALLS_METADATA_KEY)?
-        .trim()
-        .parse::<u64>()
-        .ok()
-}
-
-fn member_tool_calls(member: Member<'_>) -> Option<u64> {
-    member
-        .accumulated_steps
-        .or_else(|| raw_member_seat_tool_calls(member))
-        .or_else(|| raw_member_tool_calls(member))
-}
-
 fn canonical_logical_seat_slice(raw_name: &str) -> Option<((&str, u64), &str, u64)> {
     let (prefix, seat_num, generation) = parse_workflow_member_name(raw_name);
     if seat_num == 0 || prefix.is_empty() {
@@ -1734,7 +1679,7 @@ fn canonical_logical_seat_slice(raw_name: &str) -> Option<((&str, u64), &str, u6
 
 type SeatKey<'a> = (&'a str, u64);
 type SeatShiftPriority = (u8, u8, u64, u8);
-type SeatMemberCandidate<'a> = (Member<'a>, &'a str, &'a str, u64);
+type SeatMemberCandidate<'a> = (Member<'a>, &'a str, u64);
 type BestSeatMember<'a> = (Member<'a>, &'a str, SeatShiftPriority);
 
 fn seat_shift_priority(
@@ -1755,8 +1700,7 @@ fn seat_shift_priority(
     (focused_rank, state_rank, generation, live_term)
 }
 
-/// Fold multi-generation shift panes (`watchdog-1..watchdog-1-22`) into one canonical logical seat row
-/// displaying accumulated tool-call steps across rotations.
+/// Fold multi-generation shift panes (`watchdog-1..watchdog-1-22`) into one canonical logical seat row.
 fn consolidate_fore_rsi_seat_members<'a>(
     members: Vec<Member<'a>>,
     snapshot: &'a ClientShellSnapshot,
@@ -1780,36 +1724,21 @@ fn consolidate_fore_rsi_seat_members<'a>(
                 seat_order.push(seat_key);
                 Vec::new()
             })
-            .push((member, raw_name, canonical_label, generation));
+            .push((member, canonical_label, generation));
     }
     for seat_key in seat_order {
         let Some(group) = by_seat.remove(&seat_key) else {
             continue;
         };
-        let mut per_shift_steps: HashMap<&'a str, u64> = HashMap::new();
-        let mut max_seat_token_steps: u64 = 0;
-        let mut saw_step_token = false;
         let mut best: Option<BestSeatMember<'a>> = None;
-        for (m, raw_name, canonical_label, generation) in group {
-            if let Some(steps) = raw_member_tool_calls(m) {
-                saw_step_token = true;
-                let slot = per_shift_steps.entry(raw_name).or_insert(0);
-                *slot = (*slot).max(steps);
-            }
-            if let Some(seat_steps) = raw_member_seat_tool_calls(m) {
-                saw_step_token = true;
-                max_seat_token_steps = max_seat_token_steps.max(seat_steps);
-            }
+        for (m, canonical_label, generation) in group {
             let prio = seat_shift_priority(m, generation, snapshot);
             if best.as_ref().is_none_or(|(_, _, cur_p)| prio > *cur_p) {
                 best = Some((m, canonical_label, prio));
             }
         }
         if let Some((mut incumbent, canonical_label, _)) = best {
-            let summed_steps: u64 = per_shift_steps.values().copied().sum();
-            let total_steps = summed_steps.max(max_seat_token_steps);
             incumbent.seat_label_override = Some(canonical_label);
-            incumbent.accumulated_steps = saw_step_token.then_some(total_steps);
             passthrough.push(incumbent);
         }
     }
@@ -1831,23 +1760,6 @@ fn min_member_label_budget(label: &str) -> usize {
             .saturating_add(1);
     }
     4
-}
-
-fn fit_member_label_and_steps<'a>(
-    label: &str,
-    step_badge: Option<&'a str>,
-    avail: usize,
-) -> (String, Option<&'a str>) {
-    if let Some(badge) = step_badge {
-        let badge_and_space = usize::from(display_width(badge)).saturating_add(1);
-        if avail >= badge_and_space.saturating_add(min_member_label_budget(label)) {
-            return (
-                truncate_member_label_preserving_seat(label, avail - badge_and_space),
-                Some(badge),
-            );
-        }
-    }
-    (truncate_member_label_preserving_seat(label, avail), None)
 }
 
 /// Shorten a numbered seat label (`experimenter-1-10` -> `ex…-1-10`) without clipping its seat suffix.
@@ -2030,25 +1942,12 @@ fn format_wait_target_tier<'a>(
 }
 
 fn compact_agent_state(state: &str, is_zh: bool) -> &str {
-    if !is_zh {
-        return match state {
-            "auth_required" => "sign in",
-            "quota_exhausted" => "quota out",
-            _ => state,
-        };
+    if is_zh {
+        return localized_agent_state(state, true);
     }
     match state {
-        "ready" => "就绪",
-        "queued" => "排队",
-        "running" => "运行",
-        "auth_required" => "需登录",
-        "quota_exhausted" => "缺额度",
-        "waiting" => "等待",
-        "sleeping" => "休眠",
-        "pausing" | "paused" => "暂停",
-        "retired" => "换班",
-        "completed" => "完成",
-        "failed" => "失败",
+        "auth_required" => "sign in",
+        "quota_exhausted" => "quota out",
         _ => state,
     }
 }
@@ -2062,18 +1961,18 @@ fn localized_agent_state(state: &str, is_zh: bool) -> &str {
         };
     }
     match state {
-        "ready" => "就绪",
+        "ready" => "已就绪",
         "queued" => "排队中",
         "running" => "运行中",
         "auth_required" => "需登录",
-        "quota_exhausted" => "额度耗尽",
+        "quota_exhausted" => "待配额",
         "waiting" => "等待中",
-        "sleeping" => "休眠",
+        "sleeping" => "休眠中",
         "pausing" => "暂停中",
         "paused" => "已暂停",
-        "retired" => "已换班",
+        "retired" => "已退役",
         "completed" => "已完成",
-        "failed" => "失败",
+        "failed" => "已失败",
         _ => state,
     }
 }

@@ -919,10 +919,6 @@ def _schedule_pane_badge_updates(
                 continue
             await agent.agent_runtime.publish_agent_state_to_pane(
                 desired_state,
-                seat_tool_calls=workflow.accumulated_seat_tool_calls(
-                    agent.workgroup.workgroup_name,
-                    agent.agent_name,
-                ),
                 wait_target=workflow.effective_sidebar_wait_target(agent, desired_state),
             )
 

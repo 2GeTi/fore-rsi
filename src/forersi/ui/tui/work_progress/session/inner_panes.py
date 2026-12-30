@@ -216,7 +216,7 @@ class InnerSessionPaneRegistry:
                 inact = dict(probe.inactive_sigs) if probe.inactive_sigs is not None else {}
                 all_ok, active_keys = True, set()
 
-                for wg, ag, state, badge, t_path, _ in roster:
+                for wg, ag, state, badge, t_path, tool_calls in roster:
                     is_c = inner.live and wg == "global" and ag == "coordinator"
                     has_tx = (wg, ag) in saved or (bool(t_path) and t_path in existing)
                     if not has_tx and not is_c and state == "retired":
@@ -242,7 +242,17 @@ class InnerSessionPaneRegistry:
                                 ag,
                                 is_zh=is_zh,
                             )
-                    m_sig = (inner.live, is_c, attach, hydrate, state, badge, language, tx_sig)
+                    m_sig = (
+                        inner.live,
+                        is_c,
+                        attach,
+                        hydrate,
+                        state,
+                        badge,
+                        tool_calls if hydrate else None,
+                        language,
+                        tx_sig,
+                    )
                     dormant_ready = (not viewed) or (pane.dormant_text_loaded if pane else False)
                     mode_ok = pane is not None and pane.dormant == (not attach) and (attach or dormant_ready)
                     if mode_ok and mounted.member_signatures.get((wg, ag)) == m_sig:
@@ -285,6 +295,7 @@ class InnerSessionPaneRegistry:
                                 model_label=badge,
                                 live_headless=inner.live and (state == "running" or is_c),
                                 hydrate_full=hydrate,
+                                tool_calls=tool_calls,
                                 existing_pane_id=pid,
                                 existing_terminal_id=pane.terminal_id if pane else None,
                                 existing_dormant_ready=mode_ok,

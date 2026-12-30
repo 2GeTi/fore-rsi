@@ -137,7 +137,7 @@ _SEAT_STATES = {
     "running": ("● {p}运行中", "● {p}running", f"bold {COLOR_BLUE}"),
     "queued": ("● {p}运行中", "● {p}running", f"bold {COLOR_BLUE}"),
     "waiting": ("◷ {p}等待中", "◷ {p}waiting", COLOR_SKY),
-    "quota_exhausted": ("! 限流待切", "! quota out", f"bold {COLOR_AMBER}"),
+    "quota_exhausted": ("! 待配额", "! quota out", f"bold {COLOR_AMBER}"),
     "auth_required": ("! 需登录", "! sign in", f"bold {COLOR_AMBER}"),
     "paused": ("‖ {p}已暂停", "‖ {p}paused", "dim"),
     "unspawned": ("○ 待启动", "○ standby", "dim"),
@@ -574,7 +574,11 @@ class SavedProfileRow(Vertical):
         else:
             is_c = seat.base_agent == "coordinator"
             tag, sty = (
-                _bi(self.is_zh, "○ 就绪" if is_c else "○ 休眠", "○ ready" if is_c else "○ idle"),
+                _bi(
+                    self.is_zh,
+                    "○ 已就绪" if is_c else "○ 休眠中",
+                    "○ ready" if is_c else "○ idle",
+                ),
                 "dim",
             )
         line.append(f"  {tag}", style=sty)

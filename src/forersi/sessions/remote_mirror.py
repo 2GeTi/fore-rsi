@@ -27,9 +27,7 @@ from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
 from forersi.agent_runtimes.base_runtime import (
-    AGENT_SEAT_TOOL_CALLS_METADATA_KEY,
     AGENT_STATE_METADATA_KEY,
-    AGENT_TOOL_CALLS_METADATA_KEY,
     member_pane_key,
     parse_member_pane_key,
 )
@@ -39,7 +37,6 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     sync_dormant_member_pane,
     workgroup_order,
 )
-from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
 from forersi.sessions.host import MAX_HYDRATED_MEMBER_PANES
 from forersi.sessions.location import discover_managed_inner_session_dirs, session_logical_name
@@ -631,11 +628,6 @@ class RemoteSessionMirror:
             )
 
         saved_pairs, roster = await asyncio.to_thread(_load_roster)
-        seat_steps: dict[tuple[str, str, int], int] = defaultdict(int)
-        for wg_i, ag_i, _, _, _, tc_i in roster:
-            pref, snum, _ = parse_member_seat_and_generation(ag_i)
-            if snum > 0 and tc_i > 0:
-                seat_steps[wg_i, pref, snum] += int(tc_i)
 
         console_env = {"TERM": os.environ.get("TERM") or "xterm-256color"}
         if self.entry_archive_path is not None:
@@ -643,7 +635,7 @@ class RemoteSessionMirror:
 
         active_keys: set[str] = set()
         viewed_pairs: set[tuple[str, str]] = set()
-        roster_by_pair: dict[tuple[str, str], tuple[str, str, str, dict[str, str], bool]] = {}
+        roster_by_pair: dict[tuple[str, str], tuple[str, str, str, dict[str, str], bool, int]] = {}
 
         for wg, ag, mstate, badge, _tpath, tool_calls in roster:
             pane_key = member_pane_key(wg, ag)
@@ -679,12 +671,6 @@ class RemoteSessionMirror:
                 if hydrate_full
                 else None
             )
-            pref, snum, _ = parse_member_seat_and_generation(ag)
-            s_steps = (
-                seat_steps.get((wg, pref, snum), max(0, int(tool_calls)))
-                if snum > 0
-                else max(0, int(tool_calls))
-            )
             m_sig = (
                 session_live,
                 is_live_coord,
@@ -692,8 +678,7 @@ class RemoteSessionMirror:
                 hydrate_full,
                 mstate,
                 badge,
-                tool_calls,
-                s_steps,
+                tool_calls if hydrate_full else None,
                 language,
                 t_sig,
             )
@@ -702,10 +687,8 @@ class RemoteSessionMirror:
                 "forersi_group_order": workgroup_order(wg),
                 "forersi_member": ag,
                 AGENT_STATE_METADATA_KEY: mstate,
-                AGENT_TOOL_CALLS_METADATA_KEY: str(max(0, int(tool_calls))),
-                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: str(max(0, int(s_steps))),
             }
-            roster_by_pair[wg, ag] = (pane_key, badge, mstate, tokens, is_live_coord)
+            roster_by_pair[wg, ag] = (pane_key, badge, mstate, tokens, is_live_coord, tool_calls)
             dormant_text_ready = (not hydrate_full) or existing_text_loaded
             server_matches = (
                 existing is not None
@@ -747,6 +730,7 @@ class RemoteSessionMirror:
                     model_label=badge,
                     live_headless=session_live and (mstate == "running" or is_live_coord),
                     hydrate_full=hydrate_full,
+                    tool_calls=tool_calls,
                     existing_pane_id=existing_pid,
                     existing_terminal_id=existing.terminal_id if existing else None,
                     existing_dormant_ready=server_matches and existing is not None,
@@ -766,7 +750,7 @@ class RemoteSessionMirror:
                 break
             self._hydrated_pane_lru.pop(evict_pair, None)
             if (info := roster_by_pair.get(evict_pair)) is not None:
-                ev_key, ev_badge, ev_state, ev_tokens, ev_coord = info
+                ev_key, ev_badge, ev_state, ev_tokens, ev_coord, ev_steps = info
                 with suppress(OSError, subprocess.CalledProcessError):
                     await sync_dormant_member_pane(
                         self.local_session_name,
@@ -781,6 +765,7 @@ class RemoteSessionMirror:
                         model_label=ev_badge,
                         live_headless=session_live and (ev_state == "running" or ev_coord),
                         hydrate_full=False,
+                        tool_calls=ev_steps,
                     )
                     self.member_pane_signatures.pop(evict_pair, None)
 

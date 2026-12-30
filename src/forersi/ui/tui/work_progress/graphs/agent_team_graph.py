@@ -96,8 +96,10 @@ _STATIC_STATES = {
     "quota_exhausted": "Awaiting quota",
     "waiting": "Awaiting slot",
     "sleeping": "Idle",
+    "pausing": "Pausing",
     "paused": "Paused",
     "retired": "Retired",
+    "completed": "Completed",
     "failed": "Failed",
 }
 
@@ -1199,20 +1201,23 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             )
 
         mw = _min_name_budget(base)
+        fw = cell_len(base)
         show_sh = bool(shift) and (av - 1 - cell_len(shift) >= mw)
         rem_s = av - (1 + cell_len(shift) if show_sh else 0)
-        steps = str(m.tool_calls) if m.tool_calls > 0 else ""
-        show_st = bool(steps) and (rem_s - 1 - len(steps) >= mw)
-        rem = rem_s - (1 + len(steps) if show_st else 0)
+        steps = _format_team_member_steps_badge(
+            m.tool_calls,
+            language=self.app.language,
+            max_cells=rem_s - fw - 1,
+        )
+        steps_w = (1 + cell_len(steps)) if steps else 0
+        show_st = bool(steps)
+        rem = rem_s - steps_w
 
         acct = m.account_label.strip() if (self._multi_acct and m.account_label) else ""
         chip = ""
         if acct:
-            fw, fh = (
-                cell_len(base),
-                format_compact_account_handle(
-                    acct, max_cells=max(24, rem), peer_labels=self._acct_peers
-                ),
+            fh = format_compact_account_handle(
+                acct, max_cells=max(24, rem), peer_labels=self._acct_peers
             )
             if fh and fw + 1 + cell_len(fh) <= rem:
                 shown, chip = base, fh
@@ -1241,7 +1246,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     cell.cell_len
                     + 2
                     + cell_len(shift)
-                    + (1 + len(steps) if show_st else 0)
+                    + steps_w
                     + (1 + cell_len(chip) if chip else 0)
                     <= av
                 )
@@ -1572,6 +1577,27 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
     @on(Button.Pressed, "#coord-refresh-cancel")
     def action_cancel(self) -> None:
         self.dismiss(False)
+
+
+def _format_team_member_steps_badge(
+    tool_calls: int,
+    *,
+    language: str,
+    max_cells: int,
+) -> str:
+    """Format a non-zero team-card step badge with units (`63 步` / `63 steps`) when width permits."""
+    steps = max(0, int(tool_calls))
+    if steps <= 0 or max_cells <= 0:
+        return ""
+    candidates = (
+        (f"{steps} 步", f"{steps}步")
+        if language == "zh"
+        else (("1 step",) if steps == 1 else (f"{steps} steps",))
+    )
+    for cand in candidates:
+        if cell_len(cand) <= max_cells:
+            return cand
+    return ""
 
 
 def _min_name_budget(name: str) -> int:

@@ -3408,20 +3408,10 @@ class BaseAgent:
                     )
                     self.agent_runtime.desired_pane_tool_calls = steps
                     self.base_workflow.member_tool_call_counts[self.get_full_name()] = steps
-                    self.agent_runtime.desired_pane_seat_tool_calls = (
-                        self.base_workflow.accumulated_seat_tool_calls(
-                            self.workgroup.workgroup_name,
-                            self.agent_name,
-                        )
-                    )
             self.base_workflow.publish_agent_states()
             eff_state = self.base_workflow.effective_sidebar_state(self)
             await self.agent_runtime.publish_agent_state_to_pane(
                 eff_state,
-                seat_tool_calls=self.base_workflow.accumulated_seat_tool_calls(
-                    self.workgroup.workgroup_name,
-                    self.agent_name,
-                ),
                 wait_target=self.base_workflow.effective_sidebar_wait_target(self, eff_state),
             )
 

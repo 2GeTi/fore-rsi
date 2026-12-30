@@ -379,6 +379,32 @@ fn dormant_text_prefers_cjk(raw: &str) -> bool {
         .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
 }
 
+/// Extract the stable member identity prefix from dormant transcript header line 0.
+///
+/// Header line 0 has the form `\x1b[1;36m<workgroup>/<agent>\x1b[0m  \x1b[2m<model> · <steps>\x1b[0m`
+/// (or without the dim metadata suffix when model and step count are absent). Comparing only the
+/// leading identity segment keeps scroll position, upward history cap, and expanded folds intact
+/// as live tool-call counts increment or UI language toggles, while still resetting view state
+/// whenever a pane switches to a different member.
+fn dormant_header_identity(line: &str) -> &str {
+    let trimmed = line.trim();
+    let without_dim = trimmed
+        .split_once("\x1b[2m")
+        .map_or(trimmed, |(head, _)| head);
+    let without_double_space = without_dim
+        .split_once("  ")
+        .map_or(without_dim, |(head, _)| head);
+    let without_dot = without_double_space
+        .split_once(" · ")
+        .map_or(without_double_space, |(head, _)| head);
+    let identity = without_dot.trim();
+    if identity.is_empty() {
+        trimmed
+    } else {
+        identity
+    }
+}
+
 impl TerminalState {
     pub fn new(id: TerminalId, cwd: PathBuf) -> Self {
         Self {
@@ -613,7 +639,10 @@ impl TerminalState {
         let same_header = prev_raw
             .as_ref()
             .and_then(|entry| entry.text.lines().next())
-            .is_some_and(|prev_head| Some(prev_head) == next_text.lines().next());
+            .zip(next_text.lines().next())
+            .is_some_and(|(prev_head, next_head)| {
+                dormant_header_identity(prev_head) == dormant_header_identity(next_head)
+            });
         let prev_rendered_lines = self.dormant_line_fold_ids.len();
         let next_arc: std::sync::Arc<str> = std::sync::Arc::from(next_text);
         let entries = parse_dormant_transcript_spans(&next_arc);
@@ -5769,5 +5798,44 @@ mod tests {
         let full = terminal.effective_dormant_text().unwrap();
         assert!(full.contains("turn line 1\n"));
         assert!(!full.contains("Scroll up to load earlier turns"));
+
+        // Live step increments and EN/ZH header suffix toggles keep scroll offset, expanded history,
+        // and expanded fold state intact because member identity on line 0 is unchanged.
+        terminal.dormant_scroll_offset = 120;
+        let mut stepped_en = lines.clone();
+        stepped_en[0] =
+            "\x1b[1;36mexplorers/explorer-1\x1b[0m  \x1b[2mgemini-4-neon · 12 steps\x1b[0m"
+                .to_string();
+        stepped_en.insert(stepped_en.len() - 1, "turn line 751".to_string());
+        terminal.update_dormant_text(stepped_en.join("\n") + "\n");
+        assert_eq!(terminal.dormant_scroll_offset, 121);
+        let after_step = terminal.effective_dormant_text().unwrap();
+        assert!(after_step.contains("12 steps"));
+        assert!(after_step.contains("turn line 1\n"));
+        assert!(!after_step.contains("Scroll up to load earlier turns"));
+        assert!(after_step.contains("    │ $ echo hi\n    │ hi\n"));
+
+        let mut stepped_zh = stepped_en.clone();
+        stepped_zh[0] =
+            "\x1b[1;36mexplorers/explorer-1\x1b[0m  \x1b[2mgemini-4-neon · 13 步\x1b[0m"
+                .to_string();
+        terminal.update_dormant_text(stepped_zh.join("\n") + "\n");
+        assert_eq!(terminal.dormant_scroll_offset, 121);
+        let after_lang_toggle = terminal.effective_dormant_text().unwrap();
+        assert!(after_lang_toggle.contains("13 步"));
+        assert!(after_lang_toggle.contains("turn line 1\n"));
+        assert!(after_lang_toggle.contains("    │ $ echo hi\n    │ hi\n"));
+
+        // Switching to a different member still resets scroll offset, history cap, and expanded folds.
+        let mut other_member = stepped_en.clone();
+        other_member[0] =
+            "\x1b[1;36mexplorers/explorer-2\x1b[0m  \x1b[2mgemini-4-neon · 12 steps\x1b[0m"
+                .to_string();
+        terminal.update_dormant_text(other_member.join("\n") + "\n");
+        assert_eq!(terminal.dormant_scroll_offset, 0);
+        let switched = terminal.effective_dormant_text().unwrap();
+        assert!(switched.contains("Scroll up to load earlier turns"));
+        assert!(!switched.contains("turn line 1\n"));
+        assert!(!switched.contains("    │ $ echo hi\n    │ hi\n"));
     }
 }
