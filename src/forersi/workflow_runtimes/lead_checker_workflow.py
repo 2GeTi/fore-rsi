@@ -191,6 +191,10 @@ class LeadCheckerPoolWorkflow[
         self._last_closeout_verdict: tuple[bool, str] | None = None
         self._preferred_role_settings: dict[str, tuple[ModelSettings, AllocationProfileTuple]] = {}
 
+    def _attached_parent(self) -> TaskPoolWorkflow | None:
+        """Expose the bound enclosing parent workflow to `BaseWorkflow` hooks."""
+        return self.attached_parent
+
     def release_unowned_empty_exploration_pool(self) -> None:
         """Avoid leaving an empty local `lineage.sqlite3` inside sidecars that do not own a pool."""
         local_dir = (self.session_directory / EXPLORATIONS_DIR_NAME).resolve()
@@ -464,7 +468,7 @@ class LeadCheckerPoolWorkflow[
 
     def effective_team_roles(
         self,
-        roles: Mapping[str, list[AgentAllocation]],
+        roles: Mapping[str, Sequence[AgentAllocation]],
     ) -> dict[str, list[AgentAllocation]]:
         """Normalize allocations so both `lead_role_cls` and `checker_role_cls` hold active quota."""
         lead_role = self.lead_role_cls.role_name
@@ -1131,7 +1135,7 @@ class LeadCheckerPoolWorkflow[
         zero_or_exhausted = 0
         if slot is not None:
             role_cls, settings = slot
-            limit = self.agent_scheduler.quotas.get(role_cls, {}).get(settings, 0)
+            limit = self.agent_scheduler.slot_quota(role_cls, settings)
             if limit == 0 or self.agent_scheduler.is_pair_exhausted(settings[0], settings[1]):
                 zero_or_exhausted = -1
         _, seat_num, _ = parse_member_seat_and_generation(member.agent_name)

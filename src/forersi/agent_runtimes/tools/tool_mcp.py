@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import (
@@ -21,6 +22,8 @@ from pathlib import Path
 from secrets import token_urlsafe
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+from forersi.config import user_state_dir
+from forersi.sessions.location import MCP_ADDRESS_DIR_NAME
 from forersi.utils.paths import write_private_text
 
 if TYPE_CHECKING:
@@ -211,6 +214,7 @@ class ToolMcpHost:
                     self.tool_endpoints[server] = endpoint
                     try:
                         if address_file is not None:
+                            _ensure_private_address_directories(address_file)
                             write_private_text(address_file, endpoint.url)
                         task_status.started(endpoint.url)
                         await endpoint.stop_event.wait()
@@ -416,6 +420,19 @@ def local_mcp_server_class() -> type:
             yield
 
     return LocalMcpServer
+
+
+def _ensure_private_address_directories(address_file: Path) -> None:
+    """Ensure `0o700` permissions on `user_state_dir()/mcp/` and its session subdirectory."""
+    mcp_root = (user_state_dir() / MCP_ADDRESS_DIR_NAME).resolve()
+    parent = address_file.parent.resolve()
+    if parent != mcp_root and parent.is_relative_to(mcp_root):
+        mcp_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(mcp_root, 0o700)
+                os.chmod(parent, 0o700)
 
 
 def create_local_mcp_server(router: Router) -> LoopbackListener:

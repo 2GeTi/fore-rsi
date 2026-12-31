@@ -120,6 +120,7 @@ from .experimenter_driver import (
     _is_diagnostic_or_early_stop_label,
     cleanup_eval_workers_on_stop,
     clear_eval_cleanup_marker,
+    grant_eval_cleanup_trust,
 )
 from .explorer_driver import ExplorerPoolDriver
 from .state_machine import ExperimenterStep, ExplorerSlot, ExplorerStep
@@ -306,6 +307,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.awaiting_operator_update = False
         self.can_clear_task_stop = False
         clear_eval_cleanup_marker(self.session_directory)
+        grant_eval_cleanup_trust(self.session_directory)
         if not self.subworkflow_reparse_task:
             await self.apply_saved_task_quotas(revision)
         self.sync_exploration_policy_from_revision()
@@ -1273,7 +1275,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return base_cfg
         is_explorer = role_name == ExplorerAgent.role_name
         role_cls = ExplorerAgent if is_explorer else ExperimenterAgent
-        role_quotas = self.agent_scheduler.quotas.get(role_cls, {})
+        role_quotas = self.agent_scheduler.role_quotas_snapshot(role_cls)
         first_healthy = next(
             (
                 s

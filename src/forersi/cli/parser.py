@@ -32,12 +32,6 @@ _NO_VALUE_FLAGS: frozenset[str] = frozenset(
         "--no-auto-resume-on-quota-reset",
     }
 )
-_PAIRED_WORKFLOW_BOOL_FLAGS: dict[str, tuple[str, bool]] = {
-    "--elastic-slots": ("elastic_slots", True),
-    "--no-elastic-slots": ("elastic_slots", False),
-    "--auto-resume-on-quota-reset": ("auto_resume_on_quota_reset", True),
-    "--no-auto-resume-on-quota-reset": ("auto_resume_on_quota_reset", False),
-}
 
 
 def _forersi_version() -> str:
@@ -48,26 +42,17 @@ def _forersi_version() -> str:
         return "unknown"
 
 
-def _prepare_tyro_arguments(
-    arguments: list[str],
-) -> tuple[list[str], dict[str, bool]]:
-    """Strip `--[no-]elastic-slots` / `--[no-]auto-resume-on-quota-reset` and hoist trailing subcommands before Tyro."""
+def _prepare_tyro_arguments(arguments: list[str]) -> list[str]:
+    """Hoist a trailing session subcommand ahead of option flags so Tyro binds `Positional`."""
     passthrough_cutoff = arguments.index("--") if "--" in arguments else len(arguments)
     if any(token in ("-h", "--help") for token in arguments[:passthrough_cutoff]):
-        return arguments, {}
+        return arguments
     filtered: list[str] = []
-    overrides: dict[str, bool] = {}
     hoisted_action: str | None = None
     for idx, token in enumerate(arguments):
         if idx >= passthrough_cutoff:
             filtered.append(token)
             continue
-        if "=" not in token:
-            matched = _PAIRED_WORKFLOW_BOOL_FLAGS.get(token.replace("_", "-"))
-            if matched is not None:
-                attr, value = matched
-                overrides[attr] = value
-                continue
         if hoisted_action is None and not token.startswith("-") and token in SESSION_ACTIONS:
             prev = arguments[idx - 1] if idx > 0 else ""
             if (
@@ -81,7 +66,7 @@ def _prepare_tyro_arguments(
         filtered.append(token)
     if hoisted_action is not None:
         filtered.insert(0, hoisted_action)
-    return filtered, overrides
+    return filtered
 
 
 def parse_args(args: Sequence[str] | None = None) -> Config:
@@ -104,12 +89,13 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
         validate_config(fast_options, arguments)
         return fast_options
 
-    tyro_arguments, workflow_bool_overrides = _prepare_tyro_arguments(arguments)
+    tyro_arguments = _prepare_tyro_arguments(arguments)
 
     import tyro
 
     import forersi.config as config_module
 
+    config_module.FlagCreatePairsOff = tyro.conf.FlagCreatePairsOff  # type: ignore[attr-defined]
     config_module.Positional = tyro.conf.Positional  # type: ignore[attr-defined]
     config_module.arg = tyro.conf.arg  # type: ignore[attr-defined]
 
@@ -118,7 +104,9 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
         """Top-level Tyro CLI schema wrapping `--version` alongside `Config`."""
 
         # Show the installed ForeRSI version and exit.
-        version: Annotated[bool, tyro.conf.arg(help_behavior_hint="")] = False
+        version: Annotated[
+            bool, tyro.conf.FlagCreatePairsOff, tyro.conf.arg(help_behavior_hint="")
+        ] = False
         options: Annotated[Config, tyro.conf.arg(name="")] = field(default_factory=Config)
 
     command_line = tyro.cli(
@@ -126,14 +114,12 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
         prog="forersi",
         description="Run agent teams with feedback-driven workflows.",
         args=tyro_arguments,
-        config=(tyro.conf.DisallowNone, tyro.conf.FlagCreatePairsOff),
+        config=(tyro.conf.DisallowNone,),
     )
     if command_line.version:
         print(f"forersi {_forersi_version()}")
         raise SystemExit(0)
 
-    for attr, value in workflow_bool_overrides.items():
-        setattr(command_line.options.workflow, attr, value)
     validate_config(command_line.options, arguments)
     return command_line.options
 

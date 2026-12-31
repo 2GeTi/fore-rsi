@@ -73,6 +73,7 @@ from forersi.sessions.location import (
     CONTEXT_SCOPE_ROOT_ENV,
     ensure_isolated_session_cwd,
     is_isolated_session_cwd,
+    member_mcp_address_path,
 )
 from forersi.utils.paths import (
     prune_covered_directories,
@@ -475,7 +476,7 @@ class AgentRuntime(ABC):
                 await self._prepare_member_oauth_lease_and_quotas()
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
-                    address_file=self.get_agent_file_path(".mcp-url"),
+                    address_file=self.mcp_address_file(),
                 )
                 await asyncio.to_thread(
                     self.prepare_dormant_identity,
@@ -511,7 +512,7 @@ class AgentRuntime(ABC):
             await self._prepare_member_oauth_lease_and_quotas()
             await self.tool_mcp_host.publish(
                 self.tool_mcp,
-                address_file=self.get_agent_file_path(".mcp-url"),
+                address_file=self.mcp_address_file(),
             )
             await self.ensure_playwright_mcp_url()
 
@@ -1649,7 +1650,7 @@ class AgentRuntime(ABC):
                 self.current_pane_state = initial_state
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
-                    address_file=self.get_agent_file_path(".mcp-url"),
+                    address_file=self.mcp_address_file(),
                 )
                 async with self.message_lock:
                     await self.suspend_to_dormant_pane()
@@ -2095,8 +2096,17 @@ class AgentRuntime(ABC):
         )
         return {
             "command": sys.executable,
-            "args": ["-I", "-S", str(bridge), str(self.get_agent_file_path(".mcp-url"))],
+            "args": ["-I", "-S", str(bridge), str(self.mcp_address_file())],
         }
+
+    def mcp_address_file(self) -> Path:
+        """Return this member's private host-local `.mcp-url` path under `user_state_dir()/mcp/`."""
+        return member_mcp_address_path(
+            self.workflow_directory,
+            self.harness_name,
+            self.workgroup_name,
+            self.agent_name,
+        )
 
     @classmethod
     def harness_dir(cls, workflow_directory: Path) -> Path:

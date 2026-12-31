@@ -20,6 +20,7 @@ Worker lifecycle:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import posixpath
 import re
@@ -37,10 +38,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import psutil
+from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
-from forersi.config import WorkflowConfig
+from forersi.config import WorkflowConfig, user_state_dir
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
@@ -98,6 +100,9 @@ __all__ = [
     "ExperimenterSlot",
     "cleanup_eval_workers_on_stop",
     "clear_eval_cleanup_marker",
+    "grant_eval_cleanup_trust",
+    "has_eval_cleanup_trust",
+    "revoke_eval_cleanup_trust",
 ]
 
 EVAL_DIR_NAME = "eval"
@@ -105,6 +110,7 @@ EVAL_WORKERS_DIR_NAME = "workers"
 PRIVATE_EVAL_DIR_NAME = "private_eval"
 CLEANUP_SCRIPT_NAME = "cleanup.sh"
 _CLEANUP_DONE_MARKER_NAME = ".cleanup_done"
+_EVAL_CLEANUP_GRANTS_DIR_NAME = "eval-cleanup-grants"
 _CLEANUP_TIMEOUT_SECONDS = 30.0
 _NEW_QUEUE_DEBOUNCE_SECONDS = 60.0
 _ACTIVE_EVAL_STATUSES = ("queued_for_experiment", "experimenting")
@@ -125,6 +131,7 @@ _LOWER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
         "seconds",
         "hours",
         "wall_s",
+        "elapsed_s",
         "latency",
         "runtime",
         "makespan",
@@ -168,6 +175,11 @@ _LOWER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
         "regret",
         "cycles",
         "flops",
+        "oom",
+        "preemption",
+        "preemptions",
+        "spill",
+        "spills",
         "p50",
         "p95",
         "p99",
@@ -179,6 +191,10 @@ _LOWER_MULTI_TOKEN_SUFFIXES: tuple[tuple[str, ...], ...] = tuple(
 _HIGHER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
     {
         "throughput",
+        "bandwidth",
+        "gbps",
+        "tflops",
+        "gflops",
         "tps",
         "qps",
         "fps",
@@ -227,9 +243,137 @@ _LOWER_COMPOUND_TRIGGERS: frozenset[str] = frozenset(
         "wirelength",
         "infidelity",
         "regret",
+        "oom",
+        "preemption",
+        "preemptions",
+        "spill",
+        "spills",
         "p50",
         "p95",
         "p99",
+    }
+)
+_PER_TIME_DENOMINATORS: frozenset[str] = frozenset({"sec", "second", "seconds", "s"})
+_PER_TIME_NEGATIVE_NUMERATORS: frozenset[str] = frozenset(
+    {
+        "err",
+        "error",
+        "errors",
+        "fail",
+        "failure",
+        "failures",
+        "miss",
+        "misses",
+        "timeout",
+        "timeouts",
+        "oom",
+        "preempt",
+        "preemption",
+        "preemptions",
+        "drop",
+        "drops",
+        "spill",
+        "spills",
+        "stall",
+        "stalls",
+        "crash",
+        "crashes",
+        "abort",
+        "aborts",
+        "retry",
+        "retries",
+        "cost",
+        "usd",
+        "dollar",
+        "dollars",
+        "latency",
+        "overhead",
+        "penalty",
+        "loss",
+    }
+)
+_PER_NON_TIME_LOWER_NUMERATORS: frozenset[str] = _PER_TIME_NEGATIVE_NUMERATORS | frozenset(
+    {
+        "ms",
+        "us",
+        "ns",
+        "s",
+        "sec",
+        "second",
+        "seconds",
+        "min",
+        "hours",
+        "time",
+        "runtime",
+        "duration",
+        "delay",
+        "bytes",
+        "kb",
+        "mb",
+        "gb",
+        "vram",
+        "rss",
+        "mem",
+        "memory",
+        "energy",
+        "joules",
+        "watts",
+        "flops",
+        "cycles",
+        "ttft",
+        "tpot",
+        "itl",
+        "e2el",
+        "kl",
+    }
+)
+_LOWER_POLARITY_RATE_RATIO_PREFIXES: frozenset[str] = (
+    (_LOWER_IS_BETTER_TOKENS | _LOWER_COMPOUND_TRIGGERS) - frozenset({"p50", "p95", "p99"})
+) | frozenset(
+    {
+        "errors",
+        "losses",
+        "fail",
+        "failure",
+        "failures",
+        "failed",
+        "miss",
+        "misses",
+        "missed",
+        "timeout",
+        "timeouts",
+        "preempt",
+        "drop",
+        "drops",
+        "dropped",
+        "reject",
+        "rejection",
+        "abort",
+        "aborts",
+        "crash",
+        "crashes",
+        "stall",
+        "stalls",
+        "retry",
+        "retries",
+        "collision",
+        "collisions",
+        "false",
+        "fp",
+        "fn",
+        "fpr",
+        "fnr",
+        "violation",
+        "violations",
+        "divergence",
+        "usd",
+        "dollar",
+        "dollars",
+        "mem",
+        "memory",
+        "time",
+        "duration",
+        "delay",
     }
 )
 _DIAGNOSTIC_LABEL_PREFIXES: tuple[str, ...] = (
@@ -262,13 +406,21 @@ def _infer_metric_direction(name: str) -> Literal["higher", "lower"]:
     tokens = [tok for tok in re.split(r"[^a-z0-9]+", name.strip().lower()) if tok]
     if not tokens:
         return "higher"
-    if (
-        tokens[-1] in _LOWER_IS_BETTER_TOKENS
-        or tuple(tokens[-3:]) == ("ms", "per", "step")
-        or any(
-            len(tokens) >= len(suffix) and tuple(tokens[-len(suffix) :]) == suffix
-            for suffix in _LOWER_MULTI_TOKEN_SUFFIXES
-        )
+    if "per" in tokens:
+        per_idx = len(tokens) - 1 - tokens[::-1].index("per")
+        num_tokens = tokens[:per_idx]
+        den_tokens = tokens[per_idx + 1 :]
+        if num_tokens and den_tokens:
+            if den_tokens[0] in _PER_TIME_DENOMINATORS:
+                return "lower" if (set(num_tokens) & _PER_TIME_NEGATIVE_NUMERATORS) else "higher"
+            if set(num_tokens) & _PER_NON_TIME_LOWER_NUMERATORS:
+                return "lower"
+    if tokens[-1] in {"rate", "ratio"}:
+        prefix_tokens = set(tokens[:-1])
+        return "lower" if (prefix_tokens & _LOWER_POLARITY_RATE_RATIO_PREFIXES) else "higher"
+    if tokens[-1] in _LOWER_IS_BETTER_TOKENS or any(
+        len(tokens) >= len(suffix) and tuple(tokens[-len(suffix) :]) == suffix
+        for suffix in _LOWER_MULTI_TOKEN_SUFFIXES
     ):
         return "lower"
     if tokens[-1] in _HIGHER_IS_BETTER_TOKENS:
@@ -403,6 +555,43 @@ def _cleanup_done_marker_path(session_directory: Path) -> Path:
     )
 
 
+def _eval_cleanup_grant_path(session_directory: Path) -> Path:
+    resolved = str(session_directory.expanduser().resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:32]
+    return user_state_dir() / _EVAL_CLEANUP_GRANTS_DIR_NAME / f"{digest}.grant"
+
+
+def grant_eval_cleanup_trust(session_directory: Path) -> Path:
+    """Record a host-side grant authorizing `cleanup.sh` on explicit stop/delete for this local session."""
+    resolved = session_directory.expanduser().resolve()
+    grant_path = _eval_cleanup_grant_path(resolved)
+    grant_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != "nt":
+        with suppress(OSError):
+            grant_path.parent.chmod(0o700)
+    write_private_text(
+        grant_path,
+        f"session_directory: {resolved}\n"
+        f"granted_at_utc: {datetime.now(UTC).isoformat(timespec='seconds')}\n",
+    )
+    if os.name != "nt":
+        with suppress(OSError):
+            grant_path.chmod(0o600)
+    return grant_path
+
+
+def has_eval_cleanup_trust(session_directory: Path) -> bool:
+    """Return `True` when this host recorded a live execution grant for `session_directory`."""
+    grant_path = _eval_cleanup_grant_path(session_directory)
+    return grant_path.is_file() and not grant_path.is_symlink()
+
+
+def revoke_eval_cleanup_trust(session_directory: Path) -> None:
+    """Remove any host-side `cleanup.sh` execution grant for `session_directory`."""
+    with suppress(OSError):
+        _eval_cleanup_grant_path(session_directory).unlink(missing_ok=True)
+
+
 def clear_eval_cleanup_marker(session_directory: Path) -> None:
     """Clear the stop-cleanup marker when a session activates or resumes."""
     with suppress(OSError):
@@ -431,7 +620,12 @@ def _ancestor_pids(pid: int) -> set[int]:
     return protected
 
 
-def _reap_local_eval_processes(session_directory: Path, workers_root: Path) -> list[int]:
+def _reap_local_eval_processes(
+    session_directory: Path,
+    workers_root: Path,
+    *,
+    trust_pid_files: bool = True,
+) -> list[int]:
     """Reap surviving local background processes/groups belonging to this session's eval workers or workspaces."""
     session_root = session_directory.resolve()
     workspaces_root = (session_root / WorkflowConfig.WORKSPACES_DIR_NAME).resolve()
@@ -439,7 +633,7 @@ def _reap_local_eval_processes(session_directory: Path, workers_root: Path) -> l
     my_pgid = os.getpgrp() if sys.platform != "win32" else None
     matched: dict[int, psutil.Process] = {}
 
-    if workers_root.is_dir():
+    if trust_pid_files and workers_root.is_dir():
         for pid_file in workers_root.glob("*/*.pid"):
             if pid_file.is_symlink() or not pid_file.is_file():
                 continue
@@ -509,11 +703,15 @@ async def cleanup_eval_workers_on_stop(
 ) -> list[tuple[str, bool, str]]:
     """Run optional `cleanup.sh` scripts and reap surviving local eval process trees strictly once on explicit stop/delete.
 
-    Never invoked on `--pause-after-cost`, operator pause, or standby. Idempotent across host
+    Never invoked on `--pause-after-cost`, operator pause, or standby. Executes `cleanup.sh` and
+    trusts `*.pid` files only when this host recorded an out-of-session execution grant via
+    `grant_eval_cleanup_trust`, preventing untrusted/downloaded/mirrored sessions from executing
+    arbitrary shell scripts on `forersi stop` or `forersi delete`. Idempotent across host
     finalization, CLI `forersi stop`, and `forersi delete` via `<session>/runtime/eval/.cleanup_done`.
     """
     marker_path = _cleanup_done_marker_path(session_directory)
     if marker_path.is_file():
+        revoke_eval_cleanup_trust(session_directory)
         return []
     workers_root = (
         session_directory.resolve()
@@ -533,6 +731,21 @@ async def cleanup_eval_workers_on_stop(
         if workers_root.is_dir()
         else []
     )
+    has_grant = has_eval_cleanup_trust(session_directory)
+    if not has_grant:
+        if scripts:
+            logger.info(
+                "Skipping {} untrusted eval cleanup.sh script(s) for {} (no host-side execution grant).",
+                len(scripts),
+                session_directory.resolve(),
+            )
+        reaped = await asyncio.to_thread(
+            _reap_local_eval_processes,
+            session_directory,
+            workers_root,
+            trust_pid_files=False,
+        )
+        return [("local_process_reap", True, f"reaped_{len(reaped)}")] if reaped else []
 
     with suppress(OSError):
         write_private_text(
@@ -583,21 +796,29 @@ async def cleanup_eval_workers_on_stop(
             return seat, False, f"timed_out after {timeout_seconds:.0f}s"
         return seat, exit_code == 0, f"exit_{exit_code}"
 
-    outcomes: list[tuple[str, bool, str]] = (
-        list(await asyncio.gather(*(_run_one(*item) for item in scripts))) if scripts else []
-    )
-    reaped = await asyncio.to_thread(_reap_local_eval_processes, session_directory, workers_root)
-    if reaped:
-        with suppress(OSError):
-            write_private_text(
-                session_directory.resolve()
-                / WorkflowConfig.RUNTIME_DIR_NAME
-                / EVAL_DIR_NAME
-                / "cleanup_reap.log",
-                f"reason: {reason}\nreaped_pids: {', '.join(str(p) for p in reaped)}\n",
-            )
-        outcomes.append(("local_process_reap", True, f"reaped_{len(reaped)}"))
-    return outcomes
+    try:
+        outcomes: list[tuple[str, bool, str]] = (
+            list(await asyncio.gather(*(_run_one(*item) for item in scripts))) if scripts else []
+        )
+        reaped = await asyncio.to_thread(
+            _reap_local_eval_processes,
+            session_directory,
+            workers_root,
+            trust_pid_files=True,
+        )
+        if reaped:
+            with suppress(OSError):
+                write_private_text(
+                    session_directory.resolve()
+                    / WorkflowConfig.RUNTIME_DIR_NAME
+                    / EVAL_DIR_NAME
+                    / "cleanup_reap.log",
+                    f"reason: {reason}\nreaped_pids: {', '.join(str(p) for p in reaped)}\n",
+                )
+            outcomes.append(("local_process_reap", True, f"reaped_{len(reaped)}"))
+        return outcomes
+    finally:
+        revoke_eval_cleanup_trust(session_directory)
 
 
 class ExperimenterDriver:

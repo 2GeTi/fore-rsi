@@ -48,7 +48,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 - Read complete modified files along with their callers and readers on disk rather than diff hunks alone, tracing startup, concurrency locks and cancellation safety, SQLite transaction boundaries, timeouts, rollback recovery, and cleanup end to end.
 - When changing `.j2` prompts, tool schemas, or step transitions, read the rendered template alongside `base_agent.py` turn-start inbox delivery and step guards, asking what a model with zero outside context will do first.
-- Sweep related symmetric surfaces in the same cut: lifecycle commands, live panes vs offline replay, all 4 CLI backends, 3 workflow layers plus sidecars, all roles, Linux/macOS/Windows, packaging manifests, `1440px`/`375px` visual originals, and paired EN/ZH docs. Close asymmetric gaps left by prior patches and report only reachable bugs with concrete triggers.
+- Sweep related symmetric surfaces and every consumer of a changed rule in the same cut: whenever a lifecycle transition, status meaning, or data contract changes (such as retiring a node, pausing/stopping a run, or deprecating a field), search every producer, writer, reader, UI/report renderer, and cleanup hook that touches that state or field and align or delete them together so partial edits never leave conflicting residue fighting each other (for example, telling one role to ignore retired self-reported outputs while other layers still persist, display, or pin workspaces for them). Also sweep symmetric surfaces: lifecycle commands, live panes vs offline replay, all 4 CLI backends, 3 workflow layers plus sidecars, all roles, Linux/macOS/Windows, packaging manifests, `1440px`/`375px` visual originals, and paired EN/ZH docs. Close asymmetric gaps left by prior patches and report only reachable bugs with concrete triggers.
 
 ### Pass 2: Git history, single ownership, and dead-code deletion
 
@@ -73,7 +73,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 ## Realistic blind behavioral checks for prompt and workflow edits
 
-When editing `.j2` templates, role principles, step routing, or oversight signals, verify the rendered prompts against realistic zero-context blind role-play (including multi-turn sunk-cost noise and post-compaction re-anchoring) using the per-role guides and 23 cross-domain check scenarios in [docs/role-expectations/](role-expectations/README.md).
+When editing `.j2` templates, role principles, step routing, or oversight signals, verify the rendered prompts against realistic zero-context blind role-play (including multi-turn sunk-cost noise and post-compaction re-anchoring) using the per-role guides and 76 cross-domain check scenarios in [docs/role-expectations/](role-expectations/README.md).
 
 ## Pull request workflow
 

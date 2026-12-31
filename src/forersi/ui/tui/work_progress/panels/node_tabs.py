@@ -149,7 +149,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.append(Text(""))
 
     mc = ProseText()
-    if item.reusable_contributions:
+    if item.reusable_contributions and item.status not in ("retired", "rejected"):
         _append_meta(mc, tr("Reusable contributions"), "; ".join(item.reusable_contributions))
     if item.branch_stop_reason and (cs := _branch_stop_reason(item)):
         _append_meta(mc, tr("Branch stop reason"), clean_inline_latex(cs), f"bold {COLOR_AMBER}")

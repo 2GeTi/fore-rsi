@@ -684,6 +684,7 @@ class ExplorerPoolDriver:
             await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, live_item)
             meta["status"] = "retired"
             meta["branch_stop_reason"] = verdict.reason.strip()
+            meta["reusable_contributions"] = []
             pool.update(eid, meta)
         else:
             revise_updates: dict[str, Any] = {
@@ -1378,7 +1379,7 @@ class ExplorerPoolDriver:
                 sched_slot = sched.active_agents.get(ag) or sched.dormant_agents.get(ag)
                 if sched_slot is not None:
                     role_cls, settings = sched_slot
-                    limit = sched.quotas.get(role_cls, {}).get(settings, 0)
+                    limit = sched.slot_quota(role_cls, settings)
                     if limit != 0 and not sched.is_pair_exhausted(settings[0], settings[1]):
                         return False
             if (

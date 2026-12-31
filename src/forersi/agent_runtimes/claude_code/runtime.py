@@ -1400,7 +1400,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 profile_id=self.resolve_member_oauth_profile_id(),
             ),
             **self.member_session_key_overrides(),
-            "FORERSI_MCP_ADDRESS_FILE": str(self.get_agent_file_path(".mcp-url")),
+            "FORERSI_MCP_ADDRESS_FILE": str(self.mcp_address_file()),
             "FORERSI_PYTHON": sys.executable,
             "MCP_TOOL_TIMEOUT": str(LOOPBACK_MCP_TIMEOUT_SECONDS * 1000),
             **(

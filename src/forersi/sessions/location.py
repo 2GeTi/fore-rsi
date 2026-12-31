@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,7 @@ __all__ = [
     "HOST_HEARTBEAT_NAME",
     "HOST_HEARTBEAT_TTL_SECONDS",
     "HOST_LOCATION_MARKER_NAME",
+    "MCP_ADDRESS_DIR_NAME",
     "PORTABLE_ACTIVE_WORKFLOW_DIR_NAME",
     "PORTABLE_BASELINE_META_NAME",
     "PORTABLE_BASELINE_WORKSPACE_NAME",
@@ -38,6 +40,7 @@ __all__ = [
     "SESSION_CWDS_DIR_NAME",
     "STARTER_CWD_DIR_NAME",
     "cleanup_session_agent_working_directories",
+    "cleanup_session_mcp_address_directories",
     "clear_host_heartbeat",
     "current_host_name",
     "detect_unmarked_session_relocation",
@@ -54,6 +57,7 @@ __all__ = [
     "live_foreign_host_heartbeat",
     "looks_like_workflow_path_spec",
     "match_session_workspace_node_id",
+    "member_mcp_address_path",
     "owns_native_harness_storage",
     "read_session_workflow_record",
     "rebase_session_internal_path",
@@ -68,6 +72,7 @@ __all__ = [
     "resolve_session_workspace_subpath",
     "resolve_sibling_or_subworkflow_session_dir",
     "session_logical_name",
+    "session_mcp_address_dir",
     "split_workflow_spec_class_suffix",
     "write_host_heartbeat",
 ]
@@ -76,6 +81,7 @@ CONTEXT_SCOPE_ROOT_ENV = "FORERSI_CONTEXT_SCOPE_ROOT"
 HOST_HEARTBEAT_NAME = ".host-heartbeat.json"
 HOST_HEARTBEAT_TTL_SECONDS = 35.0
 HOST_LOCATION_MARKER_NAME = ".host-location.json"
+MCP_ADDRESS_DIR_NAME = "mcp"
 PORTABLE_TASK_FILENAME = "source_task.md"
 PORTABLE_WORKFLOW_DIR_NAME = "portable_workflow"
 PORTABLE_ACTIVE_WORKFLOW_DIR_NAME = "portable_active_workflow"
@@ -898,8 +904,55 @@ def ensure_saved_session_agent_working_directory(
     return agent_cwd
 
 
+def session_mcp_address_dir(session_directory: Path) -> Path:
+    """Return `<user_state_dir>/mcp/<sha256[:16]>` for `session_directory`, outside session files."""
+    resolved = safe_expanduser(session_directory).resolve()
+    digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:16]
+    return user_state_dir() / MCP_ADDRESS_DIR_NAME / digest
+
+
+def member_mcp_address_path(
+    session_directory: Path,
+    harness_name: str,
+    workgroup_name: str,
+    agent_name: str,
+) -> Path:
+    """Return `<user_state_dir>/mcp/<session_hash>/<member_hash>.mcp-url` for one agent member."""
+    member_digest = hashlib.sha256(
+        f"{harness_name}\0{workgroup_name}\0{agent_name}".encode()
+    ).hexdigest()[:24]
+    return session_mcp_address_dir(session_directory) / f"{member_digest}.mcp-url"
+
+
+def cleanup_session_mcp_address_directories(session_directory: Path) -> None:
+    """Remove host-local `<user_state_dir>/mcp/<session_hash>/` dirs for `session_directory` and subworkflows."""
+    mcp_root = (user_state_dir() / MCP_ADDRESS_DIR_NAME).resolve()
+    if not mcp_root.is_dir():
+        return
+    pending = [safe_expanduser(session_directory)]
+    seen: set[Path] = set()
+    while pending:
+        current = pending.pop(0)
+        resolved = current.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        target = session_mcp_address_dir(resolved)
+        if target.exists():
+            remove_directory_tree(target, ignore_errors=True)
+        sub_root = resolved / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        if sub_root.is_dir():
+            with suppress(OSError):
+                pending.extend(
+                    entry
+                    for entry in sorted(sub_root.iterdir())
+                    if entry.is_dir() and not entry.is_symlink()
+                )
+
+
 def cleanup_session_agent_working_directories(session_directory: Path) -> None:
-    """Remove `<user_state_dir>/session-cwds/<uuid>` owned by `session_directory` and subworkflows."""
+    """Remove `<user_state_dir>/session-cwds/<uuid>` and private MCP address dirs owned by `session_directory`."""
+    cleanup_session_mcp_address_directories(session_directory)
     cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
     if not cwds_root.is_dir():
         return

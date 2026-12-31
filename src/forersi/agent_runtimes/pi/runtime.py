@@ -1194,7 +1194,7 @@ class PiAgentRuntime(AgentRuntime):
             "--extension",
             str(extension),
             "--forersi-mcp-file",
-            str(self.get_agent_file_path(".mcp-url")),
+            str(self.mcp_address_file()),
         ]
 
     @classmethod

@@ -116,10 +116,10 @@ if TYPE_CHECKING:
     from forersi.agent_runtimes.tools.playwright_mcp import SharedPlaywrightMcpServer
     from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
     from forersi.agent_runtimes.usage.store import PromptTokenTrace
-    from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, AgentScheduler
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-    from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
+    from forersi.workflow_runtimes.exploration_pool.task import Task, TaskSubmission
     from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
     from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
     from forersi.workflow_runtimes.state_graph import InboxMessage
@@ -269,6 +269,7 @@ class BaseWorkflow(ABC):
     supports_standby: ClassVar[bool] = False
     supports_progress_charts: ClassVar[bool] = False
     uses_resident_coordinator: ClassVar[bool] = False
+    owns_exploration_pool: ClassVar[bool] = True
     # Only workflows that operate directly on the launch repository checkout (such as
     # `ForersiMaintainWorkflow`) bind `agent_working_directory` to that checkout root; all other
     # workflows isolate CLI agents under `<user_state_dir>/session-cwds/<session_uuid>/`.
@@ -1133,6 +1134,25 @@ class BaseWorkflow(ABC):
         _ = agent
         return ()
 
+    def _attached_parent(self) -> BaseWorkflow | None:
+        """Return the enclosing parent workflow when this workflow runs as an attached sidecar."""
+        return None
+
+    def _task_store(self) -> Task | None:
+        """Return the workflow's `Task` store when owned by this workflow subclass, else `None`."""
+        return None
+
+    def _exploration_pool(self) -> ExplorationPool | None:
+        """Return the workflow's `ExplorationPool` when owned by this workflow subclass, else `None`."""
+        return None
+
+    def effective_team_roles(
+        self,
+        roles: Mapping[str, Sequence[AgentAllocation]],
+    ) -> dict[str, list[AgentAllocation]]:
+        """Normalize declared role allocations into effective `AgentScheduler` role tables."""
+        return {name: list(allocs) for name, allocs in roles.items()}
+
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Return deduplicated host directories all roles in this workflow may access outside `Path.cwd()`."""
         # Break import cycle with session_snapshot -> base_workflow.
@@ -1140,7 +1160,7 @@ class BaseWorkflow(ABC):
             collect_target_accessible_directories,
         )
 
-        pool = getattr(self, "exploration_pool", None)
+        pool = self._exploration_pool()
         candidates: list[Path] = [
             *collect_target_accessible_directories(
                 self.session_directory,
@@ -1246,16 +1266,13 @@ class BaseWorkflow(ABC):
     def saved_standby_role_configs(self) -> dict[str, AgentConfig]:
         """Resolve one default `AgentConfig` per team role from the saved `TaskRevision` for standby viewing."""
         configs: dict[str, AgentConfig] = {}
-        task_store = getattr(self, "task", None)
-        existing_revision = (
-            getattr(task_store, "current_task", None) if task_store is not None else None
-        )
+        task_store = self._task_store()
+        existing_revision = task_store.current_task if task_store is not None else None
         if existing_revision is None:
             return configs
         default_harness = self.config.harness_or_default
         saved_team = existing_revision.task_submission.agent_team
-        eff_fn = getattr(self, "effective_team_roles", None)
-        role_map = eff_fn(saved_team.roles) if callable(eff_fn) else saved_team.roles
+        role_map = self.effective_team_roles(saved_team.roles)
         for role_name, allocations in role_map.items():
             if not allocations:
                 continue
@@ -1280,10 +1297,8 @@ class BaseWorkflow(ABC):
         preferred_harness: str | None = None,
     ) -> AgentConfig | None:
         """Resolve slice-accurate `AgentConfig` (with atomic `(harness, model, effort)`, `specialty`, `skills`, and `knowledge`) for a saved member."""
-        task_store = getattr(self, "task", None)
-        existing_revision = (
-            getattr(task_store, "current_task", None) if task_store is not None else None
-        )
+        task_store = self._task_store()
+        existing_revision = task_store.current_task if task_store is not None else None
         if existing_revision is None:
             return None
         default_harness = self.config.harness_or_default
@@ -1294,8 +1309,7 @@ class BaseWorkflow(ABC):
             else None
         )
         saved_team = existing_revision.task_submission.agent_team
-        eff_fn = getattr(self, "effective_team_roles", None)
-        role_map = eff_fn(saved_team.roles) if callable(eff_fn) else saved_team.roles
+        role_map = self.effective_team_roles(saved_team.roles)
         raw_role_allocs = list(role_map.get(role_name, ()))
         allocations = [a for a in raw_role_allocs if a.quota != 0]
         if target_canonical is not None:
@@ -1571,25 +1585,111 @@ class BaseWorkflow(ABC):
                         )
             self.node_usage_loaded = True
 
+    def snapshot_usage_collection_inputs(
+        self,
+    ) -> tuple[dict[str, TokenUsage], dict[str, TokenUsage], tuple[MemberUsage, ...]]:
+        """Cancel pending coalesced usage writes and return locked snapshots for off-loop collection."""
+        self._cancel_pending_usage_handle()
+        self.ensure_node_usage_loaded()
+        with self._usage_lock:
+            self.pending_usage_summary = None
+            return (
+                dict(self.by_node_usage),
+                dict(self.member_usage_watermarks),
+                tuple(
+                    member
+                    for key, member in self.cached_member_usages.items()
+                    if key[2].startswith("ephemeral:")
+                ),
+            )
+
+    def commit_collected_usage_snapshot(
+        self,
+        usage_snapshot: SessionUsageSummary,
+        *,
+        active_seconds: float | None = None,
+        persist: bool = True,
+        notify: bool = True,
+    ) -> SessionUsageSummary:
+        """Monotonically merge an off-loop collected usage snapshot under `_usage_lock`, persist, and notify."""
+        with self._usage_lock:
+            merged_members = dict(self.cached_member_usages)
+            for member in usage_snapshot.members:
+                mkey = (member.workgroup, member.agent, member.harness)
+                existing_m = merged_members.get(mkey)
+                if existing_m is None or (
+                    member.usage.total_tokens,
+                    member.usage.turns,
+                    member.usage.cost_usd,
+                ) >= (
+                    existing_m.usage.total_tokens,
+                    existing_m.usage.turns,
+                    existing_m.usage.cost_usd,
+                ):
+                    merged_members[mkey] = member
+            self.cached_member_usages = merged_members
+
+            for nid, nusage in usage_snapshot.by_node.items():
+                prev_n = self.by_node_usage.get(nid)
+                self.by_node_usage[nid] = (
+                    nusage if prev_n is None else monotonic_max_token_usage(prev_n, nusage)
+                )
+            for wkey, wusage in usage_snapshot.member_watermarks.items():
+                prev_w = self.member_usage_watermarks.get(wkey)
+                self.member_usage_watermarks[wkey] = (
+                    wusage if prev_w is None else monotonic_max_token_usage(prev_w, wusage)
+                )
+
+            live_active = int(active_seconds) if active_seconds is not None else 0
+            snap_active = int(usage_snapshot.active_seconds) if usage_snapshot.active_seconds else 0
+            resolved_active: float | None = (
+                max(live_active, snap_active) or usage_snapshot.active_seconds
+            )
+            merged_summary = build_session_usage_summary(
+                tuple(self.cached_member_usages.values()),
+                by_node=dict(self.by_node_usage),
+                member_watermarks=dict(self.member_usage_watermarks),
+                active_seconds=resolved_active,
+                experiment_seconds=usage_snapshot.experiment_seconds,
+                experiment_unit_seconds=usage_snapshot.experiment_unit_seconds,
+            )
+            self.cached_usage_summary = merged_summary
+            self.pending_usage_summary = None
+        self._cancel_pending_usage_handle()
+        if persist and not self.storage_abandoned and not merged_summary.is_empty:
+            try:
+                save_session_usage(self.session_directory, merged_summary)
+                with self._usage_lock:
+                    self.last_usage_written_at = time.monotonic()
+            except OSError as error:
+                logger.warning(
+                    "Could not persist session usage summary for {}: {}",
+                    self.session_directory,
+                    error,
+                )
+        if notify:
+            self.notify_usage_listeners(merged_summary)
+        return merged_summary
+
     def active_work_pool(self) -> ExplorationPool | None:
         """Return the owning `ExplorationPool` for per-node active work tracking, if any."""
         if self.storage_abandoned:
             return None
-        attached_parent = getattr(self, "attached_parent", None)
-        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
+        attached_parent = self._attached_parent()
+        if attached_parent is not None and attached_parent is not self:
             return None if attached_parent.storage_abandoned else attached_parent.active_work_pool()
-        if not getattr(self, "owns_exploration_pool", True):
+        if not self.owns_exploration_pool:
             return None
-        return getattr(self, "exploration_pool", None)
+        return self._exploration_pool()
 
     def sample_active_work_clock(self) -> float:
         """Return pause-excluded active session seconds, delegating attached sidecars to their parent."""
-        attached_parent = getattr(self, "attached_parent", None)
-        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
+        attached_parent = self._attached_parent()
+        if attached_parent is not None and attached_parent is not self:
             return attached_parent.sample_active_work_clock()
-        task_elapsed = getattr(getattr(self, "task", None), "elapsed_seconds", None)
-        if isinstance(task_elapsed, int | float) and not isinstance(task_elapsed, bool):
-            return max(0.0, float(task_elapsed))
+        task_store = self._task_store()
+        if task_store is not None:
+            return max(0.0, float(task_store.elapsed_seconds))
         pool = self.active_work_pool()
         if pool is not None and (elapsed := pool.sample_elapsed_seconds()) is not None:
             return elapsed
@@ -1597,12 +1697,12 @@ class BaseWorkflow(ABC):
 
     def is_active_work_clock_running(self) -> bool:
         """Return `True` once the active session clock has started ticking (after initial `submit_task`)."""
-        attached_parent = getattr(self, "attached_parent", None)
-        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
+        attached_parent = self._attached_parent()
+        if attached_parent is not None and attached_parent is not self:
             return attached_parent.is_active_work_clock_running()
-        task_store = getattr(self, "task", None)
+        task_store = self._task_store()
         if task_store is not None:
-            return getattr(task_store, "active_since", None) is not None
+            return task_store.active_since is not None
         return True
 
     def begin_member_active_work(
@@ -1689,8 +1789,8 @@ class BaseWorkflow(ABC):
 
     def activity_log_runtime_directory(self) -> Path | None:
         """Return the runtime directory owning `activity.jsonl` (delegating attached sidecars to parent)."""
-        attached_parent = getattr(self, "attached_parent", None)
-        if isinstance(attached_parent, BaseWorkflow) and attached_parent is not self:
+        attached_parent = self._attached_parent()
+        if attached_parent is not None and attached_parent is not self:
             if attached_parent.storage_abandoned:
                 return None
             return attached_parent.activity_log_runtime_directory()
@@ -1863,7 +1963,7 @@ class BaseWorkflow(ABC):
 
     def resolved_live_active_seconds(self) -> float | None:
         """Return active `Task` elapsed seconds when positive, else cached `active_seconds`."""
-        task_store = getattr(self, "task", None)
+        task_store = self._task_store()
         live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
         if live_active > 0:
             return live_active

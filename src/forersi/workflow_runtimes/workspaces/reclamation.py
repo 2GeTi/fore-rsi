@@ -1257,8 +1257,6 @@ def execute_reclaim_targets(
             # Never reclaim a historical `mature` checkout unless its Git snapshot ref is verified.
             continue
 
-        has_reusable_retired = any(bool(member.reusable_contributions) for member in group_items)
-        reusable_reconstructible = True
         for member in group_items:
             if member.exploration_id is None:
                 continue
@@ -1279,8 +1277,6 @@ def execute_reclaim_targets(
                     or existing_meta.base_parent_id in durable_parent_ids
                 )
             )
-            base_checkout: Path | None = None
-            base_parent_id: str | None = None
             if member_dir.is_dir() and not has_usable_patch:
                 base_checkout, base_parent_id = resolve_reclaim_base_checkout(
                     member,
@@ -1295,22 +1291,6 @@ def execute_reclaim_targets(
                     base_checkout=base_checkout,
                     base_parent_id=base_parent_id,
                 )
-            if member.reusable_contributions:
-                refreshed_meta = (
-                    read_archived_patch_metadata(member_patch) if member_patch.is_file() else None
-                )
-                check_base = base_checkout
-                if check_base is None and refreshed_meta and refreshed_meta.base_parent_id:
-                    anc_it = items_by_id.get(refreshed_meta.base_parent_id)
-                    if anc_it and is_populated_checkout_directory(anc_it.code_workspace_path):
-                        assert anc_it.code_workspace_path is not None
-                        check_base = Path(anc_it.code_workspace_path).resolve()
-                if check_base is None or not can_apply_archived_workspace_patch(
-                    check_base, member_patch
-                ):
-                    reusable_reconstructible = False
-        if has_reusable_retired and not reusable_reconstructible:
-            continue
         with claim_checkout_for_reclamation(resolved) as claimed:
             if not claimed:
                 continue

@@ -885,18 +885,17 @@ def collect_workspace_code_footprint(
 
 @dataclass(frozen=True, slots=True)
 class UnabsorbedAdoptableNodes:
-    """Settled stepping-stone, orthogonal `mature`, and reusable `retired` nodes not yet in leading trunk ancestry."""
+    """Settled stepping-stone and orthogonal `mature` nodes not yet in leading trunk ancestry."""
 
     primary_leader_id: str
     absorbed_ancestor_ids: frozenset[str]
     stepping_stones: tuple[ExplorationItem, ...] = ()
     orthogonal_mature: tuple[ExplorationItem, ...] = ()
-    reusable_retired: tuple[ExplorationItem, ...] = ()
 
     @property
     def has_any(self) -> bool:
         """Return True when at least one unabsorbed adoptable node awaits synthesis or branching."""
-        return bool(self.stepping_stones or self.orthogonal_mature or self.reusable_retired)
+        return bool(self.stepping_stones or self.orthogonal_mature)
 
 
 def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
@@ -1014,8 +1013,6 @@ def find_unabsorbed_adoptable_nodes(
     )
     stepping_stones: list[ExplorationItem] = []
     orthogonal_mature: list[ExplorationItem] = []
-    reusable_retired: list[ExplorationItem] = []
-    falsified_tokens = ("invalidat", "falsif", "disprov", "superseded")
 
     for _, cand in ordered_newest_first:
         eid = cand.exploration_id
@@ -1035,21 +1032,12 @@ def find_unabsorbed_adoptable_nodes(
             continue
         if cand.status == "reference":
             stepping_stones.append(cand)
-            continue
-        if cand.status == "retired" and cand.reusable_contributions:
-            stop_low = (cand.branch_stop_reason or "").lower()
-            if any(tok in stop_low for tok in falsified_tokens):
-                continue
-            if cand.measurements and all(m.status == "failed" for m in cand.measurements):
-                continue
-            reusable_retired.append(cand)
 
     return UnabsorbedAdoptableNodes(
         primary_leader_id=resolved_leader,
         absorbed_ancestor_ids=leader_closure,
         stepping_stones=tuple(stepping_stones),
         orthogonal_mature=tuple(orthogonal_mature),
-        reusable_retired=tuple(reusable_retired),
     )
 
 

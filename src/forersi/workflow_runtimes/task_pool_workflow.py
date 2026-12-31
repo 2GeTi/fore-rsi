@@ -38,7 +38,6 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import member_pane_key
 from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
 from forersi.agent_runtimes.usage.summary import (
-    MemberUsage,
     SessionUsageSummary,
     build_session_usage_summary,
     collect_session_usage,
@@ -46,7 +45,6 @@ from forersi.agent_runtimes.usage.summary import (
     format_usd,
     normalize_harness_usage_map,
     normalize_short_harness,
-    save_session_usage,
 )
 from forersi.config import CanonicalHarness, Config, WorkflowConfig
 from forersi.sessions.snapshots import (
@@ -59,7 +57,7 @@ from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_ses
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.base_workflow import BaseWorkflow, monotonic_max_token_usage
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.coordinator_agent import (
     operator_intent_file_path,
     sync_live_session_record_flags,
@@ -555,9 +553,17 @@ class TaskPoolWorkflow(BaseWorkflow):
         directive_lines.extend(build_operator_intent_pointer_lines(self.session_directory))
         return (("Task Requirements & Notes", tuple(directive_lines)),) if directive_lines else ()
 
+    def _task_store(self) -> Task | None:
+        """Expose this pool workflow's `Task` store to `BaseWorkflow` hooks."""
+        return self.task
+
+    def _exploration_pool(self) -> ExplorationPool | None:
+        """Expose this pool workflow's `ExplorationPool` to `BaseWorkflow` hooks."""
+        return self.exploration_pool
+
     def effective_team_roles(
         self,
-        roles: Mapping[str, list[AgentAllocation]],
+        roles: Mapping[str, Sequence[AgentAllocation]],
     ) -> dict[str, list[AgentAllocation]]:
         """Normalize declared role allocations into effective `AgentScheduler` role tables."""
         return {name: list(allocs) for name, allocs in roles.items()}
@@ -2296,18 +2302,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                 and self.exploration_map_path.is_file()
             ):
                 return True
-            if self.pending_usage_handle is not None:
-                self.pending_usage_handle.cancel()
-                self.pending_usage_handle = None
-            self.pending_usage_summary = None
-            self.ensure_node_usage_loaded()
-
+            snap_by_node, snap_watermarks, snap_ephemeral = self.snapshot_usage_collection_inputs()
             active_secs = self.task.elapsed_seconds
-            snap_by_node = dict(self.by_node_usage)
-            snap_watermarks = dict(self.member_usage_watermarks)
-            snap_ephemeral = tuple(
-                m for key, m in self.cached_member_usages.items() if key[2].startswith("ephemeral:")
-            )
             role_names = tuple(self.agent_roles.keys())
 
             now_mono = time.monotonic()
@@ -2371,62 +2367,15 @@ class TaskPoolWorkflow(BaseWorkflow):
                 logger.exception("Could not refresh {}", self.overview_report_path)
                 return False
             else:
-                merged_members: dict[tuple[str, str, str], MemberUsage] = dict(
-                    self.cached_member_usages
+                self.commit_collected_usage_snapshot(
+                    usage_snapshot,
+                    active_seconds=self.task.elapsed_seconds,
                 )
-                for member in usage_snapshot.members:
-                    mkey = (member.workgroup, member.agent, member.harness)
-                    existing_m = merged_members.get(mkey)
-                    if existing_m is None or (
-                        member.usage.total_tokens,
-                        member.usage.turns,
-                        member.usage.cost_usd,
-                    ) >= (
-                        existing_m.usage.total_tokens,
-                        existing_m.usage.turns,
-                        existing_m.usage.cost_usd,
-                    ):
-                        merged_members[mkey] = member
-                self.cached_member_usages = merged_members
-
-                for nid, nusage in usage_snapshot.by_node.items():
-                    prev_n = self.by_node_usage.get(nid)
-                    self.by_node_usage[nid] = (
-                        nusage if prev_n is None else monotonic_max_token_usage(prev_n, nusage)
-                    )
-                for wkey, wusage in usage_snapshot.member_watermarks.items():
-                    prev_w = self.member_usage_watermarks.get(wkey)
-                    self.member_usage_watermarks[wkey] = (
-                        wusage if prev_w is None else monotonic_max_token_usage(prev_w, wusage)
-                    )
-                merged_summary = build_session_usage_summary(
-                    tuple(self.cached_member_usages.values()),
-                    by_node=self.by_node_usage,
-                    member_watermarks=self.member_usage_watermarks,
-                    active_seconds=max(
-                        int(self.task.elapsed_seconds),
-                        usage_snapshot.active_seconds or 0,
-                    )
-                    or usage_snapshot.active_seconds,
-                    experiment_seconds=usage_snapshot.experiment_seconds,
-                    experiment_unit_seconds=usage_snapshot.experiment_unit_seconds,
-                )
-                self.cached_usage_summary = merged_summary
                 if should_snapshot_harnesses:
                     self.last_portable_snapshot_at = time.monotonic()
-                if not self.storage_abandoned and not merged_summary.is_empty:
-                    try:
-                        save_session_usage(self.session_directory, merged_summary)
-                    except OSError as error:
-                        logger.warning(
-                            "Could not persist session usage summary for {}: {}",
-                            self.session_directory,
-                            error,
-                        )
                 await self.refresh_exploration_map(outcome=effective_outcome)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
                 self.last_published_kb_sig = self.knowledge_store.combined_signature()
-                self.notify_usage_listeners(merged_summary)
                 return True
 
     @classmethod

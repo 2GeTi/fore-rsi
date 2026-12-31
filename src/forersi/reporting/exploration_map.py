@@ -686,10 +686,6 @@ def _render_hot_index(
                     "未合流正交分支" if is_zh else "orthogonal mature",
                     resolved_unabs.orthogonal_mature,
                 ),
-                (
-                    "带可复用资产旧节点" if is_zh else "reusable retired",
-                    resolved_unabs.reusable_retired,
-                ),
             )
             if group
         ]
@@ -1145,20 +1141,7 @@ def _render_synthesis_lines(
     resolved_unabs = unabs if unabs is not None else find_unabsorbed_adoptable_nodes(items)
     lead_id = resolved_unabs.primary_leader_id or BASELINE_ID
     unabs_mature = [*resolved_unabs.stepping_stones, *resolved_unabs.orthogonal_mature]
-    unabs_ret = list(resolved_unabs.reusable_retired)
-    if unabs_ret:
-        from forersi.workflow_runtimes.workspaces.reclamation import resolve_parent_checkout_source
-
-        unabs_ret = [
-            it
-            for it in unabs_ret
-            if it.exploration_id
-            and (
-                is_populated_checkout_directory(it.code_workspace_path)
-                or resolve_parent_checkout_source(pool, it.exploration_id) is not None
-            )
-        ]
-    if len(unmerged) < 2 and not unabs_mature and not unabs_ret and not unprom_ref and not attempts:
+    if len(unmerged) < 2 and not unabs_mature and not unprom_ref and not attempts:
         return []
 
     out = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
@@ -1194,16 +1177,6 @@ def _render_synthesis_lines(
             f"- 尚未合流的独立成熟分支：{tags}。"
             if is_zh
             else f"- Independent unmerged mature branches: {tags}."
-        )
-    if unabs_ret:
-        tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name}: {compact_report_cell('; '.join(it.reusable_contributions), max_chars=80)})"
-            for it in unabs_ret[:MAX_MAP_REFERENCE_LEADERS]
-        )
-        out.append(
-            f"- 带可复用资产的已结算节点：{tags}。"
-            if is_zh
-            else f"- Settled nodes with reusable contributions: {tags}."
         )
     if unprom_ref:
         tags = ", ".join(

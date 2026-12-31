@@ -457,7 +457,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             **status_line_environment(
                 self.status_file,
                 id_file=self.id_file,
-                mcp_address_file=self.get_agent_file_path(".mcp-url"),
+                mcp_address_file=self.mcp_address_file(),
                 user_statusline=self.user_statusline_command,
             ),
         }

@@ -633,9 +633,10 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             prog_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))
         blocks.append("\n\n".join(prog_parts))
 
-    has_checker_section = bool(
-        item.checker_conclusion or item.checker_name or item.reusable_contributions
+    verified_reusable = (
+        item.reusable_contributions if item.status not in ("retired", "rejected") else ()
     )
+    has_checker_section = bool(item.checker_conclusion or item.checker_name or verified_reusable)
     if has_checker_section:
         chk_parts = ["## Checker Official Conclusion & Expectation Reconciliation"]
         if recon_line := _format_item_expectation_reconciliation_line(item):
@@ -652,9 +653,9 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                     max_bytes=max(180, round(480 * scale)),
                 )
             )
-        if item.reusable_contributions:
+        if verified_reusable:
             contrib_txt = _clip_prose_bytes(
-                "; ".join(item.reusable_contributions[:6]),
+                "; ".join(verified_reusable[:6]),
                 max_bytes=max(120, round(320 * scale)),
             )
             chk_parts.append(f"- Reusable contributions: {contrib_txt}")
