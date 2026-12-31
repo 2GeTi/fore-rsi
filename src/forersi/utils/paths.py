@@ -552,36 +552,65 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
                 raise
         return
 
+    sharing_delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
+
     def handle_remove_error(
         func: Callable[[str], object],
         failed_path: str,
         exc: BaseException,
     ) -> None:
-        if isinstance(exc, FileNotFoundError):
-            return
-        if isinstance(exc, PermissionError):
-            parent = os.path.dirname(failed_path)
-            if parent:
-                with suppress(OSError):
-                    os.chmod(parent, stat.S_IRWXU)
-            if not os.path.islink(failed_path) and not is_link_or_junction(Path(failed_path)):
-                with suppress(OSError):
-                    mode = (
-                        stat.S_IRWXU if os.path.isdir(failed_path) else stat.S_IWRITE | stat.S_IREAD
-                    )
-                    os.chmod(failed_path, mode)
-            try:
-                func(failed_path)
+        current: BaseException = exc
+        cleared_readonly = False
+        while True:
+            if isinstance(current, FileNotFoundError):
                 return
-            except FileNotFoundError:
-                return
-            except OSError:
-                if ignore_errors:
+            if isinstance(current, PermissionError):
+                winerror = getattr(current, "winerror", None)
+                is_transient_nt_lock = (
+                    os.name == "nt"
+                    and func in (os.unlink, os.rmdir, os.scandir)
+                    and winerror in WINDOWS_TRANSIENT_REPLACE_WINERRORS
+                )
+                if winerror == 32 and is_transient_nt_lock:
+                    delay = next(sharing_delays, None)
+                    if delay is None:
+                        break
+                    time.sleep(delay)
+                elif not cleared_readonly:
+                    parent = os.path.dirname(failed_path)
+                    if parent:
+                        with suppress(OSError):
+                            os.chmod(parent, stat.S_IRWXU)
+                    if not os.path.islink(failed_path) and not is_link_or_junction(
+                        Path(failed_path)
+                    ):
+                        with suppress(OSError):
+                            mode = (
+                                stat.S_IRWXU
+                                if os.path.isdir(failed_path)
+                                else stat.S_IWRITE | stat.S_IREAD
+                            )
+                            os.chmod(failed_path, mode)
+                    cleared_readonly = True
+                elif is_transient_nt_lock:
+                    delay = next(sharing_delays, None)
+                    if delay is None:
+                        break
+                    time.sleep(delay)
+                else:
+                    break
+                try:
+                    func(failed_path)
                     return
-                raise
+                except FileNotFoundError:
+                    return
+                except OSError as retry_exc:
+                    current = retry_exc
+                    continue
+            break
         if ignore_errors:
             return
-        raise exc
+        raise current
 
     try:
         shutil.rmtree(path, onexc=handle_remove_error)
