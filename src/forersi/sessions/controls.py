@@ -42,8 +42,6 @@ from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_sess
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-_LEGACY_OPERATOR_PAUSE_RECORD_NAME = "operator_pause.json"
-
 __all__ = [
     "extend_paused_session_budget",
     "persist_session_budget_revision",
@@ -70,11 +68,6 @@ def write_operator_pause_state(
     pause_at_cost_usd: float | None,
 ) -> _bp.OperatorPauseState | None:
     """Persist or clear the operator-only `--pause-after-cost` threshold under `<user_state_dir>`."""
-    legacy_path = (
-        WorkflowRunner.runtime_directory(session_directory) / _LEGACY_OPERATOR_PAUSE_RECORD_NAME
-    )
-    with suppress(OSError):
-        legacy_path.unlink(missing_ok=True)
     target = _parse_positive_usd(pause_at_cost_usd)
     if target is None:
         with suppress(OSError):

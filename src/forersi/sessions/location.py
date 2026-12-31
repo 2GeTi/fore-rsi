@@ -16,11 +16,11 @@ from uuid import uuid4
 
 from forersi.config import WorkflowConfig, user_state_dir
 from forersi.utils.paths import (
-    expand_user_path,
     is_foreign_os_path,
     read_json_object,
     read_jsonl_objects,
     remove_directory_tree,
+    safe_expanduser,
     write_private_text,
 )
 
@@ -84,7 +84,7 @@ def is_relocated_session_directory(
     record: Mapping[str, object] | None = None,
 ) -> bool:
     """Return whether `session_directory` is an unrebased copy or relocated folder."""
-    resolved = expand_user_path(session_directory).resolve()
+    resolved = safe_expanduser(session_directory).resolve()
     is_sub = resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     root_session = resolved.parent.parent if is_sub else resolved
     root_record: Mapping[str, object] = (
@@ -124,7 +124,7 @@ def is_relocated_session_directory(
 
 def owns_native_harness_storage(session_directory: Path) -> bool:
     """Return whether `session_directory` owns host-local native CLI stores."""
-    resolved = expand_user_path(session_directory).resolve()
+    resolved = safe_expanduser(session_directory).resolve()
     root_session = (
         resolved.parent.parent
         if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
@@ -153,7 +153,7 @@ def is_directory_usable_for_cache(candidate: Path | str) -> bool:
     if not raw or is_foreign_os_path(raw):
         return False
     try:
-        expanded = expand_user_path(raw)
+        expanded = safe_expanduser(raw)
         if not expanded.is_absolute():
             return False
         probe = expanded
@@ -272,7 +272,7 @@ def resolve_local_workflow_spec_dir(workflow_spec: str) -> Path | None:
     if not raw:
         return None
     path_part, _ = split_workflow_spec_class_suffix(raw)
-    cand = expand_user_path(path_part)
+    cand = safe_expanduser(path_part)
     if cand.is_file() and cand.name == "workflow.py":
         return cand.parent.resolve()
     if cand.is_dir() and (cand / "workflow.py").is_file():
@@ -373,7 +373,7 @@ def match_session_workspace_node_id(
     spec_path, _ = split_workflow_spec_class_suffix(raw_workflow_path.strip())
     if not spec_path:
         return None
-    cand = expand_user_path(spec_path)
+    cand = safe_expanduser(spec_path)
     if cand.name == "workflow.py":
         cand = cand.parent
     with suppress(OSError):
@@ -471,7 +471,7 @@ def rebase_workflow_spec(
         return f"{target}{class_suffix}"
 
     portable_dir = session_root / WorkflowConfig.RUNTIME_DIR_NAME / PORTABLE_WORKFLOW_DIR_NAME
-    if prefer_portable and not is_inside(expand_user_path(spec_path), session_root):
+    if prefer_portable and not is_inside(safe_expanduser(spec_path), session_root):
         if (
             in_ws := resolve_session_workspace_subpath(
                 spec_path,
@@ -486,7 +486,7 @@ def rebase_workflow_spec(
             return f"{(portable_dir / 'workflow.py').resolve()}{class_suffix}"
 
     if resolve_local_workflow_spec_dir(spec_path) is not None or (
-        spec_path.endswith(".py") and expand_user_path(spec_path).is_file()
+        spec_path.endswith(".py") and safe_expanduser(spec_path).is_file()
     ):
         return cleaned
     if (
@@ -534,12 +534,12 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
         if co is None:
             return False
         with suppress(OSError):
-            return expand_user_path(raw).resolve() != co
+            return safe_expanduser(raw).resolve() != co
         return True
 
     def _points_outside_internal(raw: str) -> bool:
         return rebase_session_internal_path(raw, session_root) != raw and not is_inside(
-            expand_user_path(raw), session_root
+            safe_expanduser(raw), session_root
         )
 
     if isinstance(active := read_json_object(rt / "active_workflow.json"), dict):
@@ -547,7 +547,7 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
         for k in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
             v = str(active.get(k) or "").strip()
             if v and (
-                (k == eff_key and not expand_user_path(v).is_dir())
+                (k == eff_key and not safe_expanduser(v).is_dir())
                 or _points_outside_internal(v)
                 or _foreign_sibling_ws(v)
             ):
@@ -564,7 +564,7 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
     for key in ("working_directory", "agent_working_directory"):
         val = record.get(key)
         if isinstance(val, str) and val.strip():
-            cand = expand_user_path(val)
+            cand = safe_expanduser(val)
             if not cand.is_dir() or (key == "working_directory" and _points_outside_internal(val)):
                 return True
     if (
@@ -576,7 +576,7 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
     if (
         isinstance(task := record.get("task"), str)
         and task.strip()
-        and (not expand_user_path(task).is_file() or _points_outside_internal(task))
+        and (not safe_expanduser(task).is_file() or _points_outside_internal(task))
     ):
         return True
     saved_spec = str(record.get("workflow_spec") or "").strip()
@@ -587,7 +587,7 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
         saved_spec
         and looks_like_workflow_path_spec(spec_path)
         and resolve_local_workflow_spec_dir(spec_path) is None
-        and not expand_user_path(spec_path).exists()
+        and not safe_expanduser(spec_path).exists()
     )
 
 
@@ -633,7 +633,7 @@ def resolve_remote_ssh_mirror(
     record: Mapping[str, object] | None = None,
 ) -> tuple[str | None, Path]:
     """Return `(remote_ssh_target, mirror_root)` for a local `--ssh` mirror, else `(None, resolved)`."""
-    resolved = expand_user_path(session_directory).resolve()
+    resolved = safe_expanduser(session_directory).resolve()
     if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         parent_root = resolved.parent.parent
         parent_target = (read_session_workflow_record(parent_root) or {}).get("remote_ssh_target")
@@ -658,7 +658,7 @@ def is_remote_ssh_mirror_directory(
 
 def resolve_enclosing_git_root(directory: Path) -> Path:
     """Return the innermost ancestor of `directory` containing `.git`, or `directory.resolve()`."""
-    resolved = expand_user_path(directory).resolve()
+    resolved = safe_expanduser(directory).resolve()
     return next((c for c in (resolved, *resolved.parents) if (c / ".git").exists()), resolved)
 
 
@@ -683,7 +683,7 @@ def is_isolated_session_cwd(directory: Path) -> bool:
     """Return whether `directory` is a ForeRSI-managed `<user_state_dir>/session-cwds/<uuid>` folder."""
     try:
         cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
-        resolved = expand_user_path(directory).resolve()
+        resolved = safe_expanduser(directory).resolve()
         return resolved != cwds_root and resolved.is_relative_to(cwds_root)
     except OSError:
         return False
@@ -707,15 +707,15 @@ def resolve_session_agent_working_directory(
         and isinstance(raw := record.get("agent_working_directory"), str)
         and raw.strip()
     ):
-        cand = expand_user_path(raw.strip())
+        cand = safe_expanduser(raw.strip())
         if cand.is_dir():
             resolved = cand.resolve()
             raw_scope = record.get("context_scope_root")
             scope = (
-                expand_user_path(raw_scope.strip()).resolve()
+                safe_expanduser(raw_scope.strip()).resolve()
                 if isinstance(raw_scope, str)
                 and raw_scope.strip()
-                and expand_user_path(raw_scope.strip()).is_dir()
+                and safe_expanduser(raw_scope.strip()).is_dir()
                 else resolved
             )
             return session_uuid, resolved, scope
@@ -730,7 +730,7 @@ def ensure_saved_session_agent_working_directory(
 ) -> Path | None:
     """Idempotently materialize `agent_working_directory` from `runtime/workflow.json`."""
     record_path = (
-        expand_user_path(session_directory).resolve()
+        safe_expanduser(session_directory).resolve()
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.SESSION_RECORD_NAME
     )
@@ -739,9 +739,9 @@ def ensure_saved_session_agent_working_directory(
         return None
     raw_wd = record.get("working_directory")
     launch_wd = (
-        expand_user_path(raw_wd).resolve()
-        if isinstance(raw_wd, str) and raw_wd.strip() and expand_user_path(raw_wd).is_dir()
-        else expand_user_path(fallback_working_directory or Path.cwd()).resolve()
+        safe_expanduser(raw_wd).resolve()
+        if isinstance(raw_wd, str) and raw_wd.strip() and safe_expanduser(raw_wd).is_dir()
+        else safe_expanduser(fallback_working_directory or Path.cwd()).resolve()
     )
     suuid, agent_cwd, scope_root = resolve_session_agent_working_directory(
         session_directory,
@@ -766,7 +766,7 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
     cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
     if not cwds_root.is_dir():
         return
-    pending = [expand_user_path(session_directory)]
+    pending = [safe_expanduser(session_directory)]
     seen: set[Path] = set()
     while pending:
         current = pending.pop(0)
@@ -785,7 +785,7 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
                 and raw_cwd.strip()
             ):
                 with suppress(OSError):
-                    candidates.append(expand_user_path(raw_cwd.strip()).resolve())
+                    candidates.append(safe_expanduser(raw_cwd.strip()).resolve())
             for target in dict.fromkeys(candidates):
                 if is_isolated_session_cwd(target) and target.exists():
                     remove_directory_tree(target, ignore_errors=True)
@@ -800,7 +800,7 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
 def discover_managed_inner_session_dirs(session_directory: Path) -> list[Path]:
     """Return existing managed inner session directories referenced by `runtime/workflow/checkpoint.json`."""
     ckpt = read_json_object(
-        expand_user_path(session_directory).resolve()
+        safe_expanduser(session_directory).resolve()
         / WorkflowConfig.RUNTIME_DIR_NAME
         / "workflow"
         / "checkpoint.json"
@@ -880,7 +880,7 @@ def resolve_sibling_or_subworkflow_session_dir(
         if (m := (eff_out / f"{mirror_prefix}{leaf}").resolve()).is_dir():
             return m
     if not is_foreign_os_path(cleaned):
-        cand = expand_user_path(cleaned)
+        cand = safe_expanduser(cleaned)
         if cand.is_absolute() or len(cand.parts) > 1 or "/" in normalized:
             with suppress(OSError):
                 if (rc := cand.resolve()).is_dir():
@@ -902,7 +902,7 @@ def resolve_sibling_or_subworkflow_session_dir(
 
 
 def _allowed_workspace_owner_names(session_directory: Path) -> set[str]:
-    root = expand_user_path(session_directory).resolve()
+    root = safe_expanduser(session_directory).resolve()
     allowed = {root.name}
     if isinstance(rec := read_session_workflow_record(root), Mapping):
         for k in ("session_name", "remote_session_name"):
@@ -918,7 +918,7 @@ def _detect_subworkflows_relocation(runtime_dir: Path, session_root: Path) -> bo
             if (
                 isinstance(entry, dict)
                 and (raw := str(entry.get("directory") or "").strip())
-                and not is_inside(expand_user_path(raw), session_root)
+                and not is_inside(safe_expanduser(raw), session_root)
             ):
                 return True
     return False
@@ -939,13 +939,13 @@ def _detect_lineage_relocation(session_root: Path) -> bool:
         if not ws_txt:
             continue
         if (m := _WORKSPACES_SEGMENT_RE.search(ws_txt.rstrip("/\\"))) is not None:
-            if not is_inside(expand_user_path(ws_txt), session_root) and (
+            if not is_inside(safe_expanduser(ws_txt), session_root) and (
                 str(eid) != "0"
-                or not expand_user_path(ws_txt).exists()
+                or not safe_expanduser(ws_txt).exists()
                 or (session_root / WorkflowConfig.WORKSPACES_DIR_NAME / m.group(1)).exists()
             ):
                 return True
-        elif str(eid) == "0" and not expand_user_path(ws_txt).exists():
+        elif str(eid) == "0" and not safe_expanduser(ws_txt).exists():
             return True
     return False
 
@@ -962,7 +962,7 @@ def _detect_harness_relocation(runtime_dir: Path, session_root: Path) -> bool:
                     continue
                 if is_foreign_os_path(raw_link):
                     return True
-                link = expand_user_path(raw_link)
+                link = safe_expanduser(raw_link)
                 if link.is_symlink():
                     rt = link.resolve()
                     if marker in str(rt).replace("\\", "/") and not is_inside(rt, session_root):

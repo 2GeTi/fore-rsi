@@ -19,6 +19,7 @@ PROCESS_TERMINATE = 0x0001
 PROCESS_SET_QUOTA = 0x0100
 THREAD_SUSPEND_RESUME = 0x0002
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 RESUME_THREAD_FAILED = 0xFFFFFFFF
 
@@ -56,11 +57,13 @@ class WindowsProcessJob:
     """Own a kill-on-close job for one headless invocation and its descendants."""
 
     def __init__(self) -> None:
-        """Create and configure a Win32 kill-on-close Job Object for a headless CLI tree."""
+        """Create a Win32 kill-on-close Job Object that allows explicit breakaway eval workers."""
         if sys.platform != "win32":
             raise OSError("WindowsProcessJob is only supported on Windows.")
         limits = JobExtendedLimits()
-        limits.basic_limits.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        limits.basic_limits.flags = (
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        )
         self.handle = kernel32.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())

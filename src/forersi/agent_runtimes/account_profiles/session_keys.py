@@ -17,19 +17,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import random
 import re
 import socket
-import threading
 import time
 import zlib
-from collections import OrderedDict
 from collections.abc import Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import BinaryIO, Literal, cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 import httpx2
@@ -41,10 +38,9 @@ from forersi.agent_runtimes.isolation import (
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
+    exclusive_file_lock,
     read_json_object,
     read_text_optional,
-    try_lock_file_nonblocking,
-    unlock_file,
     write_private_text,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -164,9 +160,6 @@ _PROXY_LINE_RE = re.compile(
 )
 _URL_TOKEN_RE = re.compile(r"https?://[^\s\"'}$]+")
 
-_LOCK_GUARD = threading.Lock()
-_PATH_LOCKS: OrderedDict[Path, threading.RLock] = OrderedDict()
-
 
 @dataclass(frozen=True, slots=True)
 class SessionApiKeyEntry:
@@ -270,22 +263,6 @@ class ApiKeyProbeError(ValueError):
 # -------------------------------------------------------------------------
 
 
-def _path_lock(target: Path) -> threading.RLock:
-    key = target
-    with suppress(OSError):
-        key = target.resolve()
-    with _LOCK_GUARD:
-        lock = _PATH_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _PATH_LOCKS[key] = lock
-            while len(_PATH_LOCKS) > 256:
-                _PATH_LOCKS.popitem(last=False)
-        else:
-            _PATH_LOCKS.move_to_end(key)
-        return lock
-
-
 @contextmanager
 def mutate_locked_private_json(
     target_file: Path, *, timeout_seconds: float = 2.5
@@ -294,34 +271,21 @@ def mutate_locked_private_json(
     target_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_file = target_file.parent / f".{target_file.name}.lock"
     bounded = max(0.05, timeout_seconds)
-    deadline = time.monotonic() + bounded
-    writer_lock = _path_lock(target_file)
-    if not writer_lock.acquire(timeout=bounded):
-        raise AccountLockTimeoutError(f"Writer lock timeout acquiring {target_file.name}")
-    try:
-        handle = cast(BinaryIO, lock_file.open("a+b"))
-        locked = False
+    with ExitStack() as stack:
         try:
-            while not (locked := try_lock_file_nonblocking(handle)):
-                if time.monotonic() >= deadline:
-                    raise AccountLockTimeoutError(f"File lock timeout acquiring {target_file.name}")
-                time.sleep(random.uniform(0.005, 0.015))
-            before = dict(read_json_object(target_file) or {})
-            payload = json.loads(json.dumps(before))
-            yield payload
-            if payload != before or not target_file.is_file():
-                write_private_text(
-                    target_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-                )
-                invalidate_stat_cached_json(target_file)
-        finally:
-            try:
-                if locked:
-                    unlock_file(handle)
-            finally:
-                handle.close()
-    finally:
-        writer_lock.release()
+            stack.enter_context(exclusive_file_lock(lock_file, timeout_seconds=bounded))
+        except TimeoutError:
+            raise AccountLockTimeoutError(
+                f"File lock timeout acquiring {target_file.name}"
+            ) from None
+        before = dict(read_json_object(target_file) or {})
+        payload = json.loads(json.dumps(before))
+        yield payload
+        if payload != before or not target_file.is_file():
+            write_private_text(
+                target_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            )
+            invalidate_stat_cached_json(target_file)
 
 
 def _session_harness_dir(harness_key: str, session_directory: Path) -> Path:

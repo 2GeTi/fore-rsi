@@ -34,7 +34,6 @@ from forersi.agent_runtimes.account_profiles import (
     clear_profile_quota_exhaustion,
     describe_session_auth,
     extract_quota_reset_timestamp,
-    harness_launch_environment_overrides,
     infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
     list_session_enabled_profiles,
@@ -42,7 +41,6 @@ from forersi.agent_runtimes.account_profiles import (
     probe_session_api_key_pool,
     record_profile_quota_exhausted,
     resolve_member_session_oauth_profile_id,
-    resolve_profile_config_dir,
     resolve_quota_exhaustion_key,
     select_ephemeral_session_api_key,
     select_ephemeral_session_oauth_profile,
@@ -103,6 +101,7 @@ _LINGERING_TURN_POLL_SECONDS = 0.2
 _LINGERING_POST_REPLY_QUIESCENT_SECONDS = 1.0
 _LINGERING_NO_REPLY_WEDGED_SECONDS = 5.0
 _LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 1.0
+_MAX_LINGERING_INTERRUPT_ATTEMPTS = 5
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
 PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
@@ -151,13 +150,10 @@ def resolve_inactive_member_state(
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
     "COMPLETED_WORKFLOW_TOKENS",
-    "HIBERNATABLE_PANE_STATES",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
     "PAUSED_PANE_STATES",
     "PRESERVED_PAUSE_MEMBER_STATES",
-    "QUIESCENT_PANE_STATES",
     "RESUMABLE_PAUSED_WORKFLOW_TOKENS",
-    "STANDBY_ENTRY_PANE_STATES",
     "TERMINAL_PANE_STATES",
     "AgentRuntime",
     "InboxMessage",
@@ -329,8 +325,22 @@ class AgentRuntime(ABC):
         self._headless_keepalive_task: asyncio.Task[None] | None = None
 
     def read_persisted_system_prompt_prefix(self) -> str | None:
-        """Return the frozen on-disk role/instructions prefix for this member if already persisted."""
+        """Return existing `.instructions.md` contents when present on disk."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if not instructions.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            return instructions.read_text(encoding="utf-8", errors="replace").strip()
         return None
+
+    def _write_instructions_unless_frozen(self, system_prompt: str | None) -> Path:
+        """Write `.instructions.md` unless a saved conversation already froze its prefix on disk."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if system_prompt is not None and not (
+            instructions.is_file() and self.has_saved_conversation()
+        ):
+            write_private_text(instructions, system_prompt)
+        return instructions
 
     def consume_missing_session_briefing_reason(self) -> str | None:
         """Pop and return any proactive missing-conversation rotation reason queued for Turn 1."""
@@ -845,9 +855,20 @@ class AgentRuntime(ABC):
                     return
             await self.suspend_to_dormant_pane()
 
+    async def _cancel_headless_preview_task(self) -> None:
+        """Cancel and await any background headless transcript preview refresh task."""
+        self.headless_preview_dirty = False
+        task, self.headless_preview_task = self.headless_preview_task, None
+        if task is not None and task is not asyncio.current_task():
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
     async def suspend_to_dormant_pane(self) -> None:
         """Suspend this member in place to zero-PTY dormant mode while holding `lifecycle`."""
         self._cancel_headless_keepalive_timer()
+        await self._cancel_headless_preview_task()
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             if self.workspace_id:
@@ -997,6 +1018,7 @@ class AgentRuntime(ABC):
     async def finalize_kicked_pane_and_permits(self) -> None:
         """Release turn permits, clear buffered prompts/steers, and refresh the dormant pane view."""
         self._cancel_headless_keepalive_timer()
+        await self._cancel_headless_preview_task()
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             self.queue.clear()
@@ -1242,12 +1264,19 @@ class AgentRuntime(ABC):
         started_wall = time.time()
         started_mono = time.monotonic()
         await self.step_completed_event.wait()
+        interrupt_attempts = 0
+        tracked_completed_at: float | None = None
         while not self.closed:
             await asyncio.sleep(_LINGERING_TURN_POLL_SECONDS)
             completed_at = self.step_completed_at
             if not self.step_completed or completed_at is None:
+                interrupt_attempts = 0
+                tracked_completed_at = None
                 await self.step_completed_event.wait()
                 continue
+            if tracked_completed_at != completed_at:
+                tracked_completed_at = completed_at
+                interrupt_attempts = 0
             await self.refresh_foreground_work_state()
             if self.has_active_foreground_work():
                 continue
@@ -1269,9 +1298,20 @@ class AgentRuntime(ABC):
                 now - max(completed_at, latest_any)
             ) >= _LINGERING_NO_REPLY_WEDGED_SECONDS
             if post_reply_quiescent or no_reply_wedged:
+                if interrupt_attempts >= _MAX_LINGERING_INTERRUPT_ATTEMPTS:
+                    logger.warning(
+                        "{} lingering native turn did not settle after {} interrupt attempts; "
+                        "stopping in-place interrupt retries",
+                        self.session_display_name,
+                        interrupt_attempts,
+                    )
+                    return
+                interrupt_attempts += 1
                 logger.info(
-                    "{} settling lingering native turn in place after completed step",
+                    "{} settling lingering native turn in place after completed step (attempt {}/{})",
                     self.session_display_name,
+                    interrupt_attempts,
+                    _MAX_LINGERING_INTERRUPT_ATTEMPTS,
                 )
                 with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
                     await self.interrupt_completed_turn()
@@ -1292,6 +1332,7 @@ class AgentRuntime(ABC):
         """
         async with self.lifecycle, self.message_lock:
             self.closed = True
+            await self._cancel_headless_preview_task()
             await self.release_runtime(
                 fast=fast,
                 preserve_retired_pane=preserve_retired_pane,
@@ -1373,14 +1414,13 @@ class AgentRuntime(ABC):
         Called by `open_runtime`, `ensure_turn_ready`, and `attach_live_pane_runtime` while holding
         `self.lifecycle`. Triggers a background single-flight quota probe (`schedule_session_pool_quota_probe`) so CLI usage
         subprocesses never block turn startup, and persists the seat's `SeatProfileLease` via
-        `asyncio.to_thread(bind_member_session_oauth_lease, ...)` with
-        `allow_idle_ignition = not self.has_saved_conversation()`.
+        `asyncio.to_thread(bind_member_session_oauth_lease, ...)`.
 
         Preparation flow:
             verify isolated-profile harness & non-`api_key` session auth
               --> read `enabled` profiles off-loop (`list_session_enabled_profiles`)
               --> [if `len(enabled) >= 2`] fire `schedule_session_pool_quota_probe` (non-blocking)
-              --> `asyncio.to_thread(bind_member_session_oauth_lease, ..., allow_idle_ignition=not has_saved_conversation())`
+              --> `asyncio.to_thread(bind_member_session_oauth_lease, ...)`
         """
         normalized = normalize_budget_harness_key(self.harness_name)
         if normalized not in ISOLATED_PROFILE_HARNESSES or self.session_auth_mode() == "api_key":
@@ -1397,7 +1437,6 @@ class AgentRuntime(ABC):
                 enabled,
                 model=self.agent_config.model,
             )
-        allow_ignition = not self.has_saved_conversation()
         await asyncio.to_thread(
             bind_member_session_oauth_lease,
             normalized,
@@ -1405,7 +1444,6 @@ class AgentRuntime(ABC):
             self.workgroup_name,
             self.agent_name,
             default_model=self.agent_config.model,
-            allow_idle_ignition=allow_ignition,
         )
 
     def resolve_member_oauth_profile_id(self) -> str:
@@ -1791,45 +1829,11 @@ class AgentRuntime(ABC):
             else None
         ) or self.agent_config.model
 
-    def _effective_profile_config_dir(self) -> Path | None:
-        """Return the active isolated profile or Codex home directory for this runtime slot."""
-        codex_server = getattr(self, "app_server", None)
-        codex_home = getattr(codex_server, "codex_home", None) or getattr(
-            self, "last_codex_home", None
-        )
-        if isinstance(codex_home, Path):
-            return codex_home
-        with suppress(OSError, ValueError):
-            norm_key = normalize_budget_harness_key(self.harness_name)
-            return resolve_profile_config_dir(norm_key, self.resolve_member_oauth_profile_id())
-        return None
-
     def vendor_cache_profile(self) -> VendorCacheProfile:
-        """Resolve the polymorphic KV/prefix-cache retention profile for this runtime's backend."""
-        norm_key = normalize_budget_harness_key(self.harness_name)
-        member_profile_id = self.resolve_member_oauth_profile_id()
-        merged_env: dict[str, str] = dict(os.environ)
-        for source_map in (
-            harness_launch_environment_overrides(norm_key, profile_id=member_profile_id),
-            self.member_session_key_overrides(),
-        ):
-            for k, v in source_map.items():
-                if isinstance(k, str):
-                    if isinstance(v, str):
-                        merged_env[k] = v
-                    elif v is None:
-                        merged_env.pop(k, None)
-        with suppress(RuntimeError, OSError):
-            for k, v in self.launch_environment().items():
-                if isinstance(k, str) and isinstance(v, str):
-                    merged_env[k] = v
+        """Resolve the nominal KV/prefix-cache retention profile for this runtime's backend."""
         return resolve_vendor_cache_profile(
             self.harness_name,
             self.active_model_identifier(),
-            session_directory=self.workflow_directory,
-            profile_dir=self._effective_profile_config_dir(),
-            member_key_entry=self.resolve_member_api_key_entry(),
-            env=merged_env,
         )
 
     def _calibrated_cache_horizon_seconds(self) -> float:
@@ -1991,11 +1995,13 @@ class AgentRuntime(ABC):
         Called at the end of `open_runtime()` after `wait_for_terminal_ready()` confirms the TUI is live.
         """
 
+    STOP_EXIT_KEYS: ClassVar[tuple[str, ...]] = ("ctrl+c", "ctrl+c")
+
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Exit the live CLI in this member's pane without submitting any buffered operator draft.
 
         Called by `release_runtime()` and `rollback_failed_start()`. During shutdown (`fast=True`),
-        bounds the graceful `Ctrl+C` wait to 1.5 seconds and removes the pane immediately if a running
+        bounds the graceful exit-key wait to 1.5 seconds and removes the pane immediately if a running
         tool call prevents the CLI from exiting promptly. Backends that own a protocol process or
         private endpoint outside the pane extend this hook to release it.
         """
@@ -2005,7 +2011,7 @@ class AgentRuntime(ABC):
         await send_terminal_agent_keys(
             self.terminal_session_name,
             target=str(agent["terminal_id"]),
-            keys=("ctrl+c", "ctrl+c"),
+            keys=self.STOP_EXIT_KEYS,
         )
         timeout_ms = 1_500 if fast else 30_000
         try:
@@ -2390,6 +2396,7 @@ class AgentRuntime(ABC):
     ) -> None:
         """Stop the native CLI, remove or convert its pane to dormant `retired`, and unpublish MCP."""
         self._cancel_headless_keepalive_timer()
+        await self._cancel_headless_preview_task()
         get_pane_activation_manager(self.terminal_session_name).unregister(self)
         target = self.terminal_id
         try:
@@ -2424,17 +2431,26 @@ class AgentRuntime(ABC):
     async def rollback_failed_start(self) -> None:
         """Tear down partial runtime state, failed panes, and MCP routes after `open_runtime` fails.
 
-        Executes cleanup in reverse acquisition order: stops any partially opened agent runtime or
-        protocol connection, removes any newly created pane, unpublishes the MCP route, and clears
-        `pane_id` / `terminal_id`. The caller re-raises the original startup error; a secondary
-        cleanup failure is logged rather than replacing it.
+        Executes cleanup in reverse acquisition order under a cancellation shield so external
+        cancellation cannot strand half-open processes, panes, or MCP routes. The caller re-raises
+        the original startup error; a secondary cleanup failure is logged rather than replacing it.
         """
-        try:
+
+        async def _cleanup() -> None:
             async with AsyncExitStack() as rollback:
                 rollback.push_async_callback(self.tool_mcp_host.unpublish, self.tool_mcp)
                 rollback.push_async_callback(self.remove_failed_pane)
                 # A backend protocol connection can already exist even when pane creation fails.
-                await self.stop_agent_runtime()
+                await self.stop_agent_runtime(fast=True)
+
+        cleanup_task = asyncio.create_task(_cleanup())
+        cancelled = False
+        try:
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                cancelled = True
+                await cleanup_task
         except Exception as cleanup_error:
             logger.opt(exception=cleanup_error).warning(
                 "Could not fully roll back {} after a failed start: {}",
@@ -2444,6 +2460,8 @@ class AgentRuntime(ABC):
         finally:
             get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             self.pane_id = self.terminal_id = None
+        if cancelled:
+            raise asyncio.CancelledError
 
     @classmethod
     async def ensure_ephemeral_standby(

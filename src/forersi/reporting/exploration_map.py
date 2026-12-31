@@ -5,10 +5,9 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +17,6 @@ from forersi.agent_runtimes.usage.summary import (
     format_token_count,
     normalize_harness_usage_map,
 )
-from forersi.config import WorkflowConfig
 from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
@@ -177,7 +175,9 @@ def write_exploration_map(
     ancestors = compute_ancestors_map(resolved)
     metrics = summarize_frontier_metrics(resolved)
     mature = [it for it in resolved if it.status == "mature" and it.exploration_id is not None]
-    reference = [it for it in resolved if it.status == "reference" and it.exploration_id is not None]
+    reference = [
+        it for it in resolved if it.status == "reference" and it.exploration_id is not None
+    ]
     footprints = {
         it.exploration_id: summarize_item_code_footprint(it)
         for it in (*mature, *reference)
@@ -438,9 +438,9 @@ def _render_header(
             else f"Pool summary: {total} total ({counts['mature']} mature, {counts['reference']} reference, {active_count} active, {counts['retired']} retired, {counts['rejected']} rejected)"
         ),
         (
-            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>/`（兼容历史 `<id>-<slug>/`）、知识目录 `knowledge/`。"
+            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>/`、知识目录 `knowledge/`。"
             if is_zh
-            else "Directory layout: records `explorations/<id>-<slug>/record.md`, checkouts `workspaces/<id>/` (legacy `<id>-<slug>/` compatible), knowledge `knowledge/`."
+            else "Directory layout: records `explorations/<id>-<slug>/record.md`, checkouts `workspaces/<id>/`, knowledge `knowledge/`."
         ),
     ]
     for opt in (budget_line, exec_line, cadence_line):
@@ -959,7 +959,8 @@ def _render_mechanism_lines(items: Sequence[ExplorationItem], *, is_zh: bool) ->
             it
             for it in reversed(items)
             if it.exploration_id != BASELINE_ID
-            and it.status in ("mature", "reference", "exploring", "selecting", "queued_for_experiment")
+            and it.status
+            in ("mature", "reference", "exploring", "selecting", "queued_for_experiment")
             and is_populated_checkout_directory(it.code_workspace_path)
         ),
         base_item,
@@ -1027,8 +1028,7 @@ def _render_knowledge_lines(
 ) -> list[str]:
     sess_entries = kb.list_session()
     pkg_entries = kb.list_packages()
-    pending = _find_pending_review(session_dir)
-    if not (sess_entries or pkg_entries or pending):
+    if not (sess_entries or pkg_entries):
         return []
     if max_entries <= 0:
         n = len(sess_entries) + len(pkg_entries)
@@ -1062,15 +1062,6 @@ def _render_knowledge_lines(
             if is_zh
             else f"- ({om} earlier entries omitted; see `{idx}`)"
         )
-    if pending:
-        p_dir, changed = pending
-        rel_p = _rel_posix(p_dir / "candidate_files", session_dir)
-        prev = ", ".join(f"`{f}`" for f in changed[:4])
-        out.append(
-            f"- [待审查暂存] `{rel_p}/`：{prev}"
-            if is_zh
-            else f"- [pending blind review] `{rel_p}/`: {prev}"
-        )
     if pkg_entries:
         cats = Counter(
             f"{e.package_name}/{e.category}" if e.package_name else e.category for e in pkg_entries
@@ -1084,34 +1075,6 @@ def _render_knowledge_lines(
         )
     out.append("")
     return out
-
-
-def _find_pending_review(session_dir: Path) -> tuple[Path, list[str]] | None:
-    for path in (
-        session_dir
-        / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        / "sidecar-knowledge-live"
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "pending_review"
-        / "manifest.json",
-        session_dir
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "pending_review"
-        / "manifest.json",
-    ):
-        if not path.is_file():
-            continue
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            continue
-        if isinstance(raw, Mapping):
-            changed = [str(x).strip() for x in (raw.get("changed_files") or ()) if str(x).strip()]
-            if changed:
-                return path.parent, changed
-    return None
 
 
 def _settled_summary(item: ExplorationItem) -> str:

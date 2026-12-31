@@ -727,7 +727,9 @@ def materialize_agy_member_workspace(
         "queuedMessages": "send-immediately",
         "allowNonWorkspaceAccess": True,
     }
-    if is_isolated_session_cwd(agent_working_directory):
+    if is_isolated_session_cwd(agent_working_directory) or (
+        not has_mounted_skills and member_workspace.resolve() != agent_working_directory.resolve()
+    ):
         settings["trustedWorkspaces"] = list(
             dict.fromkeys((str(member_workspace.resolve()), str(agent_working_directory)))
         )

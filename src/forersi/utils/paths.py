@@ -20,12 +20,12 @@ from typing import Any, BinaryIO
 __all__ = [
     "append_unique_lines",
     "exclusive_file_lock",
-    "expand_user_path",
     "is_foreign_os_path",
     "is_link_or_junction",
     "link_directory",
     "link_or_copy_shared_file",
     "merge_and_link_shared_subdir",
+    "open_lock_file_handle",
     "prune_covered_directories",
     "read_json_object",
     "read_jsonl_objects",
@@ -56,9 +56,6 @@ def safe_expanduser(path: Path | str) -> Path:
         except RuntimeError:
             return path if isinstance(path, Path) else Path(raw)
     return path if isinstance(path, Path) else Path(raw)
-
-
-expand_user_path = safe_expanduser
 
 
 def resolve_project_path(path: Path) -> Path:
@@ -495,7 +492,7 @@ _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_FILE_LOCKS: dict[Path, tuple[threading.RLock, list[int], list[BinaryIO | None]]] = {}
 
 
-def _open_lock_file_handle(canonical: Path) -> BinaryIO:
+def open_lock_file_handle(canonical: Path) -> BinaryIO:
     """Open `canonical` read-write without append-mode offset drift on Windows `msvcrt.locking`."""
     flags = os.O_RDWR | os.O_CREAT
     if hasattr(os, "O_BINARY"):
@@ -533,13 +530,13 @@ def exclusive_file_lock(
             entry = (threading.RLock(), [0], [None])
             _PROCESS_FILE_LOCKS[canonical] = entry
     rlock, depth_cell, handle_cell = entry
-    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
     remaining = max(0.05, deadline - time.monotonic())
     if not rlock.acquire(timeout=remaining):
         raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
     try:
         if depth_cell[0] == 0:
-            handle = _open_lock_file_handle(canonical)
+            handle = open_lock_file_handle(canonical)
             locked = False
             try:
                 while not (locked := try_lock_file_nonblocking(handle)):

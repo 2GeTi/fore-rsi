@@ -19,15 +19,17 @@ import asyncio
 import base64
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
     read_latest_task_revision,
@@ -691,13 +693,12 @@ def healthy_family_canonical_slugs(
     short_harness: str,
     family: str,
     *,
-    is_api_key: bool,
+    is_api_key: bool = False,
     default_harness: str | None = None,
     entry_model: str | None = None,
-    home: Path | None = None,
 ) -> tuple[str, ...]:
     """Return canonical model slugs belonging to `(short_harness, family)`."""
-    del is_api_key, home
+    del is_api_key
     slugs = list(_FAMILY_SLUGS.get((short_harness.strip().lower(), family), ()))
     if (
         entry_model
@@ -832,6 +833,16 @@ def is_member_mid_conversation(
 # -------------------------------------------------------------------------
 
 
+def _run_coro_sync[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Run `coro` safely from synchronous code whether or not an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coro).result()
+
+
 def _snapshot_remote_account_pools(
     session_directory: Path, *, refresh_quotas: bool = False, target_harness: str | None = None
 ) -> Path:
@@ -844,11 +855,17 @@ def _snapshot_remote_account_pools(
         for harness in harnesses:
             profiles = list_session_enabled_profiles(harness, session_directory)
             if profiles:
-                with suppress(Exception):
-                    asyncio.run(
+                try:
+                    _run_coro_sync(
                         ensure_session_pool_quotas_fresh(
                             session_directory, harness, profiles, min_checked_at=time.time()
                         )
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "Failed to refresh remote account pool quotas for {}: {}",
+                        harness,
+                        error,
                     )
     snapshot = load_account_pool_snapshot(session_directory, target_harness=target_harness)
     dumped = snapshot.model_dump(
@@ -879,10 +896,10 @@ def _enqueue_remote_account_control(
 ) -> None:
     outbox = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
     outbox.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with outbox.open("a", encoding="utf-8") as handle:
-        handle.write(
-            json.dumps(dict(action_payload), ensure_ascii=False, separators=(",", ":")) + "\n"
-        )
+    lock_file = outbox.parent / f".{outbox.name}.lock"
+    line = json.dumps(dict(action_payload), ensure_ascii=False, separators=(",", ":")) + "\n"
+    with exclusive_file_lock(lock_file), outbox.open("a", encoding="utf-8") as handle:
+        handle.write(line)
 
 
 def _iter_active_companion_state_dirs(scope_dir: Path) -> list[Path]:

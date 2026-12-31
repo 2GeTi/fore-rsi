@@ -27,6 +27,7 @@ from forersi.agent_runtimes.antigravity.telemetry.usage import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
     iter_jsonl_dicts,
     run_headless_cli,
@@ -52,7 +53,6 @@ from .native_status import stage_agy_script, stage_windows_runner
 from .turn_events import EPHEMERAL_DENY_REASON_ENV, EPHEMERAL_ID_FILE_ENV
 
 __all__ = [
-    "READ_ONLY_DENIED_TOOLS",
     "delete_agy_conversations",
     "format_agy_stream_user_input",
     "run_agy_ephemeral_subagent",
@@ -290,12 +290,18 @@ async def run_agy_ephemeral_subagent(
     if error_detail is not None:
         if is_agy_session_auth_error(error_detail):
             invalidate_agy_headless_auth(executable, environment=env)
-        raise ToolError(f"Ephemeral `agy -p` returned an error: {error_detail}")
+        raise EphemeralSubagentError(
+            f"Ephemeral `agy -p` returned an error: {error_detail}",
+            partial_result=parsed,
+        )
     if code != 0 and not parsed.output:
         detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
         if is_agy_session_auth_error(detail):
             invalidate_agy_headless_auth(executable, environment=env)
-        raise ToolError(f"Ephemeral `agy -p` failed: {detail}")
+        raise EphemeralSubagentError(
+            f"Ephemeral `agy -p` failed: {detail}",
+            partial_result=parsed,
+        )
     return parsed
 
 

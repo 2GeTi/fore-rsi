@@ -43,7 +43,7 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.utils.paths import expand_user_path, resolve_project_path, write_private_text
+from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
 from forersi.utils.process import process_create_time
 from forersi.utils.terminal import (
     run_terminal,
@@ -126,7 +126,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                     config.workflow.workflow_name
                 )
                 config.workflow.references = tuple(
-                    str(expand_user_path(ref).resolve()) if expand_user_path(ref).is_dir() else ref
+                    str(safe_expanduser(ref).resolve()) if safe_expanduser(ref).is_dir() else ref
                     for ref in config.workflow.references
                 )
 
@@ -410,7 +410,7 @@ async def start_interactive_host(
 ) -> None:
     """Spawn the detached workflow host subprocess and wait until it publishes `runtime/workflow.json`."""
     session_dir = WorkflowRunner.session_directory(config.output_dir, cast(str, config.session))
-    log_path = expand_user_path(config.logging.file or WorkflowRunner.host_log_path(session_dir))
+    log_path = safe_expanduser(config.logging.file or WorkflowRunner.host_log_path(session_dir))
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     boot_log_path = log_path.with_name(".workflow-boot.log")
     from forersi.workflow_runtimes.handoffs.quota_recovery import detached_recovery_process_env

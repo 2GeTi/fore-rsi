@@ -28,9 +28,9 @@ from forersi.sessions.location import (
     resolve_local_workflow_spec_dir,
 )
 from forersi.utils.paths import (
-    expand_user_path,
     remove_directory_tree,
     replace_path,
+    safe_expanduser,
     write_private_bytes,
     write_private_text,
 )
@@ -80,7 +80,7 @@ def snapshot_portable_session_assets(
     snapshot_ok = True
 
     if task_path is not None:
-        source_task = expand_user_path(task_path)
+        source_task = safe_expanduser(task_path)
         portable_task = runtime_dir / "task" / PORTABLE_TASK_FILENAME
         if source_task.is_file():
             try:
@@ -194,7 +194,7 @@ def _snapshot_external_baseline_workspace_checked(
         return None, False
     if not raw_baseline_path:
         return None, True
-    source_dir = expand_user_path(raw_baseline_path)
+    source_dir = safe_expanduser(raw_baseline_path)
     if not source_dir.is_dir() or is_inside(source_dir, session_root):
         return None, True
 
@@ -382,7 +382,7 @@ def _collect_portable_excluded_roots(resolved_source: Path, session_root: Path) 
                 and isinstance(raw.get("cache_dir"), str)
                 and raw["cache_dir"].strip()
             ):
-                candidates.append(expand_user_path(raw["cache_dir"]).resolve())
+                candidates.append(safe_expanduser(raw["cache_dir"]).resolve())
     sibling_cache = (output_root.parent / "cache").resolve()
     if any((sibling_cache / s).exists() for s in ("repos", "workflows", "build", "envs")):
         candidates.append(sibling_cache)
@@ -404,7 +404,7 @@ def _copy_portable_directory_atomic(
     mark_git_pointer: bool,
 ) -> Path | None:
     """Atomically snapshot `source_directory` into `target_directory`, honoring Git tracking."""
-    resolved_source = expand_user_path(source_directory).resolve()
+    resolved_source = safe_expanduser(source_directory).resolve()
     excluded_roots = _collect_portable_excluded_roots(resolved_source, session_root)
     relative_files = list_non_ignored_workspace_files(
         resolved_source,

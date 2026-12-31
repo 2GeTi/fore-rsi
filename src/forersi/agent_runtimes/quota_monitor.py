@@ -24,7 +24,7 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from time import time
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO
 
 from loguru import logger
 
@@ -69,7 +69,12 @@ from forersi.agent_runtimes.isolation import (
 from forersi.agent_runtimes.pi.quota import pi_balance_keys, query_pi_balances
 from forersi.config import WorkflowConfig, user_state_dir
 from forersi.sessions.location import owns_native_harness_storage
-from forersi.utils.paths import read_json_object, try_lock_file_nonblocking, unlock_file
+from forersi.utils.paths import (
+    open_lock_file_handle,
+    read_json_object,
+    try_lock_file_nonblocking,
+    unlock_file,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 
@@ -83,7 +88,6 @@ __all__ = [
     "evaluate_profile_runway_slack",
     "has_depleted_model_bucket",
     "is_profile_quota_healthy",
-    "parse_account_windows",
     "peek_cached_account_quota",
     "query_depleted_profile_reset_at",
     "quota_pool_matches_model",
@@ -95,11 +99,37 @@ __all__ = [
 QUERY_TIMEOUT = 25
 DEPLETED_REUSE_SECONDS = 15.0
 DEPLETED_REUSE_JITTER_RANGE: tuple[float, float] = (0.80, 1.30)
+_FAILED_PROBE_BACKOFF_SECONDS = 30.0
+_MAX_PROFILE_LOCK_ENTRIES = 256
 
 _PROBE_COOLDOWN_LOCK = threading.Lock()
 _ON_DEMAND_PROBE_COOLDOWNS: OrderedDict[tuple[str, str], float] = OrderedDict()
-_ON_DEMAND_PROFILE_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+_ON_DEMAND_PROFILE_LOCKS: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
 _BACKGROUND_PROBE_TASKS: dict[tuple[str, str, tuple[str, ...]], asyncio.Task[None]] = {}
+
+
+def _record_probe_cooldown(lock_key: tuple[str, str], next_allowed_at: float) -> None:
+    with _PROBE_COOLDOWN_LOCK:
+        _ON_DEMAND_PROBE_COOLDOWNS[lock_key] = next_allowed_at
+        _ON_DEMAND_PROBE_COOLDOWNS.move_to_end(lock_key)
+        while len(_ON_DEMAND_PROBE_COOLDOWNS) > _MAX_PROFILE_LOCK_ENTRIES:
+            _ON_DEMAND_PROBE_COOLDOWNS.popitem(last=False)
+
+
+def _get_on_demand_profile_lock(lock_key: tuple[str, str]) -> asyncio.Lock:
+    lock = _ON_DEMAND_PROFILE_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ON_DEMAND_PROFILE_LOCKS[lock_key] = lock
+    else:
+        _ON_DEMAND_PROFILE_LOCKS.move_to_end(lock_key)
+    if len(_ON_DEMAND_PROFILE_LOCKS) > _MAX_PROFILE_LOCK_ENTRIES:
+        for candidate_key in list(_ON_DEMAND_PROFILE_LOCKS):
+            if len(_ON_DEMAND_PROFILE_LOCKS) <= _MAX_PROFILE_LOCK_ENTRIES:
+                break
+            if candidate_key != lock_key and not _ON_DEMAND_PROFILE_LOCKS[candidate_key].locked():
+                _ON_DEMAND_PROFILE_LOCKS.pop(candidate_key, None)
+    return lock
 
 
 async def refresh_account(
@@ -131,7 +161,7 @@ async def refresh_account(
 
     lock_path = account_profile_lock_path(normalized, profile_id, scope="quota_probe")
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = cast(BinaryIO, await asyncio.to_thread(lock_path.open, "a+b"))
+    handle = await asyncio.to_thread(open_lock_file_handle, lock_path)
     locked = False
     try:
         waited = False
@@ -152,6 +182,7 @@ async def refresh_account(
             requested_at=requested,
         ):
             return cached
+        query_failed = False
         try:
             if normalized == "pi":
                 readings = [
@@ -162,9 +193,21 @@ async def refresh_account(
                 readings = await _query_account_windows(normalized, profile_id=profile_id)
         except Exception as error:
             logger.debug("Quota query for {} failed ({})", normalized, type(error).__name__)
+            query_failed = True
             readings = []
         if login_key != (await asyncio.to_thread(_quota_login, normalized, profile_id))[0]:
             return None
+        if query_failed:
+            # Preserve any existing cached 5h/weekly snapshot on disk and apply a short failure backoff.
+            _record_probe_cooldown(
+                (normalized, profile_id or "default"),
+                time() + _FAILED_PROBE_BACKOFF_SECONDS,
+            )
+            return await asyncio.to_thread(
+                peek_cached_account_quota,
+                normalized,
+                profile_id=profile_id,
+            )
         return await asyncio.to_thread(
             persist_quota_snapshot,
             normalized,
@@ -213,7 +256,7 @@ async def ensure_session_pool_quotas_fresh(
         ):
             return
         lock_key = (normalized, profile.profile_id)
-        profile_lock = _ON_DEMAND_PROFILE_LOCKS.setdefault(lock_key, asyncio.Lock())
+        profile_lock = _get_on_demand_profile_lock(lock_key)
         async with profile_lock:
             now = time()
             needs_probe = await asyncio.to_thread(
@@ -232,13 +275,10 @@ async def ensure_session_pool_quotas_fresh(
                 return
             if delay_index > 0 or min_checked_at > 0.0:
                 await asyncio.sleep(random.uniform(0.35, 1.05))
-            with _PROBE_COOLDOWN_LOCK:
-                _ON_DEMAND_PROBE_COOLDOWNS[lock_key] = time() + CACHE_SECONDS * random.uniform(
-                    0.85, 1.25
-                )
-                _ON_DEMAND_PROBE_COOLDOWNS.move_to_end(lock_key)
-                while len(_ON_DEMAND_PROBE_COOLDOWNS) > 256:
-                    _ON_DEMAND_PROBE_COOLDOWNS.popitem(last=False)
+            _record_probe_cooldown(
+                lock_key,
+                time() + CACHE_SECONDS * random.uniform(0.85, 1.25),
+            )
             await refresh_account(
                 session_directory,
                 normalized,

@@ -11,6 +11,8 @@ from subprocess import CalledProcessError
 from types import FrameType
 from typing import cast
 
+__all__ = ["cli", "configure_utf8_stdio", "run_with_shutdown_signals"]
+
 
 def cli() -> int:
     """Console script entry point (`forersi`) returning a POSIX-compatible exit code.
@@ -28,7 +30,7 @@ def cli() -> int:
     try:
         return asyncio.run(run_with_shutdown_signals(main))
     except* CalledProcessError as errors:
-        exit_code = command_exit_status(errors)
+        exit_code = _command_exit_status(errors)
     except* KeyboardInterrupt:
         if exit_code is None:
             exit_code = 130
@@ -83,12 +85,12 @@ async def run_with_shutdown_signals(application: Callable[[], Awaitable[None]]) 
     return 0
 
 
-def command_exit_status(
+def _command_exit_status(
     error: CalledProcessError | BaseExceptionGroup[CalledProcessError],
 ) -> int:
     """Forward captured subprocess diagnostics to stderr and compute the process exit code."""
     if isinstance(error, BaseExceptionGroup):
-        statuses = [command_exit_status(child) for child in error.exceptions]
+        statuses = [_command_exit_status(child) for child in error.exceptions]
         return statuses[0] if len(statuses) == 1 else 1
 
     if error.stderr:

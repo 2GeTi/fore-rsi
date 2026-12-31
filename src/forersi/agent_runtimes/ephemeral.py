@@ -195,8 +195,6 @@ async def run_headless_cli(
                 if not reader.done():
                     reader.cancel()
             await asyncio.gather(out_task, err_task, return_exceptions=True)
-            with suppress(BaseException):
-                await process.wait()
             raise
     return (
         out_bytes.decode("utf-8", errors="replace"),

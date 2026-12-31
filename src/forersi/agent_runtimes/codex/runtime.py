@@ -19,7 +19,6 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from loguru import logger
-from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes.account_profiles import (
@@ -70,6 +69,7 @@ from forersi.agent_runtimes.codex.threads import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
     iter_jsonl_dicts,
     run_headless_cli,
@@ -393,6 +393,10 @@ class CodexAgentRuntime(AgentRuntime):
             *self.NON_INTERACTIVE_SETTINGS,
             "-c",
             "allow_symlinked_codex_home=true",
+            *_codex_project_doc_isolation_args(
+                self.agent_working_directory,
+                self.context_scope_root,
+            ),
             *self.permission_settings(),
             *self.subagent_settings(),
             *self.tool_mcp_args(),
@@ -522,15 +526,6 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is None:
             await self.open_conversation()
         return True
-
-    def read_persisted_system_prompt_prefix(self) -> str | None:
-        """Return the frozen `.instructions.md` prefix persisted when this Codex thread started."""
-        instructions = self.get_agent_file_path(".instructions.md")
-        if not instructions.is_file():
-            return None
-        with suppress(OSError, UnicodeDecodeError):
-            return instructions.read_text(encoding="utf-8", errors="replace").strip()
-        return None
 
     def _clear_thread_handles(self) -> None:
         self.thread = None
@@ -1194,17 +1189,9 @@ class CodexAgentRuntime(AgentRuntime):
         context_args: list[str] = []
         for key, value in context_overrides.items():
             context_args.extend(["-c", f"{key}={value}"])
-        scoped_dirs = [
-            directory
-            for directory in (resolved_cwd, *resolved_cwd.parents)
-            if directory.is_relative_to(resolved_scope)
-        ]
-        if not any((directory / ".git").exists() for directory in scoped_dirs) and not any(
-            (directory / doc_name).is_file()
-            for directory in scoped_dirs
-            for doc_name in ("AGENTS.md", "AGENTS.override.md")
-        ):
-            context_args.extend(["-c", "project_doc_max_bytes=0"])
+        context_args.extend(_codex_project_doc_isolation_args(resolved_cwd, resolved_scope))
+        if read_only:
+            context_args.extend(["-c", 'web_search="disabled"'])
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             tmp_path = Path(tmp)
             last_msg_file = tmp_path / "last_message.txt"
@@ -1267,8 +1254,29 @@ class CodexAgentRuntime(AgentRuntime):
             return replace(parsed, timed_out=True)
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
-            raise ToolError(f"Ephemeral `codex exec` failed: {detail}")
+            raise EphemeralSubagentError(
+                f"Ephemeral `codex exec` failed: {detail}",
+                partial_result=parsed,
+            )
         return parsed
+
+
+def _codex_project_doc_isolation_args(cwd: Path, scope_root: Path) -> tuple[str, ...]:
+    """Return `-c project_doc_max_bytes=0` when `cwd` lacks its own doc/git root inside `scope_root`."""
+    resolved_cwd = cwd.expanduser().resolve()
+    resolved_scope = scope_root.expanduser().resolve()
+    scoped_dirs = [
+        directory
+        for directory in (resolved_cwd, *resolved_cwd.parents)
+        if directory.is_relative_to(resolved_scope)
+    ]
+    if not any((directory / ".git").exists() for directory in scoped_dirs) and not any(
+        (directory / doc_name).is_file()
+        for directory in scoped_dirs
+        for doc_name in ("AGENTS.md", "AGENTS.override.md")
+    ):
+        return ("-c", "project_doc_max_bytes=0")
+    return ()
 
 
 def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -> Path | None:

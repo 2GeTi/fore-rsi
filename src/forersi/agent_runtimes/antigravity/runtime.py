@@ -76,10 +76,8 @@ from forersi.utils.paths import (
 )
 from forersi.utils.terminal import (
     read_terminal_agent,
-    remove_terminal_pane,
     send_terminal_agent_keys,
     submit_terminal_agent_prompt,
-    wait_terminal_agent,
 )
 
 from .auth_gate import (
@@ -301,9 +299,22 @@ class AntigravityAgentRuntime(AgentRuntime):
             return int(raw_override)
         return super().effective_auto_compact_tokens()
 
+    def _cwd_has_repo_local_skills(self) -> bool:
+        """Return whether `agent_working_directory` (or a scoped ancestor) has `.agents/skills`."""
+        resolved_cwd = self.agent_working_directory.expanduser().resolve()
+        resolved_scope = self.context_scope_root.expanduser().resolve()
+        for directory in (resolved_cwd, *resolved_cwd.parents):
+            if (directory / ".agents" / "skills").is_dir():
+                return True
+            if directory == resolved_scope or not directory.is_relative_to(resolved_scope):
+                break
+        return False
+
     def effective_working_directory(self) -> Path:
-        """Use `<member>.workspace` as `cwd` under isolated `session-cwds/` so `agy` discovers `.agents/skills.json`."""
-        if is_isolated_session_cwd(self.agent_working_directory):
+        """Use `<member>.workspace` as `cwd` under isolated `session-cwds/` or unmounted repo skills."""
+        if is_isolated_session_cwd(self.agent_working_directory) or (
+            not self.skill_directories and self._cwd_has_repo_local_skills()
+        ):
             self.member_workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
             return self.member_workspace.resolve()
         return self.agent_working_directory
@@ -363,11 +374,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Build the replayable command launching native `agy` inside this member's terminal pane.
 
         Host personal skills/plugins under `~/.agents` and `~/.gemini/config/{skills,plugins}` are
-        blocked by `stage_isolated_agy_home()` in `launch_environment()`. Note that interactive
-        `agy` TUI requires slash commands for `/mcp` warmup and `agy` currently exposes no flag to
-        disable workspace-local `<repo>/.agents/skills/` independently on a non-isolated repo `cwd`.
+        blocked by `stage_isolated_agy_home()` in `launch_environment()`. When `skill_directories`
+        is empty, passes `--disable-slash-commands` (matching headless/ephemeral runs) and runs
+        from clean `member_workspace` whenever the target repo contains `.agents/skills/`.
         """
-        self.prepare_member_customizations(system_prompt=system_prompt)
+        has_mounted_skills = self.prepare_member_customizations(system_prompt=system_prompt)
         self.acknowledge_profile_reload()
         launcher = stage_agy_script("agy_launch.py")
         accessible_dirs = self.accessible_directories()
@@ -388,6 +399,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             str(self.id_file.resolve()),
             str(executable),
             "--dangerously-skip-permissions",
+            *([] if has_mounted_skills else ["--disable-slash-commands"]),
             *add_dir_args,
             "--settings",
             str(self.settings_file.resolve()),
@@ -1160,6 +1172,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             keys=("esc",),
         )
 
+    STOP_EXIT_KEYS = ("esc", "ctrl+d", "ctrl+d")
+
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Cancel dispatch before taking its lock to clean up the runner and live pane."""
         dispatcher, self.dispatcher_task = self.dispatcher_task, None
@@ -1185,38 +1199,12 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.failure = None
             self.changed.notify_all()
 
-        agent = await self.get_agent()
-        if agent is None:
+        try:
+            await super().stop_agent_runtime(fast=fast)
+        finally:
             self.sync_owned_conversations()
             if self.closed and self.server_name:
                 cleanup_agy_mcp_server_caches((self.server_name,))
-            return
-        target = str(agent["terminal_id"])
-        await send_terminal_agent_keys(
-            self.terminal_session_name,
-            target=target,
-            keys=("esc", "ctrl+d", "ctrl+d"),
-        )
-        timeout_ms = 1_500 if fast else 30_000
-        try:
-            await wait_terminal_agent(
-                self.terminal_session_name,
-                target=target,
-                until_stopped=True,
-                timeout_ms=timeout_ms,
-            )
-        except subprocess.CalledProcessError:
-            if not fast:
-                raise
-            with suppress(subprocess.CalledProcessError):
-                await remove_terminal_pane(
-                    self.terminal_session_name,
-                    key=self.pane_key,
-                    terminal_id=target,
-                )
-        self.sync_owned_conversations()
-        if self.closed and self.server_name:
-            cleanup_agy_mcp_server_caches((self.server_name,))
 
     @classmethod
     def has_saved_member(

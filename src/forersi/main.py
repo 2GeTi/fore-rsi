@@ -83,6 +83,7 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     consume_staged_runtime_pythonpath()
     from forersi.sessions.manager import (
+        SessionLockedError,
         resolve_session_storage,
         session_startup,
         stop_inactive_session,
@@ -202,6 +203,8 @@ async def main(args: Sequence[str] | None = None) -> None:
             config.workflow.references = tuple(
                 str(reference.directory) for reference in resolved_references
             )
+    except SessionLockedError as error:
+        raise SystemExit(f"forersi: {error}") from None
     except (OSError, ValueError, RuntimeError) as error:
         usage_error(str(error))
     config.session = name
@@ -249,9 +252,9 @@ async def main(args: Sequence[str] | None = None) -> None:
                 except asyncio.CancelledError:
                     await stopping
                     raise
-        except SystemExit:
+        except SessionLockedError as error:
             if stop_requested:
-                raise
+                raise SystemExit(f"forersi: {error}") from None
 
 
 async def dispatch_workflow_check(

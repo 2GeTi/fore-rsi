@@ -15,13 +15,8 @@ Single repository-wide owner for conversation window rotation across all roles (
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, Literal
-
-if TYPE_CHECKING:
-    from forersi.agent_runtimes.account_profiles.session_keys import SessionApiKeyEntry
+from typing import Literal
 
 type CacheRetentionMechanism = Literal[
     "ephemeral_ttl",
@@ -80,18 +75,9 @@ _DEFAULT_PROFILE = VendorCacheProfile(
 
 def resolve_vendor_cache_profile(
     harness: str,
-    model: str | None,
-    *,
-    base_url: str | None = None,
-    provider: str | None = None,
-    session_directory: Path | None = None,
-    profile_dir: Path | None = None,
-    member_key_entry: SessionApiKeyEntry | None = None,
-    home: Path | None = None,
-    env: Mapping[str, str] | None = None,
+    model: str | None = None,
 ) -> VendorCacheProfile:
     """Return a neutral vendor profile (TTL mid-window switching is permanently retired)."""
-    _ = base_url, provider, session_directory, profile_dir, member_key_entry, home, env
     clean_harness = harness.strip().lower()
     raw_model = (model or "").strip().lower()
     if clean_harness in ("agy", "antigravity") or "gemini" in raw_model:
