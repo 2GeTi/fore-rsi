@@ -1576,7 +1576,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Commands": "执行命令",
     "Parent controls": "父节点实验对照",
     "Measurements": "测量指标",
-    "Default config OOM (see child control)": "默认参数显存不足（由子分支补测基线）",
     "Baseline failed ({count})": "默认配置评测失败（{count}项）",
     "Evaluation failed ({count})": "评测失败（{count}项）",
     "Revising for retry": "修复重试实现中",

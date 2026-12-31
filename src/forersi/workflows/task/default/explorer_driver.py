@@ -197,14 +197,14 @@ class ExplorerPoolDriver:
                 if not await self._acquire_direction_selection_slot(slot, agent):
                     break
                 try:
+                    if wf.should_stop_execution() or slot not in self.slots:
+                        break
                     if (
-                        wf.should_stop_execution()
-                        or slot not in self.slots
-                        or slot.agent is not agent
+                        slot.agent is not agent
                         or agent.agent_runtime.closed
                         or agent.state.is_terminal
                     ):
-                        break
+                        continue
                     if (
                         not self.slot_has_committed_direction(slot)
                         and slot.suggested_direction is None
@@ -455,9 +455,13 @@ class ExplorerPoolDriver:
                 [spec], author=agent
             )
             self._checker_fault_streaks.pop(eid, None)
+        except _te.AgentQuotaExhaustedError:
+            slot.active_item_id, slot.pending_check = eid, pending
+            slot.state = ExplorerStep.BLIND_CHECK
+            wf.save_checkpoint()
+            wf.publish_agent_states()
+            raise
         except _te.AgentTurnError as err:
-            if not _te.is_conversation_local_turn_fault(err, include_exhausted_transient=True):
-                raise
             streak = self._checker_fault_streaks[eid] = self._checker_fault_streaks.get(eid, 0) + 1
             slot.active_item_id, slot.pending_check = eid, pending
             slot.state = ExplorerStep.BLIND_CHECK
@@ -465,12 +469,16 @@ class ExplorerPoolDriver:
             wf.request_watchdog_review(
                 f"blind_checker_turn_fault(node=#{eid},streak={streak})", urgent=True
             )
-            if streak < 3:
-                logger.warning("Blind Checker fault on #{} ({}/3); retrying: {}", eid, streak, err)
-                await asyncio.sleep(2.0)
-                return
-            self._checker_fault_streaks.pop(eid, None)
-            raise
+            backoff_s = min(30.0, 2.0 * (2 ** min(streak - 1, 4)))
+            logger.warning(
+                "Blind Checker turn fault on #{} (streak={}); isolating without crashing workflow and retrying in {:.0f}s: {}",
+                eid,
+                streak,
+                backoff_s,
+                err,
+            )
+            await asyncio.sleep(backoff_s)
+            return
 
         verdict = check.verdicts[0]
         raw_out, raw_next = verdict.outcome, verdict.next_step

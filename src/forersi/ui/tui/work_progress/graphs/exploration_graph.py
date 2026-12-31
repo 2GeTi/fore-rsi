@@ -1905,10 +1905,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         if fail_n:
             if st in ("pending_confirmation", "approved", "exploring", "selecting"):
                 return (Text(self.app.tr("Revising for retry"), style=COLOR_BLUE),)
-            if is_b and st == "mature":
-                return (
-                    Text(self.app.tr("Default config OOM (see child control)"), style=COLOR_AMBER),
-                )
             return (
                 Text(
                     self.app.tr(

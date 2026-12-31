@@ -881,10 +881,14 @@ class ExperimenterDriver:
 
         # Stage 2: Merge metrics and Explorer-safe multi-label summaries inside ONE atomic
         # SQLite transaction so concurrent multi-seat writes to distinct labels never clobber.
-        baseline_meta: dict[str, tuple[str, Any]] = {}
+        baseline_cond_meta: dict[tuple[str, str], tuple[str, Any]] = {}
+        baseline_name_meta: dict[str, tuple[str, Any]] = {}
         with suppress(FileNotFoundError):
             for tm in self.workflow.exploration_pool.get(BASELINE_ID).target_metrics:
-                baseline_meta[tm.metric] = (tm.unit, tm.direction)
+                meta = (tm.unit, tm.direction)
+                baseline_name_meta[tm.metric] = meta
+                if tm.condition:
+                    baseline_cond_meta[tm.condition.strip().lower(), tm.metric] = meta
 
         all_checks_ok = all(normalized_record.checks.values()) if normalized_record.checks else True
         public_artifacts = [p.strip() for p in normalized_record.artifacts if p.strip()]
@@ -908,40 +912,34 @@ class ExperimenterDriver:
             current_item: Any,
             all_records: list[ExperimentResultRecord],
         ) -> dict[str, Any]:
-            target_meta = dict(baseline_meta)
+            cond_meta = dict(baseline_cond_meta)
+            name_meta = dict(baseline_name_meta)
             for tm in current_item.target_metrics:
-                target_meta[tm.metric] = (tm.unit, tm.direction)
+                meta = (tm.unit, tm.direction)
+                name_meta[tm.metric] = meta
+                if tm.condition:
+                    cond_meta[tm.condition.strip().lower(), tm.metric] = meta
             merged = {(m.condition, m.metric): m for m in current_item.measurements}
             label_lower = normalized_record.label.strip().lower()
             is_diagnostic_label = any(
                 label_lower.startswith(prefix) for prefix in _DIAGNOSTIC_LABEL_PREFIXES
             )
-            has_declared_targets = bool(target_meta) and any(
-                name in target_meta for name in normalized_record.metrics
+            metric_status: Literal["valid", "reference"] = (
+                "valid" if (all_checks_ok and not is_diagnostic_label) else "reference"
             )
             for name, val in normalized_record.metrics.items():
-                if has_declared_targets and name not in target_meta:
-                    continue
-                if name in target_meta:
-                    unit, direction = target_meta[name]
+                meta_hit = cond_meta.get((label_lower, name)) or name_meta.get(name)
+                if meta_hit is not None:
+                    unit, direction = meta_hit
                 else:
                     unit, direction = ("score", _infer_metric_direction(name))
-                if not all_checks_ok:
-                    metric_status: Literal["valid", "reference", "failed"] = "failed"
-                    metric_value: float | None = None
-                elif is_diagnostic_label:
-                    metric_status = "reference"
-                    metric_value = val
-                else:
-                    metric_status = "valid"
-                    metric_value = val
                 merged[normalized_record.label, name] = ExperimentMetricResult(
                     condition=normalized_record.label,
                     metric=name,
                     unit=unit or "score",
                     direction=direction,
                     status=metric_status,
-                    value=metric_value,
+                    value=val,
                     evidence=evidence,
                 )
             explorer_blocks = [format_explorer_result_block(r) for r in all_records]

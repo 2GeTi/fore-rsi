@@ -549,7 +549,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                 baseline_ok = item.exploration_id == BASELINE_ID and (
                     not item.experiment_spec
-                    or any(m.status == "valid" for m in item.measurements)
+                    or any(
+                        m.status in ("valid", "reference") and m.value is not None
+                        for m in item.measurements
+                    )
                     or any(
                         not rec.checks or all(rec.checks.values())
                         for rec in item.experiment_results
