@@ -315,12 +315,20 @@ def _render_causal_table(
     if not ordered:
         return []
     if len(ordered) > limit:
+        root_map = resolve_top_level_root_map(ordered)
+        latest_settled_by_root: dict[str, str] = {}
+        for it in ordered:
+            eid = it.exploration_id or ""
+            if eid != BASELINE_ID and it.status in ("mature", "reference"):
+                root_id = root_map.get(eid) or eid
+                latest_settled_by_root[root_id] = eid
         pinned = {
             it.exploration_id
             for it in ordered
             if it.exploration_id == BASELINE_ID
             or it.exploration_id in leader_ids
             or it.exploration_id in metrics.pareto_ids
+            or it.exploration_id in latest_settled_by_root.values()
             or it.status in ACTIVE_EXPLORATION_STATUSES
         }
         keep = set(pinned)

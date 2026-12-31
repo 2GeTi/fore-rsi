@@ -260,7 +260,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
              Jounghoon Kim and Jia Zhu and Jiajie Xu and Yaguang Wu and
              Xiaofang Zhou},
   year    = {2026},
-  version = {0.1.0},
+  version = {0.1.1},
   url     = {https://github.com/shiweijiezero/fore-rsi}
 }
 ```

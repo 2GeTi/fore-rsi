@@ -260,7 +260,7 @@ Thank you to everyone who has contributed code, workflows, issue reports, reprod
              Jounghoon Kim and Jia Zhu and Jiajie Xu and Yaguang Wu and
              Xiaofang Zhou},
   year    = {2026},
-  version = {0.1.0},
+  version = {0.1.1},
   url     = {https://github.com/shiweijiezero/fore-rsi}
 }
 ```

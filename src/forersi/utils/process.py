@@ -19,6 +19,7 @@ import psutil
 __all__ = [
     "BACKGROUND_PROCESS_FLAGS",
     "CloseableProcessJob",
+    "is_pid_alive",
     "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
@@ -37,14 +38,17 @@ class CloseableProcessJob(Protocol):
 
 
 def is_pid_alive(pid: int | None) -> bool:
-    """Return `True` when local `pid` exists and has not exited."""
+    """Return `True` when local `pid` exists and has not exited (treats POSIX zombies as dead)."""
     if pid is None or isinstance(pid, bool) or pid <= 0:
         return False
     try:
-        return psutil.pid_exists(pid)
-    except PermissionError:
+        proc = psutil.Process(pid)
+        return proc.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return False
+    except (psutil.AccessDenied, PermissionError):
         return True
-    except (OSError, ValueError, OverflowError):
+    except (psutil.Error, OSError, ValueError, OverflowError):
         return False
 
 

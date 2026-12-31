@@ -407,6 +407,7 @@ def init_standalone_git_from_fetch(
     try:
         dest.mkdir(parents=True, exist_ok=True)
         run_git(dest, ["init", "--quiet"], timeout=30, check=True)
+        run_git(dest, ["config", "core.autocrlf", "false"], timeout=15, check=True)
         run_git(
             dest,
             ["fetch", "--no-tags", "--quiet", str(source), refspec],

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forersi"
-version = "0.1.0"
+version = "0.1.1"
 description = "Recursive self-improvement (RSI) framework for coding agent teams across tasks, workflows, and core runtime."
 dynamic = ["readme"]
 requires-python = ">=3.13"

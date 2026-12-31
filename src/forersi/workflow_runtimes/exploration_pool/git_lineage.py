@@ -1750,7 +1750,14 @@ def write_temp_index_tree(
         index_env = {**base_env, "GIT_INDEX_FILE": str(Path(temp_dir) / "index")}
         if head_rev is not None:
             run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
-            run_git(resolved, ["add", "-u"], env=index_env, timeout=60, check=True)
+            run_git(
+                resolved,
+                ["add", "-u"],
+                git_flags=("-c", "core.autocrlf=false"),
+                env=index_env,
+                timeout=60,
+                check=True,
+            )
         else:
             run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
         if extra_paths:
@@ -1760,7 +1767,7 @@ def write_temp_index_tree(
             run_git(
                 resolved,
                 ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                git_flags=("--literal-pathspecs",),
+                git_flags=("-c", "core.autocrlf=false", "--literal-pathspecs"),
                 input_bytes=encoded_paths,
                 env=index_env,
                 timeout=60,

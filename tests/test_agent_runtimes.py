@@ -34,7 +34,11 @@ from forersi.agent_runtimes.usage.saved_transcript import format_dormant_member_
 from forersi.agent_runtimes.usage.summary import collect_session_usage
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    is_pid_alive,
+    terminate_process_tree,
+)
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -181,7 +185,7 @@ async def test_terminate_process_tree_reaps_grandchild_subprocesses(
     assert elapsed < 2.5
     assert proc.returncode is not None
     await wait_until_async(
-        lambda: not psutil.pid_exists(grandchild_pid),
+        lambda: not is_pid_alive(grandchild_pid),
         timeout=2.0,
         description="grandchild reaped",
     )
