@@ -39,7 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.agent_runtimes.usage.summary import format_token_count, format_usd
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -200,6 +200,7 @@ __all__ = [
     "CoordinatorEventKind",
     "CoordinatorStep",
     "build_coordinator_state_graph",
+    "clear_coordinator_events",
     "coordinator_events_path",
     "coordinator_register_path",
     "enqueue_coordinator_event",
@@ -236,20 +237,31 @@ def coordinator_register_path(session_directory: Path) -> Path:
     )
 
 
+def _coordinator_events_lock_path(session_directory: Path) -> Path:
+    # The queue file itself is replaced or unlinked on every mutation.
+    return coordinator_events_path(session_directory).with_name(".coordinator_events.jsonl.lock")
+
+
+def clear_coordinator_events(session_directory: Path) -> None:
+    """Discard pending notices during final session cleanup under the writer lock."""
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        coordinator_events_path(session_directory).unlink(missing_ok=True)
+
+
 def read_pending_coordinator_events(session_directory: Path) -> list[CoordinatorEvent]:
-    """Read pending `CoordinatorEvent` rows from `coordinator_events.jsonl` in FIFO order."""
+    """Read one FIFO snapshot. Only a missing queue is equivalent to an empty queue."""
     queue_file = coordinator_events_path(session_directory)
-    if not queue_file.is_file():
+    try:
+        raw_text = queue_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return []
     events: list[CoordinatorEvent] = []
-    with suppress(OSError):
-        raw_text = queue_file.read_text(encoding="utf-8")
-        for raw_line in raw_text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            with suppress(ValueError):
-                events.append(CoordinatorEvent.model_validate_json(stripped))
+    for number, line in enumerate(raw_text.splitlines(), 1):
+        if line.strip():
+            try:
+                events.append(CoordinatorEvent.model_validate_json(line))
+            except ValueError as exc:
+                raise ValueError(f"Invalid coordinator event at {queue_file}:{number}") from exc
     return events
 
 
@@ -260,8 +272,7 @@ def _write_coordinator_events_atomic(
     """Atomically rewrite or unlink `coordinator_events.jsonl` using a unique temp file."""
     queue_file = coordinator_events_path(session_directory)
     if not events:
-        with suppress(OSError):
-            queue_file.unlink(missing_ok=True)
+        queue_file.unlink(missing_ok=True)
         return None
     queue_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     serialized = "".join(event.model_dump_json() + "\n" for event in events)
@@ -284,12 +295,7 @@ def enqueue_coordinator_event(
     cleaned_summary = summary.strip()
     if not cleaned_summary:
         return None
-    existing = read_pending_coordinator_events(session_directory)
     effective_key = coalesce_key.strip()
-    if effective_key:
-        existing = [
-            ev for ev in existing if not (ev.kind == kind and ev.coalesce_key == effective_key)
-        ]
     new_event = CoordinatorEvent(
         kind=kind,
         source=source.strip() or "workflow",
@@ -299,8 +305,14 @@ def enqueue_coordinator_event(
         relay_to_team=relay_to_team,
         metadata=dict(metadata) if metadata else {},
     )
-    existing.append(new_event)
-    return _write_coordinator_events_atomic(session_directory, existing)
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        existing = read_pending_coordinator_events(session_directory)
+        if effective_key:
+            existing = [
+                ev for ev in existing if not (ev.kind == kind and ev.coalesce_key == effective_key)
+            ]
+        existing.append(new_event)
+        return _write_coordinator_events_atomic(session_directory, existing)
 
 
 def pop_coordinator_events(
@@ -310,19 +322,20 @@ def pop_coordinator_events(
     coalesce_all_of_kind: bool = False,
 ) -> list[CoordinatorEvent]:
     """Atomically pop one (or all matching) `CoordinatorEvent` rows of `kind` from disk."""
-    existing = read_pending_coordinator_events(session_directory)
-    if not existing:
-        return []
-    popped: list[CoordinatorEvent] = []
-    remaining: list[CoordinatorEvent] = []
-    for ev in existing:
-        if ev.kind == kind and (coalesce_all_of_kind or not popped):
-            popped.append(ev)
-        else:
-            remaining.append(ev)
-    if popped:
-        _write_coordinator_events_atomic(session_directory, remaining)
-    return popped
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        existing = read_pending_coordinator_events(session_directory)
+        if not existing:
+            return []
+        popped: list[CoordinatorEvent] = []
+        remaining: list[CoordinatorEvent] = []
+        for ev in existing:
+            if ev.kind == kind and (coalesce_all_of_kind or not popped):
+                popped.append(ev)
+            else:
+                remaining.append(ev)
+        if popped:
+            _write_coordinator_events_atomic(session_directory, remaining)
+        return popped
 
 
 def write_coordinator_register(

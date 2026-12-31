@@ -65,6 +65,7 @@ from forersi.workflow_runtimes.coordinator_agent import (
 )
 from forersi.workflow_runtimes.coordinator_loop import (
     CoordinatorEventKind,
+    clear_coordinator_events,
     coordinator_events_path,
     enqueue_coordinator_event,
     pop_coordinator_events,
@@ -2169,7 +2170,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         except OSError as error:
             logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
         with suppress(OSError):
-            coordinator_events_path(session_directory).unlink(missing_ok=True)
+            clear_coordinator_events(session_directory)
+        with suppress(OSError):
             knowledge_curation_requests_path(session_directory).unlink(missing_ok=True)
         reclaim_retired_workspaces(
             pool,
