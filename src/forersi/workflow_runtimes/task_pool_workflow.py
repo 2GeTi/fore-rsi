@@ -984,6 +984,10 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
         self._reconcile_watchdog_quota_overrides_only(revision)
+        still_exhausted = self.task.exhausted_harness_budgets()
+        cleared_harnesses = self.agent_scheduler.reconcile_harness_budget_exhaustion(
+            still_exhausted
+        )
         sub = revision.task_submission
         team = sub.agent_team
         if sub.constraints.auto_resume_on_quota_reset is not None:
@@ -1002,6 +1006,19 @@ class TaskPoolWorkflow(BaseWorkflow):
             elastic_slots=team.elastic_slots,
         ):
             pass
+        if cleared_harnesses:
+            logger.info(
+                "Cleared per-harness budget exhaustion after revision #{}: {}",
+                revision.revision_number,
+                ", ".join(cleared_harnesses),
+            )
+            for child in tuple(self.active_subworkflows.values()):
+                if child.shutting_down or child.storage_abandoned:
+                    continue
+                if await child.agent_scheduler.sync_exhaustion_from(self.agent_scheduler):
+                    child.publish_agent_states(paused_all=child.standby)
+            self.publish_agent_states(paused_all=self.standby)
+            self.request_report_refresh()
         self._applied_task_revision_number = max(
             self._applied_task_revision_number,
             revision.revision_number,
@@ -1781,6 +1798,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         if self._workspace_reclaim_task is not None and not self._workspace_reclaim_task.done():
             await drain_tasks_uncancelled((self._workspace_reclaim_task,), cancel=False)
         self._workspace_reclaim_task = None
+        await super().close_workflow()
 
     def live_protected_workspace_ids(self) -> set[str]:
         """Return candidate IDs whose checkouts are actively bound to runtime tasks or hooks."""
@@ -2433,7 +2451,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         await cls.cleanup_stopped_session_resources(
             session_directory,
             reason=f"Workflow finalized (operator): {stop_reason}",
-            retire=True,
+            retire=False,
         )
         await asyncio.to_thread(cls._reset_paused_stop_checkpoint, session_directory)
         await asyncio.to_thread(

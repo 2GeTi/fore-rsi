@@ -93,6 +93,9 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    clear_triggered_operator_pause_state,
+)
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.session_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
@@ -710,10 +713,12 @@ class LeadCheckerPoolWorkflow[
         if not self.standby and not needs_operator_update:
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
+                clear_triggered_operator_pause_state(self.session_directory)
                 self.was_activated = True
                 self.active_event.set()
                 self.request_workspace_reclamation()
             elif self.config.task is not None:
+                clear_triggered_operator_pause_state(self.session_directory)
                 self.was_activated = True
                 self.active_event.set()
                 self.request_workspace_reclamation()
@@ -742,6 +747,13 @@ class LeadCheckerPoolWorkflow[
 
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
+            if (
+                self.was_activated
+                and not self.standby
+                and self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+            ):
+                return await self._finalize_pre_lead_terminal_stop()
             if not self.was_activated and self.prior_state is not None:
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
@@ -768,12 +780,26 @@ class LeadCheckerPoolWorkflow[
                 with suppress(asyncio.CancelledError):
                     await stop_waiter
         if self.subworkflow_reparse_task:
+            if (
+                self.was_activated
+                and not self.standby
+                and self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+            ):
+                return await self._finalize_pre_lead_terminal_stop()
             return WorkflowState.STOPPED
 
         revision = self.task.current_task
         if revision is None:
             revision = await self.task.wait_for_revision()
         if revision is None or self.shutting_down or self.stop_requested.is_set():
+            if (
+                self.was_activated
+                and not self.standby
+                and self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+            ):
+                return await self._finalize_pre_lead_terminal_stop()
             if not self.was_activated and self.prior_state is not None:
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
@@ -865,6 +891,31 @@ class LeadCheckerPoolWorkflow[
                 _finalize_lead_pool_state,
             )
 
+        return None if self._run_settlement.is_completed else WorkflowState.STOPPED
+
+    async def _finalize_pre_lead_terminal_stop(self) -> Literal[WorkflowState.STOPPED] | None:
+        """Run full terminal cleanup when a non-budget `TaskStop` halts before `run_lead_subflow`."""
+        task_stop = self.task.recorded_stop
+        if task_stop is None or task_stop.is_budget_limit or self.storage_abandoned:
+            return WorkflowState.STOPPED
+        self._latch_lead_primary_exit(None)
+
+        async def _cleanup_pre_lead_state() -> None:
+            if self.storage_abandoned:
+                return
+            await self.retire_active_candidates(task_stop.reason)
+            self.workgroups.clear_pending_inboxes()
+            self.save_checkpoint()
+            await self.cleanup_stopped_session_resources(
+                self.session_directory,
+                reason=f"Workflow finalized ({task_stop.cause}): {task_stop.reason}",
+                retire=False,
+            )
+
+        await run_teardown_sequence(
+            self.after_lead_subflow,
+            _cleanup_pre_lead_state,
+        )
         return None if self._run_settlement.is_completed else WorkflowState.STOPPED
 
     async def close_workflow(self) -> None:

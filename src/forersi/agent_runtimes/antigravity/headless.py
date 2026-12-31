@@ -373,7 +373,6 @@ def build_agy_headless_command(
         and agents_root.is_dir()
         and (agents_root / "hooks.json").is_file()
         and runtime.settings_file.is_file()
-        and (not runtime.tools or (agents_root / "mcp_config.json").is_file())
         and runtime.skill_directories == runtime.launched_skill_directories
         and not runtime.profile_reload_pending
         and not runtime.config_restart_pending
@@ -398,6 +397,7 @@ def build_agy_headless_command(
                         role_rule_path,
                         frozen_rule_bytes.decode("utf-8", errors="replace"),
                     )
+    runtime.sync_member_mcp_config()
     runtime.launched_directories = runtime.accessible_directories()
     runtime.launched_skill_directories = runtime.skill_directories
     runtime.acknowledge_profile_reload()

@@ -391,7 +391,11 @@ def persist_session_budget_revision(
     sync_task_store_usage(fresh_task, collect_session_usage(session_directory))
     allow_clear_stop = bool(
         resume_after
-        or (fresh_task.recorded_stop is not None and fresh_task.recorded_stop.is_budget_limit)
+        or (
+            workflow_state != WorkflowState.RUNNING
+            and fresh_task.recorded_stop is not None
+            and fresh_task.recorded_stop.is_budget_limit
+        )
     )
     revision = fresh_task.publish_task(updated_submission, allow_clear_stop=allow_clear_stop)
     WorkflowRunner.update_session_record_fields(

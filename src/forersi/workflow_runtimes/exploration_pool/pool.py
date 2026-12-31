@@ -1052,10 +1052,12 @@ class ExplorationPool:
         """Mark distorted `"valid"` or `"reference"` measurements on `exploration_id` as `"failed"`.
 
         When no `"valid"` or `"reference"` measurement remains on `exploration_id` across active or
-        prior stages, archives unverified `analysis_summary`, `experiment_summary`, and
-        `reusable_contributions` into `record.md` and clears those promotional fields atomically so
-        both `Checker` and `Watchdog` invalidation paths leave identical failed-trace lineage without
-        leaking invalidated performance claims into `exploration_map.md` or `report.md`.
+        prior stages (or when the node is retired without a replacement `checker_conclusion`),
+        archives unverified `analysis_summary`, `experiment_summary`, `reusable_contributions`,
+        and prior promotional `checker_conclusion` into `record.md` and clears those fields
+        atomically so both `Checker` and `Watchdog` invalidation paths leave identical failed-trace
+        lineage without leaking invalidated performance claims into `exploration_map.md` or
+        `report.md`.
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> rewrite matching `"valid"`/`"reference"` rows to `status="failed", value=None`
@@ -1127,6 +1129,7 @@ class ExplorationPool:
             orig_causal = item.causal_notes.strip()
             orig_exp_summary = (item.experiment_summary or "").strip()
             orig_stop_reason = (item.branch_stop_reason or "").strip()
+            orig_checker_conclusion = (item.checker_conclusion or "").strip()
             raw_contributions = (
                 pending_reusable_contributions
                 if pending_reusable_contributions is not None
@@ -1136,7 +1139,11 @@ class ExplorationPool:
                 " ".join(entry.split()) for entry in raw_contributions if str(entry).strip()
             ]
             needs_claim_scrub = all_usable_gone and bool(
-                orig_analysis or orig_causal or orig_exp_summary or orig_contributions
+                orig_analysis
+                or orig_causal
+                or orig_exp_summary
+                or orig_contributions
+                or orig_checker_conclusion
             )
             needs_status_or_checker = (
                 (retire and exploration_id != BASELINE_ID)
@@ -1187,6 +1194,23 @@ class ExplorationPool:
                 new_causal_notes = ""
                 new_experiment_summary = None
                 new_reusable_contributions = []
+            elif new_status == "retired":
+                new_reusable_contributions = []
+
+            cleaned_checker_conclusion = (
+                checker_conclusion.strip() if checker_conclusion is not None else ""
+            )
+            should_clear_checker_conclusion = (
+                (all_usable_gone or new_status == "retired")
+                and not cleaned_checker_conclusion
+                and bool(orig_checker_conclusion)
+            )
+            if cleaned_checker_conclusion:
+                new_checker_conclusion: str | None = cleaned_checker_conclusion
+            elif all_usable_gone or new_status == "retired":
+                new_checker_conclusion = None
+            else:
+                new_checker_conclusion = item.checker_conclusion
 
             if all_usable_gone or (not has_remaining_active_usable and not remaining_results):
                 new_experiment_result: str | None = None
@@ -1220,11 +1244,7 @@ class ExplorationPool:
                     "checker_model": (
                         checker_model if checker_model is not None else item.checker_model
                     ),
-                    "checker_conclusion": (
-                        checker_conclusion.strip()
-                        if (checker_conclusion is not None and checker_conclusion.strip())
-                        else item.checker_conclusion
-                    ),
+                    "checker_conclusion": new_checker_conclusion,
                 },
                 context={"from_storage": True},
             )
@@ -1280,11 +1300,12 @@ class ExplorationPool:
                     new_stop_reason or "",
                 ):
                     note_sections.append(f"Original stop note: {orig_stop_reason}")
-                if orig_contributions:
-                    note_sections.append(
-                        "Unverified contributions:\n"
-                        + "\n".join(f"- {c}" for c in orig_contributions)
-                    )
+            if (all_usable_gone or new_status == "retired") and orig_contributions:
+                note_sections.append(
+                    "Unverified contributions:\n" + "\n".join(f"- {c}" for c in orig_contributions)
+                )
+            if should_clear_checker_conclusion:
+                note_sections.append(f"Original checker conclusion: {orig_checker_conclusion}")
         self._sync_node_record_file(
             exploration_id,
             fallback_before=item,

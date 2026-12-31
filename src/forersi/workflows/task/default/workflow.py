@@ -278,6 +278,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
+            if (
+                self.was_activated
+                and not self.standby
+                and self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+                and not self.storage_abandoned
+            ):
+                return await self._finalize_pre_pool_terminal_stop()
             if not self.was_activated and self.prior_state is not None:
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
@@ -301,6 +309,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         revision = self.task.current_task or await self.task.wait_for_revision()
         if revision is None or self.shutting_down or self.stop_requested.is_set():
+            if (
+                self.was_activated
+                and not self.standby
+                and self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+                and not self.storage_abandoned
+            ):
+                return await self._finalize_pre_pool_terminal_stop()
+            if not self.was_activated and self.prior_state is not None:
+                return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
 
         self.was_activated = True
@@ -391,6 +409,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 _finalize_if_clean_exit,
             )
 
+        return settled_return
+
+    async def _finalize_pre_pool_terminal_stop(self) -> Literal[WorkflowState.STOPPED] | None:
+        """Run full terminal finalization when a non-budget `TaskStop` halts before pool startup."""
+        self._latch_pool_primary_exit(None)
+        settled_return: Literal[WorkflowState.STOPPED] | None = WorkflowState.STOPPED
+
+        async def _finalize() -> None:
+            nonlocal settled_return
+            settled_return = await self.finalize_run_outcome()
+
+        await run_teardown_sequence(_finalize)
         return settled_return
 
     def _latch_pool_primary_exit(self, active_exception: BaseException | None) -> None:
@@ -547,9 +577,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return WorkflowState.STOPPED
 
         reason = task_stop.reason
-        await cleanup_eval_workers_on_stop(
+        await self.cleanup_stopped_session_resources(
             self.session_directory,
             reason=f"Workflow finalized ({task_stop.cause}): {reason}",
+            retire=False,
         )
         self.experiments.fifo_queue.clear()
         worker_reason = redact_worker_budget_figures(reason)
@@ -616,6 +647,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         retire: bool = False,
     ) -> None:
         """Run optional `runtime/eval/workers/<seat>/cleanup.sh` scripts on explicit stop or delete."""
+        await super().cleanup_stopped_session_resources(
+            session_directory,
+            reason=reason,
+            retire=retire,
+        )
         await cleanup_eval_workers_on_stop(session_directory, reason=reason)
         if retire:
             priv_dir = private_eval_directory_for_session(session_directory)

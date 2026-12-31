@@ -938,7 +938,7 @@ def quota_pool_matches_model(pool: str, model: str | None, *, harness: str | Non
             return False
         extra = pool_tokens - _GENERIC_POOL_TOKENS
         return (
-            (not extra or "pro" in extra)
+            (norm_harness == "antigravity" or not extra or "pro" in extra)
             if (pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")))
             else not extra
         )
@@ -951,6 +951,8 @@ def quota_pool_matches_model(pool: str, model: str | None, *, harness: str | Non
     if pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")):
         if not (model_tokens & {"gemini", "gemma"}):
             return False
+        if norm_harness == "antigravity":
+            return True
         extra = pool_tokens - _GENERIC_POOL_TOKENS
         if not extra:
             return True

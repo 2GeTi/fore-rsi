@@ -578,8 +578,12 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
     resume = mode in ("resume", "standby")
     if mode == "resume":
         from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
+        from forersi.workflow_runtimes.monitoring.budget_pacing import (
+            clear_triggered_operator_pause_state,
+        )
 
         activate_due_quota_profile(session_dir)
+        clear_triggered_operator_pause_state(session_dir)
     if resume:
         if (saved := WorkflowRunner.read_workflow_session(session_dir)) is not None:
             saved_wd = saved.get("working_directory")

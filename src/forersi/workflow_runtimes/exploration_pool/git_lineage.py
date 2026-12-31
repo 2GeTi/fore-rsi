@@ -84,9 +84,11 @@ __all__ = [
     "node_snapshot_ref_name",
     "provision_workspace_from_git_ref",
     "read_session_snapshot_namespace",
+    "read_snapshot_base_head",
     "repair_settled_workspaces_git_metadata",
     "resolve_git_ref_commit",
     "resolve_node_snapshot_ref",
+    "resolve_parent_snapshot_for_item",
     "restore_snapshot_base_head",
     "rotate_isolated_session_lineage_namespace",
     "save_snapshot_cache",
@@ -522,52 +524,43 @@ def snapshot_git_lineage_nodes(
         )
         existing_ref_sha = refs_map.get(item_id)
         cached_entry = cached_nodes.get(item_id)
-        # Fast-path immutable settled mature/reference nodes whose snapshot ref and verified fingerprint
-        # already match the persisted cache (avoids re-hashing unchanged settled checkouts on NFS).
-        if (
-            item.status in ("mature", "reference")
-            and item.verified_workspace_fingerprint
-            and isinstance(cached_entry, dict)
-            and existing_ref_sha is not None
-            and cached_entry.get("fingerprint") == item.verified_workspace_fingerprint
-            and cached_entry.get("common_dir") == str(common_dir)
-            and cached_entry.get("parent_sha") == parent_sha
-            and cached_entry.get("commit_sha") == existing_ref_sha
-            and cached_entry.get("ref_name") == ref_name
-        ):
-            committed[item_id] = (
-                common_dir,
-                ref_name,
-                existing_ref_sha,
-                parent_ref_name,
-                parent_id_used,
-            )
-            continue
-        current_fp = compute_workspace_fingerprint(checkout)
-        if (
-            current_fp is not None
-            and isinstance(cached_entry, dict)
-            and existing_ref_sha is not None
-            and cached_entry.get("fingerprint") == current_fp
-            and cached_entry.get("common_dir") == str(common_dir)
-            and cached_entry.get("parent_sha") == parent_sha
-            and cached_entry.get("commit_sha") == existing_ref_sha
-            and cached_entry.get("ref_name") == ref_name
-        ):
-            committed[item_id] = (
-                common_dir,
-                ref_name,
-                existing_ref_sha,
-                parent_ref_name,
-                parent_id_used,
-            )
-            continue
+        # Preserve already-committed immutable `node-<id>` refs intact: once a settled node has a
+        # verified snapshot ref, never overwrite it with a drifted or partially deleted checkout.
+        if existing_ref_sha is not None:
+            if (
+                isinstance(cached_entry, dict)
+                and cached_entry.get("common_dir") == str(common_dir)
+                and cached_entry.get("commit_sha") == existing_ref_sha
+                and cached_entry.get("ref_name") == ref_name
+            ):
+                committed[item_id] = (
+                    common_dir,
+                    ref_name,
+                    existing_ref_sha,
+                    parent_ref_name,
+                    parent_id_used,
+                )
+                continue
+            verified_sha = resolve_git_ref_commit(common_dir, ref_name)
+            if verified_sha is not None:
+                refs_map[item_id] = verified_sha
+                committed[item_id] = (
+                    common_dir,
+                    ref_name,
+                    verified_sha,
+                    parent_ref_name,
+                    parent_id_used,
+                )
+                if item_id in skipped_nodes:
+                    skipped_nodes.pop(item_id, None)
+                    cache_dirty = True
+                continue
 
+        current_fp = compute_workspace_fingerprint(checkout)
         nested_git = has_nested_git_marker(checkout)
         skipped_entry = skipped_nodes.get(item_id)
         if (
-            existing_ref_sha is None
-            and current_fp is not None
+            current_fp is not None
             and isinstance(skipped_entry, dict)
             and skipped_entry.get("fingerprint") == current_fp
             and skipped_entry.get("common_dir") == str(common_dir)
@@ -727,18 +720,49 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
         if not items:
             return True
         try:
-            repair_settled_workspaces_git_metadata(items)
             existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
-            if not any(item_id != BASELINE_ID for item_id in git_common_by_id):
+            session_ns_read = read_session_snapshot_namespace(pool)
+            existing_refs_by_common: dict[Path, dict[str, str]] = {}
+            already_snapshotted_ids: set[str] = set()
+            if session_ns_read is not None:
+                for common_dir in dict.fromkeys(git_common_by_id.values()):
+                    refs_map = list_git_node_snapshot_refs(common_dir, namespace=session_ns_read)
+                    existing_refs_by_common[common_dir] = refs_map
+                    already_snapshotted_ids.update(refs_map)
+
+            # Never re-attach `.git` metadata to a settled checkout that already has an immutable
+            # `node-<id>` snapshot ref: a missing `.git` on an already-snapshotted checkout indicates
+            # a partially deleted tree that must never be re-snapshotted over its immutable ref.
+            if repair_settled_workspaces_git_metadata(items, skip_ids=already_snapshotted_ids) > 0:
+                existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
+                if session_ns_read is not None:
+                    for common_dir in dict.fromkeys(git_common_by_id.values()):
+                        if common_dir not in existing_refs_by_common:
+                            refs_map = list_git_node_snapshot_refs(
+                                common_dir, namespace=session_ns_read
+                            )
+                            existing_refs_by_common[common_dir] = refs_map
+                            already_snapshotted_ids.update(refs_map)
+
+            if not any(item_id != BASELINE_ID for item_id in git_common_by_id) and not any(
+                item_id != BASELINE_ID for item_id in already_snapshotted_ids
+            ):
                 return True
             items_by_id = {
                 item.exploration_id: item for item in items if item.exploration_id is not None
             }
             session_ns = ensure_session_snapshot_namespace(pool)
-            existing_refs_by_common = {
-                common_dir: list_git_node_snapshot_refs(common_dir, namespace=session_ns)
-                for common_dir in dict.fromkeys(git_common_by_id.values())
-            }
+            if session_ns != session_ns_read:
+                existing_refs_by_common = {
+                    common_dir: list_git_node_snapshot_refs(common_dir, namespace=session_ns)
+                    for common_dir in dict.fromkeys(git_common_by_id.values())
+                }
+            else:
+                for common_dir in dict.fromkeys(git_common_by_id.values()):
+                    if common_dir not in existing_refs_by_common:
+                        existing_refs_by_common[common_dir] = list_git_node_snapshot_refs(
+                            common_dir, namespace=session_ns
+                        )
             cache = load_snapshot_cache(resolved_session)
             _, snap_dirty = snapshot_git_lineage_nodes(
                 resolved_session,
@@ -1130,8 +1154,13 @@ def save_snapshot_cache(session_root: Path, cache: Mapping[str, Any]) -> bool:
 # ------------------------------------------------------------------
 
 
-def repair_settled_workspaces_git_metadata(items: Sequence[ExplorationItem]) -> int:
+def repair_settled_workspaces_git_metadata(
+    items: Sequence[ExplorationItem],
+    *,
+    skip_ids: Collection[str] = (),
+) -> int:
     """Repair missing `.git` pointers on settled populated workspaces when the pool is Git-backed."""
+    skipped = set(skip_ids)
     git_checkout_by_id: dict[str, Path] = {}
     missing_git_items: list[tuple[ExplorationItem, Path]] = []
     for item in items:
@@ -1143,7 +1172,11 @@ def repair_settled_workspaces_git_metadata(items: Sequence[ExplorationItem]) -> 
         resolved = raw_path.resolve()
         if (resolved / ".git").exists():
             git_checkout_by_id[item.exploration_id] = resolved
-        elif item.status in SETTLED_EXPLORATION_STATUSES and not item.cleanup_pending:
+        elif (
+            item.status in SETTLED_EXPLORATION_STATUSES
+            and not item.cleanup_pending
+            and item.exploration_id not in skipped
+        ):
             missing_git_items.append((item, resolved))
     if not git_checkout_by_id or not missing_git_items:
         return 0

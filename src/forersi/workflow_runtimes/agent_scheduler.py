@@ -1514,6 +1514,38 @@ class AgentScheduler:
                 if role not in self.entry_roles and any(spec.quota != 0 for spec in rs.values())
             )
 
+    def reconcile_harness_budget_exhaustion(self, still_exhausted: Mapping[str, str]) -> list[str]:
+        """Clear previously budget-exhausted harnesses absent from `still_exhausted` and restore quotas."""
+        normalized_still: dict[str, str] = {}
+        for raw_hk, reason in still_exhausted.items():
+            cleaned = raw_hk.strip().lower()
+            if cleaned in ("claude_code", "claude-code"):
+                cleaned = "claude"
+            try:
+                norm_key: str = canonical_harness_name(cleaned)
+            except ValueError:
+                norm_key = cleaned
+            normalized_still[norm_key] = reason
+        for hk in tuple(self.exhausted_harnesses):
+            if updated_reason := normalized_still.get(hk):
+                self.exhausted_harnesses[hk] = updated_reason
+        cleared: list[CanonicalHarness] = sorted(
+            hk for hk in tuple(self.exhausted_harnesses) if hk not in normalized_still
+        )
+        if not cleared:
+            return []
+        for hk in cleared:
+            self.exhausted_harnesses.pop(hk, None)
+            self._synced_parent_harnesses.discard(hk)
+        self.transfer_depleted_role_quotas()
+        self.quota_changed.set()
+        self.quota_changed = asyncio.Event()
+        if self.scheduler_condition.locked():
+            self.scheduler_condition.notify_all()
+        else:
+            self._schedule_condition_wakeup()
+        return [str(hk) for hk in cleared]
+
     def _resolve_agent_exhaustion_target(
         self,
         agent: BaseAgent,

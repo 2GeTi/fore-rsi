@@ -552,8 +552,8 @@ def _handle_control_command(
             _write_atomic_bytes(target_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode())
     elif kind == "resume_request":
         raw_rec = _read_json(rec_file)
-        _, _, standby_live = _reconcile_record(raw_rec, session_directory=target_dir)
-        if standby_live:
+        _, eff_state, standby_live = _reconcile_record(raw_rec, session_directory=target_dir)
+        if standby_live or eff_state == "running":
             _write_atomic_bytes(target_dir / "runtime" / ".resume-request", b"resume\n")
         else:
             _spawn_checked_background(

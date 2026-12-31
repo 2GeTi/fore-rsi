@@ -82,6 +82,8 @@ HOST_HEARTBEAT_NAME = ".host-heartbeat.json"
 HOST_HEARTBEAT_TTL_SECONDS = 35.0
 HOST_LOCATION_MARKER_NAME = ".host-location.json"
 MCP_ADDRESS_DIR_NAME = "mcp"
+_OPERATOR_PAUSE_STATE_DIR_NAME = "operator_pause"
+_EVAL_CLEANUP_GRANTS_DIR_NAME = "eval-cleanup-grants"
 PORTABLE_TASK_FILENAME = "source_task.md"
 PORTABLE_WORKFLOW_DIR_NAME = "portable_workflow"
 PORTABLE_ACTIVE_WORKFLOW_DIR_NAME = "portable_active_workflow"
@@ -924,22 +926,18 @@ def member_mcp_address_path(
     return session_mcp_address_dir(session_directory) / f"{member_digest}.mcp-url"
 
 
-def cleanup_session_mcp_address_directories(session_directory: Path) -> None:
-    """Remove host-local `<user_state_dir>/mcp/<session_hash>/` dirs for `session_directory` and subworkflows."""
-    mcp_root = (user_state_dir() / MCP_ADDRESS_DIR_NAME).resolve()
-    if not mcp_root.is_dir():
-        return
+def _iter_session_and_subworkflow_dirs(session_directory: Path) -> list[Path]:
+    """Return resolved `session_directory` and all nested `subworkflows/*` directories (BFS)."""
     pending = [safe_expanduser(session_directory)]
     seen: set[Path] = set()
+    discovered: list[Path] = []
     while pending:
         current = pending.pop(0)
         resolved = current.resolve()
         if resolved in seen:
             continue
         seen.add(resolved)
-        target = session_mcp_address_dir(resolved)
-        if target.exists():
-            remove_directory_tree(target, ignore_errors=True)
+        discovered.append(resolved)
         sub_root = resolved / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
         if sub_root.is_dir():
             with suppress(OSError):
@@ -948,11 +946,41 @@ def cleanup_session_mcp_address_directories(session_directory: Path) -> None:
                     for entry in sorted(sub_root.iterdir())
                     if entry.is_dir() and not entry.is_symlink()
                 )
+    return discovered
+
+
+def _cleanup_session_host_state_files(session_directory: Path) -> None:
+    """Unlink host-local `operator_pause/*.json` and `eval-cleanup-grants/*.grant` for a session tree."""
+    state_root = user_state_dir()
+    op_pause_dir = state_root / _OPERATOR_PAUSE_STATE_DIR_NAME
+    eval_grants_dir = state_root / _EVAL_CLEANUP_GRANTS_DIR_NAME
+    if not op_pause_dir.is_dir() and not eval_grants_dir.is_dir():
+        return
+    for resolved in _iter_session_and_subworkflow_dirs(session_directory):
+        raw_digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()
+        if op_pause_dir.is_dir():
+            with suppress(OSError):
+                (op_pause_dir / f"{raw_digest[:24]}.json").unlink(missing_ok=True)
+        if eval_grants_dir.is_dir():
+            with suppress(OSError):
+                (eval_grants_dir / f"{raw_digest[:32]}.grant").unlink(missing_ok=True)
+
+
+def cleanup_session_mcp_address_directories(session_directory: Path) -> None:
+    """Remove host-local `<user_state_dir>/mcp/<session_hash>/` dirs for `session_directory` and subworkflows."""
+    mcp_root = (user_state_dir() / MCP_ADDRESS_DIR_NAME).resolve()
+    if not mcp_root.is_dir():
+        return
+    for resolved in _iter_session_and_subworkflow_dirs(session_directory):
+        target = session_mcp_address_dir(resolved)
+        if target.exists():
+            remove_directory_tree(target, ignore_errors=True)
 
 
 def cleanup_session_agent_working_directories(session_directory: Path) -> None:
-    """Remove `<user_state_dir>/session-cwds/<uuid>` and private MCP address dirs owned by `session_directory`."""
+    """Remove host-local session CWDs, MCP address dirs, pause states, and eval cleanup grants."""
     cleanup_session_mcp_address_directories(session_directory)
+    _cleanup_session_host_state_files(session_directory)
     cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
     if not cwds_root.is_dir():
         return

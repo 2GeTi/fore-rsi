@@ -1615,20 +1615,23 @@ class ExperimenterDriver:
             merged = {(m.condition, m.metric): m for m in current_item.measurements}
             label_lower = normalized_record.label.strip().lower()
             is_diagnostic_label = _is_diagnostic_or_early_stop_label(normalized_record.label)
-            metric_status: Literal["valid", "reference"] = (
-                "valid"
-                if (
-                    all_checks_ok
-                    and not is_diagnostic_label
-                    and not normalized_record.early_stopped
+            metric_status: Literal["valid", "reference", "failed"] = (
+                "failed"
+                if not all_checks_ok
+                else (
+                    "valid"
+                    if (not is_diagnostic_label and not normalized_record.early_stopped)
+                    else "reference"
                 )
-                else "reference"
             )
             if not all_checks_ok and not is_diagnostic_label:
                 for m_key, existing_m in list(merged.items()):
-                    if m_key[0] == normalized_record.label and existing_m.status == "valid":
+                    if m_key[0] == normalized_record.label and existing_m.status in (
+                        "valid",
+                        "reference",
+                    ):
                         merged[m_key] = existing_m.model_copy(
-                            update={"status": "reference", "evidence": evidence}
+                            update={"status": "failed", "value": None, "evidence": evidence}
                         )
             for name, val in normalized_record.metrics.items():
                 name_low = name.strip().lower()
@@ -1652,7 +1655,7 @@ class ExperimenterDriver:
                     unit=unit or "score",
                     direction=direction,
                     status=metric_status,
-                    value=val,
+                    value=None if metric_status == "failed" else val,
                     evidence=evidence,
                 )
             explorer_blocks = [format_explorer_result_block(r) for r in all_records]
@@ -1682,7 +1685,8 @@ class ExperimenterDriver:
                         1, round(elapsed_snapshot - started_at)
                     )
             if not all_checks_ok:
-                updates["verified_workspace_fingerprint"] = None
+                if not is_diagnostic_label:
+                    updates["verified_workspace_fingerprint"] = None
             elif workspace_fingerprint is not None and not normalized_record.early_stopped:
                 updates["verified_workspace_fingerprint"] = workspace_fingerprint
             if keep_queued:
@@ -2584,7 +2588,12 @@ class ExperimenterDriver:
                             slot.claimed_ids = (existing_bg | slot.keep_queued_ids) & active_fifo
                     released_ids = held_before - slot.claimed_ids
                     if released_ids:
+                        prev_epoch = self._queue_epoch
                         self._queue_epoch += 1
+                        if (
+                            own_timer := self._checkin_timers.get(cur_seat)
+                        ) is not None and own_timer.queue_epoch_at_schedule >= prev_epoch:
+                            own_timer.queue_epoch_at_schedule = self._queue_epoch
                     should_notify = bool(
                         released_ids
                         or (

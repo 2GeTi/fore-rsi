@@ -526,6 +526,12 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def is_zh(self) -> bool:
         return self.language == "zh"
 
+    @property
+    def _is_actively_running(self) -> bool:
+        return self.workflow_state == WorkflowState.RUNNING and not (
+            self.pause_diag is not None and self.pause_diag.kind in ("budget", "deadline")
+        )
+
     def _is_narrow(self) -> bool:
         return 0 < self.size.width < 88
 
@@ -1140,12 +1146,12 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     bracket_button_label(bilingual_text(zh, "取消 (Esc)", "Cancel (Esc)")),
                     id="btn-cancel",
                 )
-                if self.workflow_state != WorkflowState.RUNNING:
+                if not self._is_actively_running:
                     yield Button(
                         bracket_button_label(bilingual_text(zh, "仅保存", "Save Only")),
                         id="btn-save-only",
                     )
-            if self.workflow_state == WorkflowState.RUNNING:
+            if self._is_actively_running:
                 yield Button(
                     bracket_button_label(bilingual_text(zh, "保存并热生效", "Save & Apply Live")),
                     id="btn-save-live",

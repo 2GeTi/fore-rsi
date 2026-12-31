@@ -164,8 +164,10 @@ def format_sidebar_workflow_status(
 ) -> str:
     if stopping_mode == "finish":
         return "stopping"
+    if stopping_mode == "pause":
+        return "pausing"
     if workflow_state == WorkflowState.RUNNING and task_stop is None:
-        return "pausing" if stopping_mode == "pause" else "running"
+        return "running"
     if pause_diagnostic is not None:
         return pause_diagnostic.sidebar_token
     return _WORKFLOW_TOKENS.get(workflow_state, "") if workflow_state is not None else ""

@@ -20,6 +20,7 @@ from forersi.utils.paths import write_private_bytes
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     commit_workspace_snapshot_ref,
     node_snapshot_ref_name,
+    read_snapshot_base_head,
     resolve_git_ref_commit,
     restore_snapshot_base_head,
 )
@@ -213,14 +214,36 @@ def archive_retired_workspace(
     parent_snapshot_ref: str | None = None,
     snapshot_commit_sha: str | None = None,
     snapshot_namespace: str | None = None,
+    git_common_dir: Path | None = None,
 ) -> str | None:
     """Archive workspace diffs (`refs/forersi/.../node-<id>` + incremental `git diff`, or unified diffs) into `patch_file`."""
     with suppress(OSError, subprocess.SubprocessError):
         if checkout.is_symlink() or not checkout.is_dir():
             return None
-        checkout_is_populated = is_populated_checkout_directory(checkout)
         checkout_root = checkout.resolve()
-        if not checkout_is_populated:
+        has_git_marker = (checkout_root / ".git").exists()
+        verified_common_dir = (
+            git_common_dir.resolve()
+            if (
+                git_common_dir is not None
+                and not git_common_dir.is_symlink()
+                and git_common_dir.is_dir()
+            )
+            else None
+        )
+        verified_snapshot_sha = (
+            resolve_git_ref_commit(verified_common_dir, snapshot_commit_sha)
+            if (
+                exploration_id is not None
+                and snapshot_namespace is not None
+                and snapshot_commit_sha is not None
+                and verified_common_dir is not None
+            )
+            else None
+        )
+        has_verified_snapshot = verified_snapshot_sha is not None
+        checkout_is_populated = is_populated_checkout_directory(checkout)
+        if not checkout_is_populated and not has_verified_snapshot:
             base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
             assemble_and_write_patch(
                 checkout_root,
@@ -234,9 +257,13 @@ def archive_retired_workspace(
         if (
             exploration_id is not None
             and snapshot_namespace is not None
-            and (checkout_root / ".git").exists()
+            and (has_git_marker or has_verified_snapshot)
         ):
-            common_dir = resolve_git_common_dir(checkout_root)
+            common_dir = (
+                verified_common_dir
+                if has_verified_snapshot
+                else resolve_git_common_dir(checkout_root)
+            )
             is_durable_common = common_dir is not None and (
                 exploration_id == BASELINE_ID
                 or (
@@ -246,11 +273,15 @@ def archive_retired_workspace(
             )
             if is_durable_common and common_dir is not None:
                 ref_name = node_snapshot_ref_name(exploration_id, namespace=snapshot_namespace)
-                committed_sha = snapshot_commit_sha or commit_workspace_snapshot_ref(
-                    checkout_root,
-                    ref_name=ref_name,
-                    parent_ref=parent_snapshot_ref,
-                    message=f"ForeRSI node #{exploration_id} snapshot",
+                committed_sha = (
+                    verified_snapshot_sha
+                    or snapshot_commit_sha
+                    or commit_workspace_snapshot_ref(
+                        checkout_root,
+                        ref_name=ref_name,
+                        parent_ref=parent_snapshot_ref,
+                        message=f"ForeRSI node #{exploration_id} snapshot",
+                    )
                 )
                 if committed_sha is not None:
                     write_git_snapshot_patch_file(
@@ -473,6 +504,10 @@ def write_git_snapshot_patch_file(
         diff_base_commit = resolve_git_head(base_checkout.resolve())
     if diff_base_commit is None:
         diff_base_commit = resolve_git_head(checkout_root)
+    if diff_base_commit is None:
+        base_head = read_snapshot_base_head(common_dir, snapshot_sha)
+        if base_head is not None:
+            diff_base_commit = resolve_git_ref_commit(common_dir, base_head)
 
     header_lines: list[str] = [
         f"# git-snapshot-ref: {ref_name}",

@@ -44,6 +44,7 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     repair_settled_workspaces_git_metadata,
     resolve_git_ref_commit,
     resolve_node_snapshot_ref,
+    resolve_parent_snapshot_for_item,
     save_snapshot_cache,
     snapshot_git_lineage_nodes,
     standalone_repo_holds_surviving_refs,
@@ -634,16 +635,7 @@ def reclaim_retired_workspaces(
         # Never re-attach `.git` metadata to a settled checkout that already has an immutable
         # `node-<id>` snapshot ref: a missing `.git` on an already-snapshotted checkout indicates
         # a partially deleted tree that must never be re-snapshotted over its immutable ref.
-        repair_candidates = [
-            item
-            for item in items
-            if not (
-                item.exploration_id in already_snapshotted_ids
-                and item.exploration_id in existing_checkout_by_id
-                and not (existing_checkout_by_id[item.exploration_id] / ".git").exists()
-            )
-        ]
-        if repair_settled_workspaces_git_metadata(repair_candidates) > 0:
+        if repair_settled_workspaces_git_metadata(items, skip_ids=already_snapshotted_ids) > 0:
             existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
             if session_namespace_read is not None:
                 for common_dir in dict.fromkeys(git_common_by_id.values()):
@@ -689,6 +681,7 @@ def reclaim_retired_workspaces(
             retired_protected_ids=retired_protected_ids,
             has_non_baseline_git_worktrees=has_non_baseline_git_worktrees,
             cache=cache,
+            already_snapshotted_ids=already_snapshotted_ids,
         ):
             prune_affected_git_repositories(orphaned_common_dirs, shared_cache=shared_cache)
             if initial_waterline is not None and initial_waterline.severity != "ok":
@@ -728,19 +721,35 @@ def reclaim_retired_workspaces(
                     or item_id not in already_snapshotted_ids
                 ):
                     continue
-                for common_dir, refs_map in existing_refs_by_common.items():
+                preferred_common = git_common_by_id.get(item_id)
+                candidate_commons = (
+                    [
+                        preferred_common,
+                        *(c for c in existing_refs_by_common if c != preferred_common),
+                    ]
+                    if preferred_common is not None and preferred_common in existing_refs_by_common
+                    else list(existing_refs_by_common)
+                )
+                for common_dir in candidate_commons:
+                    refs_map = existing_refs_by_common[common_dir]
                     existing_sha = refs_map.get(item_id)
                     if existing_sha is None:
                         continue
                     with suppress(ValueError):
                         node_ref = node_snapshot_ref_name(item_id, namespace=session_namespace_read)
                         if resolve_git_ref_commit(common_dir, node_ref) == existing_sha:
+                            parent_ref_name, parent_id_used, _ = resolve_parent_snapshot_for_item(
+                                item,
+                                items_by_id=items_by_id,
+                                refs_map=refs_map,
+                                session_namespace=session_namespace_read,
+                            )
                             committed_snapshots[item_id] = (
                                 common_dir,
                                 node_ref,
                                 existing_sha,
-                                None,
-                                None,
+                                parent_ref_name,
+                                parent_id_used,
                             )
                             break
 
@@ -957,6 +966,7 @@ def has_pending_reclamation_or_snapshot_work(
     retired_protected_ids: set[str],
     has_non_baseline_git_worktrees: bool,
     cache: Mapping[str, Any],
+    already_snapshotted_ids: Collection[str] = (),
 ) -> bool:
     """Return True when retired/excess-mature checkouts, unsnapshotted Git nodes, or stale bundles exist."""
     for item in items:
@@ -983,14 +993,16 @@ def has_pending_reclamation_or_snapshot_work(
             item_id is None
             or item_id in mature_protected_ids
             or item_id not in existing_checkout_by_id
-            or item_id not in git_common_by_id
+            or (item_id not in git_common_by_id and item_id not in already_snapshotted_ids)
         ):
             continue
         resolved = existing_checkout_by_id[item_id]
+        if has_nested_git_marker(resolved):
+            continue
+        if item_id in already_snapshotted_ids:
+            return True
         common_dir = git_common_by_id[item_id]
-        if not has_nested_git_marker(resolved) and not is_cached_skipped_node(
-            item_id, resolved, common_dir, cache
-        ):
+        if not is_cached_skipped_node(item_id, resolved, common_dir, cache):
             return True
 
     if not has_non_baseline_git_worktrees:
@@ -1223,7 +1235,7 @@ def execute_reclaim_targets(
                     member_snap = committed_snapshots.get(member_id)
                     if member_snap is None:
                         continue
-                    _, m_ref, m_sha, m_parent_ref, m_parent_id = member_snap
+                    m_common_dir, m_ref, m_sha, m_parent_ref, m_parent_id = member_snap
                     existing_meta = (
                         read_archived_patch_metadata(member_patch)
                         if member_patch.exists()
@@ -1233,6 +1245,11 @@ def execute_reclaim_targets(
                         existing_meta is None
                         or existing_meta.git_snapshot_ref != m_ref
                         or existing_meta.git_snapshot_commit != m_sha
+                        or (
+                            m_parent_ref is not None
+                            and existing_meta.git_parent_ref != m_parent_ref
+                        )
+                        or (m_parent_id is not None and existing_meta.base_parent_id != m_parent_id)
                     ):
                         archive_retired_workspace(
                             resolved,
@@ -1242,11 +1259,12 @@ def execute_reclaim_targets(
                             parent_snapshot_ref=m_parent_ref,
                             snapshot_commit_sha=m_sha,
                             snapshot_namespace=session_namespace,
+                            git_common_dir=m_common_dir,
                         )
                 with claim_checkout_for_reclamation(resolved) as claimed:
                     if not claimed:
                         continue
-                    if (resolved / ".git").is_file():
+                    if not (resolved / ".git").is_dir():
                         pruned_common_dirs.add(common_dir)
                     if _atomically_reclaim_directory(resolved):
                         reclaimed.append(item_id)

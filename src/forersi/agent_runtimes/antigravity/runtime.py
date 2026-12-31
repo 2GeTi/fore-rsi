@@ -27,6 +27,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.base_runtime import (
+    LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
     MessageDeliveryMode,
     resolve_ephemeral_subagent_auth,
@@ -1594,34 +1595,35 @@ class AntigravityAgentRuntime(AgentRuntime):
             use_gemini_api_key=(self.resolve_member_api_key_entry() is not None),
             freeze_existing_role_rule=freeze_role_rule,
         )
-        self._sync_playwright_mcp_config()
+        self.sync_member_mcp_config()
         return self.has_mounted_skills
 
-    def _sync_playwright_mcp_config(self) -> None:
-        """Merge or remove the session's shared Playwright Streamable HTTP server in `.agents/mcp_config.json`."""
+    def sync_member_mcp_config(self) -> None:
+        """Sync `.agents/mcp_config.json` from live tools and Playwright URL without touching rules."""
         agents_root = self.member_workspace / ".agents"
         if not agents_root.is_dir():
             return
         mcp_path = agents_root / "mcp_config.json"
         servers: dict[str, object] = {}
-        if mcp_path.is_file():
-            with suppress(OSError, json.JSONDecodeError):
-                parsed = json.loads(mcp_path.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and isinstance(
-                    raw_servers := parsed.get("mcpServers"), dict
-                ):
-                    servers = dict(raw_servers)
+        if self.tools:
+            if not self.server_name:
+                self.server_name = self.ensure_mcp_server_name()
+            servers[self.server_name] = {
+                **self.tool_stdio_server(),
+                "timeoutSeconds": LOOPBACK_MCP_TIMEOUT_SECONDS,
+            }
         if self.playwright_mcp_url:
             servers["playwright"] = {"url": self.playwright_mcp_url}
-        else:
-            servers.pop("playwright", None)
-        if servers:
-            write_private_text(
-                mcp_path,
-                json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2) + "\n",
-            )
-        else:
+        if not servers:
             mcp_path.unlink(missing_ok=True)
+            return
+        rendered = json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2) + "\n"
+        encoded = rendered.encode("utf-8")
+        if mcp_path.is_file():
+            with suppress(OSError):
+                if mcp_path.read_bytes() == encoded:
+                    return
+        write_private_text(mcp_path, rendered)
 
     def refresh_agent_config(self) -> None:
         """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on drift."""

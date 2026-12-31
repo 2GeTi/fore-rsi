@@ -398,6 +398,10 @@ class BaseWorkflow(ABC):
         self.pending_usage_summary: SessionUsageSummary | None = None
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
+        self._last_subworkflow_usage_refresh_at: float = 0.0
+        self._pending_subworkflow_usage_handle: asyncio.TimerHandle | None = None
+        self._subworkflow_usage_refresh_task: asyncio.Task[None] | None = None
+        self._subworkflow_usage_refresh_dirty: bool = False
         self.last_portable_snapshot_at: float | None = None
         self.portable_snapshot_task: asyncio.Task[None] | None = None
         self._last_quota_reconcile_mono: float = 0.0
@@ -793,6 +797,13 @@ class BaseWorkflow(ABC):
 
     async def close_workflow(self) -> None:
         """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
+        self._cancel_pending_subworkflow_usage_refresh()
+        task = self._subworkflow_usage_refresh_task
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._subworkflow_usage_refresh_task = None
 
     def notify_host_cancellation(self) -> None:
         """Wake workflow event loops immediately when the host receives `.stop-<pid>` or `SIGTERM`."""
@@ -1504,7 +1515,7 @@ class BaseWorkflow(ABC):
         await cls.cleanup_stopped_session_resources(
             session_directory,
             reason=f"Workflow finalized (operator): {stop_reason}",
-            retire=True,
+            retire=False,
         )
 
         def _update_record_on_disk() -> None:
@@ -1543,15 +1554,12 @@ class BaseWorkflow(ABC):
             by_node=by_node_snapshot,
             member_watermarks=watermarks_snapshot,
         )
-        with self._usage_lock:
-            self.cached_member_usages = {
-                (m.workgroup, m.agent, m.harness): m for m in summary.members
-            }
-            if self.node_usage_loaded:
-                self.by_node_usage = dict(summary.by_node)
-                self.member_usage_watermarks = dict(summary.member_watermarks)
-            self.cached_usage_summary = summary
-        return summary
+        return self.commit_collected_usage_snapshot(
+            summary,
+            active_seconds=active_seconds,
+            persist=False,
+            notify=False,
+        )
 
     def ensure_node_usage_loaded(self) -> None:
         """Seed in-memory per-node usage and member watermarks from saved `runtime/usage.json` once."""
@@ -1640,33 +1648,56 @@ class BaseWorkflow(ABC):
                     wusage if prev_w is None else monotonic_max_token_usage(prev_w, wusage)
                 )
 
-            live_active = int(active_seconds) if active_seconds is not None else 0
-            snap_active = int(usage_snapshot.active_seconds) if usage_snapshot.active_seconds else 0
+            prev_summary = self.cached_usage_summary
+            live_active = float(active_seconds) if active_seconds is not None else 0.0
+            snap_active = (
+                float(usage_snapshot.active_seconds) if usage_snapshot.active_seconds else 0.0
+            )
+            prev_active = (
+                float(prev_summary.active_seconds)
+                if prev_summary is not None and prev_summary.active_seconds
+                else 0.0
+            )
+            best_active = max(live_active, snap_active, prev_active)
             resolved_active: float | None = (
-                max(live_active, snap_active) or usage_snapshot.active_seconds
+                best_active if best_active > 0.0 else usage_snapshot.active_seconds
+            )
+            resolved_exp_secs = (
+                usage_snapshot.experiment_seconds
+                if usage_snapshot.experiment_seconds is not None
+                else (prev_summary.experiment_seconds if prev_summary is not None else None)
+            )
+            resolved_exp_unit_secs = (
+                usage_snapshot.experiment_unit_seconds
+                if usage_snapshot.experiment_unit_seconds is not None
+                else (prev_summary.experiment_unit_seconds if prev_summary is not None else None)
             )
             merged_summary = build_session_usage_summary(
                 tuple(self.cached_member_usages.values()),
                 by_node=dict(self.by_node_usage),
                 member_watermarks=dict(self.member_usage_watermarks),
                 active_seconds=resolved_active,
-                experiment_seconds=usage_snapshot.experiment_seconds,
-                experiment_unit_seconds=usage_snapshot.experiment_unit_seconds,
+                experiment_seconds=resolved_exp_secs,
+                experiment_unit_seconds=resolved_exp_unit_secs,
             )
             self.cached_usage_summary = merged_summary
-            self.pending_usage_summary = None
-        self._cancel_pending_usage_handle()
-        if persist and not self.storage_abandoned and not merged_summary.is_empty:
-            try:
-                save_session_usage(self.session_directory, merged_summary)
-                with self._usage_lock:
-                    self.last_usage_written_at = time.monotonic()
-            except OSError as error:
-                logger.warning(
-                    "Could not persist session usage summary for {}: {}",
-                    self.session_directory,
-                    error,
-                )
+            if persist:
+                self.pending_usage_summary = None
+            elif self.pending_usage_summary is not None:
+                self.pending_usage_summary = merged_summary
+        if persist:
+            self._cancel_pending_usage_handle()
+            if not self.storage_abandoned and not merged_summary.is_empty:
+                try:
+                    save_session_usage(self.session_directory, merged_summary)
+                    with self._usage_lock:
+                        self.last_usage_written_at = time.monotonic()
+                except OSError as error:
+                    logger.warning(
+                        "Could not persist session usage summary for {}: {}",
+                        self.session_directory,
+                        error,
+                    )
         if notify:
             self.notify_usage_listeners(merged_summary)
         return merged_summary
@@ -3144,23 +3175,134 @@ class BaseWorkflow(ABC):
         if self.parent_usage_listener is not None:
             self.parent_usage_listener()
 
+    def _cancel_pending_subworkflow_usage_refresh(self) -> None:
+        """Cancel any deferred subworkflow usage refresh timer safely across threads."""
+        loop, on_loop = self._resolve_event_loop()
+        if loop is not None and not on_loop:
+
+            def _cancel() -> None:
+                if self._pending_subworkflow_usage_handle is not None:
+                    self._pending_subworkflow_usage_handle.cancel()
+                    self._pending_subworkflow_usage_handle = None
+                self._subworkflow_usage_refresh_dirty = False
+
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_cancel)
+            return
+        if self._pending_subworkflow_usage_handle is not None:
+            self._pending_subworkflow_usage_handle.cancel()
+            self._pending_subworkflow_usage_handle = None
+        self._subworkflow_usage_refresh_dirty = False
+
+    def _collect_subworkflow_usage_off_loop(
+        self,
+        active_seconds: float | None,
+    ) -> SessionUsageSummary | None:
+        if self.storage_abandoned:
+            return None
+        with suppress(OSError, ValueError):
+            self.ensure_node_usage_loaded()
+            return self.collect_usage(active_seconds=active_seconds)
+        return None
+
+    def _on_deferred_subworkflow_usage_timer(self) -> None:
+        self._pending_subworkflow_usage_handle = None
+        if self.storage_abandoned or self.shutting_down:
+            return
+        self.refresh_from_subworkflow_usage()
+
+    def _start_subworkflow_usage_refresh_task(self, loop: asyncio.AbstractEventLoop) -> None:
+        if self.storage_abandoned or self.shutting_down:
+            return
+        self._last_subworkflow_usage_refresh_at = time.monotonic()
+        self._subworkflow_usage_refresh_dirty = False
+        active_seconds = self.resolved_live_active_seconds()
+
+        async def _run_refresh() -> None:
+            try:
+                updated = await asyncio.to_thread(
+                    self._collect_subworkflow_usage_off_loop,
+                    active_seconds,
+                )
+                if updated is None or self.storage_abandoned:
+                    return
+                if not updated.is_empty:
+                    if self.shutting_down:
+                        await asyncio.to_thread(save_session_usage, self.session_directory, updated)
+                        with self._usage_lock:
+                            self.last_usage_written_at = time.monotonic()
+                    else:
+                        self.persist_usage_coalesced(updated)
+                self.notify_usage_listeners(updated)
+            except asyncio.CancelledError:
+                raise
+            except (OSError, ValueError):
+                pass
+            finally:
+                if self._subworkflow_usage_refresh_task is task:
+                    self._subworkflow_usage_refresh_task = None
+                if (
+                    self._subworkflow_usage_refresh_dirty
+                    and not self.storage_abandoned
+                    and not self.shutting_down
+                ):
+                    self._subworkflow_usage_refresh_dirty = False
+                    self.refresh_from_subworkflow_usage()
+
+        task = loop.create_task(_run_refresh())
+        self._subworkflow_usage_refresh_task = task
+
     def refresh_from_subworkflow_usage(self) -> None:
         """Fold live nested subworkflow usage deltas into this parent session's summary and budgets."""
         if self.storage_abandoned:
             return
-        now_mono = time.monotonic()
-        if not self.shutting_down and (now_mono - self.last_usage_written_at) < 5.0:
+        loop, on_loop = self._resolve_event_loop()
+        if loop is not None and not on_loop:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self.refresh_from_subworkflow_usage)
             return
-        with suppress(OSError, ValueError):
-            self.ensure_node_usage_loaded()
-            updated = self.collect_usage(active_seconds=self.resolved_live_active_seconds())
+        if loop is None:
+            now_mono = time.monotonic()
+            if (
+                not self.shutting_down
+                and (now_mono - self._last_subworkflow_usage_refresh_at) < 5.0
+            ):
+                return
+            self._last_subworkflow_usage_refresh_at = now_mono
+            updated = self._collect_subworkflow_usage_off_loop(self.resolved_live_active_seconds())
+            if updated is None or self.storage_abandoned:
+                return
             if not updated.is_empty:
                 if self.shutting_down:
-                    save_session_usage(self.session_directory, updated)
-                    self.last_usage_written_at = time.monotonic()
+                    with suppress(OSError):
+                        save_session_usage(self.session_directory, updated)
+                        with self._usage_lock:
+                            self.last_usage_written_at = time.monotonic()
                 else:
                     self.persist_usage_coalesced(updated)
             self.notify_usage_listeners(updated)
+            return
+        if self.shutting_down:
+            self._cancel_pending_subworkflow_usage_refresh()
+            return
+        if (
+            self._subworkflow_usage_refresh_task is not None
+            and not self._subworkflow_usage_refresh_task.done()
+        ):
+            self._subworkflow_usage_refresh_dirty = True
+            return
+        now_mono = time.monotonic()
+        elapsed = now_mono - self._last_subworkflow_usage_refresh_at
+        if elapsed < 5.0:
+            if self._pending_subworkflow_usage_handle is None:
+                delay = max(0.05, 5.0 - elapsed)
+                self._pending_subworkflow_usage_handle = loop.call_later(
+                    delay,
+                    self._on_deferred_subworkflow_usage_timer,
+                )
+            return
+        self._cancel_pending_subworkflow_usage_refresh()
+        self._start_subworkflow_usage_refresh_task(loop)
 
     @staticmethod
     def coordinator_rotate_request_path(session_directory: Path) -> Path:
