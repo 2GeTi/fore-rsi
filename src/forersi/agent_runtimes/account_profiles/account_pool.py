@@ -614,6 +614,7 @@ def _desired_seat_profile(
     now: float,
     exclude_ids: Collection[str] = (),
     allow_switch: bool = False,
+    allow_edf_preempt: bool = True,
 ) -> tuple[SavedAccountProfile | None, ProfileRunwayAssessment | None, bool]:
     if not pool.enabled_profiles:
         return (None, None, False)
@@ -640,6 +641,16 @@ def _desired_seat_profile(
         )
         if pinned_assessment is not None:
             return (pinned, pinned_assessment, True)
+
+    if (
+        not allow_edf_preempt
+        and not allow_switch
+        and lease is not None
+        and lease.lease_state != "quota_exhausted"
+        and lease.profile_id in by_id
+        and lease.profile_id not in excluded
+    ):
+        return (by_id[lease.profile_id], None, False)
 
     candidates = [
         profile for profile in pool.enabled_profiles if profile.profile_id not in excluded
@@ -697,6 +708,7 @@ def resolve_member_session_oauth_profile_id(
     default_model: str | None = None,
     home: Path | None = None,
     now: float | None = None,
+    allow_edf_preempt: bool = True,
 ) -> str:
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
@@ -718,6 +730,7 @@ def resolve_member_session_oauth_profile_id(
         session_dir=workflow_directory,
         home=home,
         now=base_now,
+        allow_edf_preempt=allow_edf_preempt,
     )
     return chosen.profile_id if chosen is not None else pool.enabled_profiles[0].profile_id
 

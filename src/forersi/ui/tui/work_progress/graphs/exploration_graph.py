@@ -908,7 +908,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         else:
             is_b = eid == BASELINE_ID
             col, gl, sk, mut, wk, hl = (
-                ("default" if is_b else COLOR_GREEN),
+                (COLOR_LAVENDER if is_b else COLOR_GREEN),
                 "✓",
                 ("Baseline" if is_b else "Mature"),
                 False,

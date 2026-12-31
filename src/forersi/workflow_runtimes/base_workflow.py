@@ -374,6 +374,8 @@ class BaseWorkflow(ABC):
         self.last_usage_written_at: float = 0.0
         self.last_portable_snapshot_at: float | None = None
         self.portable_snapshot_task: asyncio.Task[None] | None = None
+        self._last_quota_reconcile_mono: float = 0.0
+        self._last_oauth_state_sig: tuple[object, ...] | None = None
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
         self.standby_started_at: float = time.monotonic()
         self.workflow_started_monotonic: float = self.standby_started_at
@@ -2629,25 +2631,63 @@ class BaseWorkflow(ABC):
         has_exhausted_member = any(
             agent.state == AgentState.QUOTA_EXHAUSTED for agent in live_agents
         )
-        has_pending_cred_reload = any(
-            agent.agent_runtime.has_pending_credential_reload() for agent in live_agents
+        has_flagged_reload = any(
+            agent.agent_runtime.profile_reload_pending for agent in live_agents
         )
-        has_subworkflow_work = any(
-            not child.shutting_down
-            and not child.storage_abandoned
-            and (
-                child.agent_scheduler.has_depleted_quota_shift
-                or any(
-                    not a.agent_runtime.closed
-                    and (
-                        a.state == AgentState.QUOTA_EXHAUSTED
-                        or a.agent_runtime.has_pending_credential_reload()
-                    )
+        active_children = tuple(
+            child
+            for child in tuple(self.active_subworkflows.values())
+            if not child.shutting_down and not child.storage_abandoned
+        )
+        has_subworkflow_in_mem_work = any(
+            child.agent_scheduler.has_depleted_quota_shift
+            or any(
+                not a.agent_runtime.closed
+                and (
+                    a.state == AgentState.QUOTA_EXHAUSTED
+                    or a.agent_runtime.profile_reload_pending
+                )
+                for g in tuple(child.workgroups.values())
+                for a in tuple(g.agents.values())
+            )
+            for child in active_children
+        )
+        needs_immediate_reconcile = (
+            self.agent_scheduler.has_depleted_quota_shift
+            or has_exhausted_member
+            or has_flagged_reload
+            or has_subworkflow_in_mem_work
+        )
+        if not needs_immediate_reconcile:
+            now_mono = time.monotonic()
+            if (now_mono - self._last_quota_reconcile_mono) < 5.0:
+                return False
+            self._last_quota_reconcile_mono = now_mono
+            from forersi.agent_runtimes.account_profiles import session_oauth_state_signature
+
+            oauth_sig = await asyncio.to_thread(
+                session_oauth_state_signature,
+                self.session_directory,
+                include_host_profiles=True,
+            )
+            if oauth_sig == self._last_oauth_state_sig:
+                return False
+            self._last_oauth_state_sig = oauth_sig
+
+        has_pending_cred_reload = has_flagged_reload or await asyncio.to_thread(
+            lambda: any(
+                agent.agent_runtime.has_pending_credential_reload() for agent in live_agents
+            )
+        )
+        has_subworkflow_work = has_subworkflow_in_mem_work or await asyncio.to_thread(
+            lambda: any(
+                any(
+                    not a.agent_runtime.closed and a.agent_runtime.has_pending_credential_reload()
                     for g in tuple(child.workgroups.values())
                     for a in tuple(g.agents.values())
                 )
+                for child in active_children
             )
-            for child in tuple(self.active_subworkflows.values())
         )
         if (
             not self.agent_scheduler.has_depleted_quota_shift

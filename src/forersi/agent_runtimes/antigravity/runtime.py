@@ -188,6 +188,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         self.changed = asyncio.Condition()
         self.dispatcher_task: asyncio.Task[None] | None = None
+        self._snapshot_task: asyncio.Task[None] | None = None
         self.status_ready = False
         self.mcp_ready = not bool(self.tools)
         self.agent_state = "initializing"
@@ -1101,8 +1102,18 @@ class AntigravityAgentRuntime(AgentRuntime):
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self.changed.wait(), timeout=timeout)
         finally:
-            with suppress(OSError):
+            self._schedule_background_conversation_snapshot()
+
+    def _schedule_background_conversation_snapshot(self) -> None:
+        """Mirror the active conversation in the background without blocking next-step dispatch."""
+        if self.closed or (self._snapshot_task is not None and not self._snapshot_task.done()):
+            return
+
+        async def _run() -> None:
+            with suppress(OSError, RuntimeError):
                 await asyncio.to_thread(self.snapshot_active_conversation)
+
+        self._snapshot_task = asyncio.create_task(_run())
 
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""
@@ -1180,6 +1191,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         if dispatcher is not None:
             dispatcher.cancel()
             await asyncio.gather(dispatcher, return_exceptions=True)
+        snap_task, self._snapshot_task = self._snapshot_task, None
+        if snap_task is not None and not snap_task.done():
+            await asyncio.gather(snap_task, return_exceptions=True)
         await stop_agy_headless_turn(self)
 
         async with self.changed:

@@ -361,12 +361,10 @@ def resolve_node_display_color(
     baselines: Mapping[_rep.ComparisonKey, _rep.MeasuredBaseline],
     items_by_id: Mapping[str, ExplorationItem],
 ) -> str:
-    if (
-        item is None
-        or status is None
-        or (item.exploration_id == _rep.BASELINE_ID and status in ("mature", "approved"))
-    ):
+    if item is None or status is None:
         return "default"
+    if item.exploration_id == _rep.BASELINE_ID and status in ("mature", "approved"):
+        return COLOR_LAVENDER
     if status not in ("mature", "approved"):
         return STATUS_STYLES[status][1]
     valids = [m for m in item.measurements if m.status == "valid" and m.value is not None]

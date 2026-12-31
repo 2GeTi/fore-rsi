@@ -2095,6 +2095,45 @@ def transcript_files_have_substantive_work(paths: Sequence[Path]) -> bool:
     return False
 
 
+_TRANSCRIPT_TOOL_COUNT_CACHE: dict[Path, tuple[int, int, int, int, int, int, int, int]] = {}
+_MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES = 1024
+
+
+def _iter_line_tool_calls(lines: Sequence[str]) -> Iterator[tuple[str, object]]:
+    """Yield `(tool_name, args_payload)` from already-split JSONL transcript lines."""
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            entry = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") in {"function_call", "tool_call"} and isinstance(
+            entry.get("name"), str
+        ):
+            yield entry["name"], entry.get("arguments") or entry.get("input")
+        for key in ("toolCall", "tool_info", "payload"):
+            obj = entry.get(key)
+            if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                yield (
+                    obj["name"],
+                    obj.get("parameters") or obj.get("arguments") or obj.get("input"),
+                )
+        msg = entry.get("message")
+        blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
+        if isinstance(blocks, list):
+            for blk in blocks:
+                if (
+                    isinstance(blk, dict)
+                    and blk.get("type") in {"tool_use", "toolCall", "function_call"}
+                    and isinstance(blk.get("name"), str)
+                ):
+                    yield blk["name"], blk.get("input") or blk.get("arguments")
+
+
 def iter_transcript_tool_calls(
     transcript_paths: Sequence[Path],
 ) -> Iterator[tuple[str, object]]:
@@ -2104,37 +2143,81 @@ def iter_transcript_tool_calls(
             text = tx_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                entry = json.loads(stripped)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("type") in {"function_call", "tool_call"} and isinstance(
-                entry.get("name"), str
-            ):
-                yield entry["name"], entry.get("arguments") or entry.get("input")
-            for key in ("toolCall", "tool_info", "payload"):
-                obj = entry.get(key)
-                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
-                    yield (
-                        obj["name"],
-                        obj.get("parameters") or obj.get("arguments") or obj.get("input"),
-                    )
-            msg = entry.get("message")
-            blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
-            if isinstance(blocks, list):
-                for blk in blocks:
-                    if (
-                        isinstance(blk, dict)
-                        and blk.get("type") in {"tool_use", "toolCall", "function_call"}
-                        and isinstance(blk.get("name"), str)
-                    ):
-                        yield blk["name"], blk.get("input") or blk.get("arguments")
+        yield from _iter_line_tool_calls(text.splitlines())
+
+
+def _count_tool_calls_in_text(text: str) -> tuple[int, int]:
+    total = 0
+    non_mcp = 0
+    for name, _ in _iter_line_tool_calls(text.splitlines()):
+        total += 1
+        if not name.lower().startswith(("mcp__", "forersi")):
+            non_mcp += 1
+    return total, non_mcp
+
+
+def _count_transcript_file_tool_breakdown(resolved: Path) -> tuple[int, int]:
+    """Incrementally count `(total, non_mcp)` tool calls per JSONL file by `(ino, mtime_ns, size)`."""
+    try:
+        st = resolved.stat()
+    except OSError:
+        _TRANSCRIPT_TOOL_COUNT_CACHE.pop(resolved, None)
+        return 0, 0
+    cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(resolved)
+    if (
+        cached is not None
+        and cached[0] == st.st_ino
+        and cached[1] == st.st_mtime_ns
+        and cached[2] == st.st_size
+    ):
+        return cached[6], cached[7]
+    if cached is not None and cached[0] == st.st_ino and st.st_size >= cached[3]:
+        start_offset = cached[3]
+        base_total, base_non_mcp = cached[4], cached[5]
+    else:
+        start_offset = 0
+        base_total, base_non_mcp = 0, 0
+    try:
+        with resolved.open("rb") as fh:
+            if start_offset:
+                fh.seek(start_offset)
+            chunk = fh.read()
+    except OSError:
+        return base_total, base_non_mcp
+    last_nl = chunk.rfind(b"\n")
+    if last_nl != -1:
+        committed_bytes = chunk[: last_nl + 1]
+        trailing_bytes = chunk[last_nl + 1 :]
+        dt, dn = _count_tool_calls_in_text(committed_bytes.decode("utf-8", errors="replace"))
+        base_total += dt
+        base_non_mcp += dn
+        committed_offset = start_offset + last_nl + 1
+    else:
+        trailing_bytes = chunk
+        committed_offset = start_offset
+    tt, tn = (
+        _count_tool_calls_in_text(trailing_bytes.decode("utf-8", errors="replace"))
+        if trailing_bytes
+        else (0, 0)
+    )
+    total = base_total + tt
+    non_mcp = base_non_mcp + tn
+    if (
+        len(_TRANSCRIPT_TOOL_COUNT_CACHE) >= _MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES
+        and resolved not in _TRANSCRIPT_TOOL_COUNT_CACHE
+    ):
+        _TRANSCRIPT_TOOL_COUNT_CACHE.clear()
+    _TRANSCRIPT_TOOL_COUNT_CACHE[resolved] = (
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_size,
+        committed_offset,
+        base_total,
+        base_non_mcp,
+        total,
+        non_mcp,
+    )
+    return total, non_mcp
 
 
 def count_member_tool_breakdown(
@@ -2158,10 +2241,10 @@ def count_member_tool_breakdown(
 
     total = 0
     non_mcp = 0
-    for name, _ in iter_transcript_tool_calls(seen_files):
-        total += 1
-        if not name.lower().startswith(("mcp__", "forersi")):
-            non_mcp += 1
+    for path in seen_files:
+        ft, fn = _count_transcript_file_tool_breakdown(path)
+        total += ft
+        non_mcp += fn
     return total, non_mcp
 
 

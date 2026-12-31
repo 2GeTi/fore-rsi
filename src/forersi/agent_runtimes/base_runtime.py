@@ -97,9 +97,9 @@ _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
 _MAX_EPHEMERAL_FAILOVER_ATTEMPTS = 12
 _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS = 1.0
 _LINGERING_TURN_POLL_SECONDS = 0.2
-_LINGERING_POST_REPLY_QUIESCENT_SECONDS = 1.0
-_LINGERING_NO_REPLY_WEDGED_SECONDS = 5.0
-_LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 1.0
+_LINGERING_POST_REPLY_QUIESCENT_SECONDS = 0.3
+_LINGERING_NO_REPLY_WEDGED_SECONDS = 0.8
+_LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 0.4
 _MAX_LINGERING_INTERRUPT_ATTEMPTS = 5
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
@@ -1445,7 +1445,7 @@ class AgentRuntime(ABC):
             default_model=self.agent_config.model,
         )
 
-    def resolve_member_oauth_profile_id(self) -> str:
+    def resolve_member_oauth_profile_id(self, *, allow_edf_preempt: bool = True) -> str:
         """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
         if self.session_auth_mode() == "api_key" and self.resolve_member_api_key_entry() is None:
             return SIGNED_OUT_PROFILE_ID
@@ -1455,11 +1455,12 @@ class AgentRuntime(ABC):
             self.workgroup_name,
             self.agent_name,
             default_model=self.agent_config.model,
+            allow_edf_preempt=allow_edf_preempt,
         )
 
     def current_credential_stamp(self) -> tuple[str, int, int, str]:
         """Return `(profile_id, generation, mtime_ns, session_cred_tag)` in `<0.1ms`."""
-        member_profile_id = self.resolve_member_oauth_profile_id()
+        member_profile_id = self.resolve_member_oauth_profile_id(allow_edf_preempt=False)
         profile_id, generation, stamp_ns = active_account_profile_stamp(
             self.harness_name,
             profile_id=member_profile_id,
@@ -1473,6 +1474,22 @@ class AgentRuntime(ABC):
         )
         return (profile_id, generation, stamp_ns, cred_tag)
 
+    @staticmethod
+    def _credential_stamp_requires_reload(
+        launched: tuple[str, int, int, str],
+        current: tuple[str, int, int, str],
+    ) -> bool:
+        """Ignore routine sibling OAuth token-refresh `mtime_ns` jitter on an unchanged isolated profile."""
+        if current == launched:
+            return False
+        return not (
+            current[0] == launched[0]
+            and current[0] not in ("default", SIGNED_OUT_PROFILE_ID)
+            and launched[1] > 0
+            and current[1] == launched[1]
+            and current[3] == launched[3]
+        )
+
     def on_session_credentials_updated(self) -> None:
         """Hook called when dormant member credentials change before the next turn wakes."""
 
@@ -1482,7 +1499,10 @@ class AgentRuntime(ABC):
             return True
         if self.launched_profile_stamp is None:
             return False
-        return self.current_credential_stamp() != self.launched_profile_stamp
+        return self._credential_stamp_requires_reload(
+            self.launched_profile_stamp,
+            self.current_credential_stamp(),
+        )
 
     def sync_profile_reload_if_needed(self) -> bool:
         """Flag `profile_reload_pending` in `<0.1ms` when active profile or session key changed."""
@@ -1491,7 +1511,7 @@ class AgentRuntime(ABC):
             self.launched_profile_stamp = current_stamp
             self._launched_session_key_entry = self.resolve_member_api_key_entry()
             return self.profile_reload_pending
-        if current_stamp != self.launched_profile_stamp:
+        if self._credential_stamp_requires_reload(self.launched_profile_stamp, current_stamp):
             if self.dormant:
                 self.launched_profile_stamp = current_stamp
                 self._launched_session_key_entry = self.resolve_member_api_key_entry()
