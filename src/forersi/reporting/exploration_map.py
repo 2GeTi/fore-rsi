@@ -265,7 +265,7 @@ def write_exploration_map(
         unabs=unabs,
         cadence_policy=cadence,
     )
-    mech_lines = _render_mechanism_lines(
+    footprint_lines = _render_footprint_lines(
         resolved,
         selected_mature=selected_mature,
         reference_items=reference,
@@ -356,7 +356,7 @@ def write_exploration_map(
         )
         if profile.include_synthesis:
             lines.extend(synth_lines)
-            lines.extend(mech_lines)
+            lines.extend(footprint_lines)
         if profile.kb_limit > 0 and not kb_loaded:
             kb_session_entries = list(kb.list_session())
             kb_package_entries = list(kb.list_packages())
@@ -607,13 +607,11 @@ def _format_lineage_diversity_line(
     if not resolved_root_map:
         return None
     buckets: dict[str, list[int]] = {}
-    rooted_sequence: list[str] = []
     for it in items:
         eid = it.exploration_id
         if not eid or eid not in resolved_root_map:
             continue
         rid = resolved_root_map[eid]
-        rooted_sequence.append(eid)
         counts = buckets.setdefault(rid, [0, 0, 0, 0])
         if it.status in ACTIVE_EXPLORATION_STATUSES:
             counts[0] += 1
@@ -625,11 +623,6 @@ def _format_lineage_diversity_line(
             counts[3] += 1
     if not buckets:
         return None
-    last_new_idx = max(
-        (idx for idx, eid in enumerate(rooted_sequence) if resolved_root_map.get(eid) == eid),
-        default=len(rooted_sequence) - 1,
-    )
-    since_new = max(0, len(rooted_sequence) - 1 - last_new_idx)
     ranked = sorted(
         buckets.items(),
         key=lambda kv: (
@@ -654,8 +647,8 @@ def _format_lineage_diversity_line(
         parts.append(f"其余 {om} 条顶层分支" if is_zh else f"+{om} more root(s)")
     sep = "；" if is_zh else "; "
     if is_zh:
-        return f"- 谱系多样性（共 {len(ranked)} 条顶层分支，距上次新开顶层分支已过 {since_new} 个节点）：{sep.join(parts)}"
-    return f"- Lineage diversity ({len(ranked)} top-level roots, {since_new} nodes since last new root): {sep.join(parts)}"
+        return f"- 谱系分布（共 {len(ranked)} 条顶层分支）：{sep.join(parts)}"
+    return f"- Lineage distribution ({len(ranked)} top-level roots): {sep.join(parts)}"
 
 
 def _render_hot_index(
@@ -1234,7 +1227,7 @@ def _render_synthesis_lines(
     return out
 
 
-def _render_mechanism_lines(
+def _render_footprint_lines(
     items: Sequence[ExplorationItem],
     *,
     selected_mature: Sequence[ExplorationItem] = (),
@@ -1243,10 +1236,6 @@ def _render_mechanism_lines(
     footprints: Mapping[str, tuple[int, str, int] | None] = {},
     is_zh: bool,
 ) -> list[str]:
-    buckets: dict[str, list[ExplorationItem]] = {}
-    for it in items:
-        if it.exploration_id != BASELINE_ID and it.status != "rejected" and it.mechanism_family:
-            buckets.setdefault(it.mechanism_family, []).append(it)
     base_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
     base_fp = (
         footprints.get(BASELINE_ID)
@@ -1289,62 +1278,45 @@ def _render_mechanism_lines(
             )
             else None,
         )
-    fp_line = ""
-    if lead and lead.code_workspace_path:
-        sfp = (
-            (lead.verified_workspace_fingerprint or lead.submitted_workspace_fingerprint)
-            if lead.status in ("mature", "reference", "retired")
-            else None
-        )
-        fp = collect_workspace_code_footprint(
-            Path(lead.code_workspace_path),
-            baseline_total_lines=base_fp[0] if base_fp else None,
-            workspace_fingerprint=sfp,
-        )
-        raw_top = fp.get("top_largest_files")
-        top_txt = (
-            ", ".join(f"`{n}` ({c}L)" for n, c in raw_top)
-            if isinstance(raw_top, list) and raw_top
-            else ("无" if is_zh else "none")
-        )
-        dv = fp.get("delta_vs_baseline_lines")
-        dt = (
-            (
-                f"（较 #0 {'+' if dv >= 0 else ''}{dv}L）"
-                if is_zh
-                else f" (vs #0 {'+' if dv >= 0 else ''}{dv}L)"
-            )
-            if isinstance(dv, int)
-            else ""
-        )
-        fp_line = (
-            f"- 参考工作区体量（`#{lead.exploration_id}`）：{fp['source_files']} 个源码文件、共 {fp['total_lines']} 行{dt}；Top-3: {top_txt}"
-            if is_zh
-            else f"- Reference workspace footprint (`#{lead.exploration_id}`): {fp['source_files']} source file(s), {fp['total_lines']} lines{dt}; Top-3: {top_txt}"
-        )
-    if not buckets and not fp_line:
+    if not (lead and lead.code_workspace_path):
         return []
-    out = [
-        "## 机制家族与代码体量" if is_zh else "## Mechanism Families & Code Footprint",
+    sfp = (
+        (lead.verified_workspace_fingerprint or lead.submitted_workspace_fingerprint)
+        if lead.status in ("mature", "reference", "retired")
+        else None
+    )
+    fp = collect_workspace_code_footprint(
+        Path(lead.code_workspace_path),
+        baseline_total_lines=base_fp[0] if base_fp else None,
+        workspace_fingerprint=sfp,
+    )
+    raw_top = fp.get("top_largest_files")
+    top_txt = (
+        ", ".join(f"`{n}` ({c}L)" for n, c in raw_top)
+        if isinstance(raw_top, list) and raw_top
+        else ("无" if is_zh else "none")
+    )
+    dv = fp.get("delta_vs_baseline_lines")
+    dt = (
+        (
+            f"（较 #0 {'+' if dv >= 0 else ''}{dv}L）"
+            if is_zh
+            else f" (vs #0 {'+' if dv >= 0 else ''}{dv}L)"
+        )
+        if isinstance(dv, int)
+        else ""
+    )
+    fp_line = (
+        f"- 参考工作区体量（`#{lead.exploration_id}`）：{fp['source_files']} 个源码文件、共 {fp['total_lines']} 行{dt}；Top-3: {top_txt}"
+        if is_zh
+        else f"- Reference workspace footprint (`#{lead.exploration_id}`): {fp['source_files']} source file(s), {fp['total_lines']} lines{dt}; Top-3: {top_txt}"
+    )
+    return [
+        "## 参考工作区体量" if is_zh else "## Workspace Code Footprint",
+        "",
+        fp_line,
         "",
     ]
-    if fp_line:
-        out.append(fp_line)
-    for fam, flist in sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0].lower()))[:10]:
-        mat = ", ".join(f"#{it.exploration_id}" for it in flist if it.status == "mature") or (
-            "无" if is_zh else "none"
-        )
-        act = ", ".join(
-            f"#{it.exploration_id}" for it in flist if it.status in ACTIVE_EXPLORATION_STATUSES
-        ) or ("无" if is_zh else "none")
-        ret = sum(1 for it in flist if it.status == "retired")
-        out.append(
-            f"- `{fam}`: 共 {len(flist)} 个节点（成熟: {mat}；在途: {act}；淘汰: {ret}）"
-            if is_zh
-            else f"- `{fam}`: {len(flist)} node(s) (mature: {mat}; active: {act}; retired: {ret})"
-        )
-    out.append("")
-    return out
 
 
 def _render_knowledge_lines(

@@ -513,9 +513,9 @@ class ExplorerAgent(BaseAgent):
         parent_exploration_ids: list[str],
         name: ExplorationNameInput | None = None,
         description: str | None = None,
-        mechanism_family: str | None = None,
+        expected_outcome: str | None = None,
     ) -> dict[str, object]:
-        """Update parent metadata (and optional `name`, `description`, `mechanism_family`) atomically without copying files."""
+        """Update parent metadata (and optional `name`, `description`, `expected_outcome`) atomically without copying files."""
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
             raise ToolError("No active exploration node is bound to this slot yet.")
@@ -557,16 +557,17 @@ class ExplorerAgent(BaseAgent):
             p.strip().lstrip("#") for p in item.parent_exploration_ids if p and p.strip()
         }
         new_parents = set(parents)
+        is_disjoint_pivot = (old_parents != new_parents) and not (old_parents & new_parents)
         if (
             item.direction_committed
-            and old_parents
-            and not (old_parents & new_parents)
-            and (name is None or description is None)
+            and is_disjoint_pivot
+            and (name is None or description is None or expected_outcome is None)
         ):
             raise ToolError(
                 f"Pivoting committed node `#{eid}` from parents {sorted(old_parents)} to "
-                f"disjoint parents {parents} requires passing both updated `name` and "
-                "`description` so `exploration_map.md` never retains stale lineage titles."
+                f"disjoint parents {parents} requires passing updated `name`, `description`, "
+                "and `expected_outcome` so `exploration_map.md` and SQLite never retain stale "
+                "lineage titles or cross-topic expectations."
             )
 
         updates: dict[str, Any] = {
@@ -583,8 +584,13 @@ class ExplorerAgent(BaseAgent):
             if not clean_description:
                 raise ToolError("`description` must be non-empty when provided to `set_parents`.")
             updates["description"] = clean_description
-        if mechanism_family is not None:
-            updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
+        if expected_outcome is not None:
+            clean_expected = expected_outcome.strip()
+            if not clean_expected:
+                raise ToolError(
+                    "`expected_outcome` must be non-empty when provided to `set_parents`."
+                )
+            updates["expected_outcome"] = clean_expected
 
         if parents:
             pool_items_now = self.workflow.exploration_pool.list()
@@ -612,7 +618,7 @@ class ExplorerAgent(BaseAgent):
             "exploration_id": eid,
             "name": updated.name,
             "description": updated.description,
-            "mechanism_family": updated.mechanism_family,
+            "expected_outcome": updated.expected_outcome,
             "parent_exploration_ids": list(updated.parent_exploration_ids),
             "provisioned_from_parent_id": updated.provisioned_from_parent_id,
             "code_workspace_path": updated.code_workspace_path,
@@ -635,14 +641,18 @@ class ExplorerAgent(BaseAgent):
         target_metrics: list[MetricTarget] | None = None,
         primary_parent_id: str | None = None,
         orthogonal_parallel_tracks: int | None = None,
-        mechanism_family: str = "",
         external_refs: list[str] | None = None,
         knowledge_refs: list[str] | None = None,
         experiment_spec: str | None = None,
         supersede_queued_ids: list[str] | None = None,
         queue_experiment: bool = False,
     ) -> dict[str, object]:
-        """Commit direction on `#N` (`selecting` -> `exploring`) and enter `WORK`."""
+        """Commit direction on `#N` (`selecting` -> `exploring`) and enter `WORK`.
+
+        Anchor `expected_outcome` in the measurable bottleneck error or cost headroom observed in
+        preliminary probes (plus the primary condition that could make the change neutral or worse)
+        rather than ungrounded headline wishes.
+        """
         async with self._claim_step_exit("submit_exploration_item"):
             return await self._execute_submit_exploration_item(
                 name=name,
@@ -655,7 +665,6 @@ class ExplorerAgent(BaseAgent):
                 target_metrics=target_metrics,
                 primary_parent_id=primary_parent_id,
                 orthogonal_parallel_tracks=orthogonal_parallel_tracks,
-                mechanism_family=mechanism_family,
                 external_refs=external_refs,
                 knowledge_refs=knowledge_refs,
                 experiment_spec=experiment_spec,
@@ -676,7 +685,6 @@ class ExplorerAgent(BaseAgent):
         target_metrics: list[MetricTarget] | None,
         primary_parent_id: str | None,
         orthogonal_parallel_tracks: int | None,
-        mechanism_family: str,
         external_refs: list[str] | None,
         knowledge_refs: list[str] | None,
         experiment_spec: str | None,
@@ -745,7 +753,6 @@ class ExplorerAgent(BaseAgent):
                     else None
                 ),
                 target_metrics=target_metrics or [],
-                mechanism_family=" ".join(mechanism_family.split())[:120],
                 external_refs=_normalize_external_refs(external_refs),
                 knowledge_refs=[
                     " ".join(r.split()) for r in (knowledge_refs or []) if str(r).strip()
@@ -819,7 +826,6 @@ class ExplorerAgent(BaseAgent):
                 required_units=sub.required_units,
                 expected_duration_seconds=sub.expected_duration_seconds,
                 target_metrics=sub.target_metrics,
-                mechanism_family=sub.mechanism_family,
                 external_refs=merged_ext_refs,
                 knowledge_refs=merged_kb_refs,
                 code_workspace_path=str(target_ws),
@@ -844,7 +850,6 @@ class ExplorerAgent(BaseAgent):
                     required_units=sub.required_units,
                     expected_duration_seconds=sub.expected_duration_seconds,
                     target_metrics=sub.target_metrics,
-                    mechanism_family=sub.mechanism_family,
                     external_refs=sub.external_refs,
                     knowledge_refs=sub.knowledge_refs,
                     status="exploring",
@@ -969,7 +974,6 @@ class ExplorerAgent(BaseAgent):
         supersede_queued_ids: list[str] | None = None,
         parent_exploration_ids: list[str] | None = None,
         causal_notes: str | None = None,
-        mechanism_family: str | None = None,
         external_refs: list[str] | None = None,
         knowledge_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
@@ -989,7 +993,6 @@ class ExplorerAgent(BaseAgent):
                 supersede_queued_ids=supersede_queued_ids,
                 parent_exploration_ids=parent_exploration_ids,
                 causal_notes=causal_notes,
-                mechanism_family=mechanism_family,
                 external_refs=external_refs,
                 knowledge_refs=knowledge_refs,
                 reusable_contributions=reusable_contributions,
@@ -1010,7 +1013,6 @@ class ExplorerAgent(BaseAgent):
         supersede_queued_ids: list[str] | None,
         parent_exploration_ids: list[str] | None,
         causal_notes: str | None,
-        mechanism_family: str | None,
         external_refs: list[str] | None,
         knowledge_refs: list[str] | None,
         reusable_contributions: list[str] | None,
@@ -1053,7 +1055,6 @@ class ExplorerAgent(BaseAgent):
             parent_notes=parent_notes,
             parent_exploration_ids=parent_exploration_ids,
             causal_notes=causal_notes,
-            mechanism_family=mechanism_family,
             external_refs=external_refs,
             knowledge_refs=knowledge_refs,
             reusable_contributions=reusable_contributions,
@@ -1358,7 +1359,6 @@ class ExplorerAgent(BaseAgent):
         parent_notes: list[ParentExplorationNote] | None,
         parent_exploration_ids: list[str] | None,
         causal_notes: str | None,
-        mechanism_family: str | None,
         external_refs: list[str] | None,
         knowledge_refs: list[str] | None,
         reusable_contributions: list[str] | None,
@@ -1389,8 +1389,6 @@ class ExplorerAgent(BaseAgent):
                 note_parts.append(formatted)
         if causal_notes is not None or parent_notes:
             updates["causal_notes"] = "\n\n".join(note_parts).strip()
-        if mechanism_family is not None:
-            updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
         if external_refs is not None:
             updates["external_refs"] = list(
                 dict.fromkeys([*item.external_refs, *_normalize_external_refs(external_refs)])

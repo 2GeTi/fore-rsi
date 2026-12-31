@@ -7,6 +7,38 @@ import { resolveEffectiveAutoCompactTokens } from "./context_window.ts";
 
 const LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400;
 const MAX_INLINE_TOOL_OUTPUT_BYTES = 16_384;
+const PLAYWRIGHT_MCP_URL_ENV = "FORERSI_PLAYWRIGHT_MCP_URL";
+
+function unregisterOptionalServer(pi: ExtensionAPI, name: string): void {
+  try {
+    pi.unregisterMcpServer(name);
+  } catch {
+    // Ignore cleanup errors when the optional server was never registered.
+  }
+}
+
+function registerOptionalPlaywrightMcp(pi: ExtensionAPI): void {
+  const rawUrl = process.env[PLAYWRIGHT_MCP_URL_ENV]?.trim();
+  if (!rawUrl) {
+    unregisterOptionalServer(pi, "playwright");
+    return;
+  }
+  try {
+    const playwrightUrl = new URL(rawUrl);
+    if (playwrightUrl.protocol !== "http:" || playwrightUrl.hostname !== "127.0.0.1") {
+      unregisterOptionalServer(pi, "playwright");
+      return;
+    }
+    pi.registerMcpServer("playwright", {
+      url: playwrightUrl.href,
+      exposure: "direct",
+      timeout: LOOPBACK_MCP_TIMEOUT_SECONDS,
+    });
+  } catch {
+    // Optional browser tooling must never block Pi startup if unavailable.
+    unregisterOptionalServer(pi, "playwright");
+  }
+}
 
 /** Register the workflow's member endpoint before Pi discovers direct tools for its first prompt. */
 export default function registerToolMcp(pi: ExtensionAPI): void {
@@ -59,6 +91,7 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
       // A native pane can reopen after its workflow has stopped. Its old tools are no longer live.
       if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
         pi.unregisterMcpServer("forersi");
+        unregisterOptionalServer(pi, "playwright");
         return;
       }
       throw error;
@@ -71,6 +104,7 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
       exposure: "direct",
       timeout: LOOPBACK_MCP_TIMEOUT_SECONDS,
     });
+    registerOptionalPlaywrightMcp(pi);
     if (context.mode === "tui" || context.mode === "rpc") {
       modelUrl = new URL("model", url);
       foldUrl = new URL("fold", url);

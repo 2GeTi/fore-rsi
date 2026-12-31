@@ -428,8 +428,6 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
         f"- Status: {status_clause}",
         f"- Parents: {parents_txt}{parent_suffix}",
     ]
-    if item.mechanism_family:
-        meta_lines.append(f"- Mechanism family: `{item.mechanism_family}`")
     if item.code_workspace_path:
         meta_lines.append(f"- Workspace: `{item.code_workspace_path}`")
     if item.external_refs:

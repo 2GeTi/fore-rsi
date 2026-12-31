@@ -226,6 +226,7 @@ class AgentRuntime(ABC):
     """
 
     harness_name: ClassVar[str]
+    has_native_web_fetch: ClassVar[bool] = False
     supports_ephemeral_subagent: ClassVar[bool] = False
     supports_ephemeral_budget: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
@@ -281,6 +282,7 @@ class AgentRuntime(ABC):
         self.on_entry_pane_activated: Callable[[], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
+        self.playwright_mcp_url: str | None = None
         self.tools = tuple(tools)
         self.tool_mcp = create_tool_mcp(self.tools)
         self.harness_directory = self.harness_dir(workflow_directory)
@@ -511,6 +513,7 @@ class AgentRuntime(ABC):
                 self.tool_mcp,
                 address_file=self.get_agent_file_path(".mcp-url"),
             )
+            await self.ensure_playwright_mcp_url()
 
             # Step 3: Initialize or resume the member's native conversation.
             await self.open_conversation()
@@ -658,6 +661,7 @@ class AgentRuntime(ABC):
                 if not self.is_entry_pane:
                     await manager.acquire_headless_turn_permit(self)
                     try:
+                        await self.ensure_playwright_mcp_url()
                         if await self.open_headless_turn():
                             self.dormant = False
                             self.headless_active = True
@@ -704,6 +708,7 @@ class AgentRuntime(ABC):
         try:
             await asyncio.to_thread(self._ensure_agent_working_directory_exists)
             await self._prepare_member_oauth_lease_and_quotas()
+            await self.ensure_playwright_mcp_url()
             await self.open_conversation()
             command = self.build_launch_command(
                 executable, system_prompt=self.effective_system_prompt()
@@ -2064,6 +2069,19 @@ class AgentRuntime(ABC):
     # -------------------------------------------------------------------------
     # Shared MCP stdio bridge, member file paths, pane management, and rollback
     # -------------------------------------------------------------------------
+
+    async def ensure_playwright_mcp_url(self) -> str | None:
+        """Lazily attach the session's shared Playwright MCP endpoint for non-native harnesses."""
+        if self.has_native_web_fetch:
+            self.playwright_mcp_url = None
+            return None
+        from forersi.agent_runtimes.tools.playwright_mcp import resolve_playwright_mcp_server
+
+        server = resolve_playwright_mcp_server(self.tool_mcp_host)
+        if server is None:
+            return self.playwright_mcp_url
+        self.playwright_mcp_url = await server.start()
+        return self.playwright_mcp_url
 
     def tool_stdio_server(self) -> dict[str, object]:
         """Return the `{command, args}` descriptor for the isolated `tool_stdio.py` MCP bridge.

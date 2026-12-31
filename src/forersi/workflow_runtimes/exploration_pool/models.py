@@ -188,9 +188,10 @@ class ExplorationSubmission(BaseModel):
     expected_outcome: str = Field(
         default="",
         description=(
-            "Optional concise 1-2 sentence plain-human expectation stating which slice/metric should "
-            "improve, approximate magnitude, and expected runtime or resource cost (reconciled "
-            "later by Checker against firsthand measurements)."
+            "Optional concise 1-2 sentence plain-human expectation anchored in observed bottleneck "
+            "error or cost headroom (which slice/metric should improve, approximate magnitude, "
+            "runtime or resource cost, and the primary condition that could make it neutral or "
+            "worse), reconciled later by Checker against firsthand measurements."
         ),
     )
 
@@ -230,14 +231,6 @@ class ExplorationSubmission(BaseModel):
         default_factory=list,
         description="Canonical (condition, metric, unit, direction) targets declared for comparable runs.",
     )
-    mechanism_family: str = Field(
-        default="",
-        max_length=120,
-        description=(
-            "Optional concise underlying mathematical representation or algorithmic family label "
-            "illuminating mechanism diversity across the exploration frontier."
-        ),
-    )
     external_refs: list[SingleLineText] = Field(
         default_factory=list,
         description=(
@@ -275,12 +268,6 @@ class ExplorationSubmission(BaseModel):
             "scripts, or verified sub-stage findings with their paths."
         ),
     )
-
-    @field_validator("mechanism_family")
-    @classmethod
-    def normalize_mechanism_family(cls, value: str) -> str:
-        """Collapse whitespace so mechanism-family labels group cleanly across nodes."""
-        return " ".join(value.split())
 
     @field_validator("probe_command", "probe_summary", "expected_outcome")
     @classmethod

@@ -16,7 +16,7 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, ClassVar
 
 from loguru import logger
 from websockets.exceptions import WebSocketException
@@ -113,6 +113,7 @@ class CodexAgentRuntime(AgentRuntime):
     """
 
     harness_name = "codex"
+    has_native_web_fetch: ClassVar[bool] = True
     supports_ephemeral_subagent = True
     DISPATCH_TIMEOUT_SECONDS = 30.0
     NON_INTERACTIVE_SETTINGS = (

@@ -394,7 +394,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'description': 'Shared-memory tiled fusion eliminating global HBM epilogue round-trips on c16.',\n"
         "                    'expected_outcome': 'Reach ~165 tok/s (+65% vs #0) on c16 within 5s eval.',\n"
         "                    'parent_exploration_ids': ['0', '1'],\n"
-        "                    'mechanism_family': 'tiled-fusion',\n"
         "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
         "                    'external_refs': ['https://arxiv.org/abs/2502.00001'],\n"
         "                })\n"
@@ -618,7 +617,6 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert win_item.status == "mature"
         assert win_item.direction_committed is True
         assert win_item.code_workspace_path and Path(win_item.code_workspace_path).name == "3"
-        assert win_item.mechanism_family == "tiled-fusion"
         assert win_item.measurements[0].value == 168.0
         assert "c1 edge-batch fp16 regression check" in win_item.probe_summary
         assert "knowledge/inference/naive-unroll.md" in win_item.causal_notes
@@ -816,7 +814,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             parent_exploration_ids=["0"],
             code_workspace_path=str(ws1),
             status="queued_for_experiment",
-            mechanism_family="fast-dispatch",
             external_refs=[f"https://arxiv.org/abs/2502.0000{i}" for i in range(1, 6)],
             probe_command="python eval_probe.py --quick",
             probe_summary="Verified fastpath cuts dispatch overhead by 31% in <2s. " * 6,

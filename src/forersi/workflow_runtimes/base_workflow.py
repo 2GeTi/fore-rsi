@@ -64,7 +64,11 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
-from forersi.workflow_runtimes._run_settlement import _RunSettlement, execute_workflow_run
+from forersi.workflow_runtimes._run_settlement import (
+    _RunSettlement,
+    drain_tasks_uncancelled,
+    execute_workflow_run,
+)
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
@@ -109,6 +113,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 )
 
 if TYPE_CHECKING:
+    from forersi.agent_runtimes.tools.playwright_mcp import SharedPlaywrightMcpServer
     from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
     from forersi.agent_runtimes.usage.store import PromptTokenTrace
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
@@ -336,12 +341,21 @@ class BaseWorkflow(ABC):
         self.session_knowledge: tuple[SnapshottedKnowledge, ...] = ()
         self.custom_knowledge_dirs: tuple[Path, ...] = ()
         self._unsnapshotted_custom_kb_dirs: tuple[Path, ...] = ()
+        from forersi.agent_runtimes.tools.playwright_mcp import (
+            SharedPlaywrightMcpServer,
+            bind_playwright_mcp_server,
+        )
         from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
 
         self.subflow_tasks = asyncio.TaskGroup()
         self.tool_mcp_host: ToolMcpHost = ToolMcpHost()
+        self.playwright_mcp: SharedPlaywrightMcpServer | None = SharedPlaywrightMcpServer(
+            working_directory=lambda: self.agent_working_directory,
+        )
+        self._owns_playwright_mcp: bool = True
+        bind_playwright_mcp_server(self.tool_mcp_host, self.playwright_mcp)
         self.agent_scheduler: AgentScheduler = AgentScheduler(
             role_classes=self.agent_roles,
             default_harness=self.default_agent_config.harness,
@@ -864,6 +878,15 @@ class BaseWorkflow(ABC):
     async def after_run_teardown(self) -> None:
         """Run optional post-close report or usage publication after all member runtimes close."""
 
+    async def _close_playwright_mcp(self) -> None:
+        """Deterministically reap this workflow's owned shared Playwright MCP server tree."""
+        if not self._owns_playwright_mcp or self.playwright_mcp is None:
+            return
+        close_task = asyncio.create_task(self.playwright_mcp.close())
+        caught_cancel = await drain_tasks_uncancelled((close_task,), cancel=False)
+        if caught_cancel:
+            raise asyncio.CancelledError
+
     async def run(self, workspace_id: str) -> WorkflowState:
         """Execute `run_workflow`, drain `subflow_tasks`, and close all agent sessions concurrently."""
         self._event_loop = asyncio.get_running_loop()
@@ -871,6 +894,7 @@ class BaseWorkflow(ABC):
             return await execute_workflow_run(self, workspace_id)
         finally:
             self._cancel_entry_handoff_tasks()
+            await self._close_playwright_mcp()
 
     async def start_entry_agent(
         self,
@@ -3384,6 +3408,8 @@ class BaseWorkflow(ABC):
             parent_node_id=clean_node_id,
             override_references=bool(child_config.references),
         )
+        runner.workflow.playwright_mcp = self.playwright_mcp
+        runner.workflow._owns_playwright_mcp = False
 
         async def _abort_if_parent_stopping() -> None:
             if not self.is_operator_host_stopping():

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -1593,7 +1594,34 @@ class AntigravityAgentRuntime(AgentRuntime):
             use_gemini_api_key=(self.resolve_member_api_key_entry() is not None),
             freeze_existing_role_rule=freeze_role_rule,
         )
+        self._sync_playwright_mcp_config()
         return self.has_mounted_skills
+
+    def _sync_playwright_mcp_config(self) -> None:
+        """Merge or remove the session's shared Playwright Streamable HTTP server in `.agents/mcp_config.json`."""
+        agents_root = self.member_workspace / ".agents"
+        if not agents_root.is_dir():
+            return
+        mcp_path = agents_root / "mcp_config.json"
+        servers: dict[str, object] = {}
+        if mcp_path.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                parsed = json.loads(mcp_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and isinstance(
+                    raw_servers := parsed.get("mcpServers"), dict
+                ):
+                    servers = dict(raw_servers)
+        if self.playwright_mcp_url:
+            servers["playwright"] = {"url": self.playwright_mcp_url}
+        else:
+            servers.pop("playwright", None)
+        if servers:
+            write_private_text(
+                mcp_path,
+                json.dumps({"mcpServers": servers}, ensure_ascii=False, indent=2) + "\n",
+            )
+        else:
+            mcp_path.unlink(missing_ok=True)
 
     def refresh_agent_config(self) -> None:
         """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on drift."""

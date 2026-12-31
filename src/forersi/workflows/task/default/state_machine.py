@@ -366,8 +366,7 @@ def _format_peer_item_activity(
     suggested_direction: str | None = None,
     focus_snippet: str = "",
 ) -> str:
-    """Format one active peer node with name, mechanism family, hypothesis, parents, root, and focus."""
-    fam = f", family `{item.mechanism_family}`" if item.mechanism_family else ""
+    """Format one active peer node with name, hypothesis, parents, root, and focus."""
     parents = ", ".join(f"#{pid}" for pid in dict.fromkeys(item.parent_exploration_ids)) or (
         "unset" if not item.direction_committed else "root"
     )
@@ -381,7 +380,7 @@ def _format_peer_item_activity(
     status_part = (
         "selecting" if (item.status == "selecting" and not item.direction_committed) else ""
     )
-    title_part = f"{item.name}{fam}, {status_part}" if status_part else f"{item.name}{fam}"
+    title_part = f"{item.name}, {status_part}" if status_part else item.name
     return (
         f"`explorers/{label}` on `#{item.exploration_id}` ({title_part}, "
         f"parents: {parents}{root_part}, step `{step_label}`{hypothesis_part}{focus_part})"

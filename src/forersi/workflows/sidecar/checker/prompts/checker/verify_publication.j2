@@ -42,6 +42,7 @@ Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not duplicate the fu
 ### Step 1: Healthy Expectation & Primary Evidence (Inspect Completely Before Step 2)
 
 - In Turn 1, state your 2-3 line healthy expectation (per your system prompt) alongside your initial batched read-only tool calls.
+- Audit the post-edit full trunk codebase (not just the latest diff) for engineering best practices — dead zero-reference modules left behind after engine swaps, embedded redundant archives, accumulating feature-flag switches, god-file sprawl, or eroding runtime/resource safety margins — and verify that declared `parent_exploration_ids` honestly match actual code origin (calling out prior-snapshot clones masquerading as `parent=[]` independent roots).
 
 {{ snapshot_brief }}
 - Exploration map: `{{ exploration_map_path }}`
@@ -71,7 +72,7 @@ Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not duplicate the fu
 
 ### Step 3: Submit Verdict
 
-Apply the 4-tier verdict rules in your system prompt (fast-retire cleanly when raw artifacts already prove clear regression or disproof with zero salvageable value). Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not repeat the full review before the tool call):
+Apply the 4-tier verdict rules in your system prompt (promote clean behavior-preserving trunk slimming/refactors directly to `mature` on verified parity; issue `revise` before `mature` when full-trunk debt or dishonest parent lineage needs cleanup; actively preserve clean Gen-1/2 `#0` new-paradigm branches that significantly beat `#0` with strong bottleneck-subdomain upside as `reference` stepping-stones noting the specific remaining gap for Gen-2 rather than retiring them purely for trailing a tuned prior root; fast-retire cleanly when raw artifacts prove clear regression or disproof with zero salvageable value). Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not repeat the full review before the tool call):
 - `outcome`: `mature`, `reference`, `revise`, or `retire` | `next_step`: `select_direction`, `reflect`, `work` (`revise` only), or `study` | optional `stop_confirmation` (only when all `stop_conditions` are jointly verified under one clean, self-contained, one-shot reproducible workspace).
 - `feedback`: 1-2 short paragraphs of crisp, actionable guidance (zero hidden holdout leakage).
 - `reason`: 1-2 short paragraphs recording firsthand findings, key deltas, expectation reconciliation, any bug-inflated ancestor or disproved `knowledge/` card paths, and any verified reusable asset paths for `record.md` and `exploration_map.md`.

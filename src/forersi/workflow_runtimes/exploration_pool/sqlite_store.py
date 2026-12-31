@@ -117,7 +117,6 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("experimenter_name", "TEXT"),
     ("experimenter_model", "TEXT"),
     ("workflow_source", "TEXT"),
-    ("mechanism_family", "TEXT NOT NULL DEFAULT ''"),
     ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
     ("knowledge_refs", "TEXT NOT NULL DEFAULT '[]'"),
     ("probe_command", "TEXT NOT NULL DEFAULT ''"),
@@ -143,7 +142,6 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "verified_workspace_fingerprint": "TEXT",
     "active_work_seconds": "REAL",
     "active_work_started_at_seconds": "REAL",
-    "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
     "knowledge_refs": "TEXT NOT NULL DEFAULT '[]'",
     "probe_command": "TEXT NOT NULL DEFAULT ''",
@@ -161,6 +159,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
     {
         "adopted_conditions",
+        "mechanism_family",
         "prior_stage_durations",
         "prior_stage_unit_durations",
     }
@@ -451,7 +450,6 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "experimenter_name": item.experimenter_name,
         "experimenter_model": item.experimenter_model,
         "workflow_source": item.workflow_source,
-        "mechanism_family": item.mechanism_family,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
         "knowledge_refs": json.dumps(item.knowledge_refs, ensure_ascii=False),
         "probe_command": item.probe_command,
@@ -475,8 +473,6 @@ def item_from_row(
             fields[key] = json.loads(fields[key])
     if fields.get("expected_outcome") is None:
         fields["expected_outcome"] = ""
-    if fields.get("mechanism_family") is None:
-        fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
         fields["external_refs"] = []
     if fields.get("knowledge_refs") is None:

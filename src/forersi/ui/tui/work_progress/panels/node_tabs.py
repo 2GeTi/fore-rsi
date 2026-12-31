@@ -210,8 +210,6 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             )
         )
         pm = ProseText()
-        if item.mechanism_family:
-            _append_meta(pm, tr("Mechanism family"), item.mechanism_family, "dim", COLOR_BLUE)
         if item.external_refs:
             rp = ", ".join(item.external_refs[:6]) + (
                 f" (+{len(item.external_refs) - 6})" if len(item.external_refs) > 6 else ""

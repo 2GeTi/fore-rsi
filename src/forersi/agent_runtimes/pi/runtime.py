@@ -673,6 +673,7 @@ class PiAgentRuntime(AgentRuntime):
             **self.member_session_key_overrides(),
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
+            "FORERSI_PLAYWRIGHT_MCP_URL": self.playwright_mcp_url,
         }
 
     def _update_cached_ipc_state(self, state: Mapping[str, object]) -> None:

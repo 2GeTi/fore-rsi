@@ -1388,7 +1388,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Reviewing": "审查中",
     "Running (est. {duration})": "实验中（预计 {duration}）",
     "Reusable contributions": "可复用产出",
-    "Mechanism family": "机制类别",
     "External references": "外部引用",
     "Knowledge references": "知识引用",
     "Fast probe (<15s)": "快速探针 (<15s)",

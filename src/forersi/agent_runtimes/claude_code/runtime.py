@@ -121,6 +121,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     """
 
     harness_name = "claude"
+    has_native_web_fetch: ClassVar[bool] = True
     supports_ephemeral_subagent = True
     START_ACK_TIMEOUT_SECONDS = 30.0
 
