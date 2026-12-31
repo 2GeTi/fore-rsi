@@ -29,6 +29,10 @@ from forersi.workflow_runtimes.handoffs.roster import (
     MAX_ON_DEMAND_PARALLEL_CHECKERS,
     derive_checker_sidecar_allocations,
 )
+from forersi.workflow_runtimes.handoffs.turn_errors import (
+    AgentQuotaExhaustedError,
+    AgentTurnError,
+)
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
@@ -94,6 +98,7 @@ class AttachedCheckerSidecar:
         self.synced_prompts_dirs: tuple[Path, ...] = ()
         self.verification_seq = 0
         self.fast_decision_streak = 0
+        self._active_reviews = 0
         self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
         self.closing = False
         self._closing_event = asyncio.Event()
@@ -156,35 +161,49 @@ class AttachedCheckerSidecar:
         *,
         author: BaseAgent | None = None,
     ) -> tuple[PublicationCheck, str, str | None]:
-        """Run fresh blind `Checker` verification with isolated checkouts and 100% fault isolation.
+        """Run fresh blind `Checker` verification with isolated checkouts and fault isolation.
 
         Review lifecycle:
             ensure_started() + sync_with_parent()
                 --> provision isolated read-only checkout(s)
                 --> execute cross-family Checker turn (parallel across backlog)
-                +-- [sidecar fault] --> self-heal sidecar and retry once; on repeated fault,
-                |                       return isolated safe revise verdict without crashing parent
+                +-- [AgentQuotaExhaustedError / AgentTurnError] --> propagate directly so caller
+                |   handles quota failover and `_checker_fault_streaks`
+                +-- [sidecar infra fault] --> reset sidecar only when no sibling reviews are active
+                |   (else retire only the faulted seat) and retry once
                 +-> record_review_duration() --> remove temporary checkout(s) in finally
         """
         last_error: Exception | None = None
         for attempt in range(2):
+            acquired_checkers: list[CheckerAgent] = []
             try:
-                return await self._review_publication_once(specs, author=author)
-            except asyncio.CancelledError:
+                self._active_reviews += 1
+                try:
+                    return await self._review_publication_once(
+                        specs,
+                        author=author,
+                        acquired_sink=acquired_checkers,
+                    )
+                finally:
+                    self._active_reviews = max(0, self._active_reviews - 1)
+            except (asyncio.CancelledError, AgentQuotaExhaustedError, AgentTurnError):
                 raise
             except Exception as exc:
                 last_error = exc
                 if self._is_stopping():
                     raise
                 logger.warning(
-                    "Attached sidecar-checker fault on attempt {} ({}); self-healing without affecting parent.",
+                    "Attached sidecar-checker fault on attempt {} ({}); recovering without affecting siblings.",
                     attempt + 1,
                     exc,
                 )
-                await self._reset_faulted_sidecar(reason=f"checker fault: {exc}")
+                sub_wf = self.subworkflow
+                reset_done = await self._reset_faulted_sidecar(reason=f"checker fault: {exc}")
+                if not reset_done and sub_wf is not None and acquired_checkers:
+                    with suppress(Exception):
+                        await sub_wf.retire_faulted_checker_seat(acquired_checkers[-1])
 
-        # Never crash the parent session if the sidecar repeatedly faults: return an isolated
-        # `revise`/`work` verdict and wake Watchdog to inspect the sidecar failure.
+        # Only non-turn sidecar infrastructure failures reach here; wake Watchdog to inspect.
         notify_fn = getattr(self.parent, "request_watchdog_review", None)
         if callable(notify_fn):
             notify_fn(
@@ -227,6 +246,7 @@ class AttachedCheckerSidecar:
         specs: Sequence[PublicationCandidateSpec],
         *,
         author: BaseAgent | None = None,
+        acquired_sink: list[CheckerAgent] | None = None,
     ) -> tuple[PublicationCheck, str, str | None]:
         if specs and all(spec.submission_token.strip() for spec in specs):
             history_dir = self._review_history_directory()
@@ -314,6 +334,7 @@ class AttachedCheckerSidecar:
                     enriched_specs,
                     validate_conclusion_fn=self.validate_conclusion_fn,
                 ),
+                acquired_sink=acquired_sink,
             )
             self.record_review_duration(
                 checker,
@@ -328,9 +349,21 @@ class AttachedCheckerSidecar:
                 with suppress(OSError, subprocess.SubprocessError):
                     await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
 
-    async def _reset_faulted_sidecar(self, *, reason: str) -> None:
-        """Tear down a faulted `SidecarCheckerWorkflow` cleanly so the next call respawns fresh."""
+    async def _reset_faulted_sidecar(self, *, reason: str) -> bool:
+        """Tear down a faulted `SidecarCheckerWorkflow` only when no sibling reviews are in flight."""
         async with self.start_lock:
+            if self._active_reviews > 0 or (
+                self.subworkflow is not None
+                and (
+                    self.subworkflow.has_active_checker_leases()
+                    or bool(self.subworkflow._inflight_reviews)
+                )
+            ):
+                logger.warning(
+                    "Deferring sidecar-checker reset ({}) while sibling Checker review(s) remain active.",
+                    reason,
+                )
+                return False
             with suppress(Exception):
                 await stop_attached_subworkflow_task(
                     self.subworkflow,
@@ -344,6 +377,7 @@ class AttachedCheckerSidecar:
             self.synced_revision_number = -1
             self.synced_checker_allocations = ()
             self.synced_prompts_dirs = ()
+            return True
 
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
@@ -574,6 +608,7 @@ class AttachedCheckerSidecar:
         candidate_ids: Sequence[str],
         run_fn: Callable[[CheckerAgent], Any],
         allow_natural_completion: bool = False,
+        acquired_sink: list[CheckerAgent] | None = None,
     ) -> tuple[CheckerAgent, T, float, float]:
         """Run `run_fn(checker)` while tracking queue wait separately from active review time."""
         sub_wf = await self.ensure_started(allow_natural_completion=allow_natural_completion)
@@ -581,8 +616,10 @@ class AttachedCheckerSidecar:
         wait_cursor = queue_started_clock
         active_review_s = 0.0
 
-        def _on_acquired(_checker: CheckerAgent) -> None:
+        def _on_acquired(checker: CheckerAgent) -> None:
             nonlocal credited_queue_s
+            if acquired_sink is not None:
+                acquired_sink.append(checker)
             wait_delta = max(0.0, self.parent.sample_active_work_clock() - wait_cursor)
             if wait_delta > 0.0:
                 credited_queue_s = round(credited_queue_s + wait_delta, 3)
@@ -661,9 +698,7 @@ class AttachedCheckerSidecar:
             and v.outcome in ("reference", "retire")
             for v in non_base
         )
-        all_rubber_stampable = all(
-            v.outcome in ("mature", "reference", "retire") for v in non_base
-        )
+        all_rubber_stampable = all(v.outcome in ("mature", "reference", "retire") for v in non_base)
         if (
             not all_expected_fast_zero_diff
             and all_rubber_stampable

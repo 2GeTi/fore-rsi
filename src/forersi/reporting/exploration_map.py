@@ -852,22 +852,8 @@ def _render_synthesis_lines(
         for it in items
         if it.exploration_id and it.status != "rejected" and len(it.parent_exploration_ids) >= 2
     ]
-    scored = [
-        it
-        for it in mature_items
-        if it.exploration_id not in (None, BASELINE_ID)
-        and any(m.status == "valid" and m.value is not None for m in it.measurements)
-    ]
-    lead_id = (
-        scored[0].exploration_id
-        if scored and scored[0].exploration_id
-        else (
-            mature_items[0].exploration_id
-            if mature_items and mature_items[0].exploration_id
-            else BASELINE_ID
-        )
-    )
-    unabs = find_unabsorbed_adoptable_nodes(items, primary_leader_id=lead_id)
+    unabs = find_unabsorbed_adoptable_nodes(items)
+    lead_id = unabs.primary_leader_id or BASELINE_ID
     unabs_mature = [*unabs.stepping_stones, *unabs.orthogonal_mature]
     unabs_ret = list(unabs.reusable_retired)
     if unabs_ret:

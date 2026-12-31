@@ -33,7 +33,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import psutil
 
@@ -103,21 +103,22 @@ CLEANUP_SCRIPT_NAME = "cleanup.sh"
 _CLEANUP_DONE_MARKER_NAME = ".cleanup_done"
 _CLEANUP_TIMEOUT_SECONDS = 30.0
 _ACTIVE_EVAL_STATUSES = ("queued_for_experiment", "experimenting")
-_LOWER_IS_BETTER_SUFFIXES: tuple[str, ...] = (
-    "_loss",
-    "_mae",
-    "_mse",
-    "_rmse",
-    "_err",
-    "_error",
-    "_ms",
-    "_ms_per_step",
-    "_sec",
-    "_seconds",
-    "_hours",
-    "_latency",
-    "_runtime",
-    "_cost",
+_LOWER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
+    {
+        "loss",
+        "mae",
+        "mse",
+        "rmse",
+        "err",
+        "error",
+        "ms",
+        "sec",
+        "seconds",
+        "hours",
+        "latency",
+        "runtime",
+        "cost",
+    }
 )
 _DIAGNOSTIC_LABEL_PREFIXES: tuple[str, ...] = (
     "fast_early_stop",
@@ -126,6 +127,16 @@ _DIAGNOSTIC_LABEL_PREFIXES: tuple[str, ...] = (
     "diag",
     "debug",
 )
+
+
+def _infer_metric_direction(name: str) -> Literal["higher", "lower"]:
+    """Infer optimization direction from normalized metric name tokens."""
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", name.strip().lower()) if tok]
+    if not tokens:
+        return "higher"
+    if tokens[-1] in _LOWER_IS_BETTER_TOKENS or tuple(tokens[-3:]) == ("ms", "per", "step"):
+        return "lower"
+    return "higher"
 
 
 @dataclass(slots=True)
@@ -575,7 +586,7 @@ class ExperimenterDriver:
         now_elapsed = float(self.workflow.task.elapsed_seconds)
         active_fifo = set(self.fifo_queue)
         for eid in list(self._experiment_started_at_elapsed):
-            if eid not in active_fifo:
+            if eid not in active_fifo or eid not in claimed_owners:
                 self._experiment_started_at_elapsed.pop(eid, None)
         for cid in claimed_owners:
             if cid in active_fifo:
@@ -595,12 +606,14 @@ class ExperimenterDriver:
                     experimenter_name=owner,
                 )
                 changed = True
-            elif owner is None and item.status == "experimenting":
-                self.workflow.exploration_pool.update(
-                    cid,
-                    status="queued_for_experiment",
-                )
-                changed = True
+            elif owner is None:
+                self._experiment_started_at_elapsed.pop(cid, None)
+                if item.status == "experimenting":
+                    self.workflow.exploration_pool.update(
+                        cid,
+                        status="queued_for_experiment",
+                    )
+                    changed = True
         return changed
 
     def _sync_queue_experimenting_statuses(self) -> None:
@@ -912,20 +925,23 @@ class ExperimenterDriver:
                 if name in target_meta:
                     unit, direction = target_meta[name]
                 else:
-                    lower_name = name.strip().lower()
-                    inferred_dir = (
-                        "lower" if lower_name.endswith(_LOWER_IS_BETTER_SUFFIXES) else "higher"
-                    )
-                    unit, direction = ("score", inferred_dir)
+                    unit, direction = ("score", _infer_metric_direction(name))
+                if not all_checks_ok:
+                    metric_status: Literal["valid", "reference", "failed"] = "failed"
+                    metric_value: float | None = None
+                elif is_diagnostic_label:
+                    metric_status = "reference"
+                    metric_value = val
+                else:
+                    metric_status = "valid"
+                    metric_value = val
                 merged[normalized_record.label, name] = ExperimentMetricResult(
                     condition=normalized_record.label,
                     metric=name,
                     unit=unit or "score",
                     direction=direction,
-                    status=(
-                        "valid" if (all_checks_ok and not is_diagnostic_label) else "reference"
-                    ),
-                    value=val,
+                    status=metric_status,
+                    value=metric_value,
                     evidence=evidence,
                 )
             explorer_blocks = [format_explorer_result_block(r) for r in all_records]
@@ -1050,13 +1066,16 @@ class ExperimenterDriver:
                 if not isinstance(p, bool) and isinstance(p, int) and p > 1
             )
         )
-        clean_path_objs = tuple(
-            dict.fromkeys(
-                Path(raw.strip()).expanduser()
-                for raw in (watch_paths or ())
-                if isinstance(raw, str) and raw.strip()
+        worker_root = self.worker_dir(seat_name)
+        resolved_watch_paths: list[Path] = []
+        for raw in watch_paths or ():
+            if not isinstance(raw, str) or not (stripped := raw.strip()):
+                continue
+            cand = Path(stripped).expanduser()
+            resolved_watch_paths.append(
+                cand.resolve() if cand.is_absolute() else (worker_root / cand).resolve()
             )
-        )
+        clean_path_objs = tuple(dict.fromkeys(resolved_watch_paths))
         clean_paths = tuple((p, _path_mtime_or_none(p)) for p in clean_path_objs)
         self._checkin_timers[logical_seat] = _CheckinTimer(
             time.monotonic() + seconds,
@@ -1079,6 +1098,7 @@ class ExperimenterDriver:
                 slot.explicit_checkin_ids = explicit_ids
                 slot.claimed_ids = set(explicit_ids)
             else:
+                slot.explicit_checkin_ids = None
                 inferred = {
                     cid
                     for cid in re.findall(r"#([A-Za-z0-9_-]+)", cleaned)
@@ -1284,6 +1304,7 @@ class ExperimenterDriver:
     ) -> None:
         worker_index = slot.worker_index
         state = initial_state
+        fired_checkin: tuple[str, _CheckinTimer, str] | None = None
         while not self.workflow.should_stop_execution():
             slot.wake_event.clear()
             agent = slot.agent if slot.agent is not None else agent
@@ -1403,12 +1424,20 @@ class ExperimenterDriver:
                     )
                 if timer_due or has_inbox or new_queue:
                     pending_checkin_note = ""
+                    fired_checkin = None
                     if timer_due and timer is not None:
                         pending_checkin_note = (
                             f"{watch_reason} {timer.note}".strip() if watch_reason else timer.note
                         )
-                        self._checkin_timers.pop(logical_seat, None)
-                        self.workflow.checkpoint.experimenter_checkins.pop(logical_seat, None)
+                        saved_note = (
+                            self.workflow.checkpoint.experimenter_checkins.get(logical_seat)
+                            or timer.note
+                            or "background run"
+                        )
+                        # Keep the fired timer/note in `_checkin_timers` and checkpoint until
+                        # `_run_turn` completes with `ok=True` so faults, kicks, quota failover,
+                        # or pause/resume never wipe running background claims.
+                        fired_checkin = (logical_seat, timer, saved_note)
                     claim_pool = unclaimed_for_timer if timer is not None else unclaimed_ids
                     if claim_pool and (new_queue or (timer is None and not has_idle_peer)):
                         to_claim = claim_pool[:1] if desired > 1 else claim_pool
@@ -1442,6 +1471,7 @@ class ExperimenterDriver:
 
             slot.turn_active = True
             slot.explicit_checkin_ids = None
+            turn_succeeded = False
             try:
                 agent = await self._ensure_worker_agent(worker_index, workspace_id, agent)
                 turn_epoch = self._queue_epoch
@@ -1487,11 +1517,18 @@ class ExperimenterDriver:
                     retry_prompt="Call `submit_result`, `schedule_checkin`, or `return_experiment`.",
                     fault_guard=fault_guard,
                 )
+                turn_succeeded = ok
                 active_seat = _logical_seat_name(
                     agent.agent_name if agent is not None else slot.seat_name
                 )
-                active_timer = self._checkin_timers.get(active_seat)
                 if ok:
+                    if fired_checkin is not None:
+                        fired_seat, fired_timer, _ = fired_checkin
+                        if self._checkin_timers.get(fired_seat) is fired_timer:
+                            self._checkin_timers.pop(fired_seat, None)
+                            self.workflow.checkpoint.experimenter_checkins.pop(fired_seat, None)
+                            self.workflow.save_checkpoint()
+                    active_timer = self._checkin_timers.get(active_seat)
                     if (
                         active_timer is not None
                         and active_timer.queue_epoch_at_schedule < slot.observed_epoch
@@ -1527,6 +1564,13 @@ class ExperimenterDriver:
                 cur_seat = _logical_seat_name(
                     agent.agent_name if agent is not None else slot.seat_name
                 )
+                if not turn_succeeded and fired_checkin is not None:
+                    fired_seat, fired_timer, fired_note = fired_checkin
+                    restore_seat = cur_seat or fired_seat
+                    if restore_seat not in self._checkin_timers:
+                        self._checkin_timers[restore_seat] = fired_timer
+                        self.workflow.checkpoint.experimenter_checkins[restore_seat] = fired_note
+                fired_checkin = None
                 if cur_seat not in self._checkin_timers:
                     slot.claimed_ids.clear()
                 else:
@@ -1534,8 +1578,10 @@ class ExperimenterDriver:
                     existing_bg = slot.claimed_ids & active_fifo
                     if explicit_checkin is not None:
                         slot.claimed_ids = explicit_checkin & active_fifo
-                    else:
+                    elif turn_succeeded:
                         slot.claimed_ids = (existing_bg | turn_claimed) & active_fifo
+                    else:
+                        slot.claimed_ids = existing_bg
                 if await asyncio.to_thread(self._sync_queue_experimenting_statuses_db):
                     self.workflow.request_report_refresh()
                 if agent is not None:
@@ -1807,12 +1853,14 @@ class ExperimenterDriver:
                 briefing=briefing,
                 planned=False,
             )
+            self._slot(worker_index).preferred_settings = None
             return True
         if not await agent.retire_if_over_quota():
             return False
         prior = agent.agent_name
         slot = self._slot(worker_index)
         slot.agent = None
+        slot.preferred_settings = None
         if slot.saved_agent_name == prior:
             slot.saved_agent_name = ""
         logical = _logical_seat_name(prior)
@@ -1871,11 +1919,13 @@ class ExperimenterDriver:
 
         async def _prepare() -> None:
             nonlocal successor_short, briefing, had_history
+            self._slot(worker_index).preferred_settings = None
             if target is None:
                 return
             for slot in self._slots.values():
                 if slot.agent is target:
                     slot.agent = None
+                    slot.preferred_settings = None
             had_history, successor_short = await prepare_quota_failover_successor(
                 self.workflow, target
             )

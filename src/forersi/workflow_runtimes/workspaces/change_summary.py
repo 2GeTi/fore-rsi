@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from forersi.reporting import BASELINE_ID
+from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.workspaces.provisioning import (
     FINGERPRINT_IGNORED_SUFFIXES,
     FINGERPRINT_SKIPPED_DIRS,
@@ -221,7 +222,7 @@ def resolve_clean_parent_git_commit(
     if (
         baseline_fingerprint
         and baseline_fingerprint.startswith("git:")
-        and not baseline_fingerprint.endswith("+")
+        and "+" not in baseline_fingerprint
     ):
         raw_sha = baseline_fingerprint.removeprefix("git:").strip()
         if raw_sha:
@@ -717,6 +718,31 @@ def _build_diff_coordinates_against_anchor(
     fallback_label_note: str = "",
 ) -> tuple[str, tuple[str, ...]]:
     """Format `(changed_files_summary, changed_file_coordinates)` comparing `checkout` to `base_label`."""
+    clean_commit = (
+        resolve_clean_parent_git_commit(
+            checkout,
+            baseline_workspace_path=base_ws,
+            baseline_fingerprint=base_fp,
+        )
+        if checkout.is_dir()
+        else None
+    )
+    has_base_tree = bool(
+        base_ws is not None
+        and base_ws.is_dir()
+        and checkout.is_dir()
+        and base_ws.resolve() != checkout.resolve()
+    )
+    has_archived_patch = bool(patch_arg is not None and patch_arg.is_file())
+    fell_back_to_head = bool(
+        checkout.is_dir()
+        and clean_commit is None
+        and not has_base_tree
+        and not has_archived_patch
+        and (checkout / ".git").exists()
+        and resolve_git_head(checkout) is not None
+    )
+    effective_base_label = "`HEAD`" if fell_back_to_head else base_label
     deltas = collect_workspace_file_deltas(
         checkout if checkout.is_dir() else None,
         baseline_workspace_path=base_ws,
@@ -729,24 +755,17 @@ def _build_diff_coordinates_against_anchor(
         used_fallback = True
     if not deltas:
         if checkout.is_dir() and not is_populated_checkout_directory(checkout):
-            summary = f"unpopulated workspace `{checkout}` (0 files vs {base_label})"
+            summary = f"unpopulated workspace `{checkout}` (0 files vs {effective_base_label})"
         elif checkout.is_dir():
-            summary = f"0 modified or new files in `{checkout}` vs {base_label}"
+            summary = f"0 modified or new files in `{checkout}` vs {effective_base_label}"
         else:
             summary = f"checkout `{checkout}` unavailable on disk"
         return summary, ()
 
     total_added = sum(add for _, add, _ in deltas)
     total_deleted = sum(rem for _, _, rem in deltas)
-    clean_commit = (
-        resolve_clean_parent_git_commit(
-            checkout,
-            baseline_workspace_path=base_ws,
-            baseline_fingerprint=base_fp,
-        )
-        if (checkout.is_dir() and not used_fallback)
-        else None
-    )
+    if used_fallback:
+        clean_commit = None
     git_spans_by_rel: dict[str, tuple[str, ...]] = {}
     if clean_commit is not None:
         with suppress(OSError, subprocess.SubprocessError):
@@ -805,7 +824,7 @@ def _build_diff_coordinates_against_anchor(
         span_txt = f"; changed spans: {', '.join(spans)}" if spans else ""
         if not cand_exists and deleted > 0:
             coord_rows.append(
-                f"`{rel_posix}` (deleted vs {base_label}: `{parent_lines} -> 0` lines, `-{deleted}`)"
+                f"`{rel_posix}` (deleted vs {effective_base_label}: `{parent_lines} -> 0` lines, `-{deleted}`)"
             )
         elif parent_lines == 0 and added > 0 and deleted == 0:
             coord_rows.append(f"`{cand_file}` (new file: `0 -> {cur_lines}` lines, `+{added}`)")
@@ -818,7 +837,9 @@ def _build_diff_coordinates_against_anchor(
             f"... +{len(ordered_deltas) - _MAX_COORDINATE_FILES} additional changed file(s) under `{checkout}`"
         )
     label_clause = (
-        fallback_label_note if (used_fallback and fallback_label_note) else f"vs {base_label}"
+        fallback_label_note
+        if (used_fallback and fallback_label_note)
+        else f"vs {effective_base_label}"
     )
     summary = (
         f"{len(deltas)} file(s) changed {label_clause} (`+{total_added}/-{total_deleted}` lines)"
@@ -878,6 +899,13 @@ def collect_candidate_diff_coordinates(
     if base_id is not None:
         b_item, base_ws, _ = resolved_anchors[base_id]
         base_fp = b_item.verified_workspace_fingerprint or b_item.submitted_workspace_fingerprint
+        if (
+            base_ws is None
+            and (not base_fp or "+" in base_fp or not base_fp.startswith("git:"))
+            and (snap := resolve_node_snapshot_ref(pool, base_id)) is not None
+            and snap.commit_sha
+        ):
+            base_fp = f"git:{snap.commit_sha}"
 
     item_dir = pool.item_directory(eid, item.name) if eid else checkout
     archived_patch = item_dir / WORKSPACE_PATCH_FILENAME
@@ -902,6 +930,13 @@ def collect_candidate_diff_coordinates(
         root_fp = (
             root_item.verified_workspace_fingerprint or root_item.submitted_workspace_fingerprint
         )
+        if (
+            root_ws is None
+            and (not root_fp or "+" in root_fp or not root_fp.startswith("git:"))
+            and (root_snap := resolve_node_snapshot_ref(pool, BASELINE_ID)) is not None
+            and root_snap.commit_sha
+        ):
+            root_fp = f"git:{root_snap.commit_sha}"
         items_by_id = {it.exploration_id: it for it in pool.list() if it.exploration_id}
         cum_label, cum_deltas = resolve_cumulative_baseline_deltas(
             pool,
@@ -1098,6 +1133,16 @@ def _cached_settled_item_diff[ValT](
         if p_it
         else None
     )
+    if (
+        pool is not None
+        and p_it is not None
+        and p_it.exploration_id
+        and (b_ws is None or not b_ws.is_dir())
+        and (not b_fp or "+" in b_fp or not b_fp.startswith("git:"))
+        and (snap := resolve_node_snapshot_ref(pool, p_it.exploration_id)) is not None
+        and snap.commit_sha
+    ):
+        b_fp = f"git:{snap.commit_sha}"
     b_lbl = f"#{p_it.exploration_id}" if p_it and p_it.exploration_id else "HEAD"
     pf: Path | None = None
     if use_patch and pool is not None and item.exploration_id:

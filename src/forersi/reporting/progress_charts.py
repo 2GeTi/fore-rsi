@@ -401,6 +401,39 @@ def _quantize_active_seconds(
     return max(max_t, 7200.0, math.floor(active_seconds / 600.0) * 600.0)
 
 
+def _axis_resource_signature(axis: ResolvedXAxis, meta: ChartSessionMeta) -> object:
+    """Return axis-specific spend, call, token, compute, or activity signature for cache keys."""
+    if axis == "time":
+        return meta.activity_timeline.cache_digest if meta.activity_timeline else ""
+    if axis == "cost":
+        return (
+            round(meta.total_cost_usd, 4),
+            tuple(
+                (e.exploration_id, e.stage, e.placed, round(e.cost_usd, 4))
+                for e in meta.resource_ledger
+            ),
+        )
+    if axis == "calls":
+        return (
+            meta.total_turns,
+            tuple((e.exploration_id, e.stage, e.placed, e.turns) for e in meta.resource_ledger),
+        )
+    if axis == "tokens":
+        return (
+            meta.total_tokens,
+            tuple((e.exploration_id, e.stage, e.placed, e.tokens) for e in meta.resource_ledger),
+        )
+    if axis == "compute":
+        return (
+            meta.experiment_unit_seconds,
+            tuple(
+                (e.exploration_id, e.stage, e.placed, e.compute_unit_seconds)
+                for e in meta.resource_ledger
+            ),
+        )
+    return ""
+
+
 def _pair_digests(
     *,
     milestones_axis: ResolvedXAxis,
@@ -425,6 +458,9 @@ def _pair_digests(
         if (q_sec is not None and meta.active_seconds != q_sec)
         else meta
     )
+    disqualified_ids = tuple(
+        sorted({e.exploration_id for e in meta.resource_ledger if e.is_disqualified})
+    )
     obs_sig = tuple(
         (
             o.exploration_id,
@@ -432,6 +468,7 @@ def _pair_digests(
             o.measurement.value,
             o.measurement.status,
             o.adopted,
+            bool(getattr(o, "is_disqualified", False)),
             round(o.measured_at_seconds, 2) if o.measured_at_seconds is not None else None,
             o.evaluation_step,
             o.stage,
@@ -439,7 +476,7 @@ def _pair_digests(
         for o in observations
     )
     base_sig = (
-        "v30",
+        "v31",
         title,
         direction,
         y_mode,
@@ -452,23 +489,21 @@ def _pair_digests(
         meta.dark_theme,
         meta.baseline_name,
         meta.reference_lines,
+        disqualified_ids,
         write_svg,
         dpi,
         wide_layout,
         round(viewport_aspect, 2) if viewport_aspect else None,
         obs_sig,
     )
-    tl_dig = meta.activity_timeline.cache_digest if meta.activity_timeline else ""
+    m_axis_sig = _axis_resource_signature(milestones_axis, meta)
+    s_axis_sig = _axis_resource_signature(search_axis, meta)
     m_dig = hashlib.blake2b(
-        repr(
-            ("m", milestones_axis, q_sec, tl_dig if milestones_axis == "time" else "", base_sig)
-        ).encode("utf-8"),
+        repr(("m", milestones_axis, q_sec, m_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     s_dig = hashlib.blake2b(
-        repr(("s", search_axis, q_sec, tl_dig if search_axis == "time" else "", base_sig)).encode(
-            "utf-8"
-        ),
+        repr(("s", search_axis, q_sec, s_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     return render_meta, m_dig, s_dig
@@ -568,6 +603,9 @@ def _build_worker_job(
         x_by_row, base_x, end_x, x_label, unit_suffix = resolve_search_coordinates(
             observations, baseline, meta, x_axis=x_axis
         )
+        disqualified_ids = frozenset(
+            e.exploration_id for e in meta.resource_ledger if e.is_disqualified
+        )
         jumps, step_xs, step_ys = compute_search_frontier(
             valid_rows,
             baseline,
@@ -576,6 +614,7 @@ def _build_worker_job(
             x_by_row=x_by_row,
             baseline_x=base_x,
             end_x=end_x,
+            disqualified_ids=disqualified_ids,
         )
         jump_ids = {j.exploration_id for j in jumps if not j.is_baseline}
         trials = [

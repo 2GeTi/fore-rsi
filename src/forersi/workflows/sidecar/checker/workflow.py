@@ -663,7 +663,7 @@ class SidecarCheckerWorkflow(
                         < max_parallel_cap
                     )
                 else:
-                    eff_cap = max(1, int(raw_cap))
+                    eff_cap = max(0, int(raw_cap))
                     if max_parallel_cap is not None:
                         eff_cap = min(max_parallel_cap, eff_cap)
                     live_count = (
@@ -732,18 +732,13 @@ class SidecarCheckerWorkflow(
                 continue
 
             constructed_holder: list[CheckerAgent] = []
-            unconstructed_claimed = False
 
             def _claim_constructed(
                 member: CheckerAgent,
                 holder: list[CheckerAgent] = constructed_holder,
             ) -> None:
-                nonlocal unconstructed_claimed
                 holder.append(member)
                 _record_seat_claim(member)
-                if not unconstructed_claimed:
-                    unconstructed_claimed = True
-                    self._spawning_checkers = max(0, self._spawning_checkers - 1)
 
             spawned: CheckerAgent | None = None
             try:
@@ -779,8 +774,7 @@ class SidecarCheckerWorkflow(
                 raise
             finally:
                 async with self._pool_condition:
-                    if not unconstructed_claimed:
-                        self._spawning_checkers = max(0, self._spawning_checkers - 1)
+                    self._spawning_checkers = max(0, self._spawning_checkers - 1)
                     if spawned is not None:
                         self._busy_checkers.add(spawned)
                         self.checkpoint.checker_name = spawned.agent_name

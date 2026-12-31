@@ -1029,6 +1029,7 @@ class ExplorerPoolDriver:
         async def _prepare() -> None:
             nonlocal successor, doc, had_history
             slot.agent = None
+            slot.preferred_settings = slot.preferred_profile = None
             had_history, successor = await _br.prepare_quota_failover_successor(
                 wf, agent, force_history=(slot.active_item_id is not None)
             )
@@ -1113,6 +1114,11 @@ class ExplorerPoolDriver:
         streak = fault_guard.record_local_fault(f"{slot.state}:{eid or 'unbound'}")
         reason = f"Conversation turn fault in {slot.state}: {error}"
         if eid and streak == 2 and eid != BASELINE_ID:
+            cfg = agent.agent_runtime.agent_config
+            active = self.workflow.agent_scheduler.active_agents.get(agent)
+            fallback = (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
+            slot.preferred_settings = active[1] if active else fallback
+            slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
             doc = await asyncio.to_thread(
                 _br.build_default_boundary_briefing, agent, kind="boundary"
             )

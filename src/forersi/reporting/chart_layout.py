@@ -9,6 +9,7 @@ import math
 import re
 from collections import defaultdict
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -199,6 +200,7 @@ class NodeResourceEntry:
     turns: int = 0
     tokens: int = 0
     compute_unit_seconds: int = 0
+    is_disqualified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -592,6 +594,14 @@ def has_meaningful_time_axis(
     return bool(times) and max(times) > 0.0
 
 
+def _is_disqualified_observation(
+    row: Observation,
+    disqualified_ids: AbstractSet[str] = frozenset(),
+) -> bool:
+    """Return `True` when `row` belongs to a `retired`/`rejected` or disqualified node."""
+    return bool(getattr(row, "is_disqualified", False)) or row.exploration_id in disqualified_ids
+
+
 def select_milestone_chain(
     observations: Sequence[Observation],
     baseline: MeasuredBaseline | None,
@@ -601,6 +611,9 @@ def select_milestone_chain(
 ) -> list[MilestoneStop]:
     """Extract a clean, monotonically non-regressing milestone sequence mapped via `scale`."""
     _ = baseline_index
+    disqualified_ids = frozenset(
+        e.exploration_id for e in meta.resource_ledger if e.is_disqualified
+    )
     valid = sorted(
         (
             r
@@ -610,6 +623,7 @@ def select_milestone_chain(
             and r.measurement.value is not None
             and math.isfinite(r.measurement.value)
             and r.exploration_id != BASELINE_ID
+            and not _is_disqualified_observation(r, disqualified_ids)
         ),
         key=_completion_order_key,
     )
@@ -726,6 +740,7 @@ def compute_search_frontier(
     x_by_row: dict[int, float],
     baseline_x: float,
     end_x: float,
+    disqualified_ids: AbstractSet[str] = frozenset(),
 ) -> tuple[list[FrontierJump], list[float], list[float]]:
     """Compute frontier-advancing jumps and `(step_xs, step_ys)` mapped via `scale`."""
     _ = direction
@@ -739,6 +754,7 @@ def compute_search_frontier(
     for row in sorted(valid_rows, key=_completion_order_key):
         if (
             row.exploration_id != BASELINE_ID
+            and not _is_disqualified_observation(row, disqualified_ids)
             and row.measurement.value is not None
             and (my := scale.transform(float(row.measurement.value))) is not None
         ):
@@ -960,6 +976,7 @@ def build_resource_ledger(
         )
         uscale = max(1, item.required_units)
         settled = item.status in ("mature", "reference", "retired", "rejected")
+        disqualified = item.status in ("retired", "rejected")
         placed = bool(
             item.measurements
             or item.experiment_result is not None
@@ -1024,7 +1041,19 @@ def build_resource_ledger(
                 rc, rt, rtk = rc - cp, rt - tp, rtk - tkp
             entries.append(
                 NodeResourceEntry(
-                    eid, index, stg, plc, mat, estep, ndur, item.reused_from, cp, tp, tkp, comp_u
+                    eid,
+                    index,
+                    stg,
+                    plc,
+                    mat,
+                    estep,
+                    ndur,
+                    item.reused_from,
+                    cp,
+                    tp,
+                    tkp,
+                    comp_u,
+                    is_disqualified=disqualified,
                 )
             )
     return tuple(entries)

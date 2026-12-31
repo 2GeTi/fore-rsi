@@ -20,7 +20,6 @@ import re
 import sqlite3
 import subprocess
 import tempfile
-import threading
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -111,10 +110,6 @@ MAX_SNAPSHOT_UNTRACKED_FILE_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES = 512 * 1024 * 1024
 LINEAGE_LOCK_TIMEOUT_SECONDS = 180.0
 SNAPSHOT_CACHE_VERSION = 1
-
-_SESSION_LINEAGE_LOCK_GUARD = threading.Lock()
-_SESSION_LINEAGE_THREAD_LOCKS: dict[str, threading.RLock] = {}
-_HELD_SESSION_LINEAGE_LOCKS = threading.local()
 
 
 @dataclass(frozen=True, slots=True)
@@ -952,35 +947,15 @@ def iter_session_lineage_bundles(session_root: Path) -> list[Path]:
 def acquire_session_lineage_lock(session_root: Path) -> Generator[None]:
     """Serialize Git lineage metadata, bundle export, and reclamation across threads and processes."""
     resolved_session = session_root.resolve()
-    key = str(resolved_session)
-    held: set[str] | None = getattr(_HELD_SESSION_LINEAGE_LOCKS, "keys", None)
-    if held is None:
-        held = set()
-        _HELD_SESSION_LINEAGE_LOCKS.keys = held
-    if key in held:
+    if resolved_session.is_dir():
+        lock_file = session_lineage_directory(resolved_session) / LINEAGE_LOCK_FILENAME
+        with exclusive_file_lock(
+            lock_file,
+            timeout_seconds=LINEAGE_LOCK_TIMEOUT_SECONDS,
+        ):
+            yield
+    else:
         yield
-        return
-
-    with _SESSION_LINEAGE_LOCK_GUARD:
-        thread_lock = _SESSION_LINEAGE_THREAD_LOCKS.get(key)
-        if thread_lock is None:
-            thread_lock = threading.RLock()
-            _SESSION_LINEAGE_THREAD_LOCKS[key] = thread_lock
-
-    with thread_lock:
-        held.add(key)
-        try:
-            if resolved_session.is_dir():
-                lock_file = session_lineage_directory(resolved_session) / LINEAGE_LOCK_FILENAME
-                with exclusive_file_lock(
-                    lock_file,
-                    timeout_seconds=LINEAGE_LOCK_TIMEOUT_SECONDS,
-                ):
-                    yield
-            else:
-                yield
-        finally:
-            held.discard(key)
 
 
 def read_session_snapshot_namespace_from_dir(session_root: Path) -> str | None:

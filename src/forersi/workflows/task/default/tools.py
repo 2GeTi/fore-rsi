@@ -60,10 +60,7 @@ from forersi.workflow_runtimes.workspaces.reclamation import (
     reclaim_retired_workspaces,
 )
 
-from .checkpoint import (
-    EvaluationMode,
-    is_canonical_evaluation_mode,
-)
+from .checkpoint import EvaluationMode
 from .state_machine import (
     ExplorerSlot,
     ExplorerStep,
@@ -532,9 +529,10 @@ class ExplorerAgent(BaseAgent):
 
         if not parent_exploration_ids:
             parents: list[str] = []
+            chosen_primary: str | None = None
         else:
             try:
-                parents, _ = validate_and_select_parent_anchors(
+                parents, chosen_primary = validate_and_select_parent_anchors(
                     self.workflow.exploration_pool,
                     parent_exploration_ids,
                 )
@@ -543,12 +541,29 @@ class ExplorerAgent(BaseAgent):
             if eid in parents:
                 raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
 
-        primary = parents[0] if parents else None
+        if parents:
+            pool_items_now = self.workflow.exploration_pool.list()
+            items_by_id = {
+                item_id: existing
+                for existing in pool_items_now
+                if (item_id := (existing.exploration_id or "").strip())
+            }
+            was_merge = is_multi_parent_synthesis(item.parent_exploration_ids, items_by_id)
+            if is_multi_parent_synthesis(parents, items_by_id) and (
+                not was_merge or set(parents) != set(item.parent_exploration_ids)
+            ):
+                self._enforce_synthesis_cadence_guard(
+                    parents,
+                    pool_items=pool_items_now,
+                    items_by_id=items_by_id,
+                    exclude_exploration_id=eid,
+                    check_cadence_limits=not was_merge,
+                )
         try:
             updated = self.workflow.exploration_pool.update(
                 eid,
                 parent_exploration_ids=parents,
-                provisioned_from_parent_id=primary,
+                provisioned_from_parent_id=chosen_primary,
             )
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
@@ -811,17 +826,22 @@ class ExplorerAgent(BaseAgent):
                 "No `Experimenter` is configured on this team; evaluate locally and call `submit_for_check`."
             )
         slot = self.bound_slot
-        raw_eid = (
-            exploration_id
-            if exploration_id is not None
-            else (slot.active_item_id if slot else None)
-        )
-        if not raw_eid:
-            raise ToolError(
-                "No active exploration node is bound; pass `exploration_id` explicitly."
-            )
+        if slot is None or slot.active_item_id is None:
+            raise ToolError("No active exploration node is bound to this slot.")
+        raw_eid = exploration_id if exploration_id is not None else slot.active_item_id
         eid = raw_eid.strip().lstrip("#")
-        item = self.workflow.exploration_pool.get(eid)
+        if eid != slot.active_item_id:
+            raise ToolError(
+                f"Cannot submit `#{eid}` from this slot; active bound node is `#{slot.active_item_id}`."
+            )
+        try:
+            item = self.workflow.exploration_pool.get(eid)
+        except FileNotFoundError as error:
+            raise ToolError(str(error)) from error
+        if item.status not in ("exploring", "selecting"):
+            raise ToolError(
+                f"Exploration `#{eid}` has status `{item.status}`; only `exploring` or `selecting` nodes can be submitted for experiment."
+            )
         spec_md = (
             (experiment_spec.strip() or None)
             if experiment_spec is not None
@@ -867,13 +887,16 @@ class ExplorerAgent(BaseAgent):
             raise ToolError(str(error)) from error
 
         validated_supersede_ids: tuple[str, ...] = ()
-        if supersede_queued_ids:
+        pool_items_now: list[ExplorationItem] | None = None
+        items_by_id: dict[str, ExplorationItem] | None = None
+        if supersede_queued_ids or (parent_exploration_ids is not None and eid != BASELINE_ID):
             pool_items_now = self.workflow.exploration_pool.list()
             items_by_id = {
                 item_id: existing
                 for existing in pool_items_now
                 if (item_id := (existing.exploration_id or "").strip())
             }
+        if supersede_queued_ids and items_by_id is not None:
             validated_supersede_ids = tuple(
                 sup_id
                 for sup_id in self._validate_direction_supersede_ids(
@@ -883,6 +906,26 @@ class ExplorerAgent(BaseAgent):
                 )
                 if sup_id != eid
             )
+        if (
+            parent_exploration_ids is not None
+            and eid != BASELINE_ID
+            and item_preview.parent_exploration_ids
+            and pool_items_now is not None
+            and items_by_id is not None
+        ):
+            was_merge = is_multi_parent_synthesis(item.parent_exploration_ids, items_by_id)
+            new_parents = item_preview.parent_exploration_ids
+            if is_multi_parent_synthesis(new_parents, items_by_id) and (
+                not was_merge or set(new_parents) != set(item.parent_exploration_ids)
+            ):
+                self._enforce_synthesis_cadence_guard(
+                    new_parents,
+                    pool_items=pool_items_now,
+                    items_by_id=items_by_id,
+                    superseded_queued_ids=validated_supersede_ids,
+                    exclude_exploration_id=eid,
+                    check_cadence_limits=not was_merge,
+                )
 
         if validated_supersede_ids:
             await self._retire_superseded_queued_items(
@@ -895,7 +938,6 @@ class ExplorerAgent(BaseAgent):
             and not item.cleanup_pending
             and (item.experiment_result is not None or item.measurements or item.experiment_results)
         )
-        is_canon = is_canonical_evaluation_mode(evaluation_mode)
         has_verified_screen = bool(
             has_unarchived
             and matches_verified
@@ -905,9 +947,7 @@ class ExplorerAgent(BaseAgent):
             )
         )
         archive_mode: Literal["retry", "advance"] | None = (
-            ("advance" if (is_canon and has_verified_screen) else "retry")
-            if has_unarchived
-            else None
+            ("advance" if has_verified_screen else "retry") if has_unarchived else None
         )
         updates["status"] = "queued_for_experiment"
         updates["estimated_seconds"] = None
@@ -943,14 +983,22 @@ class ExplorerAgent(BaseAgent):
         """Submit `#N` to `BLIND_CHECK` (from `WORK`, `SELECT_DIRECTION`, or `STUDY`); blind `Checker` settles `mature`, `reference`, `retire`, or `revise`."""
         self.require_tool_submission("submit_for_check")
         slot = self.bound_slot
-        assert slot is not None
+        if slot is None or slot.active_item_id is None:
+            raise ToolError("No active exploration node is bound to this slot.")
         raw_eid = exploration_id if exploration_id is not None else slot.active_item_id
-        if not raw_eid:
-            raise ToolError(
-                "No active exploration node is bound; pass `exploration_id` explicitly."
-            )
         eid = raw_eid.strip().lstrip("#")
-        item = self.workflow.exploration_pool.get(eid)
+        if eid != slot.active_item_id:
+            raise ToolError(
+                f"Cannot submit `#{eid}` for blind check from this slot; active bound node is `#{slot.active_item_id}`."
+            )
+        try:
+            item = self.workflow.exploration_pool.get(eid)
+        except FileNotFoundError as error:
+            raise ToolError(str(error)) from error
+        if item.status not in ("exploring", "selecting"):
+            raise ToolError(
+                f"Exploration `#{eid}` has status `{item.status}`; only `exploring` or `selecting` nodes can be submitted for check."
+            )
         cleaned_summary = summary.strip()
         clean_reusable = (
             tuple(" ".join(entry.split()) for entry in reusable_contributions if str(entry).strip())
@@ -1108,9 +1156,10 @@ class ExplorerAgent(BaseAgent):
                     raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
                 if len(parent_exploration_ids) == 0:
                     updated_parents: list[str] = []
+                    chosen_primary: str | None = None
                 else:
                     try:
-                        updated_parents, _ = validate_and_select_parent_anchors(
+                        updated_parents, chosen_primary = validate_and_select_parent_anchors(
                             self.workflow.exploration_pool,
                             parent_exploration_ids,
                         )
@@ -1119,9 +1168,7 @@ class ExplorerAgent(BaseAgent):
                 if eid in updated_parents:
                     raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
                 updates["parent_exploration_ids"] = updated_parents
-                updates["provisioned_from_parent_id"] = (
-                    updated_parents[0] if updated_parents else None
-                )
+                updates["provisioned_from_parent_id"] = chosen_primary
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             await asyncio.to_thread(
                 ensure_pool_item_workspace_git_metadata,

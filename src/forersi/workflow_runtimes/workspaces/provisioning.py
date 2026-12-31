@@ -16,7 +16,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 from collections import Counter
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -122,8 +121,6 @@ FINGERPRINT_SKIPPED_DIRS = frozenset(
 )
 
 _GIT_WORKTREE_LOCK_TIMEOUT_SECONDS = 120.0
-_GIT_WORKTREE_GUARD = threading.Lock()
-_GIT_WORKTREE_LOCKS: dict[str, threading.RLock] = {}
 
 
 class BytesHasher(Protocol):
@@ -152,7 +149,7 @@ def provision_workspace_checkout(
     Provisioning flow:
         validate `source_workspace` & `dest_workspace` (non-overlapping; empty unless `overwrite_non_empty`)
             +-- `(src / ".git").exists()` --> `clone_git_worktree_with_overlay` (locked per `common_dir`)
-            +-- plain directory / fallback --> APFS `cp -cR` / Linux `cp --reflink=auto` CoW clone
+            +-- plain directory / fallback --> APFS `cp -cR` / Linux `cp --reflink=always` CoW clone
                                                --> fallback `shutil.copytree` (excluding `.git`/caches)
     """
     return materialize_workspace_checkout(
@@ -320,21 +317,14 @@ def remove_git_worktree(common_dir: Path, backup: Path) -> None:
 def acquire_git_worktree_lock(common_dir: Path) -> Generator[None]:
     """Serialize `git worktree` mutations per `common_dir` across threads and OS processes."""
     resolved = common_dir.resolve()
-    key = str(resolved)
-    with _GIT_WORKTREE_GUARD:
-        thread_lock = _GIT_WORKTREE_LOCKS.get(key)
-        if thread_lock is None:
-            thread_lock = threading.RLock()
-            _GIT_WORKTREE_LOCKS[key] = thread_lock
-    with thread_lock:
-        if resolved.is_dir():
-            with exclusive_file_lock(
-                resolved / "forersi-worktree.lock",
-                timeout_seconds=_GIT_WORKTREE_LOCK_TIMEOUT_SECONDS,
-            ):
-                yield
-        else:
+    if resolved.is_dir():
+        with exclusive_file_lock(
+            resolved / "forersi-worktree.lock",
+            timeout_seconds=_GIT_WORKTREE_LOCK_TIMEOUT_SECONDS,
+        ):
             yield
+    else:
+        yield
 
 
 def clean_git_subprocess_env() -> dict[str, str]:
@@ -1129,7 +1119,7 @@ def clone_cow_git_worktree(
             cp_cmd = (
                 ["cp", "-cR", *entries, f"{dest}/"]
                 if sys.platform == "darwin"
-                else ["cp", "--reflink=auto", "-R", "-p", *entries, f"{dest}/"]
+                else ["cp", "--reflink=always", "-R", "-p", *entries, f"{dest}/"]
             )
             subprocess.run(
                 cp_cmd,
@@ -1148,14 +1138,14 @@ def clone_cow_git_worktree(
 
 
 def clone_cow_directory(src: Path, dest: Path) -> bool:
-    """Clone `src` to `dest` via APFS `cp -cR` or Linux `cp --reflink=auto` when supported."""
+    """Clone `src` to `dest` via APFS `cp -cR` or Linux `cp --reflink=always` when supported."""
     if dest.exists() or (src / ".git").exists() or has_nested_git_marker(src):
         return False
     cmd: list[str] | None = None
     if sys.platform == "darwin":
         cmd = ["cp", "-cR", str(src), str(dest)]
     elif sys.platform.startswith("linux"):
-        cmd = ["cp", "--reflink=auto", "-R", "-p", str(src), str(dest)]
+        cmd = ["cp", "--reflink=always", "-R", "-p", str(src), str(dest)]
     if cmd is None:
         return False
     try:
@@ -1168,6 +1158,7 @@ def clone_cow_directory(src: Path, dest: Path) -> bool:
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
         return False
     sanitize_cow_worktree_tree(src, dest)
     return dest.is_dir()

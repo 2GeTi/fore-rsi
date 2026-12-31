@@ -818,20 +818,30 @@ def is_verified_zero_code_diff_candidate(
         )
     )
     raw_ws = (item.code_workspace_path or "").strip()
-    ws_path = Path(raw_ws) if raw_ws else None
+    if not raw_ws:
+        return False
+    ws_path = Path(raw_ws)
 
-    if ws_path is not None and ws_path.is_dir():
-        if not is_populated_checkout_directory(ws_path):
-            return True
-    else:
+    if not ws_path.is_dir():
         if eid:
             patch_path = pool.item_directory(eid, item.name) / WORKSPACE_PATCH_FILENAME
             if patch_path.is_file():
                 meta = read_archived_patch_metadata(patch_path)
-                return meta.is_unpopulated_workspace or (
-                    meta.is_clean_checkout and len(unique_parents) <= 1
-                )
-        return item.status not in ("mature", "reference")
+                if meta.is_unpopulated_workspace:
+                    return True
+                if meta.is_clean_checkout and len(unique_parents) <= 1:
+                    primary_pid = (
+                        unique_parents[0]
+                        if unique_parents
+                        else (item.provisioned_from_parent_id or "").strip().lstrip("#")
+                    )
+                    if primary_pid:
+                        with suppress(FileNotFoundError, KeyError):
+                            return pool.get(primary_pid).status == "mature"
+        return False
+
+    if not is_populated_checkout_directory(ws_path):
+        return True
 
     if len(unique_parents) > 1:
         return False
@@ -855,7 +865,7 @@ def is_verified_zero_code_diff_candidate(
         parent_item = pool.get(primary_parent_id)
     except (FileNotFoundError, KeyError):
         return False
-    if parent_item.status != "mature" and item.results_for_viewer("checker"):
+    if parent_item.status != "mature":
         return False
 
     parent_ws = (

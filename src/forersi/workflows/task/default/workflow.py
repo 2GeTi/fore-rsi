@@ -34,12 +34,7 @@ from forersi.agent_runtimes.usage.store import (
     resolve_canonical_member_target,
 )
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.reporting import (
-    BASELINE_ID,
-    comparable_groups,
-    comparison_baseline,
-    group_measurements,
-)
+from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import (
     read_session_workflow_record,
 )
@@ -55,7 +50,6 @@ from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
 from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
-from forersi.workflow_runtimes.evaluation.metrics import evaluate_landmark_gaps
 from forersi.workflow_runtimes.evaluation.report import (
     private_eval_directory_for_session,
 )
@@ -70,7 +64,6 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ExplorationCadencePolicy,
-    read_reference_landmarks,
     resolve_default_knowledge_curation_interval,
     resolve_exploration_cadence_policy,
 )
@@ -662,7 +655,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         rev = self.task.current_task
         if rev is None:
             return True
-        eff = self.effective_team_roles(rev.task_submission.agent_team.roles)
+        eff = self.effective_revision_team_roles(rev)
         return any(a.quota != 0 for a in eff.get(ExperimenterAgent.role_name, ()))
 
     def authorized_explorer_slots(self) -> int:
@@ -1085,13 +1078,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def comparison_catalog_summary(self, *, max_inline_series: int = 16) -> list[dict[str, object]]:
         """Build compact `#0` baseline, frontier, and external reference-frame rows for role prompts."""
-        items = self.exploration_pool.list()
-        if not items:
+        catalog_rows = self.exploration_pool.comparison_catalog()
+        if not catalog_rows:
             return []
-        landmarks = read_reference_landmarks(self.session_directory)
-        baseline_settled = any(
-            it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
-        )
+        items = self.exploration_pool.list()
         primary_pairs: set[tuple[str, str]] = set()
         mature_conds: set[str] = set()
         for it in items:
@@ -1110,66 +1100,70 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     if m.status == "valid" and m.value is not None:
                         mature_conds.add(m.condition)
 
-        baseline_idx, groups = group_measurements(items, include_stage_history=False)
-        groups = comparable_groups(items, groups)
         ranked: list[tuple[tuple[int, int, int], dict[str, object]]] = []
         mature_seen: dict[str, int] = {}
-        for idx, (key, obs_list) in enumerate(groups.items()):
-            valid_obs = [o for o in obs_list if o.measurement.value is not None]
-            if not valid_obs:
-                continue
-            condition, metric, unit, direction = key
-            base = comparison_baseline(obs_list, baseline_idx)
-            higher = direction == "higher"
-            best = max(
-                valid_obs,
-                key=lambda o: (
-                    float(o.measurement.value or 0.0)
-                    if higher
-                    else -float(o.measurement.value or 0.0)
-                ),
+        for idx, entry in enumerate(catalog_rows):
+            best_val = entry.get("best_value")
+            best_src = entry.get("best_source")
+            if best_val is None:
+                best_val = entry.get("best_reference_value")
+                best_src = entry.get("best_reference_source")
+            if best_val is None:
+                base_v = entry.get("baseline_value")
+                if base_v is None:
+                    continue
+                best_val = base_v
+                best_src = f"#{BASELINE_ID}"
+            best_item_id = (
+                str(best_src).strip().lstrip("#") if best_src is not None else BASELINE_ID
             )
-            best_val = float(best.measurement.value or 0.0)
+            condition = str(entry.get("condition") or "")
+            metric = str(entry.get("metric") or "")
             row: dict[str, object] = {
                 "condition": condition,
                 "metric": metric,
-                "unit": unit,
-                "direction": direction,
-                "baseline_value": base.value if base is not None else None,
-                "baseline_settled": baseline_settled,
-                "best_value": best.measurement.value,
-                "best_item_id": best.exploration_id,
+                "unit": str(entry.get("unit") or ""),
+                "direction": str(entry.get("direction") or "higher"),
+                "baseline_value": entry.get("baseline_value"),
+                "baseline_settled": bool(entry.get("baseline_settled")),
+                "best_value": best_val,
+                "best_item_id": best_item_id,
             }
-            gaps = evaluate_landmark_gaps(key, best_val, landmarks)
-            if gaps.matched_landmarks:
-                row["landmarks"] = [lm.to_dict() for lm in gaps.matched_landmarks]
-            if gaps.strongest_floor is not None:
-                row["strongest_floor"] = gaps.strongest_floor.to_dict()
-                row["best_vs_floor_pct"] = (
-                    round(gaps.vs_floor.relative_vs_anchor_pct, 2)
-                    if gaps.vs_floor is not None
-                    and gaps.vs_floor.relative_vs_anchor_pct is not None
+            if raw_landmarks := entry.get("landmarks"):
+                row["landmarks"] = raw_landmarks
+            if strongest_floor := entry.get("strongest_floor"):
+                row["strongest_floor"] = strongest_floor
+                vs_floor = entry.get("best_vs_floor")
+                fl_pct = (
+                    vs_floor.get("relative_vs_anchor_pct")
+                    if isinstance(vs_floor, Mapping)
                     else None
                 )
-            if gaps.strongest_target is not None:
-                row["strongest_target"] = gaps.strongest_target.to_dict()
-                row["best_vs_target_pct"] = (
-                    round(gaps.vs_target.relative_vs_anchor_pct, 2)
-                    if gaps.vs_target is not None
-                    and gaps.vs_target.relative_vs_anchor_pct is not None
+                row["best_vs_floor_pct"] = (
+                    round(float(fl_pct), 2) if isinstance(fl_pct, (int, float)) else None
+                )
+            if strongest_target := entry.get("strongest_target"):
+                row["strongest_target"] = strongest_target
+                vs_target = entry.get("best_vs_target")
+                tg_pct = (
+                    vs_target.get("relative_vs_anchor_pct")
+                    if isinstance(vs_target, Mapping)
                     else None
+                )
+                row["best_vs_target_pct"] = (
+                    round(float(tg_pct), 2) if isinstance(tg_pct, (int, float)) else None
                 )
             is_mature_lead = False
             if condition in mature_conds and mature_seen.get(condition, 0) < 2:
                 mature_seen[condition] = mature_seen.get(condition, 0) + 1
                 is_mature_lead = True
-            if gaps.matched_landmarks or (condition, metric) in primary_pairs or is_mature_lead:
+            if row.get("landmarks") or (condition, metric) in primary_pairs or is_mature_lead:
                 tier = 0
-            elif base is not None:
+            elif entry.get("baseline_value") is not None:
                 tier = 1
             else:
                 tier = 2
-            advanced_rank = 0 if best.exploration_id != BASELINE_ID else 1
+            advanced_rank = 0 if best_item_id != BASELINE_ID else 1
             ranked.append(((tier, advanced_rank, idx), row))
 
         if max_inline_series > 0 and len(ranked) > max_inline_series:
@@ -1258,17 +1252,46 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             None,
         )
         if not is_explorer:
-            if first_healthy is None:
+            exp_slot = next(
+                (
+                    s
+                    for s in tuple(self.experiments._slots.values())
+                    if s.seat_name == agent_name or s.saved_agent_name == agent_name
+                ),
+                None,
+            )
+            pref = (
+                exp_slot.preferred_settings[0]
+                if (exp_slot is not None and exp_slot.preferred_settings is not None)
+                else None
+            )
+            prof = (
+                exp_slot.preferred_settings[1]
+                if (exp_slot is not None and exp_slot.preferred_settings is not None)
+                else None
+            )
+            if pref is None and base_cfg is not None:
+                pref = (canonical_harness_name(base_cfg.harness), base_cfg.model, base_cfg.effort)
+            chosen = (
+                pref
+                if (
+                    pref is not None
+                    and role_quotas.get(pref, 0) != 0
+                    and not self.agent_scheduler.is_pair_exhausted(pref[0], pref[1])
+                )
+                else (first_healthy or pref)
+            )
+            if chosen is None or chosen[1] is None:
                 return base_cfg
             return AgentConfig(
-                harness=first_healthy[0],
-                model=first_healthy[1],
-                effort=first_healthy[2],
+                harness=chosen[0],
+                model=chosen[1],
+                effort=chosen[2],
                 max_subagents=base_cfg.max_subagents if base_cfg is not None else None,
                 auto_compact_tokens=self.agent_scheduler.auto_compact_tokens,
-                specialty=base_cfg.specialty if base_cfg is not None else "",
-                skills=base_cfg.skills if base_cfg is not None else (),
-                knowledge=base_cfg.knowledge if base_cfg is not None else (),
+                specialty=prof[0] if prof is not None else (base_cfg.specialty if base_cfg else ""),
+                skills=prof[1] if prof is not None else (base_cfg.skills if base_cfg else ()),
+                knowledge=prof[2] if prof is not None else (base_cfg.knowledge if base_cfg else ()),
             )
         slot = next(
             (
@@ -1860,168 +1883,190 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         target = target_member.strip().strip("\"'`").strip()
         slot = self._match_watchdog_explorer_slot(target)
         if slot is not None:
-            if slot.state == ExplorerStep.BLIND_CHECK:
-                return False
-            if slot.state == ExplorerStep.AWAIT_EXPERIMENT and slot.active_item_id == BASELINE_ID:
-                return False
+            # Serialize under the slot lock and apply `kick_and_respawn` + `apply_kick_transition`
+            # BEFORE removing from the experiment queue or signaling `item_events[active_eid]` so a
+            # woken `AWAIT_EXPERIMENT` slot can never allocate and immediately retire `#N+1`.
+            async with self.explorers._slot_lock(slot.slot_index):
+                if slot.state == ExplorerStep.BLIND_CHECK:
+                    return False
+                if (
+                    slot.state == ExplorerStep.AWAIT_EXPERIMENT
+                    and slot.active_item_id == BASELINE_ID
+                ):
+                    return False
 
-            slot_short_name = (
-                slot.agent.agent_name
-                if slot.agent is not None
-                else self.explorers.resolve_slot_seat_name(slot.slot_index, slot.saved_agent_name)
-            )
-            effective_preserve = (
-                True
-                if slot.active_item_id == BASELINE_ID
-                else (preserve_node and slot.active_item_id is not None)
-            )
-            active_eid = slot.active_item_id
-            reset_ws: str | None = None
-            snapshot_ws: str | None = None
-            archive_patch: str | None = None
-            base_ws: str | None = None
-            base_commit: str | None = None
-
-            if active_eid:
-                with suppress(FileNotFoundError):
-                    item = self.exploration_pool.get(active_eid)
-                    base_ws, base_commit = await asyncio.to_thread(
-                        self._resolve_item_patch_base,
-                        item,
+                slot_short_name = (
+                    slot.agent.agent_name
+                    if slot.agent is not None
+                    else self.explorers.resolve_slot_seat_name(
+                        slot.slot_index, slot.saved_agent_name
                     )
-                    if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                        attempts_dir = (
-                            self.exploration_pool.item_directory(active_eid, item.name) / "attempts"
-                        )
-                        seq = (
-                            len(list(attempts_dir.glob("attempt-*.patch"))) + 1
-                            if attempts_dir.is_dir()
-                            else 1
-                        )
-                        archive_patch = str(attempts_dir / f"attempt-{seq}.patch")
-                        if effective_preserve:
-                            snapshot_ws = item.code_workspace_path
-                        else:
-                            reset_ws = item.code_workspace_path
-
-            if slot.state == ExplorerStep.BLIND_CHECK:
-                return False
-
-            if effective_preserve:
-                slot.kick_preserve_node = True
-                slot.kick_reset_target = (
-                    ExplorerStep.STUDY if slot.state == ExplorerStep.STUDY else ExplorerStep.WORK
                 )
-                briefing = await asyncio.to_thread(
-                    self._enrich_preserved_node_briefing,
-                    slot,
-                    briefing,
-                    archive_patch=archive_patch,
+                effective_preserve = (
+                    True
+                    if slot.active_item_id == BASELINE_ID
+                    else (preserve_node and slot.active_item_id is not None)
                 )
-            else:
-                slot.kick_preserve_node = False
-                if requires_restudy or (preserve_node and slot.state == ExplorerStep.STUDY):
-                    reset_target = ExplorerStep.STUDY
+                active_eid = slot.active_item_id
+                reset_ws: str | None = None
+                snapshot_ws: str | None = None
+                archive_patch: str | None = None
+                base_ws: str | None = None
+                base_commit: str | None = None
+
+                if active_eid:
+                    with suppress(FileNotFoundError):
+                        item = self.exploration_pool.get(active_eid)
+                        base_ws, base_commit = await asyncio.to_thread(
+                            self._resolve_item_patch_base,
+                            item,
+                        )
+                        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                            attempts_dir = (
+                                self.exploration_pool.item_directory(active_eid, item.name)
+                                / "attempts"
+                            )
+                            seq = (
+                                len(list(attempts_dir.glob("attempt-*.patch"))) + 1
+                                if attempts_dir.is_dir()
+                                else 1
+                            )
+                            archive_patch = str(attempts_dir / f"attempt-{seq}.patch")
+                            if effective_preserve:
+                                snapshot_ws = item.code_workspace_path
+                            else:
+                                reset_ws = item.code_workspace_path
+
+                if slot.state == ExplorerStep.BLIND_CHECK:
+                    return False
+
+                if effective_preserve:
+                    slot.kick_preserve_node = True
+                    slot.kick_reset_target = (
+                        ExplorerStep.STUDY
+                        if slot.state == ExplorerStep.STUDY
+                        else ExplorerStep.WORK
+                    )
+                    briefing = await asyncio.to_thread(
+                        self._enrich_preserved_node_briefing,
+                        slot,
+                        briefing,
+                        archive_patch=archive_patch,
+                    )
                 else:
-                    reset_target = self.explorers.default_reset_origin()
-                slot.kick_reset_target = reset_target
+                    slot.kick_preserve_node = False
+                    if requires_restudy or (preserve_node and slot.state == ExplorerStep.STUDY):
+                        reset_target = ExplorerStep.STUDY
+                    else:
+                        reset_target = self.explorers.default_reset_origin()
+                    slot.kick_reset_target = reset_target
 
-            if active_eid and active_eid != BASELINE_ID:
-                self.experiments.remove_from_queue(active_eid)
-                with suppress(FileNotFoundError):
-                    active_item = self.exploration_pool.get(active_eid)
-                    if active_item.status in ("queued_for_experiment", "experimenting"):
-                        if effective_preserve:
-                            self.exploration_pool.update(
-                                active_eid,
-                                status=(
-                                    "exploring" if active_item.direction_committed else "selecting"
-                                ),
-                                experiment_result=None,
-                                experiment_summary=f"Interrupted for clean Turn-1 continuation: {reason}",
-                            )
-                        else:
-                            self.exploration_pool.update(
-                                active_eid,
-                                status="retired",
-                                branch_stop_reason=redact_worker_budget_figures(
-                                    f"Watchdog circuit-breaker respawn: {reason}"
-                                ),
-                            )
-
-            live_agent = slot.agent
-            if live_agent is not None:
-                directive = KickDirective(
-                    reason=reason,
-                    sender=sender,
-                    briefing=briefing,
-                    reset_workspace_path=reset_ws,
-                    snapshot_workspace_path=snapshot_ws,
-                    archive_patch_path=archive_patch,
-                    base_workspace_path=base_ws,
-                    base_git_commit=base_commit,
-                )
-                was_mid_turn = (
-                    live_agent.foreground_turn_lock.locked() or live_agent.agent_runtime.turn_active
-                )
-                kicked = await live_agent.kick_and_respawn(directive)
-                if kicked or slot.agent is not None:
-                    if kicked and not was_mid_turn:
-                        self.explorers.apply_kick_transition(
-                            slot,
-                            preserve=effective_preserve,
-                            reason=reason,
-                        )
-                        self.save_checkpoint()
-                    if active_eid and (ev := self.experiments.item_events.get(active_eid)):
+                def _cleanup_kicked_experiment_queue() -> None:
+                    if not active_eid:
+                        return
+                    if active_eid != BASELINE_ID:
+                        with suppress(FileNotFoundError):
+                            active_item = self.exploration_pool.get(active_eid)
+                            if active_item.status in ("queued_for_experiment", "experimenting"):
+                                if effective_preserve:
+                                    self.exploration_pool.update(
+                                        active_eid,
+                                        status=(
+                                            "exploring"
+                                            if active_item.direction_committed
+                                            else "selecting"
+                                        ),
+                                        experiment_result=None,
+                                        experiment_summary=(
+                                            f"Interrupted for clean Turn-1 continuation: {reason}"
+                                        ),
+                                    )
+                                else:
+                                    self.exploration_pool.update(
+                                        active_eid,
+                                        status="retired",
+                                        branch_stop_reason=redact_worker_budget_figures(
+                                            f"Watchdog circuit-breaker respawn: {reason}"
+                                        ),
+                                    )
+                        self.experiments.remove_from_queue(active_eid)
+                    elif ev := self.experiments.item_events.get(active_eid):
                         ev.set()
-                    self.explorers.wake_all()
-                    return kicked
-                slot_short_name = slot.saved_agent_name or live_agent.agent_name
 
-            base_checkout = Path(base_ws) if base_ws else None
-            if reset_ws:
-                await asyncio.to_thread(
-                    archive_and_reset_git_workspace,
-                    Path(reset_ws),
-                    Path(archive_patch) if archive_patch else None,
-                    base_checkout=base_checkout,
-                    base_git_commit=base_commit,
-                )
-            elif snapshot_ws and archive_patch:
-                await asyncio.to_thread(
-                    snapshot_git_workspace_patch,
-                    Path(snapshot_ws),
-                    Path(archive_patch),
-                    base_checkout=base_checkout,
-                    base_git_commit=base_commit,
-                )
+                live_agent = slot.agent
+                if live_agent is not None:
+                    directive = KickDirective(
+                        reason=reason,
+                        sender=sender,
+                        briefing=briefing,
+                        reset_workspace_path=reset_ws,
+                        snapshot_workspace_path=snapshot_ws,
+                        archive_patch_path=archive_patch,
+                        base_workspace_path=base_ws,
+                        base_git_commit=base_commit,
+                    )
+                    was_mid_turn = (
+                        live_agent.foreground_turn_lock.locked()
+                        or live_agent.agent_runtime.turn_active
+                    )
+                    kicked = await live_agent.kick_and_respawn(directive)
+                    if kicked or slot.agent is not None:
+                        if kicked and not was_mid_turn:
+                            self.explorers.apply_kick_transition(
+                                slot,
+                                preserve=effective_preserve,
+                                reason=reason,
+                            )
+                            _cleanup_kicked_experiment_queue()
+                            self.save_checkpoint()
+                        elif kicked:
+                            _cleanup_kicked_experiment_queue()
+                        self.explorers.wake_all()
+                        return kicked
+                    slot_short_name = slot.saved_agent_name or live_agent.agent_name
 
-            exp_group = self.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
-            next_short = await asyncio.to_thread(
-                retire_unspawned_member_onto_successor_seat,
-                self,
-                exp_group,
-                slot_short_name,
-                role_name=ExplorerAgent.role_name,
-                reason=reason,
-                briefing=briefing,
-                kind=briefing.kind,
-                force_advance=(active_eid is not None),
-            )
-            slot.saved_agent_name = next_short
-            self.explorers.apply_kick_transition(
-                slot,
-                preserve=effective_preserve,
-                reason=reason,
-            )
-            self.save_checkpoint()
-            self.publish_agent_states()
-            await sync_workflow_sidebar_panes(self)
-            if active_eid and (ev := self.experiments.item_events.get(active_eid)):
-                ev.set()
-            self.explorers.wake_all()
-            return True
+                base_checkout = Path(base_ws) if base_ws else None
+                if reset_ws:
+                    await asyncio.to_thread(
+                        archive_and_reset_git_workspace,
+                        Path(reset_ws),
+                        Path(archive_patch) if archive_patch else None,
+                        base_checkout=base_checkout,
+                        base_git_commit=base_commit,
+                    )
+                elif snapshot_ws and archive_patch:
+                    await asyncio.to_thread(
+                        snapshot_git_workspace_patch,
+                        Path(snapshot_ws),
+                        Path(archive_patch),
+                        base_checkout=base_checkout,
+                        base_git_commit=base_commit,
+                    )
+
+                exp_group = self.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+                next_short = await asyncio.to_thread(
+                    retire_unspawned_member_onto_successor_seat,
+                    self,
+                    exp_group,
+                    slot_short_name,
+                    role_name=ExplorerAgent.role_name,
+                    reason=reason,
+                    briefing=briefing,
+                    kind=briefing.kind,
+                    force_advance=(active_eid is not None),
+                )
+                slot.saved_agent_name = next_short
+                self.explorers.apply_kick_transition(
+                    slot,
+                    preserve=effective_preserve,
+                    reason=reason,
+                )
+                _cleanup_kicked_experiment_queue()
+                self.save_checkpoint()
+                self.publish_agent_states()
+                await sync_workflow_sidebar_panes(self)
+                self.explorers.wake_all()
+                return True
 
         workgroup_exp_members = tuple(
             member for wg in tuple(self.workgroups.values()) for member in wg.agents.values()
@@ -2231,7 +2276,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     ) -> None:
         """Validate workspace integrity and fingerprint alignment for `mature` and `reference` settlements."""
         _ = analysis_summary, conclusion_markdown
-        if outcome not in ("mature", "reference") or item.exploration_id == BASELINE_ID:
+        if outcome not in ("mature", "reference"):
             return
         if outcome == "mature":
             if item.drifted_during_measurement() or (
