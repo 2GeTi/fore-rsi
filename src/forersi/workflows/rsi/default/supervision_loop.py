@@ -1139,7 +1139,9 @@ async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> str | Non
             elif workflow.config.task and workflow.config.task.is_file():
                 cmd.extend(["--task", str(workflow.config.task.resolve())])
             for spec in export_session_account_profile_specs(
-                workflow.session_directory, fallback_specs=workflow.config.account_profiles
+                workflow.session_directory,
+                fallback_specs=workflow.config.account_profiles,
+                include_assignments=False,
             ):
                 cmd.extend(["--account-profile", spec])
             ok, _ = await run_detached_inner_cli(inner_dir, cmd, cwd=workflow.working_directory)

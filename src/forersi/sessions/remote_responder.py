@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import errno
 import hashlib
 import json
 import math
@@ -28,6 +29,7 @@ import time
 import zlib
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, suppress
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -546,15 +548,39 @@ def _handle_control_command(
         )
     elif kind == "push_task_revision":
         fname = str(msg.get("filename") or "")
+        stem = fname.removeprefix("revision_").removesuffix(".json")
         if (
             fname.startswith("revision_")
             and fname.endswith(".json")
             and "/" not in fname
             and "\\" not in fname
+            and stem.isdigit()
+            and int(stem) >= 1
         ):
-            dest = target_dir / "runtime" / "task" / fname
-            if not dest.exists():
-                _write_atomic_bytes(dest, base64.b64decode(str(msg.get("content_b64") or "")))
+            rev_num = int(stem)
+            incoming = base64.b64decode(str(msg.get("content_b64") or ""))
+            task_dir = target_dir / "runtime" / "task"
+            dest = task_dir / fname
+            if dest.exists():
+                with suppress(OSError):
+                    if dest.read_bytes() == incoming:
+                        return
+                raise RuntimeError(
+                    f"Task revision conflict: {fname} already exists on remote; "
+                    "reload the latest task revision and retry."
+                )
+            if task_dir.is_dir():
+                existing_nums = [
+                    int(num_str)
+                    for path in task_dir.glob("revision_*.json")
+                    if (num_str := path.stem.removeprefix("revision_")).isdigit()
+                ]
+                if existing_nums and max(existing_nums) > rev_num:
+                    raise RuntimeError(
+                        f"Task revision conflict: remote already has revision_{max(existing_nums)}.json "
+                        f"(newer than {fname}); reload the latest task revision and retry."
+                    )
+            _write_atomic_bytes_exclusive(dest, incoming)
     elif kind == "clear_task_stop":
         stop_file = target_dir / "runtime" / "task" / "stop.json"
         exp_cause, exp_rev = msg.get("cause"), msg.get("revision_number")
@@ -581,6 +607,11 @@ def _handle_control_command(
         else:
             with suppress(OSError):
                 op_path.unlink(missing_ok=True)
+    elif kind == "set_operator_intent":
+        raw_b64 = msg.get("content_b64")
+        if isinstance(raw_b64, str) and raw_b64:
+            with suppress(OSError, ValueError):
+                _write_atomic_bytes(target_dir / "operator_intent.md", base64.b64decode(raw_b64))
     elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
         py = resolve_workflow_record_python(_read_json(rec_file), session_directory=target_dir)
         res = subprocess.run(
@@ -1669,6 +1700,35 @@ def _is_process_alive(pid: object, created_at: object = None) -> bool:
                     clk = int(os.sysconf("SC_CLK_TCK"))
                     if clk > 0 and abs((btime + int(fields[19]) / float(clk)) - exp_ct) > 5.0:
                         return False
+    elif sys.platform == "darwin":
+        with suppress(OSError, subprocess.SubprocessError, ValueError):
+            proc_info = subprocess.run(
+                ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+                timeout=2.0,
+                check=False,
+            )
+            if proc_info.returncode != 0:
+                return False
+            line = proc_info.stdout.strip()
+            if not line:
+                return False
+            parts = line.split(None, 1)
+            if parts and "Z" in parts[0]:
+                return False
+            if exp_ct is not None and len(parts) == 2:
+                parsed_ct = (
+                    datetime.strptime(parts[1].strip(), "%a %b %d %H:%M:%S %Y")
+                    .replace(tzinfo=timezone.utc)  # noqa: UP017  # remote hosts may run Python 3.8-3.10
+                    .timestamp()
+                )
+                if abs(parsed_ct - exp_ct) > 5.0:
+                    return False
     return True
 
 
@@ -1926,6 +1986,51 @@ def _read_json(path: Path) -> dict[str, object]:
         json.JSONDecodeError,
     ):
         return {}
+
+
+def _write_atomic_bytes_exclusive(dest: Path, data: bytes) -> None:
+    """Atomically write `data` to `dest` without overwriting a concurrently created file."""
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent), delete=False
+        ) as fh:
+            tmp = Path(fh.name)
+            fh.write(data)
+        try:
+            os.link(tmp, dest)
+            return
+        except FileExistsError:
+            with suppress(OSError):
+                if dest.read_bytes() == data:
+                    return
+            raise RuntimeError(
+                f"Task revision conflict: {dest.name} already exists on remote; "
+                "reload the latest task revision and retry."
+            ) from None
+        except OSError as link_err:
+            if link_err.errno not in {
+                errno.EPERM,
+                errno.EACCES,
+                errno.EXDEV,
+                getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+                getattr(errno, "EOPNOTSUPP", errno.EPERM),
+            }:
+                raise
+            if dest.exists():
+                with suppress(OSError):
+                    if dest.read_bytes() == data:
+                        return
+                raise RuntimeError(
+                    f"Task revision conflict: {dest.name} already exists on remote; "
+                    "reload the latest task revision and retry."
+                ) from None
+            _write_atomic_bytes(dest, data)
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
 def _write_atomic_bytes(dest: Path, data: bytes) -> None:

@@ -42,17 +42,19 @@ from forersi.agent_runtimes.account_profiles.profile_store import (
 from forersi.agent_runtimes.account_profiles.quota_ledger import (
     CACHE_SECONDS,
     CODEX_SPARK_TIER_TOKENS,
+    HEAVY_ACTIVE_BURN_REFRESH_SECONDS,
+    HEAVY_ACTIVE_BURN_SEAT_THRESHOLD,
     AccountQuota,
     ProfileRunwayAssessment,
     QuotaReading,
     QuotaWindowPolicy,
+    active_profile_weighted_loads,
     currency_pool_matches_model,
     depleted_quota_reset_timestamp,
     evaluate_profile_runway_slack,
     harness_model_matches_quota_key,
     has_depleted_model_bucket,
     is_profile_quota_healthy,
-    list_actively_occupied_profile_ids,
     peek_cached_account_quota,
     persist_quota_snapshot,
     quota_pool_matches_model,
@@ -249,7 +251,8 @@ async def ensure_session_pool_quotas_fresh(
     ):
         return
     target_filter = set(only_profile_ids) if only_profile_ids is not None else None
-    active_profile_ids = await asyncio.to_thread(list_actively_occupied_profile_ids, normalized)
+    active_profile_loads = await asyncio.to_thread(active_profile_weighted_loads, normalized)
+    active_profile_ids = frozenset(active_profile_loads)
 
     async def _probe_single(profile: SavedAccountProfile, delay_index: int) -> None:
         if target_filter is not None and profile.profile_id not in target_filter:
@@ -275,6 +278,7 @@ async def ensure_session_pool_quotas_fresh(
                 normalized,
                 profile,
                 active_profile_ids=active_profile_ids,
+                active_profile_loads=active_profile_loads,
                 now=now,
                 min_checked_at=min_checked_at,
             )
@@ -286,10 +290,13 @@ async def ensure_session_pool_quotas_fresh(
                 return
             if delay_index > 0 or min_checked_at > 0.0:
                 await asyncio.sleep(random.uniform(0.35, 1.05))
-            _record_probe_cooldown(
-                lock_key,
-                time() + CACHE_SECONDS * random.uniform(0.85, 1.25),
+            weighted_load = active_profile_loads.get(profile.profile_id, 0.0)
+            cooldown_seconds = (
+                HEAVY_ACTIVE_BURN_REFRESH_SECONDS * random.uniform(0.86, 1.14)
+                if weighted_load >= HEAVY_ACTIVE_BURN_SEAT_THRESHOLD
+                else CACHE_SECONDS * random.uniform(0.85, 1.25)
             )
+            _record_probe_cooldown(lock_key, time() + cooldown_seconds)
             await refresh_account(
                 session_directory,
                 normalized,
@@ -490,7 +497,7 @@ def _local_session(directory: Path, root_session_directory: Path | None = None) 
         )
         or {}
     )
-    if record.get("state") not in ("running", "stopped", "failed", "interrupted"):
+    if record.get("state") not in ("running", "stopped", "completed", "failed", "interrupted"):
         return False
     mirrors = (user_state_dir() / "remote_sessions").resolve()
     return all(
@@ -507,7 +514,7 @@ async def _query_account_windows(
         from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
 
         if (executable := await asyncio.to_thread(CodexAgentRuntime.find_executable)) is None:
-            return []
+            raise RuntimeError("Codex CLI executable not found for quota probe.")
         codex_home = await asyncio.to_thread(provision_profile_directory, "codex", profile_id)
         server = CodexAppServer()
         try:
@@ -518,9 +525,13 @@ async def _query_account_windows(
                     codex_home=str(codex_home),
                     isolation_mode="quota_probe",
                 )
-                return parse_account_windows(
-                    harness, await server.request("account/rateLimits/read", {})
-                )
+                payload = await server.request("account/rateLimits/read", {})
+                if not isinstance(payload, dict):
+                    raise RuntimeError("Codex quota query returned invalid payload.")
+                windows = parse_account_windows(harness, payload)
+                if not windows:
+                    raise RuntimeError("Codex quota query returned empty rate-limit payload.")
+                return windows
         finally:
             await server.close()
     if harness == "antigravity":
@@ -546,7 +557,7 @@ async def _query_account_windows(
     else:
         return []
     if executable is None:
-        return []
+        raise RuntimeError(f"{harness} CLI executable not found for quota probe.")
     env = build_isolated_harness_env(
         harness,
         mode="quota_probe",

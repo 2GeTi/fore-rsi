@@ -163,6 +163,7 @@ class RemoteSessionMirror:
         self.synced_task_files: dict[str, tuple[str, int] | None] = {}
         self.synced_preferences: dict[str, tuple[bool | None, str | None, str | None]] = {}
         self.synced_operator_pause: dict[str, bytes | None] = {}
+        self.synced_operator_intent: dict[str, bytes | None] = {}
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
@@ -354,6 +355,7 @@ class RemoteSessionMirror:
             self.synced_task_files.clear()
             self.synced_preferences.clear()
             self.synced_operator_pause.clear()
+            self.synced_operator_intent.clear()
 
         changed_paths: set[str] = set()
         touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
@@ -467,6 +469,17 @@ class RemoteSessionMirror:
                 or scope not in self.synced_operator_pause
             ):
                 self.synced_operator_pause[scope] = _read_local_operator_pause_bytes(target_root)
+            intent_rel = f"{prefix}operator_intent.md"
+            if completed_initial and initial_paths is not None and intent_rel not in initial_paths:
+                # Remote does not yet have `operator_intent.md`; keep any locally staged file
+                # and mark synced baseline as `None` so `forward_local_controls` pushes it next.
+                self.synced_operator_intent[scope] = None
+            elif (
+                completed_initial
+                or intent_rel in changed_paths
+                or scope not in self.synced_operator_intent
+            ):
+                self.synced_operator_intent[scope] = _read_local_operator_intent_bytes(target_root)
         return changed_paths
 
     async def send_command(self, payload: Mapping[str, object]) -> None:
@@ -573,6 +586,27 @@ class RemoteSessionMirror:
                                 ),
                             },
                             _commit_op_pause,
+                        )
+                    )
+
+            if scope in self.synced_operator_intent:
+                cur_intent = _read_local_operator_intent_bytes(target_root)
+                if cur_intent is not None and cur_intent != self.synced_operator_intent[scope]:
+
+                    def _commit_op_intent(
+                        target_scope: str = scope,
+                        raw_intent: bytes = cur_intent,
+                    ) -> None:
+                        self.synced_operator_intent[target_scope] = raw_intent
+
+                    commands.append(
+                        (
+                            {
+                                "cmd": "set_operator_intent",
+                                "subworkflow": scope,
+                                "content_b64": base64.b64encode(cur_intent).decode("ascii"),
+                            },
+                            _commit_op_intent,
                         )
                     )
 
@@ -1412,6 +1446,15 @@ def _read_local_operator_pause_bytes(workflow_directory: Path) -> bytes | None:
     return None
 
 
+def _read_local_operator_intent_bytes(workflow_directory: Path) -> bytes | None:
+    intent_path = workflow_directory / "operator_intent.md"
+    if not intent_path.is_file():
+        return None
+    with suppress(OSError):
+        return intent_path.read_bytes()
+    return None
+
+
 def _workflow_scope_prefix(scope: str) -> str:
     if not scope:
         return ""
@@ -1477,6 +1520,12 @@ def _parse_task_stop_summary(raw_bytes: bytes) -> tuple[str, int] | None:
 
 
 def _is_local_viewer_transient_path(parts: tuple[str, ...]) -> bool:
+    if parts == ("operator_intent.md",) or (
+        len(parts) == 3
+        and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        and parts[2] == "operator_intent.md"
+    ):
+        return True
     if len(parts) >= 2 and parts[0] == WorkflowConfig.RUNTIME_DIR_NAME:
         return "/".join(parts[1:]) in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
     return (

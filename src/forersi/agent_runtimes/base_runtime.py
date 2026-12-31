@@ -33,6 +33,7 @@ from forersi.agent_runtimes.account_profiles import (
     clear_profile_quota_exhaustion,
     describe_session_auth,
     extract_quota_reset_timestamp,
+    has_explicit_env_credentials,
     infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
     list_session_enabled_profiles,
@@ -2596,6 +2597,7 @@ class AgentRuntime(ABC):
                 )
 
         total_attempts = 0
+        pending_next_profile: str | None = None
         while True:
             total_attempts += 1
             if total_attempts > _MAX_EPHEMERAL_FAILOVER_ATTEMPTS:
@@ -2610,16 +2612,26 @@ class AgentRuntime(ABC):
                 harness_key, inferred_session, default_model=model
             ).mode
             if supports_profiles and auth_mode != "api_key":
-                current_profile = select_ephemeral_session_oauth_profile(
-                    harness_key,
-                    (context_scope_root, cwd, *extra_directories),
-                    shard_seed=shard_seed,
-                    default_model=model,
-                    exclude_profile_ids=tried_profiles,
-                )[0]
+                if (
+                    pending_next_profile is not None
+                    and pending_next_profile != SIGNED_OUT_PROFILE_ID
+                    and pending_next_profile not in tried_profiles
+                ):
+                    current_profile = pending_next_profile
+                else:
+                    current_profile = select_ephemeral_session_oauth_profile(
+                        harness_key,
+                        (context_scope_root, cwd, *extra_directories),
+                        shard_seed=shard_seed,
+                        default_model=model,
+                        exclude_profile_ids=tried_profiles,
+                    )[0]
+                pending_next_profile = None
             elif auth_mode == "api_key":
+                pending_next_profile = None
                 current_profile = SIGNED_OUT_PROFILE_ID
             else:
+                pending_next_profile = None
                 current_profile = "default"
             tried_profiles.add(current_profile)
             if timeout_seconds is not None:
@@ -2683,8 +2695,14 @@ class AgentRuntime(ABC):
                 )
                 remaining_budget = max_cost_usd - spent_so_far
                 if remaining_budget <= 0.0:
-                    assert prior_usage is not None
-                    return replace(prior_usage, output="", budget_exceeded=True)
+                    if prior_usage is not None:
+                        return replace(prior_usage, output="", budget_exceeded=True)
+                    return EphemeralSubagentResult(
+                        harness=harness_name,
+                        model=resolved_model or model,
+                        output="",
+                        budget_exceeded=True,
+                    )
                 if timeout_seconds is not None:
                     remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
                     if remaining_timeout <= 0.0:
@@ -2792,9 +2810,14 @@ class AgentRuntime(ABC):
                     )
                     if (
                         session_snap.mode == "api_key"
+                        and session_snap.source == "file"
+                        and inferred_session is not None
                         and len(session_snap.all_keys) > 1
                         and key_failover_retries < len(session_snap.all_keys) - 1
                     ):
+                        prior_healthy_fps = {
+                            entry.fingerprint for entry in session_snap.healthy_keys
+                        }
                         report = await probe_session_api_key_pool(
                             harness_key,
                             inferred_session,
@@ -2802,7 +2825,8 @@ class AgentRuntime(ABC):
                             use_cache=False,
                             persist_quarantine=True,
                         )
-                        if report.healthy_entries:
+                        next_healthy_fps = {entry.fingerprint for entry in report.healthy_entries}
+                        if next_healthy_fps and next_healthy_fps != prior_healthy_fps:
                             key_failover_retries += 1
                             tried_profiles.discard(current_profile)
                             if key_failover_retries > 1:
@@ -2811,6 +2835,10 @@ class AgentRuntime(ABC):
                     if (
                         supports_profiles
                         and session_snap.mode != "api_key"
+                        and not (
+                            session_snap.mode == "default"
+                            and has_explicit_env_credentials(harness_key)
+                        )
                         and current_profile != SIGNED_OUT_PROFILE_ID
                     ):
                         now = time.time()
@@ -2863,6 +2891,7 @@ class AgentRuntime(ABC):
                             and next_profile != SIGNED_OUT_PROFILE_ID
                             and next_profile not in tried_profiles
                         ):
+                            pending_next_profile = next_profile
                             if len(tried_profiles) > 1:
                                 await asyncio.sleep(0.5)
                             continue

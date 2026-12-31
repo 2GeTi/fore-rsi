@@ -340,8 +340,8 @@ def describe_session_oauth_pool(
         return _SessionOAuthPoolSnapshot(
             normalized, False, tuple(profile.profile_id for profile in saved), saved, {}, {}
         )
-    raw_policy, raw_leases = _locate_pool_payloads(normalized, session_directory)
-    if raw_policy is None and raw_leases is None:
+    raw_policy, raw_assignments, raw_leases = _locate_pool_payloads(normalized, session_directory)
+    if raw_policy is None and raw_assignments is None and raw_leases is None:
         return _SessionOAuthPoolSnapshot(
             normalized, False, tuple(profile.profile_id for profile in saved), saved, {}, {}
         )
@@ -361,9 +361,9 @@ def describe_session_oauth_pool(
             else tuple(profile.profile_id for profile in saved)
         ),
         enabled_profiles=enabled,
-        assignments=_parse_str_map((raw_policy or {}).get("assignments")),
+        assignments=_parse_str_map((raw_assignments or {}).get("assignments")),
         seat_leases=_parse_leases((raw_leases or {}).get("seat_leases")),
-        updated_at=_opt_float((raw_policy or {}).get("updated_at")) or 0.0,
+        updated_at=_opt_float((raw_policy or raw_assignments or {}).get("updated_at")) or 0.0,
         pool_configured_at=_opt_float((raw_policy or {}).get("pool_configured_at")) or 0.0,
     )
 
@@ -1298,11 +1298,25 @@ def _configure_session_oauth_profiles(
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return describe_session_oauth_pool(normalized, session_directory, home=home)
-    owning_dir = _owning_session_dir(normalized, session_directory)
+    enclosing_dir = _enclosing_session_dir(session_directory)
+    owning_dir = (
+        _owning_session_dir(normalized, session_directory)
+        if (enabled_profile_ids is not None and sync_coupled_sessions)
+        else enclosing_dir
+    )
     saved = list_account_profiles(normalized, home=home)
     by_id = {profile.profile_id: profile for profile in saved}
     now = time.time()
     pool_file = _session_harness_dir(normalized, owning_dir) / _SESSION_OAUTH_PROFILES_FILENAME
+
+    def _clean_assignments(raw_assignments: Mapping[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_value in raw_assignments.items():
+            if (clean_key := raw_key.strip().lower()) and (
+                matched := _match_profile(saved, raw_value)
+            ):
+                cleaned[clean_key] = matched.profile_id
+        return cleaned
 
     with mutate_locked_private_json(pool_file) as payload:
         if enabled_profile_ids is not None:
@@ -1313,13 +1327,8 @@ def _configure_session_oauth_profiles(
             ]
             payload["enabled_profiles"] = list(dict.fromkeys(resolved))
             payload["pool_configured_at"] = now
-        if assignments is not None:
-            cleaned_assignments: dict[str, str] = {}
-            for raw_key, raw_value in assignments.items():
-                if (clean_key := raw_key.strip().lower()) and (
-                    matched := _match_profile(saved, raw_value)
-                ):
-                    cleaned_assignments[clean_key] = matched.profile_id
+        if assignments is not None and enclosing_dir == owning_dir:
+            cleaned_assignments = _clean_assignments(assignments)
             if cleaned_assignments:
                 payload["assignments"] = cleaned_assignments
             else:
@@ -1337,6 +1346,18 @@ def _configure_session_oauth_profiles(
         _write_leases(payload, leases)
         payload["updated_at"] = now
 
+    if assignments is not None and enclosing_dir != owning_dir:
+        local_pool_file = (
+            _session_harness_dir(normalized, enclosing_dir) / _SESSION_OAUTH_PROFILES_FILENAME
+        )
+        with mutate_locked_private_json(local_pool_file) as local_payload:
+            cleaned_assignments = _clean_assignments(assignments)
+            if cleaned_assignments:
+                local_payload["assignments"] = cleaned_assignments
+            else:
+                local_payload.pop("assignments", None)
+            local_payload["updated_at"] = now
+
     if sync_coupled_sessions and enabled_profile_ids is not None:
         final_ids = _parse_str_list((read_json_object(pool_file) or {}).get("enabled_profiles"))
         for sibling_dir in _coupled_session_dirs(owning_dir):
@@ -1349,6 +1370,7 @@ def _configure_session_oauth_profiles(
                     mutate_locked_private_json(sibling_file) as sibling_payload,
                 ):
                     sibling_payload["enabled_profiles"] = list(final_ids)
+                    sibling_payload["pool_configured_at"] = now
                     sibling_allowed = set(final_ids)
                     sibling_leases = _parse_leases(sibling_payload.get("seat_leases"))
                     for seat, lease in list(sibling_leases.items()):
@@ -1356,7 +1378,7 @@ def _configure_session_oauth_profiles(
                             sibling_leases.pop(seat, None)
                     _write_leases(sibling_payload, sibling_leases)
                     sibling_payload["updated_at"] = now
-    return describe_session_oauth_pool(normalized, owning_dir, home=home)
+    return describe_session_oauth_pool(normalized, enclosing_dir, home=home)
 
 
 def _set_session_profile_enabled(
@@ -1394,9 +1416,11 @@ def _set_session_seat_assignment(
     home: Path | None = None,
 ) -> tuple[_SessionOAuthPoolSnapshot, bool]:
     normalized = normalize_budget_harness_key(harness_key)
-    owning_dir = _owning_session_dir(normalized, session_directory)
+    enclosing_dir = _enclosing_session_dir(session_directory)
     pool = describe_session_oauth_pool(normalized, session_directory, home=home)
-    _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
+    clean_group, clean_agent, base_agent, base_full = normalize_member_base_seat(
+        workgroup_name, agent_name
+    )
     selector = (
         f"{node_label.strip().lower()}:{base_full}"
         if (node_label and node_label.strip())
@@ -1404,16 +1428,28 @@ def _set_session_seat_assignment(
     )
     assignments = dict(pool.assignments)
     if profile_id is None:
-        assignments.pop(selector, None)
-        assignments.pop(base_full, None)
+        scope_prefix = f"{enclosing_dir.name.lower()}:"
+        exact_full = f"{clean_group}/{clean_agent}" if clean_group else clean_agent
+        for candidate_key in (
+            selector,
+            base_full,
+            exact_full,
+            base_agent,
+            clean_agent,
+            f"{scope_prefix}{base_full}",
+            f"{scope_prefix}{exact_full}",
+            f"{scope_prefix}{selector}",
+        ):
+            assignments.pop(candidate_key, None)
     else:
         assignments[selector] = profile_id
     deferred = bool(defer_if_mid_conversation and base_full in pool.seat_leases)
     snapshot = _configure_session_oauth_profiles(
         normalized,
-        owning_dir,
+        enclosing_dir,
         assignments=assignments,
         defer_lease_rebind_seats=(base_full,) if deferred else (),
+        sync_coupled_sessions=False,
         home=home,
     )
     if not deferred and profile_id is not None:
@@ -1505,18 +1541,23 @@ def apply_cli_session_account_profiles(
 
 
 def export_session_account_profile_specs(
-    session_directory: Path, *, fallback_specs: Sequence[str] = (), home: Path | None = None
+    session_directory: Path,
+    *,
+    fallback_specs: Sequence[str] = (),
+    include_assignments: bool = True,
+    home: Path | None = None,
 ) -> tuple[str, ...]:
     output: list[str] = []
     for harness in _HARNESS_ORDER:
         pool = describe_session_oauth_pool(harness, session_directory, home=home)
-        if not pool.restrict_profiles and not pool.assignments:
+        if not pool.restrict_profiles and (not include_assignments or not pool.assignments):
             continue
         short_name = _SHORT_HARNESS[harness]
         for profile_id in pool.configured_profile_ids:
             output.append(f"{short_name}:{profile_id}")
-        for seat, profile_id in sorted(pool.assignments.items()):
-            output.append(f"{short_name}:{seat}={profile_id}")
+        if include_assignments:
+            for seat, profile_id in sorted(pool.assignments.items()):
+                output.append(f"{short_name}:{seat}={profile_id}")
     return tuple(output) if output else tuple(fallback_specs)
 
 
@@ -1529,16 +1570,22 @@ def seed_child_session_oauth_profiles(
     home: Path | None = None,
 ) -> dict[str, tuple[str, ...]]:
     seeded: dict[str, tuple[str, ...]] = {}
+    child_prefix = f"{child_session_directory.expanduser().resolve().name.lower()}:"
     for harness in _HARNESS_ORDER:
         parent_pool = describe_session_oauth_pool(harness, parent_session_directory, home=home)
-        if parent_pool.restrict_profiles or parent_pool.assignments:
+        scoped_child_assignments = {
+            stripped: profile_id
+            for key, profile_id in parent_pool.assignments.items()
+            if key.startswith(child_prefix) and (stripped := key.removeprefix(child_prefix).strip())
+        }
+        if parent_pool.restrict_profiles or scoped_child_assignments:
             _configure_session_oauth_profiles(
                 harness,
                 child_session_directory,
                 enabled_profile_ids=(
                     parent_pool.configured_profile_ids if parent_pool.restrict_profiles else None
                 ),
-                assignments=parent_pool.assignments or None,
+                assignments=scoped_child_assignments or None,
                 sync_coupled_sessions=False,
                 home=home,
             )
@@ -1557,6 +1604,16 @@ def seed_child_session_oauth_profiles(
 # -------------------------------------------------------------------------
 # Dual-layer RSI coupled session discovery & compact internal helpers
 # -------------------------------------------------------------------------
+
+
+def _enclosing_session_dir(session_directory: Path) -> Path:
+    """Return the enclosing session root walking up `subworkflows/` without crossing outer RSI links."""
+    current = session_directory.expanduser().resolve()
+    for _ in range(4):
+        if current.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+            break
+        current = current.parent.parent
+    return current
 
 
 def _owning_session_dir(normalized: str, session_directory: Path) -> Path:
@@ -1618,7 +1675,7 @@ def _coupled_session_dirs(session_directory: Path) -> tuple[Path, ...]:
 
 def _locate_pool_payloads(
     normalized: str, session_directory: Path
-) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None]:
+) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None, Mapping[str, object] | None]:
     candidates = _candidate_session_harness_dirs(normalized, session_directory)
     # Seat leases are strictly local to `session_directory` (`candidates[0]`) so coupled
     # outer/inner RSI sessions and subworkflows never inherit or overwrite each other's leases.
@@ -1631,6 +1688,29 @@ def _locate_pool_payloads(
         )
         else None
     )
+    # Seat assignments are strictly isolated to the enclosing session (subworkflows inherit their
+    # enclosing session's pins, while coupled outer/inner RSI sessions never leak or resurrect pins).
+    enclosing_harness_dir = _session_harness_dir(
+        normalized, _enclosing_session_dir(session_directory)
+    )
+    raw_assignments = (
+        enclosing_doc
+        if isinstance(
+            enclosing_doc := read_stat_cached_json(
+                enclosing_harness_dir / _SESSION_OAUTH_PROFILES_FILENAME
+            ),
+            Mapping,
+        )
+        else None
+    )
+    if (
+        (raw_assignments is None or "assignments" not in raw_assignments)
+        and candidates
+        and candidates[0] != enclosing_harness_dir
+        and raw_leases is not None
+        and "assignments" in raw_leases
+    ):
+        raw_assignments = raw_leases
     docs = [
         doc
         for harness_dir in candidates
@@ -1639,11 +1719,19 @@ def _locate_pool_payloads(
             Mapping,
         )
     ]
-    raw_policy = next(
-        (doc for doc in reversed(docs) if "enabled_profiles" in doc or "assignments" in doc),
-        docs[-1] if docs else None,
-    )
-    return (raw_policy, raw_leases)
+    enabled_docs = [
+        (idx, doc)
+        for idx, doc in enumerate(docs)
+        if "enabled_profiles" in doc
+    ]
+    if enabled_docs:
+        raw_policy = max(
+            enabled_docs,
+            key=lambda item: (_opt_float(item[1].get("pool_configured_at")) or 0.0, item[0]),
+        )[1]
+    else:
+        raw_policy = docs[-1] if docs else None
+    return (raw_policy, raw_assignments, raw_leases)
 
 
 def _match_profile(saved: Sequence[SavedAccountProfile], token: str) -> SavedAccountProfile | None:

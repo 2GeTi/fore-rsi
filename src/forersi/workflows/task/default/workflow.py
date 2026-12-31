@@ -1708,10 +1708,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
             experimenter_short = self._match_watchdog_experimenter_seat(target)
             if experimenter_short is not None:
-                slot_names_now = self.experiments.active_slot_agent_names()
-                if experimenter_short in slot_names_now:
+                if (
+                    worker_idx := self.experiments._worker_index_for_seat(experimenter_short)
+                ) is not None:
                     self.experiments._set_worker_saved_agent_name(
-                        slot_names_now.index(experimenter_short),
+                        worker_idx,
                         experimenter_short,
                     )
                 full_name = f"{EXPERIMENTERS_WORKGROUP_NAME}/{experimenter_short}"
@@ -2106,12 +2107,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return False
 
         exp_group = self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
-        slot_names_now = self.experiments.active_slot_agent_names()
-        if experimenter_short in self.experiments.saved_agent_names:
-            worker_idx = self.experiments.saved_agent_names.index(experimenter_short)
-        elif experimenter_short in slot_names_now:
-            worker_idx = slot_names_now.index(experimenter_short)
-        else:
+        worker_idx = self.experiments._worker_index_for_seat(experimenter_short)
+        if worker_idx is None:
             worker_idx = max(0, parse_member_seat_and_generation(experimenter_short)[1] - 1)
         next_exp_short = await asyncio.to_thread(
             retire_unspawned_member_onto_successor_seat,

@@ -1113,7 +1113,7 @@ async def stage_managed_inner_session_files(
         base_sub = resolve_coordinator_task_submission(
             inner_task_submission, submission_file, session_directory=workflow.session_directory
         )
-    elif explicit_task is None:
+    elif explicit_task is None or bool(workflow.checkpoint.staged_inner_roles):
         outer_sub = outer_rev.task_submission
         harness = canonical_harness_name(
             (fallback_cfg.harness if fallback_cfg else None)
@@ -1149,8 +1149,7 @@ async def stage_managed_inner_session_files(
             update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
         )
         roles.setdefault("Checker", [chk])
-        if outer_sub.constraints.resources.experiment_resources.units:
-            roles.setdefault("Experimenter", [alloc.model_copy()])
+        roles.setdefault("Experimenter", [alloc.model_copy()])
         roles = _zero_inner_watchdog_roles(roles, fallback_alloc=alloc)
         base_sub = outer_sub.model_copy(
             update={"agent_team": outer_sub.agent_team.model_copy(update={"roles": roles})}

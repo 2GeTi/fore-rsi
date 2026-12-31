@@ -72,6 +72,8 @@ __all__ = [
     "CODEX_SPARK_TIER_TOKENS",
     "GEMINI_FLASH_TIER_TOKENS",
     "GENERIC_QUOTA_EXCEEDED_RE",
+    "HEAVY_ACTIVE_BURN_REFRESH_SECONDS",
+    "HEAVY_ACTIVE_BURN_SEAT_THRESHOLD",
     "INVALID_API_KEY_RE",
     "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
@@ -81,6 +83,7 @@ __all__ = [
     "ProfileRunwayAssessment",
     "QuotaReading",
     "QuotaWindowPolicy",
+    "active_profile_weighted_loads",
     "classify_harness_model_quota_family",
     "classify_profile_quota_or_auth_fault",
     "clear_profile_quota_exhaustion",
@@ -134,6 +137,9 @@ CACHE_SECONDS = 300.0
 _CACHE_JITTER_RANGE: tuple[float, float] = (0.85, 1.20)
 _ACTIVE_BURN_REFRESH_SECONDS = 480.0
 _ACTIVE_BURN_REFRESH_JITTER_RANGE: tuple[float, float] = (0.80, 1.25)
+HEAVY_ACTIVE_BURN_SEAT_THRESHOLD = 10.0
+HEAVY_ACTIVE_BURN_REFRESH_SECONDS = 210.0
+_HEAVY_ACTIVE_BURN_JITTER_RANGE: tuple[float, float] = (0.86, 1.14)
 _URGENT_SHORT_IGNITION_SLACK_SECONDS = 21_600.0
 _DESKTOP_SHORT_WINDOW_BUFFER_PERCENT = 20.0
 _DEPLETED_PCT = 0.5
@@ -1290,19 +1296,28 @@ def should_refresh_active_burn_snapshot(
     is_actively_occupied: bool,
     now: float,
     min_checked_at: float = 0.0,
+    active_weighted_load: float = 0.0,
 ) -> bool:
     """Decide whether a quota snapshot needs a jittered refresh (#47 active-burn guard)."""
     if snapshot is None:
         return True
     if min_checked_at > 0.0:
         return snapshot.checked < min_checked_at
-    if now < _effective_next_probe_after(snapshot):
-        return False
     if any(
         r.resets_at is not None and snapshot.checked < r.resets_at <= now for r in snapshot.readings
     ):
         return True
-    if is_actively_occupied:
+    if active_weighted_load >= HEAVY_ACTIVE_BURN_SEAT_THRESHOLD:
+        heavy_ttl = _compute_jittered_ttl_seconds(
+            snapshot.account,
+            snapshot.checked,
+            base_seconds=HEAVY_ACTIVE_BURN_REFRESH_SECONDS,
+            jitter_range=_HEAVY_ACTIVE_BURN_JITTER_RANGE,
+        )
+        return (now - snapshot.checked) >= heavy_ttl
+    if now < _effective_next_probe_after(snapshot):
+        return False
+    if is_actively_occupied or active_weighted_load > 0.0:
         ttl = _compute_jittered_ttl_seconds(
             snapshot.account,
             snapshot.checked,
@@ -1320,6 +1335,7 @@ def should_probe_profile_quota(
     active_profile_ids: Collection[str],
     now: float,
     min_checked_at: float = 0.0,
+    active_profile_loads: Mapping[str, float] | None = None,
     home: Path | None = None,
 ) -> bool:
     """Public high-level helper for `quota_monitor.py`: decide whether `profile` needs a live probe."""
@@ -1330,11 +1346,17 @@ def should_probe_profile_quota(
         expected_key=profile.quota_account_key or None,
         home=home,
     )
+    weighted_load = (
+        float(active_profile_loads.get(profile.profile_id, 0.0))
+        if active_profile_loads is not None
+        else 0.0
+    )
     return should_refresh_active_burn_snapshot(
         raw_snap,
-        is_actively_occupied=(profile.profile_id in active_profile_ids),
+        is_actively_occupied=(profile.profile_id in active_profile_ids or weighted_load > 0.0),
         now=now,
         min_checked_at=min_checked_at,
+        active_weighted_load=weighted_load,
     )
 
 
@@ -2060,15 +2082,31 @@ def _read_live_occupancy_entries(
     }
 
 
+def active_profile_weighted_loads(
+    harness_key: str, *, home: Path | None = None
+) -> dict[str, float]:
+    """Return `{profile_id: weighted_seat_load}` from live `active_occupancy.json` entries."""
+    loads: dict[str, float] = {}
+    for entry in _read_live_occupancy_entries(harness_key, home=home).values():
+        if not (profile_id := str(entry.get("profile_id") or "").strip()):
+            continue
+        raw_weight = entry.get("weight")
+        weight = (
+            float(raw_weight)
+            if isinstance(raw_weight, int | float)
+            and not isinstance(raw_weight, bool)
+            and float(raw_weight) > 0.0
+            else 1.0
+        )
+        loads[profile_id] = loads.get(profile_id, 0.0) + weight
+    return loads
+
+
 def list_actively_occupied_profile_ids(
     harness_key: str, *, home: Path | None = None
 ) -> frozenset[str]:
     """Return actively occupied profile IDs from `active_occupancy.json` (used by `quota_monitor.py`)."""
-    return frozenset(
-        profile_id
-        for entry in _read_live_occupancy_entries(harness_key, home=home).values()
-        if (profile_id := str(entry.get("profile_id") or "").strip())
-    )
+    return frozenset(active_profile_weighted_loads(harness_key, home=home))
 
 
 def _min_deadline(first: int | float | None, second: float | None) -> float | None:

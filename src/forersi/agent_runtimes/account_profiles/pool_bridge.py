@@ -503,7 +503,11 @@ def apply_account_pool_action(
         )
         return (True, deferred, len(pool.enabled_profiles))
     if action == "clear_seat_assignments" and harness in ISOLATED_PROFILE_HARNESSES:
-        pool = _configure_session_oauth_profiles(harness, owning_dir, assignments={})
+        for coupled_dir in _coupled_session_dirs(owning_dir):
+            _configure_session_oauth_profiles(
+                harness, coupled_dir, assignments={}, sync_coupled_sessions=False
+            )
+        pool = describe_session_oauth_pool(harness, owning_dir)
         return (True, False, len(pool.enabled_profiles))
     if action == "set_membership_expiry" and harness in ISOLATED_PROFILE_HARNESSES:
         updated = set_profile_membership_expiry(
@@ -863,7 +867,7 @@ def _snapshot_remote_account_pools(
                         harness,
                         error,
                     )
-    snapshot = load_account_pool_snapshot(session_directory, target_harness=target_harness)
+    snapshot = load_account_pool_snapshot(session_directory, target_harness=None)
     dumped = snapshot.model_dump(
         mode="json",
         exclude={"harnesses": {"__all__": {"profiles": {"__all__": {"config_directory"}}}}},
@@ -1321,7 +1325,7 @@ def _discover_session_seat_bindings(
                 inactive_all=inactive_all,
             )
             assigned_id = match_seat_assignment(
-                pool.assignments,
+                scope_pool.assignments,
                 clean_group=workgroup,
                 clean_agent=active_agent.lower(),
                 base_agent=base_agent,
