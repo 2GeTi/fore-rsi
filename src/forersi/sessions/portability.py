@@ -204,6 +204,15 @@ def _rebase_relocated_session_directory_status(
     if not record_file.is_file():
         return False, True
 
+    from forersi.sessions.location import live_foreign_host_heartbeat
+
+    if not force and (foreign := live_foreign_host_heartbeat(session_root)) is not None:
+        raise RuntimeError(
+            f"Session {session_root.name!r} is actively running on host {foreign[0]!r} "
+            f"(pid={foreign[1]}); stop it there before rebasing or resuming from "
+            f"{current_host_name()!r}."
+        )
+
     marker_file = runtime_dir / HOST_LOCATION_MARKER_NAME
     host_id = f"{current_host_name()}:{session_root}"
     prior_marker: str | None = None

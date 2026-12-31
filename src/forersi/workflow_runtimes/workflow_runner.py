@@ -27,14 +27,17 @@ from forersi.config import (
 )
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
+    clear_host_heartbeat,
     is_directory_usable_for_cache,
     is_foreign_os_path,
     is_inside,
     is_relocated_session_directory,
+    live_foreign_host_heartbeat,
     read_session_workflow_record,
     rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
+    write_host_heartbeat,
 )
 from forersi.sessions.portability import (
     rebase_relocated_session_directory,
@@ -774,6 +777,11 @@ class WorkflowRunner:
             recorded_state = WorkflowState(record["state"])
             if is_ssh_mirror:
                 session["state"] = recorded_state.value
+            elif (
+                recorded_state == WorkflowState.RUNNING
+                and live_foreign_host_heartbeat(session_directory) is not None
+            ):
+                session["state"] = WorkflowState.RUNNING.value
             elif relocated:
                 session["state"] = (
                     WorkflowState.STOPPED.value
@@ -1789,6 +1797,20 @@ class WorkflowRunner:
         had_terminal_socket = bool(workspace_id) and terminal_socket.exists()
         self.workflow._expected_terminal_socket = terminal_socket if had_terminal_socket else None
         host_pid = process.pid
+        session_directory = self.workflow.session_directory
+        if (foreign := live_foreign_host_heartbeat(session_directory)) is not None:
+            raise RuntimeError(
+                f"Session {self.session_name!r} is already running on host {foreign[0]!r} "
+                f"(pid={foreign[1]}); stop it there before starting another host."
+            )
+        process_created_at: float | None = None
+        with suppress(OSError, psutil.Error):
+            process_created_at = process.create_time()
+        write_host_heartbeat(
+            session_directory,
+            pid=host_pid,
+            process_created_at=process_created_at,
+        )
         workflow = asyncio.create_task(self.workflow.run(workspace_id))
         workflow_cancel_sent = False
 
@@ -1801,6 +1823,7 @@ class WorkflowRunner:
 
         async def watch_host_lifecycle() -> None:
             ownership_deadline = monotonic() + 2.0
+            heartbeat_deadline = monotonic() + 10.0
             while True:
                 await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
                 if stop_request.is_file() or self.workflow.is_operator_host_stopping():
@@ -1818,6 +1841,13 @@ class WorkflowRunner:
                     cancel_workflow_once()
                     return
                 now = monotonic()
+                if now >= heartbeat_deadline:
+                    heartbeat_deadline = now + 10.0
+                    write_host_heartbeat(
+                        session_directory,
+                        pid=host_pid,
+                        process_created_at=process_created_at,
+                    )
                 if now < ownership_deadline:
                     continue
                 ownership_deadline = now + 2.0
@@ -1874,6 +1904,7 @@ class WorkflowRunner:
                         self.workflow.mark_host_cancelled()
                     cancel_workflow_once()
             self.workflow._expected_terminal_socket = None
+            clear_host_heartbeat(session_directory, pid=host_pid)
 
         workflow_error = None if workflow.cancelled() else workflow.exception()
         if workflow_error is not None:

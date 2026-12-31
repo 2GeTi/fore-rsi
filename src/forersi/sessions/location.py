@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Collection, Mapping
 from contextlib import closing, suppress
 from pathlib import Path
@@ -26,6 +27,8 @@ from forersi.utils.paths import (
 
 __all__ = [
     "CONTEXT_SCOPE_ROOT_ENV",
+    "HOST_HEARTBEAT_NAME",
+    "HOST_HEARTBEAT_TTL_SECONDS",
     "HOST_LOCATION_MARKER_NAME",
     "PORTABLE_ACTIVE_WORKFLOW_DIR_NAME",
     "PORTABLE_BASELINE_META_NAME",
@@ -35,6 +38,7 @@ __all__ = [
     "SESSION_CWDS_DIR_NAME",
     "STARTER_CWD_DIR_NAME",
     "cleanup_session_agent_working_directories",
+    "clear_host_heartbeat",
     "current_host_name",
     "detect_unmarked_session_relocation",
     "discover_managed_inner_session_dirs",
@@ -47,6 +51,7 @@ __all__ = [
     "is_relocated_session_directory",
     "is_remote_ssh_mirror_directory",
     "is_valid_terminal_session_name",
+    "live_foreign_host_heartbeat",
     "looks_like_workflow_path_spec",
     "match_session_workspace_node_id",
     "owns_native_harness_storage",
@@ -64,9 +69,12 @@ __all__ = [
     "resolve_sibling_or_subworkflow_session_dir",
     "session_logical_name",
     "split_workflow_spec_class_suffix",
+    "write_host_heartbeat",
 ]
 
 CONTEXT_SCOPE_ROOT_ENV = "FORERSI_CONTEXT_SCOPE_ROOT"
+HOST_HEARTBEAT_NAME = ".host-heartbeat.json"
+HOST_HEARTBEAT_TTL_SECONDS = 35.0
 HOST_LOCATION_MARKER_NAME = ".host-location.json"
 PORTABLE_TASK_FILENAME = "source_task.md"
 PORTABLE_WORKFLOW_DIR_NAME = "portable_workflow"
@@ -77,6 +85,82 @@ SESSION_CWDS_DIR_NAME = "session-cwds"
 STARTER_CWD_DIR_NAME = "starter_cwd"
 _SAFE_SESSION_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WORKSPACES_SEGMENT_RE = re.compile(r"(?:^|[/\\])workspaces[/\\]([^/\\]+)$")
+
+
+def write_host_heartbeat(
+    session_directory: Path,
+    *,
+    pid: int,
+    process_created_at: float | None = None,
+) -> None:
+    """Publish a fresh host-liveness heartbeat so sibling NFS hosts distinguish live runs from copies."""
+    resolved = safe_expanduser(session_directory).resolve()
+    runtime_dir = resolved / WorkflowConfig.RUNTIME_DIR_NAME
+    payload: dict[str, object] = {
+        "host": current_host_name(),
+        "path": str(resolved),
+        "pid": int(pid),
+        "heartbeat_at": time.time(),
+    }
+    if process_created_at is not None:
+        payload["process_created_at"] = float(process_created_at)
+    with suppress(OSError):
+        write_private_text(
+            runtime_dir / HOST_HEARTBEAT_NAME,
+            json.dumps(payload, ensure_ascii=False) + "\n",
+        )
+
+
+def clear_host_heartbeat(session_directory: Path, *, pid: int | None = None) -> None:
+    """Remove `.host-heartbeat.json` cleanly on host exit when owned by `pid`."""
+    resolved = safe_expanduser(session_directory).resolve()
+    hb_path = resolved / WorkflowConfig.RUNTIME_DIR_NAME / HOST_HEARTBEAT_NAME
+    if not hb_path.is_file():
+        return
+    if pid is not None:
+        parsed = read_json_object(hb_path)
+        if parsed is not None and parsed.get("pid") not in (None, pid):
+            return
+    with suppress(OSError):
+        hb_path.unlink(missing_ok=True)
+
+
+def live_foreign_host_heartbeat(
+    session_directory: Path,
+    *,
+    ttl_seconds: float = HOST_HEARTBEAT_TTL_SECONDS,
+) -> tuple[str, int] | None:
+    """Return `(host, pid)` when a different NFS host holds a fresh heartbeat on this exact path."""
+    resolved = safe_expanduser(session_directory).resolve()
+    is_sub = resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    roots = (resolved, resolved.parent.parent) if is_sub else (resolved,)
+    local_host = current_host_name()
+    now = time.time()
+    for root in roots:
+        hb_path = root / WorkflowConfig.RUNTIME_DIR_NAME / HOST_HEARTBEAT_NAME
+        parsed = read_json_object(hb_path)
+        if parsed is None:
+            continue
+        remote_host = parsed.get("host")
+        remote_path = parsed.get("path")
+        remote_pid = parsed.get("pid")
+        if (
+            not isinstance(remote_host, str)
+            or not remote_host
+            or remote_host == local_host
+            or not isinstance(remote_path, str)
+            or remote_path != str(root)
+            or not isinstance(remote_pid, int)
+        ):
+            continue
+        hb_at = parsed.get("heartbeat_at")
+        fresh = isinstance(hb_at, (int, float)) and abs(now - float(hb_at)) <= ttl_seconds
+        if not fresh:
+            with suppress(OSError):
+                fresh = abs(now - hb_path.stat().st_mtime) <= ttl_seconds
+        if fresh:
+            return (remote_host, remote_pid)
+    return None
 
 
 def is_relocated_session_directory(
@@ -98,6 +182,8 @@ def is_relocated_session_directory(
     if is_remote_ssh_mirror_directory(resolved, eff_record) or is_remote_ssh_mirror_directory(
         root_session, root_record
     ):
+        return False
+    if live_foreign_host_heartbeat(resolved) is not None:
         return False
 
     host = current_host_name()

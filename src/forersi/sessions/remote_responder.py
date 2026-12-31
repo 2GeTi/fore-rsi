@@ -1557,12 +1557,48 @@ def _is_relocated_remote_dir(session_dir: Path, raw_record: Mapping[str, object]
     return False
 
 
+def _live_foreign_host_heartbeat(session_dir: Path, *, ttl_seconds: float = 35.0) -> bool:
+    resolved = session_dir.resolve()
+    is_sub = resolved.parent.name == "subworkflows"
+    roots = (resolved, resolved.parent.parent) if is_sub else (resolved,)
+    local_host = os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
+    now = time.time()
+    for root in roots:
+        hb_path = root / "runtime" / ".host-heartbeat.json"
+        parsed = _read_json(hb_path)
+        remote_host = parsed.get("host")
+        remote_path = parsed.get("path")
+        if (
+            not isinstance(remote_host, str)
+            or not remote_host
+            or remote_host == local_host
+            or not isinstance(remote_path, str)
+            or remote_path != str(root)
+        ):
+            continue
+        hb_at = parsed.get("heartbeat_at")
+        if isinstance(hb_at, (int, float)) and abs(now - float(hb_at)) <= ttl_seconds:
+            return True
+        try:
+            if abs(now - hb_path.stat().st_mtime) <= ttl_seconds:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _reconcile_record(
     raw: Mapping[str, object], *, session_directory: Path | None
 ) -> tuple[dict[str, object], str, bool]:
     rec = dict(raw)
     raw_state = str(rec.get("state") or "")
-    if session_directory is not None and _is_relocated_remote_dir(session_directory, rec):
+    if (
+        session_directory is not None
+        and raw_state == "running"
+        and _live_foreign_host_heartbeat(session_directory)
+    ):
+        eff_state, standby = "running", False
+    elif session_directory is not None and _is_relocated_remote_dir(session_directory, rec):
         if session_directory.parent.name != "subworkflows":
             rec["session_name"] = session_directory.name
         eff_state, standby = ("stopped" if raw_state == "running" else raw_state), False
