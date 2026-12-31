@@ -439,7 +439,7 @@ forersi resume --session /data/runs/sglang-round1
 
 - Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时纠偏或重开。
 - Watchdog 周期反思：每满 `watchdog_reflection_interval` 周期（默认 5 轮，0 为关闭，可动态调整并同步至 `rsi-default` 内层会话），对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
-- 实时知识整理：`sidecar-knowledge-live` 默认按任务时长与槽位数缩放结算批次（`2..max(6, explorer_slots)`）写入 `<session>/knowledge/`。提交前先过九小节结构、引用范围与 15 秒探针快检，再由 `sidecar-checker` 运行探针并独立审查差异，立即刷新 `explorations/exploration_map.md`。
+- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 结算后运行首轮整理，随后按新进展定时唤醒或响应队友消息。`knowledge-1` 在隔离的私有草稿目录（`runtime/workflow/draft/`）内修订卡片，校验路径与相对链接并重建各级 `index.md`，再原子发布到 `<session>/knowledge/`，由 `Watchdog` 异步对照原始证据抽查已发布卡片。
 - 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒（自包含或极短任务保持休眠），并在前沿停滞、探针连续证伪或收到 Coordinator / Watchdog 请求时再次拓荒（`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`，未全量评测先验在第 5、6 节注明）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 

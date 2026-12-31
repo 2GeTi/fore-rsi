@@ -17,7 +17,7 @@ Even with a sound ladder, naive FIFO queue execution wastes hardware in two addi
 
 ## Applicability
 
-Apply this ladder-sizing and queue-scheduling law whenever configuring `EvaluationLadder` [1] or custom batch evaluation drivers across distributed serving, ML training sweeps, compiler benchmark suites, scientific simulations, or database stress tests:
+Apply this ladder-sizing and queue-scheduling law whenever configuring ForeRSI's plain-code `Experimenter` harness (`ExperimenterDriver`, `ExperimentResultRecord`, and `submit_result` [1]) or custom batch evaluation drivers across distributed serving, ML training sweeps, compiler benchmark suites, scientific simulations, or database stress tests:
 
 ```text
 Measure (T_boot, T_screen, T_full, p_pass) --> Select 2-pass screen->full OR 1-pass progressive L2
@@ -28,7 +28,7 @@ Incoming queue (2-4 co-leased items)       --> Off-device <1s preflight bounce b
 
 - Tier 1 universal invariant core: the expected-cost crossover between two-pass screening and single-pass progressive early stopping, off-device preflight rejection of deterministic defects, hot-affinity peer clustering, and preserving completed independent condition measurements on early abort hold across every hardware platform and domain.
 - Tier 2 recalibrated parameters: measure startup latency $T_{\text{boot}}$, screen duration $T_{\text{screen}}$, full sweep duration $T_{\text{full}}$, historical pass rate $p_{\text{pass}}$, early-stop fraction $\gamma_{\text{abort}}$, and per-condition abort margins $\delta_{\text{abort}}$ (typically 2% to 3% looser than the candidate's target parent) directly from `#0` and early frontier logs.
-- Tier 3 runtime and harness constraints: milestone streaming early-stop requires emitting structured completion receipts (such as `milestones.jsonl` in `DeterministicEvalContract` [1]) after each independent sub-condition, and peer clustering requires a static compatibility oracle or topology matcher [1].
+- Tier 3 runtime and harness constraints: milestone streaming early-stop requires the evaluation script to emit structured completion receipts (recorded into `ExperimentResultRecord` via `submit_result` [1]) after each independent sub-condition, and peer clustering requires a static compatibility oracle or topology matcher.
 
 ## Principles and Analysis
 
@@ -67,7 +67,7 @@ When $W$ candidates sit queued for one exclusive evaluation unit, executing them
 
 ## Method and Implementation
 
-Implement funnel selection, off-device bouncing, affinity clustering, and progressive milestone early stopping directly inside the deterministic scheduler layer (`EvaluationLadder` and `DeterministicEvalContract` [1]) so evaluation hardware advances back-to-back without waiting on LLM orchestration turns between runs.
+Implement funnel selection, off-device bouncing, affinity clustering, and progressive milestone early stopping directly inside the plain-code evaluation harness orchestrated by `Experimenter` (`ExperimenterDriver`, `ExperimentResultRecord`, and `submit_result` [1]) so evaluation hardware advances back-to-back without waiting on LLM orchestration turns between runs.
 
 The companion directory records ForeRSI runtime coordinates in [code_refs.md](./adaptive-evaluation-ladders-and-affinity-queue-scheduling/code_refs.md) and a runnable sub-second verification probe in [verify_probe.py](./adaptive-evaluation-ladders-and-affinity-queue-scheduling/verify_probe.py). The core scheduler skeleton below implements both the ladder crossover decision and affinity-clustered wave ordering:
 
@@ -199,7 +199,7 @@ Successive Halving and Hyperband [4] formalize adaptive multi-fidelity resource 
 
 ## References
 
-- [1] ForeRSI Evaluation Ladder, Wave Co-Lease Scheduler, and Milestone Early-Stop (`EvaluationLadder` and `DeterministicEvalContract`). [shiweijiezero/fore-rsi@4a5743a5 (ladder.py)](https://github.com/shiweijiezero/fore-rsi/blob/4a5743a59be2a8ed30e496bcaa688728a176dceb/src/forersi/workflow_runtimes/evaluation/ladder.py)
+- [1] ForeRSI Plain-Code `Experimenter` Driver, `ExperimentResultRecord` Schema, and `submit_result` Tool (`ExperimenterDriver`, `ExperimentResultRecord`, and `submit_result`). [shiweijiezero/fore-rsi@06238944 (experimenter_driver.py)](https://github.com/shiweijiezero/fore-rsi/blob/06238944/src/forersi/workflows/task/default/experimenter_driver.py); [report.py](https://github.com/shiweijiezero/fore-rsi/blob/06238944/src/forersi/workflow_runtimes/evaluation/report.py); [tools.py](https://github.com/shiweijiezero/fore-rsi/blob/06238944/src/forersi/workflows/task/default/tools.py)
 - [2] Ian Waudby-Smith and Aaditya Ramdas, "Estimating means of bounded random variables by betting," Journal of the Royal Statistical Society Series B, Vol. 86, No. 1, pp. 1-27 (2024). [arXiv:2006.04347](https://arxiv.org/abs/2006.04347); [DOI: 10.1093/jrsssb/qkad009](https://doi.org/10.1093/jrsssb/qkad009)
 - [3] ForeRSI Anytime-Valid Sequential Screening and Proxy Calibration Knowledge Card (`BettingConfidenceSequence`). [shiweijiezero/fore-rsi@4a5743a5 (anytime-valid-sequential-screening-and-proxy-calibration.md)](https://github.com/shiweijiezero/fore-rsi/blob/4a5743a59be2a8ed30e496bcaa688728a176dceb/knowledge/general/research-and-learning/anytime-valid-sequential-screening-and-proxy-calibration.md)
 - [4] Lisha Li, Kevin Jamieson, Giulia DeSalvo, Afshin Rostamizadeh, and Ameet Talwalkar, "Hyperband: A Novel Bandit-Based Approach to Hyperparameter Optimization," Journal of Machine Learning Research, Vol. 18, No. 185, pp. 1-52 (2018). [arXiv:1603.06560](https://arxiv.org/abs/1603.06560)

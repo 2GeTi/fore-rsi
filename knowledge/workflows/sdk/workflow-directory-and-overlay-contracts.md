@@ -139,7 +139,7 @@ This contract reflects the production loader and overlay compiler in ForeRSI [1,
 
 ### Baseline Credibility and Conditional Premises
 
-Sub-millisecond fault rollback relies on delegated hooks behaving as pure validators over submission payloads and read-only session state. Swapping the active overlay reference back to the prior snapshot reverts Python hooks and template directories instantaneously, yet it cannot undo external filesystem mutations if a custom validator wrote directly into the inner `shared/` directory or mutated `lineage.sqlite3` before raising an exception. Keep validation hooks side-effect-free on disk.
+Sub-millisecond fault rollback relies on delegated hooks behaving as pure validators over submission payloads and read-only session state. Swapping the active overlay reference back to the prior snapshot reverts Python hooks and template directories instantaneously, yet it cannot undo external filesystem mutations if a custom validator wrote directly into session-root briefs, `runtime/messages/`, `workspaces/`, `artifacts/`, or mutated `lineage.sqlite3` before raising an exception. Keep validation hooks side-effect-free on disk.
 
 ## Results and Boundaries
 
@@ -159,7 +159,7 @@ Writing `{% extends "explorer/select_direction.j2" %}` inside a candidate prompt
 
 ### Ghost-Editing Inner Session Files Outside the Candidate Package
 
-Manually patching inner `shared/` scripts from an outer optimization seat makes a candidate appear effective during one run while failing to reproduce when launched standalone via `forersi --workflow <dir>` [4]. Package every reusable workflow change inside the candidate directory itself.
+Manually patching session-root briefs, `runtime/messages/`, or files inside `workspaces/` and `artifacts/` from an outer optimization seat makes a candidate appear effective during one run while failing to reproduce when launched standalone via `forersi --workflow <dir>` [4]. Package every reusable workflow change inside the candidate directory itself.
 
 ## Related Work
 

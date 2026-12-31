@@ -15,7 +15,7 @@ The first failure is the Collector's Fallacy and source-bound diary sprawl. As A
 
 The second failure is the current-state adjudication gap under evolving evidence. Evaluating frontier LLMs and external memory frameworks such as LightMem, Zep, Mem0, and A-mem on the 2026 `STALE` benchmark [4] revealed that when new empirical observations implicitly invalidate an older belief, append-oriented memory stores retrieve the new evidence in top-20 results 77.5% of the time yet update only 3.3% of invalidated old entries at write time. Because stale and updated claims coexist without write-time adjudication, downstream agents fail 99.0% of adversarial premise-resistance checks and 78.6% of implicit policy-adaptation tasks [4, 6].
 
-The third failure is collateral invalidation paired with single-host over-narrowing. In bi-temporal knowledge graphs such as Zep/Graphiti [5], broad semantic-similarity judges can retire valid orthogonal facts that merely share an entity with an updated fact. Conversely, when curating empirical breakthroughs from one hardware cluster, opportunistic summarizers often paste the single session's machine SKU straight into the card's applicability scope, hiding universal algebraic or systems invariants from future sessions running on different accelerators or sibling frameworks. High-signal knowledge engineering requires exact criteria governing card granularity, three-tier cross-platform applicability scoping, and premise-scoped write-time belief revision.
+The third failure is collateral invalidation paired with single-host over-narrowing. In bi-temporal knowledge graphs such as Zep/Graphiti [5], broad semantic-similarity judges can retire valid orthogonal facts that merely share an entity with an updated fact. Conversely, pasting a single session's machine SKU into a card's applicability scope hides universal invariants from future sessions on different accelerators or frameworks. High-signal curation requires exact rules for card granularity, three-tier cross-platform scoping, and premise-scoped write-time revision.
 
 ## Applicability
 
@@ -30,7 +30,7 @@ Verified finding --> Invariant-coupling modularity check (Merge vs Split vs Skip
 Apply this discipline across machine learning pipelines, GPU and distributed serving kernels, compiler or quantum rewrites, and Web or database architectures:
 - Tier 1 universal core: invariant-coupling modularity, separation of empirical provenance from parameterized invariants, and dependency-propagated belief revision hold across every domain and storage layout.
 - Tier 2 recalibrated parameters: tune state-coupling merge thresholds $\kappa_{\text{merge}}$ and domain-specific probe tolerances to your package's module granularity.
-- Tier 3 target-specific constraints: Markdown section headings and relative-link syntax follow ForeRSI's nine-section `validate_knowledge_tree` validator. When a batch of failed trials contains only unmotivated hyperparameter jitter with zero generalizable mechanism and zero counter-evidence against existing cards, execute a clean no-op rather than forcing low-signal entries into the index.
+- Tier 3 target-specific constraints: Markdown section headings and relative-link syntax follow ForeRSI's nine-section `validate_knowledge_tree` validator. Keep living `knowledge/` focused on verified positive mechanisms, hard environment or verifier invariants, and high-leverage external leads rather than node-by-node retirement obituaries. Exclude unverified pre-commit no-code dead thoughts completely, and execute a clean no-op when a batch of retired trials contains only local jitter with zero generalizable mechanism or counter-evidence against existing cards.
 
 ## Principles and Analysis
 
@@ -63,7 +63,7 @@ Here $C_k$ is the core causal mechanism and mathematical invariant in Sections 3
 
 Following the `STALE` implicit-conflict taxonomy [4] and `ExpeL` dynamic rule maintenance [3], new primary evidence $e_{\text{new}}$ observed in regime $A_{\text{obs}}$ triggers two distinct write-time revision paths:
 
-- Type-I Direct Revision (Core Disproof versus Auxiliary Boundary Narrowing): When $e_{\text{new}}$ contradicts card $k$'s predicted payoff on $C_k$ inside regime $A_{\text{obs}} \subseteq A_k$, test whether $C_k$ itself is algebraically or physically unsound across all regimes ($A_k \setminus A_{\text{obs}} = \emptyset$). If $C_k$ is globally false, such as an algebraic bug or data-leakage illusion, delete (`rm`) card $k$ immediately. If $C_k$ remains valid on $A_k \setminus A_{\text{obs}}$, narrow $A_k \leftarrow A_k \setminus A_{\text{obs}}$ in place inside Sections 2 and 6 while leaving orthogonal cards $k' \in \mathcal{K}$ with $C_{k'} \ne C_k$ untouched to prevent collateral invalidation [5].
+- Type-I Direct Revision (Core Disproof versus Scope-Bound Narrowing): When $e_{\text{new}}$ contradicts card $k$'s predicted payoff on $C_k$ inside regime $A_{\text{obs}} \subseteq A_k$, first classify whether the failure stems from an environment or verifier invariant (hardware physics, dataset split, API contract, or grading rule that applies to every candidate) or from an architecture or shell-scoped failure boundary (a defect or coupling tied to a tested shell such as `#0`'s legacy codebase that does not constrain a clean-slate redesign). If $C_k$ is globally false across all regimes ($A_k \setminus A_{\text{obs}} = \emptyset$, such as an algebraic bug or leakage illusion), delete (`rm`) card $k$ immediately. If $C_k$ remains valid on $A_k \setminus A_{\text{obs}}$, narrow $A_k \leftarrow A_k \setminus A_{\text{obs}}$ in place inside Sections 2 and 6 with the exact scope tag (environment invariant versus tested shell) while leaving orthogonal cards $k' \in \mathcal{K}$ with $C_{k'} \ne C_k$ untouched to prevent collateral invalidation [5].
 - Type-II Dependency-Propagated Revision: Whenever card $u$ is deleted or narrowed to $A_u'$, traverse every dependent card $v$ carrying $u \in D_v$ through relative `../<category>/<slug>.md` links in the same turn, constraining $A_v \leftarrow A_v \cap A_u'$ or replacing broken links so zero orphan references or implicit contradictions remain on disk [4].
 
 ### Separating Bounded Section-5 Provenance From Three-Tier Applicability Scoping
@@ -78,9 +78,9 @@ Here $P_{\text{meas}}$ denotes the bounded empirical provenance recorded strictl
 
 Sections 2 (`Applicability`) and 6 (`Results and Boundaries`) then stratify $A_k$ into three explicit tiers:
 
-1. Tier 1 universal invariant domain ($A_{\text{univ}}$): state which algebraic, statistical, or systems law holds across hardware vendors (such as NVIDIA CUDA, AMD ROCm, and Muxi MACA), across serving or training frameworks (such as SGLang, vLLM, and TensorRT-LLM), or across isomorphic systems problems.
-2. Tier 2 recalibrated parameter layer ($\Theta_{\text{recal}}$): list which quantitative thresholds, tile shapes, or crossover batch sizes depend on $\theta$ and must be re-calibrated via a sub-15-second local probe when migrating to new hardware or scales.
-3. Tier 3 vendor, compiler, or version-specific constraints ($A_{\text{vendor}}$): isolate genuine single-vendor ISA instructions, driver allocator quirks, or framework version defects (naming a single vendor SKU in the card title and Tier-1 lead only when the entire card addresses a vendor-exclusive quirk).
+1. Tier 1 universal invariant domain ($A_{\text{univ}}$): state which algebraic, statistical, or systems law holds across vendors (CUDA, ROCm, MACA), sibling frameworks (SGLang, vLLM, TensorRT-LLM), or isomorphic problems.
+2. Tier 2 recalibrated parameter layer ($\Theta_{\text{recal}}$): list thresholds, tile shapes, or crossover batch sizes that depend on $\theta$ and require a sub-15-second local probe on new hardware or scales.
+3. Tier 3 vendor or version-specific constraints ($A_{\text{vendor}}$): isolate genuine single-vendor ISA instructions, driver quirks, or framework version defects, naming a vendor SKU in the title only when the entire card targets a vendor-exclusive quirk.
 
 ## Method and Implementation
 
@@ -97,7 +97,7 @@ Match Section 4 and optional `<category>/<slug>/` companion files to each domain
 
 ### Reference Granularity, Three-Tier Scoping, and Belief-Revision Engine
 
-The companion directory packages the invariant-coupling granularity classifier, three-tier cross-platform scoping auditor, and dependency-aware belief-revision engine in [knowledge_evolution.py](./atomic-knowledge-synthesis-and-dependency-aware-belief-revision/knowledge_evolution.py) alongside its `STALE` and SKU-over-narrowing falsification probe in [verify_probe.py](./atomic-knowledge-synthesis-and-dependency-aware-belief-revision/verify_probe.py):
+The companion directory packages the invariant-coupling granularity classifier, three-tier cross-platform scoping auditor (`ThreeTierApplicabilityScope`, `audit_applicability_scoping`), and dependency-aware belief-revision engine (`KnowledgeCardRecord`, `adjudicate_counterevidence_at_write_time`) in [knowledge_evolution.py](./atomic-knowledge-synthesis-and-dependency-aware-belief-revision/knowledge_evolution.py) alongside its `STALE` and SKU-over-narrowing falsification probe in [verify_probe.py](./atomic-knowledge-synthesis-and-dependency-aware-belief-revision/verify_probe.py). The core write-time adjudicator below narrows or deletes invalidated regimes and propagates Type-II dependency updates in place without collateral sibling loss:
 
 ```python
 from __future__ import annotations
@@ -107,44 +107,13 @@ from dataclasses import dataclass, replace
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeCardRecord:
-    """Structured Lakatos `(core, auxiliary_regimes, dependencies)` model of one 9-section card."""
+    """Lakatos `(core, auxiliary_regimes, dependencies)` model of one 9-section card."""
 
     slug: str
     core_invariant: str
     coupled_state_vars: frozenset[str]
     valid_regimes: frozenset[str]
     depends_on: frozenset[str] = frozenset()
-
-
-@dataclass(frozen=True, slots=True)
-class ThreeTierApplicabilityScope:
-    """Three-tier separation between universal invariants, recalibrated parameters, and quirks."""
-
-    universal_invariant_layer: str
-    recalibrated_parameters: frozenset[str]
-    vendor_specific_constraints: frozenset[str] = frozenset()
-    is_purely_vendor_specific_quirk: bool = False
-
-
-def audit_applicability_scoping(
-    *,
-    title_and_applicability_text: str,
-    section5_provenance_host: str,
-    scope: ThreeTierApplicabilityScope,
-) -> str:
-    """Reject both SKU-locked universal invariants and unparameterized universal claims."""
-    if scope.is_purely_vendor_specific_quirk:
-        return (
-            "valid_three_tier_scope"
-            if scope.vendor_specific_constraints
-            else "unparameterized_universal_claim"
-        )
-    host_token = section5_provenance_host.strip().lower()
-    if host_token and host_token in title_and_applicability_text.lower():
-        return "over_narrowed_to_provenance_host"
-    if not scope.universal_invariant_layer.strip() or not scope.recalibrated_parameters:
-        return "unparameterized_universal_claim"
-    return "valid_three_tier_scope"
 
 
 def adjudicate_counterevidence_at_write_time(
@@ -159,9 +128,7 @@ def adjudicate_counterevidence_at_write_time(
     if target_slug not in updated:
         return updated
     target = updated[target_slug]
-    remaining = (
-        frozenset() if core_globally_disproved else (target.valid_regimes - falsified_regimes)
-    )
+    remaining = frozenset() if core_globally_disproved else (target.valid_regimes - falsified_regimes)
     if not remaining:
         del updated[target_slug]
     else:
@@ -176,14 +143,14 @@ def adjudicate_counterevidence_at_write_time(
                 del updated[slug]
                 changed = True
                 continue
-            allowed = card.valid_regimes
+            allowed = set(card.valid_regimes)
             for dep in card.depends_on:
-                allowed = allowed & updated[dep].valid_regimes
+                allowed &= updated[dep].valid_regimes
             if not allowed:
                 del updated[slug]
                 changed = True
             elif allowed != card.valid_regimes:
-                updated[slug] = replace(card, valid_regimes=allowed)
+                updated[slug] = replace(card, valid_regimes=frozenset(allowed))
                 changed = True
     return updated
 ```
@@ -196,7 +163,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 knowledge/general/research-and-learning/atomic
 
 ## Experimental Setup
 
-Empirical benchmarks come from multi-turn agent memory consolidation and workflow induction evaluations. Wang et al. [2] evaluated `AWM` across Mind2Web cross-task and cross-website splits as well as WebArena live environments, ablating de-contextualized sub-routine induction against raw rule trajectories and noisy HTML state dumps in Tables 4 through 6. Zhao et al. [3] evaluated `ExpeL` dynamic insight consolidation across HotpotQA, ALFWorld, WebShop, and FEVER. The `STALE` benchmark [4] tested 400 implicit-conflict histories up to 150K tokens across Type-I co-referential and Type-II dependency-propagated updates, comparing frontier LLMs alongside LightMem, Zep [5], LiCoMemory, A-mem, and Mem0. Hu et al. [6] evaluated single-hop and multi-hop fact consolidation up to 262K tokens in `MemoryAgentBench`.
+Empirical benchmarks come from multi-turn agent memory consolidation evaluations. Wang et al. [2] tested `AWM` on Mind2Web cross-task/cross-website splits and WebArena, ablating abstract sub-routines against raw trajectories and noisy HTML dumps (Tables 4-6). Zhao et al. [3] evaluated `ExpeL` across HotpotQA, ALFWorld, WebShop, and FEVER. The `STALE` benchmark [4] tested 400 implicit-conflict histories up to 150K tokens across Type-I and Type-II updates against LightMem, Zep [5], LiCoMemory, A-mem, and Mem0, while Hu et al. [6] tested fact consolidation up to 262K tokens in `MemoryAgentBench`.
 
 ## Results and Boundaries
 
@@ -216,7 +183,11 @@ Atomicity stops helping if a single coupled state invariant is sliced across mul
 
 ### Narrowing Universal Invariants Into Single-Host Recipes in Applicability
 
-Recording an exact measurement cluster such as a 24-GPU Muxi C500X or 4-GPU Hopper setup in Section 5 is mandatory for empirical honesty, yet copying that single machine SKU into Section 2 (`Applicability`) hides universal invariants from sibling sessions. Laws such as interleaved context-parallel row-permutation invariance $(P X) W^\top = P (X W^\top)$, cross-stream piecewise graph-capture ordering for memory-pool reuse, late-bound rank dispatch in disaggregated serving, explicit `bfloat16` intermediate rounding in fused dynamic quantization to eliminate long-chain greedy 1-LSB divergence, low-batch memory-bandwidth amplification under redundant MoE expert replication, and recurrent state-slot caps on paged KV capacity hold across NVIDIA CUDA, AMD ROCm, and Muxi MACA as well as across SGLang, vLLM, and TensorRT-LLM. Parameterize wavefront width ($32$ versus $64$), compute-unit count, cache size, and ridge points in Sections 3 and 4, and write three-tier bounds in Sections 2 and 6 so cross-platform readers recognize transferability immediately.
+Recording an exact measurement cluster such as a 24-GPU Muxi C500X or 4-GPU Hopper setup in Section 5 is mandatory for empirical honesty, yet copying that single machine SKU into Section 2 (`Applicability`) hides universal invariants from sibling sessions. Laws such as row-permutation invariance $(P X) W^\top = P (X W^\top)$, piecewise graph-capture pool reuse, explicit `bfloat16` rounding for greedy parity, and recurrent state-slot caps hold across CUDA, ROCm, and MACA as well as SGLang, vLLM, and TensorRT-LLM. Parameterize wavefront width ($32$ versus $64$), compute-unit count, cache size, and ridge points in Sections 3 and 4, and write three-tier bounds in Sections 2 and 6 so cross-platform readers recognize transferability immediately.
+
+### Cataloging Node-by-Node Retirement Obituaries or Pre-Commit Dead Thoughts
+
+Turning `<session>/knowledge/` into a chronological graveyard of retired node IDs or recording unverified pre-commit no-code speculations crowds out verified positive mechanisms and external paradigm leads. Only distill a retired branch when it proves a reusable environment/verifier invariant or narrows a specific tested architecture/shell boundary; never log unexecuted no-code dead thoughts as settled knowledge.
 
 ### Appending New Cards Without Editing Superseded Sibling Cards
 

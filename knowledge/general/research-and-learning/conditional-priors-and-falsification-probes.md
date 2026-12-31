@@ -65,9 +65,14 @@ $$
 
 At modest pre-probe odds $R = 0.25$ against a strong frontier and moderate selection flexibility $u = 0.30$ with $\alpha = 0.05$ and $1 - \beta = 0.80$, $\mathrm{PPV}$ is only $0.391$. More than three out of five such literature claims fail to transfer. Running an unbiased paired probe locally drives $u_{\text{probe}} = 0$ and $\alpha_{\text{probe}} \le 0.01$ on your actual shapes before you invest in full integration.
 
-### Conditional Dead-End Representation
+### Conditional Dead-End Representation, Clean-Slate Rewrites, and Salvage Passes
 
-Never record a negative experiment as an unconditional ban. Store every rejected direction as a conditional record $(M, P_{\text{block}}, \Delta G_{\text{obs}})$ pairing the mechanism $M$ with its active physical blocker $P_{\text{block}}$ and observed delta $\Delta G_{\text{obs}}$. When a later hardware generation, library upgrade, or traffic shift invalidates $P_{\text{block}}$ and raises $\Delta G_{\text{net}}$ above $\epsilon_{\text{noise}}$, re-open $M$ immediately with a fresh 15-second probe.
+Never record a negative experiment as an unconditional ban, and never log unverified pre-commit no-code thoughts as settled dead ends. Store every verified negative finding as a scope-tagged conditional record $(M, P_{\text{block}}, \text{scope}, \Delta G_{\text{obs}})$ pairing mechanism $M$, active blocker $P_{\text{block}}$, and observed delta $\Delta G_{\text{obs}}$ with an explicit scope tag distinguishing two fundamentally different boundaries:
+
+1. Environment or verifier invariant: a hard hardware, dataset, protocol, or grading constraint that holds across every valid implementation.
+2. Architecture or shell-scoped failure boundary: a regression or coupling limit tied to a specific tested shell (such as `#0`'s legacy codebase or wrapper) that does not apply to orthogonal architectures or clean-slate redesigns.
+
+This boundary separation governs two high-yield recovery moves during iterative search. First, on tasks anchored to a heavy legacy `#0` codebase whose accumulated coupling inflates $c_{\text{tax}}$ or blocks structural changes, opening a clean-slate rewrite track (`parent=[]`) drops `#0`'s shell-scoped blockers while respecting every verified environment and verifier invariant. Second, when a promising high-ceiling branch fails evaluation because of a localized, fixable implementation defect (a wiring bug, shape guard, or edge case rather than physical disproof of $M$), run a single focused `revise` salvage round before retiring the branch; retire strictly when $M$'s core premise is physically disproved or the salvage round still misses the target boundary. When a later hardware generation, library upgrade, or clean-slate redesign removes $P_{\text{block}}$ and raises $\Delta G_{\text{net}}$ above $\epsilon_{\text{noise}}$, re-open $M$ immediately with a fresh 15-second probe.
 
 ## Method and Implementation
 
@@ -182,9 +187,9 @@ Reporting that a candidate sits 32.0% above initial baseline node 0 when the act
 
 Optimizing an isolated kernel probe while ignoring layout transposition or shared-cache contention produces local speedups that invert inside the full system, as seen in the +5.1 ms/step MoE graph regression on MiMo2.6 [5]. Include boundary strides, workspace limits, and fixed tax $c_{\text{tax}}$ inside the probe's cost formula.
 
-### Turning Conditional Failures Into Permanent Bans
+### Turning Shell-Scoped Failures Into Permanent Bans or Skipping One-Round Salvage
 
-Logging that persistent GEMM tiles regressed without recording that the trial ran at batch size 2 on a 40-SM GPU blinds future iterations when traffic shifts to batch size 128. Attach the exact blocking premise $P_{\text{block}}$ to every negative note so later passes know the exact condition that re-opens the route.
+Logging that persistent GEMM tiles regressed without recording that the trial ran at batch size 2 on a 40-SM GPU, or treating a coupling failure inside `#0`'s legacy shell as a universal environment invariant, blinds future iterations when traffic shifts or a clean-slate rewrite (`parent=[]`) removes `#0`'s shell constraints. Attach both the exact blocking premise $P_{\text{block}}$ and its scope (environment/verifier invariant versus tested architecture/shell) to every verified negative finding. Equally, do not immediately retire a promising high-ceiling branch that failed only from a localized fixable bug: give it one targeted `revise` salvage pass before retiring, and keep unverified pre-commit no-code speculations out of shared knowledge cards.
 
 ## Related Work
 

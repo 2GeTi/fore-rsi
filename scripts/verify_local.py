@@ -430,6 +430,7 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
             )
 
     violations.extend(check_spdx_headers(resolved_root))
+    violations.extend(check_packaged_knowledge_card_sizes(resolved_root))
     violations.extend(check_forbidden_matplotlib_imports(resolved_root))
     violations.extend(check_builtin_workflow_readmes(resolved_root))
     violations.extend(check_bilingual_counterparts(resolved_root))
@@ -438,6 +439,26 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
 
         for bundle in verify_all_builtin_workflows().values():
             violations.extend(bundle.violations)
+    return violations
+
+
+def check_packaged_knowledge_card_sizes(resolved_root: Path) -> list[str]:
+    """Enforce the 25 KiB UTF-8 byte cap on packaged `knowledge/` cards."""
+    max_card_bytes = 25 * 1024
+    kb_root = resolved_root / "knowledge"
+    if not kb_root.is_dir():
+        return []
+    violations: list[str] = []
+    for md_path in sorted(kb_root.rglob("*.md")):
+        if md_path.name in ("index.md", "code_refs.md", "README.md"):
+            continue
+        size = md_path.stat().st_size
+        if size > max_card_bytes:
+            rel = md_path.relative_to(resolved_root).as_posix()
+            violations.append(
+                f"Packaged knowledge card `{rel}` is {size} UTF-8 bytes (>{max_card_bytes} limit); "
+                "trim prose or move long snippets into companion `code_refs.md`."
+            )
     return violations
 
 
