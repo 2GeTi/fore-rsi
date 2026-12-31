@@ -38,9 +38,9 @@ __all__ = [
     "COLOR_SLATE",
     "STATUS_STYLES",
     "DisplayStatus",
-    "GainTier",
     "LiveItemSubphase",
     "PauseDiagnostic",
+    "bilingual_text",
     "classify_measurement_gain",
     "clean_model_label",
     "collect_session_account_peer_labels",
@@ -385,6 +385,11 @@ def resolve_node_display_color(
 
 def translate(text: str, language: UiLanguage) -> str:
     return ZH_TRANSLATIONS.get(text, text) if language == "zh" else text
+
+
+def bilingual_text(is_zh: bool, zh: str, en: str) -> str:
+    """Return `zh` when `is_zh` is True, otherwise `en`."""
+    return zh if is_zh else en
 
 
 def display_harness_badge(harness_name: str) -> str:
@@ -1293,31 +1298,20 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Details →": "详情 →",
     "{count} nodes": "共 {count} 个",
     "Node": "节点",
-    "Adopted {conditions}": "已采纳：{conditions}",
     "control #{source}": "对照 #{source}",
     "Experiment cleanup unconfirmed": "待确认资源清理",
     "Verify jobs stopped before reusing resources: {nodes}": "复用设备前请核实作业已停止并释放资源：{nodes}",
     "Cost & usage": "成本与用量",
-    "Pause checkpoint": "复盘暂停点",
     "Message space": "消息空间",
-    "Global shared": "全局共享",
     "Global messages": "全局消息",
     "Workgroup {name}": "同组可见：{name}",
     "Direct messages": "定向消息",
-    "Shared benchmarks": "基准与验证",
-    "Shared profiles": "性能画像",
-    "Shared tools": "共享工具",
-    "Shared simulators": "模拟与重放",
-    "Shared scripts": "运行脚本",
-    "Shared fixtures": "测试样本",
-    "Shared module {name}": "共享模块：{name}",
     "Team broadcast": "全局广播",
     "Group channel": "组内频道",
     "{count} msgs": "{count} 条消息",
     "latest {time}": "最新 {time}",
     "No messages in message space yet": "消息空间暂无内容",
     "Knowledge": "知识",
-    "Knowledge Index": "知识索引",
     "Knowledge pool": "知识池",
     "Session knowledge": "本场知识",
     "Mounted knowledge": "挂载知识包",
@@ -1342,7 +1336,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Unpriced": "未定价",
     "Total tokens": "总 Token",
     "Cache hit": "缓存命中率",
-    "cache": "缓存",
     "Active runtime": "活跃运行时长",
     "Experiment compute": "实验算力耗时",
     "{wall} ({units} unit-time)": "{wall}（设备单元时长 {units}）",
@@ -1396,7 +1389,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Review": "审查",
     "Reviewing": "审查中",
     "Running (est. {duration})": "实验中（预计 {duration}）",
-    "Adopted conditions": "采纳工况",
     "Reusable contributions": "可复用产出",
     "Mechanism family": "机制类别",
     "External references": "外部引用",
@@ -1444,8 +1436,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Verified T{turn}": "第 {turn} 轮已核验",
     "Checker verified": "审查已核验",
     "{count} linked": "关联 {count} 篇",
-    "Adopted": "已通过",
-    "Stepping stone": "垫脚石",
     "Not passed": "未通过",
     "Knowledge verified": "知识已核验",
     "Pool repair": "池校准回退",
@@ -1696,6 +1686,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cancel [Esc]": "取消 [Esc]",
     "Refreshing {agent} conversation in place…": "正在原位刷新 {agent} 对话窗口…",
     "Details": "详情",
+    "▶ Resume": "▶ 恢复运行",
+    "○ Auto-resume": "○ 自动续跑",
     "Details [d]": "详情 [d]",
     "Pause & fault diagnostics": "异常与暂停诊断",
     "Collapse": "收起",

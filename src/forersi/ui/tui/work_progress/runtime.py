@@ -22,18 +22,11 @@ from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.terminal import run_terminal
 
 __all__ = [
-    "PROGRESS_RUNTIME_DIR_NAME",
-    "PROGRESS_RUNTIME_STAMP_NAME",
-    "collect_package_sources",
     "consume_staged_runtime_pythonpath",
     "installed_ui_package_mtime_ns",
     "prepare_progress_runtime",
     "progress_runtime_stamp_path",
     "resolve_active_progress_runtime",
-    "resolve_editable_source_roots",
-    "runtime_tree_matches_sources",
-    "sync_package_tree",
-    "write_runtime_stamp",
 ]
 
 PROGRESS_RUNTIME_DIR_NAME = "work-progress-runtime"
@@ -202,10 +195,16 @@ def progress_runtime_stamp_path(entry_path: Path | None) -> Path | None:
 
 
 def installed_ui_package_mtime_ns() -> int:
+    """Return the latest mtime across `forersi/__init__.py` and `work_progress/` `.py`/`.tcss` files."""
     pkg_init = Path(forersi.__file__).resolve()
     ui_dir = pkg_init.parent / "ui" / "tui" / "work_progress"
     latest = 0
-    for c in (pkg_init, *(ui_dir.rglob("*.py") if ui_dir.is_dir() else ())):
+    candidates = (
+        (pkg_init, *ui_dir.rglob("*.py"), *ui_dir.rglob("*.tcss"))
+        if ui_dir.is_dir()
+        else (pkg_init,)
+    )
+    for c in candidates:
         with suppress(OSError):
             latest = max(latest, c.stat().st_mtime_ns)
     return latest

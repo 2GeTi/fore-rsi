@@ -36,7 +36,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budg
 
 __all__ = [
     "ALL_HARNESS_KEYS",
-    "LEAD_REVIEW_ROLES",
     "adjust_allocations_concurrency",
     "append_standby_harness_spec",
     "build_backend_preset_role_spec",

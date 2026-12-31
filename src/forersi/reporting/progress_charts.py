@@ -71,14 +71,12 @@ def render_progress_charts(
     y_mode: ChartYMode = "raw",
     only_kind: Literal["milestones", "search"] | None = None,
     write_svg: bool = True,
-    animate: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
     viewport_aspect: float | None = None,
     cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.{png,svg}` and `<stem>-search.{png,svg}` via off-process worker."""
-    _ = animate
     eff_meta = meta or infer_fallback_meta(title, observations)
     has_time = has_meaningful_time_axis(observations, baseline, eff_meta)
     m_axis: ResolvedXAxis = "step" if x_axis == "auto" else x_axis

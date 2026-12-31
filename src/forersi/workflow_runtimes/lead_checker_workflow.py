@@ -2036,7 +2036,6 @@ class LeadCheckerPoolWorkflow[
                 workgroup.workgroup_name,
                 successor_name,
                 default_model=cfg.model,
-                allow_idle_ignition=True,
             )
         self.save_checkpoint()
         self.publish_agent_states()

@@ -9,7 +9,7 @@ import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -242,9 +242,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         statuses = {k: v.status for k, v in vis.items()}
         sel_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         live, now = self.app.show_live_progress, time.time()
-        referenced_as_parent = {
-            pid for it in items for pid in it.parent_exploration_ids if pid
-        }
+        referenced_as_parent = {pid for it in items for pid in it.parent_exploration_ids if pid}
         floating_selecting_ids = [
             it.exploration_id
             for it in items
@@ -372,46 +370,22 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 title_map[k] = tl
                 extra_rows = 0 if mini else (len(br) + max(0, len(tl) - 1))
                 f_heights[k] = card_h + extra_rows
-            if pos:
-                gap = 4 if mini else (5 if compact else max(6, round(7 * scale)))
-                act_p = [
-                    k
-                    for k in pos
-                    if isinstance(k, str)
-                    and (
-                        statuses.get(k) in ACTIVE_STATUSES
-                        or statuses.get(k) == "queued_for_experiment"
-                    )
-                    and not (by_id.get(k) and by_id[k].branch_stop_reason)
-                ]
-                mat_p = [
-                    k
-                    for k in pos
-                    if isinstance(k, str) and statuses.get(k) in ("mature", "reference")
-                ]
-                pool_k = act_p or mat_p or [k for k in pos if isinstance(k, str)]
-                deep = max((depths[k] for k in pool_k), default=0)
-                ancs = [k for k in pool_k if depths[k] == deep]
-                mids = [node_midpoint(pos[k][1], heights[k]) for k in ancs] or [CANVAS_PAD_Y]
-                tot_fh = sum(f_heights[k] for k in floating_selecting_ids) + max(
-                    0, len(floating_selecting_ids) - 1
-                ) * row_gap
-                sy = max(CANVAS_PAD_Y, round(sum(mids) / len(mids)) - tot_fh // 2)
-                bt, bb = sy - row_gap, sy + tot_fh + row_gap
-                ex = max((pos[k][0] + col_w[depths[k]] for k in ancs), default=CANVAS_PAD_X)
-                for k, (kx, ky) in pos.items():
-                    if ky < bb and ky + heights[k] > bt:
-                        ex = max(ex, kx + col_w[depths[k]])
-                for cx, cy_w in (
-                    *(c for c, m in self.wires.bits.items() if m),
-                    *self.wires.arrows,
-                    *self.wires.bridges,
-                ):
-                    if bt <= cy_w < bb:
-                        ex = max(ex, cx + 1)
-                fx = ex + gap
-            else:
-                fx, sy = CANVAS_PAD_X, CANVAS_PAD_Y
+            tot_fh = (
+                sum(f_heights[k] for k in floating_selecting_ids)
+                + max(0, len(floating_selecting_ids) - 1) * row_gap
+            )
+            gap = 4 if mini else (5 if compact else max(6, round(7 * scale)))
+            fx, sy = self._place_right_of_frontier(
+                pos=pos,
+                heights=heights,
+                depths=depths,
+                col_widths=col_w,
+                statuses=statuses,
+                by_id=by_id,
+                total_height=tot_fh,
+                row_gap=row_gap,
+                gap=gap,
+            )
             cy = sy
             for k in floating_selecting_ids:
                 pos[k] = (fx, cy)
@@ -1350,42 +1324,21 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 )
             specs.append((pn, v, dur, sub, provisional_timing_signature(el, has_elapsed=has_e)))
 
-        if pos:
-            gap = 4 if mini else (5 if compact else max(6, round(7 * scale)))
-            exp_p = [pid for pn, *_ in specs for pid in pn.parent_anchor_ids if pid in pos]
-            act_p = [
-                k
-                for k in pos
-                if isinstance(k, str)
-                and (
-                    statuses.get(k) in ACTIVE_STATUSES or statuses.get(k) == "queued_for_experiment"
-                )
-                and not (by_id.get(k) and by_id[k].branch_stop_reason)
-            ]
-            mat_p = [
-                k for k in pos if isinstance(k, str) and statuses.get(k) in ("mature", "reference")
-            ]
-            pool_k = exp_p or act_p or mat_p or [k for k in pos if isinstance(k, str)]
-            deep = max((depths[k] for k in pool_k), default=0)
-            ancs = [k for k in pool_k if depths[k] == deep]
-            mids = [node_midpoint(pos[k][1], heights[k]) for k in ancs] or [CANVAS_PAD_Y]
-            th = len(specs) * ph + max(0, len(specs) - 1) * rg
-            sy = max(CANVAS_PAD_Y, round(sum(mids) / len(mids)) - th // 2)
-            bt, bb = sy - rg, sy + th + rg
-            ex = max((pos[k][0] + cws[depths[k]] for k in ancs), default=CANVAS_PAD_X)
-            for k, (kx, ky) in pos.items():
-                if ky < bb and ky + heights[k] > bt:
-                    ex = max(ex, kx + cws[depths[k]])
-            for cx, cy in (
-                *(c for c, m in self.wires.bits.items() if m),
-                *self.wires.arrows,
-                *self.wires.bridges,
-            ):
-                if bt <= cy < bb:
-                    ex = max(ex, cx + 1)
-            px = ex + gap
-        else:
-            px, sy = CANVAS_PAD_X, CANVAS_PAD_Y
+        gap = 4 if mini else (5 if compact else max(6, round(7 * scale)))
+        exp_p = [pid for pn, *_ in specs for pid in pn.parent_anchor_ids]
+        th = len(specs) * ph + max(0, len(specs) - 1) * rg
+        px, sy = self._place_right_of_frontier(
+            pos=pos,
+            heights=heights,
+            depths=depths,
+            col_widths=cws,
+            statuses=statuses,
+            by_id=by_id,
+            total_height=th,
+            row_gap=rg,
+            gap=gap,
+            explicit_parent_ids=exp_p,
+        )
 
         rb, cy = max(6, pcw - lc - 9), sy
         for pn, v, dur, sub, tsig in specs:
@@ -1910,7 +1863,12 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 row, _ = self._metric_row(item, m, by_id, multi_c, lang)
                 entries.append(
                     (
-                        (c_rk.get(compact_condition_label(m.condition) or m.condition, len(c_rk)), seq),
+                        (
+                            c_rk.get(
+                                compact_condition_label(m.condition) or m.condition, len(c_rk)
+                            ),
+                            seq,
+                        ),
                         row,
                     )
                 )
@@ -2074,8 +2032,66 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self.scroll_to_region(tgt, animate=False)
         self.post_message(self.Selected(self.node_regions[tgt]))
 
+    def _place_right_of_frontier(
+        self,
+        *,
+        pos: Mapping[object, tuple[int, int]],
+        heights: Mapping[object, int],
+        depths: Mapping[object, int],
+        col_widths: Mapping[int, int],
+        statuses: Mapping[str, DisplayStatus],
+        by_id: Mapping[str, ExplorationItem],
+        total_height: int,
+        row_gap: int,
+        gap: int,
+        explicit_parent_ids: Sequence[str] = (),
+    ) -> tuple[int, int]:
+        """Place floating or provisional cards to the right of the deepest frontier without wire overlap."""
+        if not pos:
+            return (CANVAS_PAD_X, CANVAS_PAD_Y)
+        explicit_anchors = [pid for pid in explicit_parent_ids if pid in pos]
+        active_anchors = [
+            key
+            for key in pos
+            if isinstance(key, str)
+            and (
+                statuses.get(key) in ACTIVE_STATUSES or statuses.get(key) == "queued_for_experiment"
+            )
+            and not (by_id.get(key) and by_id[key].branch_stop_reason)
+        ]
+        mature_anchors = [
+            key
+            for key in pos
+            if isinstance(key, str) and statuses.get(key) in ("mature", "reference")
+        ]
+        anchor_pool = (
+            explicit_anchors
+            or active_anchors
+            or mature_anchors
+            or [key for key in pos if isinstance(key, str)]
+        )
+        deepest = max((depths[key] for key in anchor_pool), default=0)
+        anchors = [key for key in anchor_pool if depths[key] == deepest]
+        midpoints = [node_midpoint(pos[key][1], heights[key]) for key in anchors] or [CANVAS_PAD_Y]
+        start_y = max(CANVAS_PAD_Y, round(sum(midpoints) / len(midpoints)) - total_height // 2)
+        band_top, band_bottom = start_y - row_gap, start_y + total_height + row_gap
+        edge_x = max(
+            (pos[key][0] + col_widths[depths[key]] for key in anchors), default=CANVAS_PAD_X
+        )
+        for key, (kx, ky) in pos.items():
+            if ky < band_bottom and ky + heights[key] > band_top:
+                edge_x = max(edge_x, kx + col_widths[depths[key]])
+        for cell_x, cell_y in (
+            *(coord for coord, mask in self.wires.bits.items() if mask),
+            *self.wires.arrows,
+            *self.wires.bridges,
+        ):
+            if band_top <= cell_y < band_bottom:
+                edge_x = max(edge_x, cell_x + 1)
+        return (edge_x + gap, start_y)
+
     async def toggle_node_detail_tab(self, exploration_id: str) -> None:
-        nxt = (
+        nxt: Literal["experiment", "proposal-tab"] = (
             "experiment"
             if (self.app.details_visible and self.app.details.tab == "proposal-tab")
             else "proposal-tab"

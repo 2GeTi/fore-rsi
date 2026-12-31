@@ -819,12 +819,10 @@ def bind_member_session_oauth_lease(
     agent_name: str,
     *,
     default_model: str | None = None,
-    allow_idle_ignition: bool = False,
     home: Path | None = None,
     now: float | None = None,
 ) -> str:
     """Atomically bind/refresh a seat lease and cross-session `active_occupancy.json`."""
-    del allow_idle_ignition
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return "default"

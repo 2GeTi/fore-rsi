@@ -529,7 +529,9 @@ def _render_inner_pulse(
             tr("Active workflow #{cid}").format(cid=pulse.observing_candidate_id),
             style=Style(
                 color=COLOR_BLUE,
-                meta={"@click": f"app.jump_to_node({pulse.observing_candidate_id!r}, 'proposal')"},
+                meta={
+                    "@click": f"app.jump_to_node({pulse.observing_candidate_id!r}, 'proposal-tab')"
+                },
             ),
         )
     sb = [

@@ -25,7 +25,6 @@ from forersi.agent_runtimes.usage.summary import SessionUsageSummary, format_tok
 from forersi.config import Config, UiLanguage, WorkflowConfig
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal, load_budget_modal_snapshot
-from forersi.ui.tui.work_progress.graphs.agent_team_graph import CoordinatorRefreshModal
 from forersi.ui.tui.work_progress.i18n import (
     ACTIVE_STATUSES,
     COLOR_AMBER,
@@ -42,6 +41,7 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     display_cell_len,
     format_action_button,
 )
+from forersi.ui.tui.work_progress.panels.modals import CoordinatorRefreshModal
 from forersi.ui.tui.work_progress.session.pause_recovery import (
     PauseAlertTarget,
     build_pause_bar_spec,
@@ -623,8 +623,7 @@ def sync_masthead_tab_labels(
     for tid, full, short in lower_pairs:
         app.query_one(f"#{tid}", Tab).label = translate(short if narrow_l else full, language)
     with suppress(NoMatches, WrongType):
-        gt = app.query_one("#graph-tabs", Tabs)
-        gt.call_after_refresh(gt._highlight_active)
+        app.query_one("#graph-tabs", Tabs).refresh(layout=True)
     return sig
 
 
@@ -898,16 +897,16 @@ def render_masthead_cost_badge(
     pause_spent = (
         pause_effective_spent_usd if pause_effective_spent_usd is not None else tot.cost_usd
     )
-    pause_rem = (
-        max(0.0, pause_at_cost_usd - pause_spent) if pause_at_cost_usd is not None else None
-    )
+    pause_rem = max(0.0, pause_at_cost_usd - pause_spent) if pause_at_cost_usd is not None else None
     seg_used, seg_cap = (
         pause_segment_usd
         if pause_segment_usd is not None
         else ((pause_spent, pause_at_cost_usd) if pause_at_cost_usd is not None else (0.0, 0.0))
     )
 
-    def _usd_clean(val: float, compact: bool, *, partial: bool = False, strip_zero: bool = False) -> str:
+    def _usd_clean(
+        val: float, compact: bool, *, partial: bool = False, strip_zero: bool = False
+    ) -> str:
         if (compact or narrow) and val >= 100.0:
             return f"{'~$' if partial else '$'}{round(val):,}"
         formatted = format_usd(val, partial=partial)
@@ -931,11 +930,7 @@ def render_masthead_cost_badge(
                 seg_used, compact, partial=bool(usage_summary.unpriced_models), strip_zero=True
             )
             ps_cap = _usd_clean(seg_cap, compact, strip_zero=True)
-            p_lbl = (
-                ("暂停" if (compact or narrow) else "花满暂停")
-                if language == "zh"
-                else "Pause"
-            )
+            p_lbl = ("暂停" if (compact or narrow) else "花满暂停") if language == "zh" else "Pause"
             out.append(f"{p_lbl} ", Style(color=COLOR_AMBER, meta=ck))
             out.append(ps_used, Style(color=COLOR_AMBER, bold=True, meta=ck))
             out.append(

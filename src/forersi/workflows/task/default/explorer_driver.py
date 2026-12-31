@@ -1211,7 +1211,6 @@ class ExplorerPoolDriver:
                     EXPLORERS_WORKGROUP_NAME,
                     successor,
                     default_model=cfg.model,
-                    allow_idle_ignition=True,
                 )
             return True
 

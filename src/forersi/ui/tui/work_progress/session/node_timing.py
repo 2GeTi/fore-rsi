@@ -20,6 +20,7 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import UiLanguage
 from forersi.ui.tui.work_progress.i18n import COLOR_AMBER, COLOR_BLUE, COLOR_SKY, DisplayStatus
+from forersi.ui.tui.work_progress.session.subworkflows import clean_node_id as _clean_id
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     format_minute_duration,
@@ -669,14 +670,12 @@ def format_card_phase_breakdown_row(
             st = _PHASE_STYLES[pk]
             line.append(f"{lbl} {dur}", style=st)
             if sfx:
-                overrun = bool(pk == "experimenting" and est_s and timings.experiment_seconds > est_s)
+                overrun = bool(
+                    pk == "experimenting" and est_s and timings.experiment_seconds > est_s
+                )
                 line.append(
                     sfx,
-                    style=(
-                        COLOR_AMBER
-                        if overrun
-                        else (COLOR_SKY if sfx.startswith(" (") else st)
-                    ),
+                    style=(COLOR_AMBER if overrun else (COLOR_SKY if sfx.startswith(" (") else st)),
                 )
         elif p_focus == pk:
             line.append(f"{lbl} ", style="dim")
@@ -699,14 +698,20 @@ def resolve_node_phase_timings(
     now_epoch: float,
     context: SessionPhaseTimingContext,
 ) -> NodePhaseTimings:
+    """Compute per-phase durations (exploring, queued, experiment, review) for one node.
+
+    Called by `WorkProgressApp.resolve_item_phase_timings`, `ExplorationGraph`, and `ProgressDetails`.
+    Combines closed activity-ledger intervals, live running turns, active hardware leases, and
+    co-lease standby wait time without double-counting nested inline fast screens.
+    """
     if item is None or item.exploration_id is None:
         return NodePhaseTimings()
-    eid = item.exploration_id
+    item_id = item.exploration_id
     standby = is_co_lease_standby_node(item, context)
-    turns = context.live_turn_starts_by_node.get(eid, ())
-    has_rev = any(ph == "reviewing" for ph, _ in turns)
+    live_turns = context.live_turn_starts_by_node.get(item_id, ())
+    has_live_review = any(phase == "reviewing" for phase, _ in live_turns)
 
-    act: ActiveNodePhase | None = None
+    active_phase: ActiveNodePhase | None = None
     if (
         show_live_progress
         and not inactive
@@ -714,103 +719,114 @@ def resolve_node_phase_timings(
         and status not in _TERMINAL
     ):
         if status == "queued_for_experiment" or standby or subphase == "queued_for_review":
-            act = "queued"
+            active_phase = "queued"
         elif status == "experimenting":
-            act = "experimenting"
+            active_phase = "experimenting"
         elif subphase == "reviewing" or status == "pending_confirmation":
-            act = "reviewing" if has_rev else "queued"
+            active_phase = "reviewing" if has_live_review else "queued"
         elif status in ("selecting", "exploring", "approved") and subphase is None:
-            act = "exploring"
+            active_phase = "exploring"
 
-    c_exp = list(context.closed_exploring_by_node.get(eid, ()))
-    c_meas = context.closed_measuring_by_node.get(eid, ())
-    c_lead_meas = context.closed_lead_measuring_by_node.get(eid, ())
-    c_in = context.closed_inline_measuring_by_node.get(eid, ())
-    c_rev = list(context.closed_review_by_node.get(eid, ()))
-    lease, live_s = context.active_leases_by_node.get(eid), live_active_seconds
-    is_live_in = bool(lease and lease.is_inline_fast_screen and not standby)
+    closed_exploring = list(context.closed_exploring_by_node.get(item_id, ()))
+    closed_measuring = context.closed_measuring_by_node.get(item_id, ())
+    closed_lead_measuring = context.closed_lead_measuring_by_node.get(item_id, ())
+    closed_inline = context.closed_inline_measuring_by_node.get(item_id, ())
+    closed_review = list(context.closed_review_by_node.get(item_id, ()))
+    active_lease = context.active_leases_by_node.get(item_id)
+    live_seconds = live_active_seconds
+    is_live_inline = bool(active_lease and active_lease.is_inline_fast_screen and not standby)
 
     # 1. Exploring (carving out nested inline fast screens)
-    exp_iv = list(c_exp)
-    if (act == "exploring" or is_live_in) and live_s is not None:
-        if exp_ts := [ts for ph, ts in turns if ph == "exploring"]:
-            for ts in exp_ts:
-                if live_s > ts:
-                    exp_iv = merge_closed_active_work_interval(exp_iv, ts, live_s)
-        elif item.active_work_started_at_seconds is not None and live_s > float(
+    exploring_intervals = list(closed_exploring)
+    if (active_phase == "exploring" or is_live_inline) and live_seconds is not None:
+        if explore_starts := [ts for phase, ts in live_turns if phase == "exploring"]:
+            for start_ts in explore_starts:
+                if live_seconds > start_ts:
+                    exploring_intervals = merge_closed_active_work_interval(
+                        exploring_intervals, start_ts, live_seconds
+                    )
+        elif item.active_work_started_at_seconds is not None and live_seconds > float(
             item.active_work_started_at_seconds
         ):
-            exp_iv = merge_closed_active_work_interval(
-                exp_iv, float(item.active_work_started_at_seconds), live_s
+            exploring_intervals = merge_closed_active_work_interval(
+                exploring_intervals, float(item.active_work_started_at_seconds), live_seconds
             )
         elif (
-            not exp_iv
+            not exploring_intervals
             and item.started_at_seconds is not None
             and item.total_experiment_seconds() == 0
-            and live_s > float(item.started_at_seconds)
+            and live_seconds > float(item.started_at_seconds)
         ):
-            exp_iv = merge_closed_active_work_interval(
-                exp_iv, float(item.started_at_seconds), live_s
+            exploring_intervals = merge_closed_active_work_interval(
+                exploring_intervals, float(item.started_at_seconds), live_seconds
             )
-    carve = list(c_in)
-    for ms, me in c_meas:
-        if any(es - 0.5 <= ms and me <= ee + 0.5 for es, ee in exp_iv):
-            carve = merge_closed_active_work_interval(carve, ms, me)
+    carveouts = list(closed_inline)
+    for meas_start, meas_end in closed_measuring:
+        if any(
+            exp_start - 0.5 <= meas_start and meas_end <= exp_end + 0.5
+            for exp_start, exp_end in exploring_intervals
+        ):
+            carveouts = merge_closed_active_work_interval(carveouts, meas_start, meas_end)
     if (
-        is_live_in
-        and lease
-        and live_s is not None
+        is_live_inline
+        and active_lease
+        and live_seconds is not None
         and (
-            il_s := _start_sec(
-                lease.started_at_elapsed,
-                lease.started_at_epoch,
+            inline_start := _start_sec(
+                active_lease.started_at_elapsed,
+                active_lease.started_at_epoch,
                 context,
-                live_s,
+                live_seconds,
                 show_live_progress,
                 now_epoch,
             )
         )
         is not None
-        and live_s > il_s
+        and live_seconds > inline_start
     ):
-        carve = merge_closed_active_work_interval(carve, il_s, live_s)
-    if exp_iv and carve:
-        exp_iv = _subtract_1d(exp_iv, carve)
-    if exp_iv or context.multi_exploring_credit_by_node.get(eid, 0.0) > 0.0:
-        exp_f = _sum_ivs(exp_iv) + float(context.multi_exploring_credit_by_node.get(eid, 0.0))
+        carveouts = merge_closed_active_work_interval(carveouts, inline_start, live_seconds)
+    if exploring_intervals and carveouts:
+        exploring_intervals = _subtract_1d(exploring_intervals, carveouts)
+    if exploring_intervals or context.multi_exploring_credit_by_node.get(item_id, 0.0) > 0.0:
+        exploring_float = _sum_ivs(exploring_intervals) + float(
+            context.multi_exploring_credit_by_node.get(item_id, 0.0)
+        )
     elif not context.has_activity_ledger:
-        exp_f = max(
+        exploring_float = max(
             0.0,
-            float(item.node_duration_seconds(live_s if act == "exploring" else None) or 0)
+            float(
+                item.node_duration_seconds(live_seconds if active_phase == "exploring" else None)
+                or 0
+            )
             - float(item.total_experiment_seconds()),
         )
     elif (
         item.active_work_seconds is not None
-        and not c_meas
-        and not c_in
-        and not c_rev
+        and not closed_measuring
+        and not closed_inline
+        and not closed_review
         and item.total_experiment_seconds() == 0
     ):
         delta = (
-            max(0.0, live_s - float(item.active_work_started_at_seconds))
+            max(0.0, live_seconds - float(item.active_work_started_at_seconds))
             if (
-                act == "exploring"
+                active_phase == "exploring"
                 and item.active_work_started_at_seconds is not None
-                and live_s is not None
+                and live_seconds is not None
             )
             else 0.0
         )
-        exp_f = float(item.active_work_seconds) + delta
+        exploring_float = float(item.active_work_seconds) + delta
     else:
-        exp_f = 0.0
+        exploring_float = 0.0
 
     # 2. Experiment & honest estimate (never auto-inflated; Experimenter updates via schedule_checkin)
-    raw_est = (
-        lease.live_target_seconds
-        if (lease and lease.live_target_seconds is not None)
+    raw_estimate = (
+        active_lease.live_target_seconds
+        if (active_lease and active_lease.live_target_seconds is not None)
         else (
-            lease.estimated_seconds
-            if (lease and lease.estimated_seconds is not None)
+            active_lease.estimated_seconds
+            if (active_lease and active_lease.estimated_seconds is not None)
             else (
                 item.estimated_seconds
                 if item.estimated_seconds is not None
@@ -819,133 +835,159 @@ def resolve_node_phase_timings(
         )
     )
     if item.status == "experimenting" and not standby:
-        prior = _completed_round_secs(item, c_exp, c_meas, c_in, exclude_open=True)
-        run = _live_lease_elapsed(
-            lease,
+        prior_secs = _completed_round_secs(
+            item, closed_exploring, closed_measuring, closed_inline, exclude_open=True
+        )
+        live_run_secs = _live_lease_elapsed(
+            active_lease,
             item,
-            c_exp,
-            c_meas,
-            c_lead_meas,
-            turns,
+            closed_exploring,
+            closed_measuring,
+            closed_lead_measuring,
+            live_turns,
             context,
             show_live_progress,
-            live_s,
+            live_seconds,
             now_epoch,
         )
-        run_f = prior + run
-        est_exp = (max(0, round(prior)) + int(raw_est)) if raw_est is not None else None
+        experiment_float = prior_secs + live_run_secs
+        estimated_exp = (
+            (max(0, round(prior_secs)) + int(raw_estimate)) if raw_estimate is not None else None
+        )
     else:
-        run_f = _completed_round_secs(item, c_exp, c_meas, c_in, exclude_open=False)
-        est_exp = (
+        experiment_float = _completed_round_secs(
+            item, closed_exploring, closed_measuring, closed_inline, exclude_open=False
+        )
+        estimated_exp = (
             (
-                max(0, round(_completed_round_secs(item, c_exp, c_meas, c_in, exclude_open=True)))
-                + int(raw_est)
+                max(
+                    0,
+                    round(
+                        _completed_round_secs(
+                            item,
+                            closed_exploring,
+                            closed_measuring,
+                            closed_inline,
+                            exclude_open=True,
+                        )
+                    ),
+                )
+                + int(raw_estimate)
             )
-            if (raw_est is not None and item.status in ("queued_for_experiment", "experimenting"))
-            else raw_est
+            if (
+                raw_estimate is not None
+                and item.status in ("queued_for_experiment", "experimenting")
+            )
+            else raw_estimate
         )
 
     # 3. Queued (recorded + historical gap + live wait)
-    exp_ts = tuple(ts for ph, ts in turns if ph == "exploring")
-    meas_ts = tuple(ts for ph, ts in turns if ph == "experimenting")
-    hist_q = _historical_queued_secs(
+    explore_turn_starts = tuple(ts for phase, ts in live_turns if phase == "exploring")
+    measure_turn_starts = tuple(ts for phase, ts in live_turns if phase == "experimenting")
+    historical_queue = _historical_queued_secs(
         item,
-        c_exp,
-        c_meas,
-        c_lead_meas,
-        c_in,
-        exp_ts,
-        meas_ts,
-        None if standby else lease,
+        closed_exploring,
+        closed_measuring,
+        closed_lead_measuring,
+        closed_inline,
+        explore_turn_starts,
+        measure_turn_starts,
+        None if standby else active_lease,
         standby,
         context,
         show_live_progress,
-        live_s,
+        live_seconds,
         now_epoch,
     )
-    live_q = 0.0
+    live_queue = 0.0
     if standby:
-        el = (
+        standby_elapsed = (
             _elapsed_since(
-                lease.started_at_elapsed,
-                lease.started_at_epoch,
+                active_lease.started_at_elapsed,
+                active_lease.started_at_epoch,
                 context,
-                live_s,
+                live_seconds,
                 show_live_progress,
                 now_epoch,
             )
-            if lease
+            if active_lease
             else None
         )
-        live_q = (
-            el
-            if el is not None
+        live_queue = (
+            standby_elapsed
+            if standby_elapsed is not None
             else _open_queue_wait(
                 item,
-                eid,
-                c_exp,
-                c_meas,
-                c_lead_meas,
+                item_id,
+                closed_exploring,
+                closed_measuring,
+                closed_lead_measuring,
                 context,
                 show_live_progress,
-                live_s,
+                live_seconds,
                 now_epoch,
             )
         )
     elif (
         item.status == "queued_for_experiment"
         or status == "queued_for_experiment"
-        or act == "queued"
+        or active_phase == "queued"
     ):
-        live_q = _open_queue_wait(
+        live_queue = _open_queue_wait(
             item,
-            eid,
-            c_exp,
-            c_meas,
-            c_lead_meas,
+            item_id,
+            closed_exploring,
+            closed_measuring,
+            closed_lead_measuring,
             context,
             show_live_progress,
-            live_s,
+            live_seconds,
             now_epoch,
         )
-    que_f = max(float(context.recorded_queued_by_node.get(eid, 0.0)), hist_q) + live_q
+    queued_float = (
+        max(float(context.recorded_queued_by_node.get(item_id, 0.0)), historical_queue) + live_queue
+    )
 
     # 4. Review
-    rev_iv = list(c_rev)
-    if act == "reviewing" and live_s is not None:
-        for ts in (ts for ph, ts in turns if ph == "reviewing"):
-            if live_s > ts:
-                rev_iv = merge_closed_active_work_interval(rev_iv, ts, live_s)
-    rev_f = _sum_ivs(rev_iv) + float(context.multi_review_credit_by_node.get(eid, 0.0))
-
-    es, qs, rs, vs = (
-        max(0, round(exp_f)),
-        max(0, round(que_f)),
-        max(0, round(run_f)),
-        max(0, round(rev_f)),
+    review_intervals = list(closed_review)
+    if active_phase == "reviewing" and live_seconds is not None:
+        for start_ts in (ts for phase, ts in live_turns if phase == "reviewing"):
+            if live_seconds > start_ts:
+                review_intervals = merge_closed_active_work_interval(
+                    review_intervals, start_ts, live_seconds
+                )
+    review_float = _sum_ivs(review_intervals) + float(
+        context.multi_review_credit_by_node.get(item_id, 0.0)
     )
+
+    exploring_secs = max(0, round(exploring_float))
+    queued_secs = max(0, round(queued_float))
+    experiment_secs = max(0, round(experiment_float))
+    review_secs = max(0, round(review_float))
     return NodePhaseTimings(
-        es,
-        qs,
-        rs,
-        vs,
-        es + qs + rs + vs,
-        est_exp,
-        act,
+        exploring_secs,
+        queued_secs,
+        experiment_secs,
+        review_secs,
+        exploring_secs + queued_secs + experiment_secs + review_secs,
+        estimated_exp,
+        active_phase,
         standby,
-        act == "exploring"
-        or es > 0
+        active_phase == "exploring"
+        or exploring_secs > 0
         or (
             not item.reused_from
             and status in ("selecting", "exploring", "approved")
             and item.started_at_seconds is not None
         ),
-        act == "queued" or status == "queued_for_experiment" or standby or qs > 0,
-        act == "experimenting" or (item.status == "experimenting" and not standby) or rs > 0,
-        act == "reviewing"
+        active_phase == "queued" or status == "queued_for_experiment" or standby or queued_secs > 0,
+        active_phase == "experimenting"
+        or (item.status == "experimenting" and not standby)
+        or experiment_secs > 0,
+        active_phase == "reviewing"
         or status == "pending_confirmation"
         or subphase in ("reviewing", "queued_for_review")
-        or vs > 0,
+        or review_secs > 0,
     )
 
 
@@ -1252,10 +1294,6 @@ def _seat_key(wg: str, ag: str) -> tuple[str, str, int]:
         if seat > 0
         else (wg.strip(), ag.strip().lower(), 0)
     )
-
-
-def _clean_id(raw: object) -> str:
-    return "" if (raw is None or isinstance(raw, bool)) else str(raw).strip().lstrip("#")
 
 
 def _clean_units(raw: object) -> tuple[str, ...]:

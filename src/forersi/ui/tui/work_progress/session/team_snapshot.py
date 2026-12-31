@@ -30,6 +30,8 @@ from forersi.reporting import BASELINE_ID, ComparisonKey, MeasuredBaseline
 from forersi.ui.tui.work_progress import i18n as _i18n
 from forersi.ui.tui.work_progress.graphs.dag_layout import STATUS_GLYPHS, ProvisionalNode
 from forersi.ui.tui.work_progress.session import node_timing as _nt
+from forersi.ui.tui.work_progress.session.subworkflows import clean_node_id as _clean_id
+from forersi.ui.tui.work_progress.session.subworkflows import parse_strict_int as _strict_int
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, SessionProgress
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 
@@ -118,14 +120,6 @@ _COMPACT_FAM = {
     "DeepSeek": "DS",
     "Moonshot": "Kimi",
 }
-
-
-def _strict_int(v: object) -> int | None:
-    return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
-
-
-def _clean_id(v: object) -> str:
-    return "" if (v is None or isinstance(v, bool)) else str(v).strip().lstrip("#")
 
 
 def _as_list(m: Mapping[str, Any], key: str) -> list[Any]:
@@ -283,6 +277,12 @@ def build_agent_team_snapshot(
     context_cards: Sequence[TeamContextCard] = (),
     extra_state_maps: Sequence[Mapping[str, Any]] = (),
 ) -> AgentTeamSnapshot:
+    """Build a consolidated, read-only `AgentTeamSnapshot` from states, checkpoints, and sidecars.
+
+    Called by `SessionReadModel._poll_team` off the UI event loop. Reconciles live member states,
+    checkpoint seat rosters, experiment leases, queued work, companion sidecar pools, and OAuth
+    bindings into one immutable snapshot with logical seats collapsed across generations.
+    """
     standby_ids = (
         {
             it.exploration_id
@@ -293,7 +293,7 @@ def build_agent_team_snapshot(
         if phase_timing_context is not None
         else set()
     )
-    by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
     slot_meta: dict[str, tuple[str | None, str | None]] = {}
     exp_items: dict[str, list[str]] = {}
     exp_units: dict[str, list[str]] = {}
@@ -304,46 +304,49 @@ def build_agent_team_snapshot(
     p_queues: dict[str, list[str]] = {}
     links: list[tuple[str, str]] = []
     ctrl_pools, auth_wgs, raw_qids = [], [], []
-    r_slots, sel_anchors = explorer_slots, {}
+    resolved_slots, select_anchors = explorer_slots, {}
 
     if isinstance(raw_states, Mapping):
-        if isinstance(sda := raw_states.get("select_direction_anchors"), Mapping):
-            sel_anchors = {
-                str(k).strip(): p
-                for k, v in sda.items()
-                if str(k or "").strip() and (p := _clean_id(v))
+        if isinstance(raw_anchors := raw_states.get("select_direction_anchors"), Mapping):
+            select_anchors = {
+                str(k).strip(): parent_id
+                for k, v in raw_anchors.items()
+                if str(k or "").strip() and (parent_id := _clean_id(v))
             }
-        if r_slots is None and len(res := _as_list(raw_states, "explorer_slots")) == 2:
-            an, qv = (
-                _strict_int(res[0]),
-                ("unlimited" if res[1] == "unlimited" else _strict_int(res[1])),
+        if resolved_slots is None and len(raw_slots := _as_list(raw_states, "explorer_slots")) == 2:
+            active_slots, quota_slots = (
+                _strict_int(raw_slots[0]),
+                ("unlimited" if raw_slots[1] == "unlimited" else _strict_int(raw_slots[1])),
             )
-            if an is not None and qv is not None:
-                r_slots = (max(0, an), qv)
+            if active_slots is not None and quota_slots is not None:
+                resolved_slots = (max(0, active_slots), quota_slots)
         for q in _as_list(raw_states, "queued_experiment_ids"):
             _append_uniq(raw_qids, _clean_id(q))
         for dst, key in ((auth_wgs, "authored_workgroups"), (ctrl_pools, "control_pools")):
-            for w in _as_list(raw_states, key):
-                if isinstance(w, str):
-                    _append_uniq(dst, w.strip())
-        if isinstance(pq := raw_states.get("pool_queues"), Mapping):
-            for wk, ql in pq.items():
+            for wg in _as_list(raw_states, key):
+                if isinstance(wg, str):
+                    _append_uniq(dst, wg.strip())
+        if isinstance(raw_queues := raw_states.get("pool_queues"), Mapping):
+            for workgroup_key, queue_list in raw_queues.items():
                 if (
-                    isinstance(wk, str)
-                    and isinstance(ql, list)
-                    and (t := [str(x).strip() for x in ql if x is not None and str(x).strip()])
+                    isinstance(workgroup_key, str)
+                    and isinstance(queue_list, list)
+                    and (
+                        tokens := [
+                            str(x).strip() for x in queue_list if x is not None and str(x).strip()
+                        ]
+                    )
                 ):
-                    p_queues[wk] = t
+                    p_queues[workgroup_key] = tokens
         for c in _as_list(raw_states, "pending_conclusion_ids"):
             _append_uniq(pend_conc, _clean_id(c))
-        for lnk in _as_list(raw_states, "active_links"):
-            if isinstance(lnk, Mapping):
-                s, d = (
-                    str(lnk.get("from_workgroup") or "").strip(),
-                    str(lnk.get("to_workgroup") or "").strip(),
-                )
-                if s and d and (s, d) not in links:
-                    links.append((s, d))
+        for link in _as_list(raw_states, "active_links"):
+            if isinstance(link, Mapping):
+                src_wg = str(link.get("from_workgroup") or "").strip()
+                dst_wg = str(link.get("to_workgroup") or "").strip()
+                if src_wg and dst_wg and (src_wg, dst_wg) not in links:
+                    links.append((src_wg, dst_wg))
+    by_id, r_slots, sel_anchors = items_by_id, resolved_slots, select_anchors
 
     wg_by_pfx = {
         "coordinator": "global",
@@ -1272,7 +1275,10 @@ def order_stage_columns_by_affinity(
             )
         )
         return cols
-    _num = lambda r: int(r) if (r and r.isdecimal()) else -1  # noqa: E731
+
+    def _num(raw_id: str | None) -> int:
+        return int(raw_id) if (raw_id and raw_id.isdecimal()) else -1
+
     pq = {w: [c for t in ts if (c := _clean_id(t))] for w, ts in snapshot.pool_queues}
     for q in snapshot.queued_experiment_ids:
         _append_uniq(pq.setdefault("experimenters", []), q)
@@ -1524,7 +1530,9 @@ def _item_visual(
     term_stop: bool,
     lang: UiLanguage,
 ) -> NodeVisualState:
-    tr = lambda k: _i18n.translate(k, lang)  # noqa: E731
+    def tr(key: str) -> str:
+        return _i18n.translate(key, lang)
+
     blocker = None
     if item.cleanup_pending:
         nxt = (
@@ -1750,7 +1758,8 @@ def _subphase(
     if rsi_obs and (
         live
         or not any(
-            m.slot_stage in ("supervise", "diagnose_inner", "evolve_or_observe", "bootstrap_baseline")
+            m.slot_stage
+            in ("supervise", "diagnose_inner", "evolve_or_observe", "bootstrap_baseline")
             for m in auths
         )
     ):

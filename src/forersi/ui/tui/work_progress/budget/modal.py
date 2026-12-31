@@ -107,6 +107,7 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_ROSE,
     PauseDiagnostic,
+    bilingual_text,
     display_harness_badge,
 )
 from forersi.ui.tui.work_progress.session.team_snapshot import QuotaNoticeSnapshot
@@ -118,6 +119,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     Task,
     TaskRevision,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import HarnessBudgetSpec
 from forersi.workflow_runtimes.handoffs.quota_recovery import (
     effective_quota_auto_resume_enabled,
     read_saved_paused_at_epoch,
@@ -140,109 +142,79 @@ __all__ = [
     "load_budget_modal_snapshot",
 ]
 
-# Wheel-safe modal stylesheet using strictly Textual's 7 standard theme variables
-# ($background, $foreground, $surface, $panel, $text, $text-muted, $text-disabled).
-_BUDGET_MODAL_CSS = """
-BudgetHarnessModal { align: center middle; background: transparent; }
-BudgetHarnessModal #budget-dialog { width: 130; max-width: 98%; height: 92%; max-height: 46; background: $background; color: $foreground; border: round #64748b; padding: 1 2; }
-BudgetHarnessModal #budget-title-row { height: 1; margin-bottom: 1; align-vertical: middle; }
-BudgetHarnessModal #budget-title { width: 1fr; min-width: 0; overflow: hidden; text-wrap: nowrap; text-overflow: ellipsis; text-style: bold; }
-BudgetHarnessModal #budget-title-actions, BudgetHarnessModal .account-actions-row, BudgetHarnessModal .preset-cluster, BudgetHarnessModal #budget-footer-secondary { width: auto; height: 1; align-vertical: middle; }
-BudgetHarnessModal #budget-banner { margin-bottom: 1; }
-BudgetHarnessModal #budget-scroll { height: 1fr; }
-BudgetHarnessModal .section-header-row { layout: horizontal; height: 1; margin-top: 1; margin-bottom: 1; align-vertical: middle; }
-BudgetHarnessModal .section-title { width: 1fr; min-width: 0; overflow: hidden; text-wrap: nowrap; text-overflow: ellipsis; text-style: bold; }
-BudgetHarnessModal .field-row, BudgetHarnessModal .account-row, BudgetHarnessModal .cap-row { layout: horizontal; height: 1; margin-bottom: 1; align-vertical: middle; }
-BudgetHarnessModal .account-identity-row, BudgetHarnessModal .field-control-row { layout: horizontal; width: 1fr; min-width: 0; height: 1; align-vertical: middle; }
-BudgetHarnessModal .account-provider { width: 25; margin-right: 1; min-width: 0; overflow: hidden; text-wrap: nowrap; text-overflow: ellipsis; height: 1; text-style: bold; content-align: left middle; }
-BudgetHarnessModal .account-status { width: 1fr; min-width: 0; height: 1; overflow: hidden; content-align: left middle; }
-BudgetHarnessModal .field-label { width: 30; color: $text-muted; content-align: left middle; height: 1; }
-BudgetHarnessModal .section-hint { width: 100%; height: auto; margin-top: 0; margin-bottom: 1; color: $text-muted; text-wrap: wrap; }
-BudgetHarnessModal .cap-label { width: 28; margin-right: 2; color: $text-muted; height: 1; content-align: left middle; }
-BudgetHarnessModal .account-quota { display: none; margin: 0 0 1 2; }
-BudgetHarnessModal #per-backend-caps-box { height: auto; margin-bottom: 1; }
-BudgetHarnessModal .harness-auth-row { layout: horizontal; height: auto; margin-bottom: 1; align-vertical: middle; }
-BudgetHarnessModal .harness-auth-row.-stacked { layout: vertical; }
-BudgetHarnessModal .harness-auth-head { width: auto; height: 1; align-vertical: middle; }
-BudgetHarnessModal .harness-auth-key-row { width: 1fr; height: 1; align-vertical: middle; }
-BudgetHarnessModal .harness-auth-row.-stacked > .harness-auth-key-row { width: 100%; margin-top: 1; padding-left: 2; }
-BudgetHarnessModal Input, BudgetHarnessModal Input:hover, BudgetHarnessModal Input:focus, BudgetHarnessModal Input.-invalid, BudgetHarnessModal Input.-invalid:focus { height: 1; min-height: 1; scrollbar-size-horizontal: 0; border: none !important; padding: 0 1; background: $surface !important; color: $foreground !important; text-style: none; }
-BudgetHarnessModal Input:focus, BudgetHarnessModal Input.-invalid:focus { background: $panel !important; color: $foreground !important; text-style: bold; }
-BudgetHarnessModal Input > .input--placeholder { color: $text-muted !important; }
-BudgetHarnessModal Input > .input--cursor { background: #2563eb !important; color: #ffffff !important; }
-BudgetHarnessModal Button { width: auto; min-width: 0; padding: 0; }
-BudgetHarnessModal Button, BudgetHarnessModal Button:hover, BudgetHarnessModal Button:focus, BudgetHarnessModal Button.-active, BudgetHarnessModal Button.-default { height: 1; min-height: 1; border: none !important; tint: transparent; text-style: bold !important; }
-BudgetHarnessModal *:disabled, BudgetHarnessModal *:disabled:can-focus { opacity: 1 !important; text-opacity: 1 !important; }
-BudgetHarnessModal #preset-bar { layout: horizontal; height: auto; margin-bottom: 1; }
-BudgetHarnessModal #preset-bar.-stacked { layout: vertical; }
-BudgetHarnessModal #preset-bar.-stacked > #preset-aux-row { margin-top: 1; }
-BudgetHarnessModal .preset-btn, BudgetHarnessModal .quick-btn, BudgetHarnessModal .apikey-toggle-btn, BudgetHarnessModal .step-btn, BudgetHarnessModal .login-btn, BudgetHarnessModal .logout-slot, BudgetHarnessModal #btn-save-only, BudgetHarnessModal #btn-cancel { background: $background !important; }
-BudgetHarnessModal .preset-btn, BudgetHarnessModal .quick-btn, BudgetHarnessModal .step-btn, BudgetHarnessModal #btn-save-only { color: $foreground !important; }
-BudgetHarnessModal .preset-btn { margin-right: 1; }
-BudgetHarnessModal .preset-btn:hover, BudgetHarnessModal .preset-btn:focus, BudgetHarnessModal .preset-btn.-active, BudgetHarnessModal .quick-btn:hover, BudgetHarnessModal .quick-btn:focus, BudgetHarnessModal .quick-btn.-active, BudgetHarnessModal .apikey-toggle-btn:hover, BudgetHarnessModal .apikey-toggle-btn:focus, BudgetHarnessModal .apikey-toggle-btn.-active, BudgetHarnessModal .step-btn:hover, BudgetHarnessModal .step-btn:focus, BudgetHarnessModal .step-btn.-active, BudgetHarnessModal #btn-save-only:hover, BudgetHarnessModal #btn-save-only:focus, BudgetHarnessModal #btn-save-only.-active { background: $background !important; color: #2f6fed !important; }
-BudgetHarnessModal .compact-input { width: 18; }
-BudgetHarnessModal .harness-input { width: 19; margin-right: 1; }
-BudgetHarnessModal .role-input { width: 1fr; }
-BudgetHarnessModal .role-count { width: 4; height: 1; content-align: center middle; color: #2f6fed; text-style: bold; }
-BudgetHarnessModal .quick-btn { margin-left: 1; }
-BudgetHarnessModal .apikey-toggle-btn { width: 13; min-width: 13; margin-left: 1; color: $text-muted !important; }
-BudgetHarnessModal .apikey-toggle-btn.-key-active { color: #16a34a !important; }
-BudgetHarnessModal .step-btn { width: 5; min-width: 5; margin-left: 1; }
-BudgetHarnessModal .login-btn { width: 13; min-width: 13; margin-left: 1; color: #2f6fed !important; }
-BudgetHarnessModal .login-btn:hover, BudgetHarnessModal .login-btn:focus, BudgetHarnessModal .login-btn.-active { background: $background !important; color: #60a5fa !important; }
-BudgetHarnessModal .logout-slot { width: 12; min-width: 12; margin-left: 1; color: $text-muted !important; }
-BudgetHarnessModal .logout-slot:hover, BudgetHarnessModal .logout-slot:focus, BudgetHarnessModal .logout-slot.-active { background: #e11d48 !important; color: #ffffff !important; }
-BudgetHarnessModal .logout-spacer { width: 12; min-width: 12; height: 1; margin-left: 1; }
-BudgetHarnessModal #budget-warning { color: #d97706; height: auto; }
-BudgetHarnessModal #budget-error { color: #e11d48; height: auto; }
-BudgetHarnessModal #budget-footer { layout: horizontal; height: 1; margin-top: 1; align-horizontal: right; }
-BudgetHarnessModal #budget-footer Button { margin-left: 1; height: 1; padding: 0 1; border: none !important; }
-BudgetHarnessModal #btn-save-resume, BudgetHarnessModal #btn-save-live { background: #2563eb !important; color: #ffffff !important; }
-BudgetHarnessModal #btn-save-resume:hover, BudgetHarnessModal #btn-save-resume:focus, BudgetHarnessModal #btn-save-resume.-active, BudgetHarnessModal #btn-save-live:hover, BudgetHarnessModal #btn-save-live:focus, BudgetHarnessModal #btn-save-live.-active { background: #1d4ed8 !important; color: #ffffff !important; }
-BudgetHarnessModal #btn-cancel { color: $text-muted !important; }
-BudgetHarnessModal #btn-cancel:hover, BudgetHarnessModal #btn-cancel:focus, BudgetHarnessModal #btn-cancel.-active { background: $background !important; color: $foreground !important; }
-BudgetHarnessModal Button:disabled, BudgetHarnessModal Button:disabled:hover, BudgetHarnessModal Button:disabled:focus, BudgetHarnessModal Button:disabled.-active, BudgetHarnessModal #budget-footer Button:disabled, BudgetHarnessModal #budget-footer Button:disabled:hover, BudgetHarnessModal #budget-footer Button:disabled:focus { height: 1; min-height: 1; border: none !important; tint: transparent; background: $background !important; color: $text-disabled !important; text-style: dim !important; }
-BudgetHarnessModal #budget-dialog.-narrow { width: 100%; max-width: 100%; padding: 0 1; height: 98%; max-height: 54; }
-BudgetHarnessModal #budget-dialog.-narrow #budget-scroll { scrollbar-size-vertical: 1; }
-BudgetHarnessModal #budget-dialog.-narrow #budget-title-row, BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action, BudgetHarnessModal #budget-dialog.-narrow .account-row, BudgetHarnessModal #budget-dialog.-narrow .field-row, BudgetHarnessModal #budget-dialog.-narrow .cap-row, BudgetHarnessModal #budget-dialog.-narrow .account-identity-row { layout: vertical; height: auto; align-vertical: top; }
-BudgetHarnessModal #budget-dialog.-narrow #budget-title { width: 100%; height: auto; text-wrap: wrap; }
-BudgetHarnessModal #budget-dialog.-narrow #budget-title-actions, BudgetHarnessModal #budget-dialog.-narrow .account-actions-row { width: 100%; height: 1; }
-BudgetHarnessModal #budget-dialog.-narrow #budget-title-actions > Button:first-of-type, BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action > Button { margin-left: 0; }
-BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action > .section-title, BudgetHarnessModal #budget-dialog.-narrow .account-provider, BudgetHarnessModal #budget-dialog.-narrow .field-label, BudgetHarnessModal #budget-dialog.-narrow .cap-label { width: 100%; margin-right: 0; }
-BudgetHarnessModal #budget-dialog.-narrow .field-row.-inline-narrow { layout: horizontal; height: 1; align-vertical: middle; }
-BudgetHarnessModal #budget-dialog.-narrow .field-row.-inline-narrow > .field-label { width: 22; }
-BudgetHarnessModal #budget-dialog.-narrow .account-status { width: 100%; height: auto; text-wrap: wrap; padding-left: 2; }
-BudgetHarnessModal #budget-dialog.-narrow .field-control-row { width: 100%; height: 1; padding-left: 2; }
-BudgetHarnessModal #budget-dialog.-narrow #preset-primary-row { layout: grid; grid-size: 2; grid-columns: auto auto; grid-gutter: 0 1; width: auto; height: auto; }
-BudgetHarnessModal #budget-dialog.-narrow #preset-primary-row .preset-btn { margin-right: 0; }
-BudgetHarnessModal #budget-dialog.-narrow .compact-input { width: 1fr; min-width: 12; }
-BudgetHarnessModal #budget-dialog.-narrow .harness-input { width: 1fr; }
-BudgetHarnessModal #budget-dialog.-narrow .account-actions-row > Button, BudgetHarnessModal #budget-dialog.-narrow .apikey-toggle-btn, BudgetHarnessModal #budget-dialog.-narrow .login-btn, BudgetHarnessModal #budget-dialog.-narrow .logout-slot { width: auto; min-width: 0; margin-left: 0; margin-right: 1; }
-BudgetHarnessModal #budget-dialog.-narrow .logout-spacer { display: none; }
-BudgetHarnessModal #budget-dialog.-narrow #budget-footer { layout: vertical; height: auto; align-horizontal: right; }
-BudgetHarnessModal #budget-dialog.-narrow #budget-footer-secondary { width: 100%; height: 1; align-horizontal: right; }
-BudgetHarnessModal #budget-dialog.-narrow #btn-save-resume, BudgetHarnessModal #budget-dialog.-narrow #btn-save-live { width: 100%; margin-left: 0; margin-top: 1; }
-SavedProfileRow { layout: vertical; height: auto; margin-bottom: 1; }
-SavedProfileRow .backup-section-head, SavedProfileRow .seat-section-head { layout: horizontal; height: auto; align-vertical: middle; }
-SavedProfileRow .seat-section-head { margin-top: 1; }
-SavedProfileRow .backup-section-label, SavedProfileRow .seat-section-label { width: 1fr; height: auto; text-wrap: wrap; color: $text-muted; }
-SavedProfileRow .backup-profile-card { layout: vertical; height: auto; padding-left: 2; }
-SavedProfileRow .backup-profile-head, SavedProfileRow .seat-assign-row { layout: horizontal; height: auto; align-vertical: top; }
-SavedProfileRow .seat-assign-row { padding-left: 2; }
-SavedProfileRow .backup-profile-identity, SavedProfileRow .seat-assign-target { width: 1fr; min-width: 0; height: auto; text-wrap: wrap; }
-SavedProfileRow .backup-profile-identity { content-align: left top; }
-SavedProfileRow .seat-assign-name { width: 38; min-width: 0; height: auto; text-wrap: wrap; }
-SavedProfileRow .backup-profile-actions, SavedProfileRow .seat-assign-actions { width: auto; height: 1; align-vertical: middle; }
-SavedProfileRow .backup-profile-quota { height: auto; padding-left: 2; margin-bottom: 1; }
-SavedProfileRow.-narrow .backup-section-head, SavedProfileRow.-narrow .seat-section-head, SavedProfileRow.-narrow .backup-profile-head, SavedProfileRow.-narrow .seat-assign-row { layout: vertical; height: auto; align-vertical: top; }
-SavedProfileRow.-narrow .backup-section-label, SavedProfileRow.-narrow .seat-section-label, SavedProfileRow.-narrow .backup-profile-identity, SavedProfileRow.-narrow .seat-assign-name, SavedProfileRow.-narrow .seat-assign-target { width: 100%; height: auto; text-wrap: wrap; }
-SavedProfileRow.-narrow .seat-section-head > Button { margin-left: 0; }
-SavedProfileRow.-narrow .backup-profile-card, SavedProfileRow.-narrow .backup-profile-quota { padding-left: 1; }
-SavedProfileRow.-narrow .seat-assign-row { padding-left: 1; margin-bottom: 1; }
-SavedProfileRow.-narrow .seat-assign-target, SavedProfileRow.-narrow .seat-assign-actions { padding-left: 1; }
-SavedProfileRow.-narrow .backup-profile-actions, SavedProfileRow.-narrow .seat-assign-actions { width: 100%; height: 1; }
-SavedProfileRow.-narrow .backup-profile-actions > Button, SavedProfileRow.-narrow .seat-assign-actions > Button { margin-left: 0; margin-right: 1; }
-"""
+
+class _ApiKeyToggleButton(Button):
+    def __init__(
+        self,
+        harness: str,
+        label: Text,
+        *,
+        api_key_active: bool,
+    ) -> None:
+        super().__init__(
+            label,
+            id=f"btn-keytoggle-{harness}",
+            classes=("apikey-toggle-btn -key-active" if api_key_active else "apikey-toggle-btn"),
+        )
+        self.harness = harness
+
+
+class _UseOAuthModeButton(Button):
+    def __init__(self, harness: str, label: Text) -> None:
+        super().__init__(label, id=f"btn-use-oauth-{harness}", classes="quick-btn")
+        self.harness = harness
+
+
+class _ApplyApiKeysButton(Button):
+    def __init__(self, harness: str, *, is_zh: bool) -> None:
+        super().__init__(
+            bracket_button_label(bilingual_text(is_zh, "验活并启用", "Verify & Apply")),
+            id=f"btn-apply-keys-{harness}",
+            classes="quick-btn",
+        )
+        self.harness = harness
+
+
+class _HarnessLoginButton(Button):
+    def __init__(self, harness: str, label: Text) -> None:
+        super().__init__(label, id=f"btn-login-{harness}", classes="login-btn")
+        self.harness = harness
+
+
+class _HarnessLogoutButton(Button):
+    def __init__(self, harness: str, label: Text, *, visible: bool) -> None:
+        super().__init__(label, id=f"btn-logout-{harness}", classes="logout-slot")
+        self.harness = harness
+        self.display = visible
+
+
+class _RoleStepButton(Button):
+    def __init__(self, role_index: int, delta: int) -> None:
+        super().__init__(Text("[−]" if delta < 0 else "[+]"), classes="step-btn")
+        self.role_index = role_index
+        self.delta = delta
+
+
+class _StandbyHarnessButton(Button):
+    def __init__(self, harness_alias: str, label: str) -> None:
+        super().__init__(bracket_button_label(label), classes="preset-btn")
+        self.harness_alias = harness_alias
+
+
+class _PresetSwitchButton(Button):
+    def __init__(
+        self,
+        *,
+        button_id: str,
+        label: str,
+        harness_alias: str,
+        lead_effort: str | None = None,
+        pool_effort: str | None = None,
+    ) -> None:
+        super().__init__(bracket_button_label(label), id=button_id, classes="preset-btn")
+        self.harness_alias = harness_alias
+        self.lead_effort = lead_effort
+        self.pool_effort = pool_effort
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -364,7 +336,7 @@ def load_budget_modal_snapshot(
     is_rem = rem_t is not None
     owns = not is_rem and owns_native_harness_storage(rsess)
     psnap = load_account_pool_snapshot(
-        rsess, remote_ssh=is_rem, remote_ssh_target=rem_t, owns_local_storage=owns
+        rsess, remote_ssh=is_rem, remote_ssh_target=rem_t
     )
     rcnts = _read_recorded_pool_counts(rsess)
     paused_h = (
@@ -388,7 +360,6 @@ def load_budget_modal_snapshot(
             paused_on_quota=(hk in paused_h),
             session_directory=rsess,
             remote_ssh=is_rem,
-            owns_local_storage=owns,
             recorded_pool_count=rcnts.get(hk, 0),
             pool_snapshot=psnap,
         )
@@ -442,7 +413,7 @@ def load_budget_modal_snapshot(
 class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     """Zero-LLM modal hub backed by a preloaded `BudgetModalSnapshot` (zero UI-thread disk I/O)."""
 
-    CSS = _BUDGET_MODAL_CSS
+    CSS_PATH = "../styles/budget_modal.tcss"
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel", show=False),
         Binding("b,a", "cancel", "Cancel", show=False),
@@ -457,22 +428,15 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         usage_summary: SessionUsageSummary,
         workflow_state: WorkflowState | None,
         pause_diag: PauseDiagnostic | None,
+        snapshot: BudgetModalSnapshot,
         quota_notices: tuple[QuotaNoticeSnapshot, ...] = (),
         root_session_directory: Path | None = None,
         child_session_directories: Sequence[Path] = (),
         fallback_auto_resume: bool = False,
-        snapshot: BudgetModalSnapshot | None = None,
     ) -> None:
         super().__init__()
-        snap = snapshot or load_budget_modal_snapshot(
-            session_directory=session_directory,
-            root_session_directory=root_session_directory,
-            child_session_directories=child_session_directories,
-            language=language,
-            pause_diag=pause_diag,
-            quota_notices=quota_notices,
-            fallback_auto_resume=fallback_auto_resume,
-        )
+        _ = session_directory, root_session_directory, child_session_directories
+        snap = snapshot
         self.output_dir, self.language, self.usage_summary = output_dir, language, usage_summary
         self.workflow_state, self.pause_diag, self.quota_notices = (
             workflow_state,
@@ -760,401 +724,412 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
 
     def compose(self) -> ComposeResult:
-        zh = self.is_zh
-        title = (
-            f"账号、模型与预算 ({self._session_label})"
-            if zh
-            else f"Accounts, Models & Budgets ({self._session_label})"
-        )
         sub = self.latest_revision.task_submission if self.latest_revision else None
         norm_hb = sub.constraints.normalized_harness_budgets() if sub else {}
         with Vertical(id="budget-dialog"):
-            with Horizontal(id="budget-title-row"):
-                yield Static(title, id="budget-title")
-                if self._alternate_target or self.owns_local_harness_storage or self.is_remote_ssh:
-                    with Horizontal(id="budget-title-actions"):
-                        if self._alternate_target:
-                            to_root = self._alternate_target == self.root_session_directory
-                            lbl = (
-                                (f"⇄ {'父' if to_root else '子'}会话 {self._alternate_label}")
-                                if zh
-                                else (
-                                    f"⇄ {'Parent' if to_root else 'Child'} {self._alternate_label}"
-                                )
-                            )
-                            yield Button(
-                                bracket_button_label(lbl),
-                                id="btn-switch-target-session",
-                                classes="quick-btn",
-                            )
-                        if self.owns_local_harness_storage or self.is_remote_ssh:
-                            yield Button(
-                                bracket_button_label("↻ 刷新状态" if zh else "↻ Refresh"),
-                                id="btn-refresh-auth",
-                                classes="quick-btn",
-                            )
-            if self.pause_diag and self.pause_diag.kind in (
-                "fault",
-                "deadline",
-                "budget",
-                "spend_pause",
-            ):
-                clr = COLOR_ROSE if self.pause_diag.kind == "fault" else COLOR_AMBER
-                b = Text(
-                    f"! {self.pause_diag.short_masthead or self.pause_diag.title}",
-                    style=f"bold {clr}",
-                )
-                if self.pause_diag.kind in ("fault", "spend_pause") and self.pause_diag.detail:
-                    b.append(f"{'：' if zh else ': '}{self.pause_diag.detail}")
-                yield Static(b, id="budget-banner")
-
+            yield from self._compose_header()
             with VerticalScroll(id="budget-scroll"):
-                with Container(
-                    classes=("section-header-row -with-action" if sub else "section-header-row")
-                ):
-                    yield Static(
-                        "1. 后端账号与多账号切换" if zh else "1. Backend accounts & profiles",
-                        classes="section-title",
-                    )
-                    if sub:
-                        yield Button(
-                            self.caps_toggle_label(),
-                            id="btn-toggle-backend-caps",
-                            classes="quick-btn",
-                        )
-                if not self.owns_local_harness_storage:
-                    note = (
-                        (
-                            f"当前连接计算节点 ({self.remote_ssh_target})：下方可管理并发账号池与席位分流。"
-                            if zh
-                            else f"Connected to compute node ({self.remote_ssh_target}): manage pools and per-seat routing below."
-                        )
-                        if self.is_remote_ssh
-                        else (
-                            "当前为离线回放副本，仅展示会话快照。"
-                            if zh
-                            else "Offline session copy; showing recorded snapshots."
-                        )
-                    )
-                    yield Static(Text(note, style="dim"), id="remote-ssh-account-note")
-
-                show_pool = self.owns_local_harness_storage or self.is_remote_ssh
-                for hk in ALL_HARNESS_KEYS:
-                    st, auth, can_out = (
-                        self.account_statuses[hk],
-                        self._session_auth.get(hk),
-                        hk in ISOLATED_PROFILE_HARNESSES,
-                    )
-                    with Container(classes="account-row"):
-                        with Container(classes="account-identity-row"):
-                            yield Static(st.provider_title, classes="account-provider")
-                            yield Static(
-                                self._acct_text(hk), id=f"acct-head-{hk}", classes="account-status"
-                            )
-                        if self.owns_local_harness_storage:
-                            sp = Static("", id=f"spacer-logout-{hk}", classes="logout-spacer")
-                            sp.display = (not can_out) or (not st.signed_in)
-                            with Horizontal(classes="account-actions-row"):
-                                k_act = auth is not None and auth.mode == "api_key"
-                                yield Button(
-                                    apikey_toggle_action_label(
-                                        hk,
-                                        self.session_directory,
-                                        expanded=(hk in self.expanded_key_harnesses),
-                                        auth_status=auth,
-                                    ),
-                                    id=f"btn-keytoggle-{hk}",
-                                    classes=(
-                                        "apikey-toggle-btn -key-active"
-                                        if k_act
-                                        else "apikey-toggle-btn"
-                                    ),
-                                )
-                                yield Button(
-                                    primary_login_action_label(
-                                        hk, signed_in=st.signed_in, is_zh=zh
-                                    ),
-                                    id=f"btn-login-{hk}",
-                                    classes="login-btn",
-                                )
-                                if can_out:
-                                    lb = Button(
-                                        logout_action_label(is_zh=zh),
-                                        id=f"btn-logout-{hk}",
-                                        classes="logout-slot",
-                                    )
-                                    lb.display = st.signed_in
-                                    yield lb
-                                yield sp
-                    if show_pool:
-                        qs = Static(id=f"quota-{hk}", classes="account-quota")
-                        qs.display = False
-                        yield qs
-                    if self.owns_local_harness_storage:
-                        ar = Container(id=f"auth-row-{hk}", classes="harness-auth-row")
-                        ar.display = hk in self.expanded_key_harnesses
-                        with ar:
-                            with Horizontal(classes="harness-auth-head"):
-                                yield Static(
-                                    Text("  会话凭据" if zh else "  Auth mode", style="dim"),
-                                    classes="account-provider",
-                                )
-                                yield Button(
-                                    oauth_mode_action_label(
-                                        hk, self.session_directory, is_zh=zh, auth_status=auth
-                                    ),
-                                    id=f"btn-use-oauth-{hk}",
-                                    classes="quick-btn",
-                                )
-                            with Horizontal(classes="harness-auth-key-row"):
-                                yield Input(
-                                    value="",
-                                    password=True,
-                                    placeholder=format_session_api_keys_placeholder(
-                                        hk, self.session_directory, is_zh=zh, auth_status=auth
-                                    ),
-                                    id=f"in-apikeys-{hk}",
-                                    classes="role-input",
-                                )
-                                yield Button(
-                                    bracket_button_label("验活并启用" if zh else "Verify & Apply"),
-                                    id=f"btn-apply-keys-{hk}",
-                                    classes="quick-btn",
-                                )
-                        if hk == "antigravity":
-                            yield DesktopAgySyncRow(
-                                is_zh=zh,
-                                session_directory=self.session_directory,
-                                desktop_status=self._desktop_agy_status,
-                                api_key_mode=(auth is not None and auth.mode == "api_key"),
-                                in_session_pool=self._desktop_in_pool,
-                            )
-                    if show_pool and can_out:
-                        dm = (
-                            self._desktop_agy_status.matched_profile_id
-                            if (
-                                self.owns_local_harness_storage
-                                and hk == "antigravity"
-                                and self._desktop_agy_status
-                                and self._desktop_agy_status.signed_in
-                            )
-                            else None
-                        )
-                        yield SavedProfileRow(
-                            hk,
-                            is_zh=zh,
-                            narrow=self._is_narrow(),
-                            desktop_matched_profile_id=dm,
-                            session_directory=self.session_directory,
-                            remote_ssh=self.is_remote_ssh,
-                            initial_view=self._pool_snapshot.harnesses.get(hk),
-                            pi_providers_by_profile=(self._pi_providers if hk == "pi" else None),
-                        )
-
+                yield from self._compose_accounts_section(has_submission=(sub is not None))
                 if sub is None:
                     yield Static(
-                        "完成上方账号登录后返回即可启动任务。"
-                        if zh
-                        else "Sign in above and return to start the session.",
+                        bilingual_text(
+                            self.is_zh,
+                            "完成上方账号登录后返回即可启动任务。",
+                            "Sign in above and return to start the session.",
+                        ),
                         classes="section-hint",
                     )
                 else:
-                    cbox = Vertical(id="per-backend-caps-box")
-                    cbox.display = self.caps_expanded
-                    with cbox:
-                        for hk in ALL_HARNESS_KEYS:
-                            hb = norm_hb.get(hk)
-                            with Container(classes="cap-row"):
-                                yield Static(
-                                    f"  {self.account_statuses[hk].provider_title}",
-                                    classes="cap-label",
-                                )
-                                with Horizontal(classes="field-control-row"):
-                                    for val, ph, iid in (
-                                        (
-                                            f"{hb.cost_budget:g}"
-                                            if hb and hb.cost_budget is not None
-                                            else "",
-                                            "USD 不限" if zh else "USD unlimited",
-                                            f"in-hcost-{hk}",
-                                        ),
-                                        (
-                                            format_token_input(hb.token_budget if hb else None),
-                                            "Token 不限" if zh else "Tokens unlimited",
-                                            f"in-htok-{hk}",
-                                        ),
-                                    ):
-                                        inp = Input(
-                                            value=val,
-                                            placeholder=ph,
-                                            id=iid,
-                                            classes="harness-input",
-                                        )
-                                        inp.display = self.caps_expanded
-                                        yield inp
-
-                    with Horizontal(classes="section-header-row"):
-                        yield Static(
-                            "2. 角色并发与模型" if zh else "2. Role concurrency & models",
-                            classes="section-title",
-                        )
-                    with Container(id="preset-bar"):
-                        with Horizontal(id="preset-primary-row", classes="preset-cluster"):
-                            for pid, pl in (
-                                ("preset-switch-agy", "用 agy" if zh else "Use agy"),
-                                ("preset-switch-codex", "用 Codex" if zh else "Use Codex"),
-                                ("preset-switch-claude", "用 Claude" if zh else "Use Claude"),
-                            ):
-                                yield Button(bracket_button_label(pl), id=pid, classes="preset-btn")
-                        with Horizontal(id="preset-aux-row", classes="preset-cluster"):
-                            for pid, pl in (
-                                ("quick-standby-codex", "+Codex"),
-                                ("quick-standby-claude", "+Claude"),
-                                ("quick-prune-zero", "清 x0" if zh else "Drop x0"),
-                            ):
-                                yield Button(bracket_button_label(pl), id=pid, classes="preset-btn")
-
-                    for idx, (primary, grouped) in enumerate(self.role_groups):
-                        allocs = sub.agent_team.roles[primary]
-                        disp = localize_role_noun(primary, "zh") if zh else primary
-                        if len(grouped) > 1:
-                            disp = f"{disp} (×{len(grouped)})"
-                        with Container(classes="field-row"):
-                            yield Label(disp, classes="field-label")
-                            with Horizontal(classes="field-control-row"):
-                                yield Input(
-                                    value=format_allocation_spec(
-                                        allocs, default_harness=self.default_harness
-                                    ),
-                                    id=f"in-role-{idx}",
-                                    classes="role-input",
-                                )
-                                yield Button(Text("[−]"), id=f"role-dec-{idx}", classes="step-btn")
-                                yield Static(
-                                    count_active_role_slots(allocs),
-                                    id=f"role-count-{idx}",
-                                    classes="role-count",
-                                )
-                                yield Button(Text("[+]"), id=f"role-inc-{idx}", classes="step-btn")
-
-                    c, tot = sub.constraints, self.usage_summary.total
-                    sec3 = (
-                        f"3. 时长、预算与增量意图（已运行 {format_seconds(round(self._elapsed_seconds))}，{format_usd(tot.cost_usd)}，{format_token_count(tot.total_tokens)} Token）"
-                        if zh
-                        else f"3. Limits & incremental intent ({format_seconds(round(self._elapsed_seconds))}, {format_usd(tot.cost_usd)}, {format_token_count(tot.total_tokens)} tok)"
-                    )
-                    with Horizontal(classes="section-header-row"):
-                        yield Static(sec3, classes="section-title")
-                    pa = (
-                        self._pause_state.active_target_cost_usd
-                        if self._pause_state is not None
-                        else None
-                    )
-                    pv = f"{pa:g}" if pa is not None else ""
-                    for lbl, iid, ival, bumps, cid in (
-                        (
-                            "运行时间上限" if zh else "Time limit",
-                            "in-time-budget",
-                            format_duration_input(c.time_budget),
-                            (("bump-time-2h", "+2h"), ("bump-time-6h", "+6h")),
-                            "clear-time",
-                        ),
-                        (
-                            "总费用上限 (USD)" if zh else "Total USD cap",
-                            "in-cost-budget",
-                            (f"{c.cost_budget:g}" if c.cost_budget is not None else ""),
-                            (("bump-cost-200", "+$200"), ("bump-cost-500", "+$500")),
-                            "clear-cost",
-                        ),
-                        (
-                            "阶段暂停 (--pause-after-cost)" if zh else "Pause after cost ($)",
-                            "in-pause-after-cost",
-                            pv,
-                            (("bump-pause-cost-50", "+$50"), ("bump-pause-cost-100", "+$100")),
-                            "clear-pause-cost",
-                        ),
-                        (
-                            "总 Token 上限" if zh else "Total token cap",
-                            "in-token-budget",
-                            format_token_input(c.token_budget),
-                            (("bump-token-500m", "+500M"), ("bump-token-2b", "+2B")),
-                            "clear-token",
-                        ),
-                    ):
-                        clbl = (
-                            ("关闭" if zh else "Off")
-                            if cid == "clear-pause-cost"
-                            else ("不限" if zh else "None")
-                        )
-                        with Container(classes="field-row"):
-                            yield Label(lbl, classes="field-label")
-                            with Horizontal(classes="field-control-row"):
-                                yield Input(
-                                    value=ival,
-                                    placeholder=("不限" if zh else "Unlimited"),
-                                    id=iid,
-                                    classes="compact-input",
-                                )
-                                for bid, blbl in bumps:
-                                    yield Button(
-                                        bracket_button_label(blbl), id=bid, classes="quick-btn"
-                                    )
-                                yield Button(
-                                    bracket_button_label(clbl), id=cid, classes="quick-btn"
-                                )
-                    with Container(classes="field-row"):
-                        yield Label(
-                            "增量意图追加" if zh else "Incremental intent", classes="field-label"
-                        )
-                        with Horizontal(classes="field-control-row"):
-                            yield Input(
-                                value="",
-                                placeholder=(
-                                    "仅追加到 operator_intent.md，不改角色系统提示以保热缓存"
-                                    if zh
-                                    else "Appends to operator_intent.md without busting prompt cache"
-                                ),
-                                id="in-operator-intent",
-                                classes="role-input",
-                            )
-                    with Horizontal(classes="field-row -inline-narrow"):
-                        yield Label(
-                            "额度重置自动续跑" if zh else "Quota auto-resume", classes="field-label"
-                        )
-                        yield Button(
-                            self.auto_resume_toggle_label(),
-                            id="toggle-quota-autoresume",
-                            classes="quick-btn",
-                        )
-
+                    yield from self._compose_per_backend_caps(norm_hb)
+                    yield from self._compose_roles_section(sub)
+                    yield from self._compose_limits_section(sub)
             yield Static("", id="budget-warning")
             yield Static("", id="budget-error")
-            with Container(id="budget-footer"):
-                if self.latest_revision is None:
-                    yield Button(
-                        bracket_button_label("关闭 (Esc)" if zh else "Close (Esc)"), id="btn-cancel"
+            yield from self._compose_footer()
+
+    def _compose_header(self) -> ComposeResult:
+        zh = self.is_zh
+        title = bilingual_text(
+            zh,
+            f"账号、模型与预算 ({self._session_label})",
+            f"Accounts, Models & Budgets ({self._session_label})",
+        )
+        with Horizontal(id="budget-title-row"):
+            yield Static(title, id="budget-title")
+            if self._alternate_target or self.owns_local_harness_storage or self.is_remote_ssh:
+                with Horizontal(id="budget-title-actions"):
+                    if self._alternate_target:
+                        to_root = self._alternate_target == self.root_session_directory
+                        switch_label = bilingual_text(
+                            zh,
+                            f"⇄ {'父' if to_root else '子'}会话 {self._alternate_label}",
+                            f"⇄ {'Parent' if to_root else 'Child'} {self._alternate_label}",
+                        )
+                        yield Button(
+                            bracket_button_label(switch_label),
+                            id="btn-switch-target-session",
+                            classes="quick-btn",
+                        )
+                    if self.owns_local_harness_storage or self.is_remote_ssh:
+                        yield Button(
+                            bracket_button_label(bilingual_text(zh, "↻ 刷新状态", "↻ Refresh")),
+                            id="btn-refresh-auth",
+                            classes="quick-btn",
+                        )
+        if self.pause_diag and self.pause_diag.kind in (
+            "fault",
+            "deadline",
+            "budget",
+            "spend_pause",
+        ):
+            accent = COLOR_ROSE if self.pause_diag.kind == "fault" else COLOR_AMBER
+            banner = Text(
+                f"! {self.pause_diag.short_masthead or self.pause_diag.title}",
+                style=f"bold {accent}",
+            )
+            if self.pause_diag.kind in ("fault", "spend_pause") and self.pause_diag.detail:
+                banner.append(f"{'：' if zh else ': '}{self.pause_diag.detail}")
+            yield Static(banner, id="budget-banner")
+
+    def _compose_accounts_section(self, *, has_submission: bool) -> ComposeResult:
+        zh = self.is_zh
+        with Container(
+            classes=("section-header-row -with-action" if has_submission else "section-header-row")
+        ):
+            yield Static(
+                bilingual_text(zh, "1. 后端账号与多账号切换", "1. Backend accounts & profiles"),
+                classes="section-title",
+            )
+            if has_submission:
+                yield Button(
+                    self.caps_toggle_label(),
+                    id="btn-toggle-backend-caps",
+                    classes="quick-btn",
+                )
+        if not self.owns_local_harness_storage:
+            note = (
+                bilingual_text(
+                    zh,
+                    f"当前连接计算节点 ({self.remote_ssh_target})：下方可管理并发账号池与席位分流。",
+                    f"Connected to compute node ({self.remote_ssh_target}): manage pools and per-seat routing below.",
+                )
+                if self.is_remote_ssh
+                else bilingual_text(
+                    zh,
+                    "当前为离线回放副本，仅展示会话快照。",
+                    "Offline session copy; showing recorded snapshots.",
+                )
+            )
+            yield Static(Text(note, style="dim"), id="remote-ssh-account-note")
+
+        show_pool = self.owns_local_harness_storage or self.is_remote_ssh
+        for hk in ALL_HARNESS_KEYS:
+            yield from self._compose_harness_account_row(hk, show_pool=show_pool)
+
+    def _compose_harness_account_row(self, hk: str, *, show_pool: bool) -> ComposeResult:
+        zh = self.is_zh
+        status = self.account_statuses[hk]
+        auth = self._session_auth.get(hk)
+        can_logout = hk in ISOLATED_PROFILE_HARNESSES
+        with Container(classes="account-row"):
+            with Container(classes="account-identity-row"):
+                yield Static(status.provider_title, classes="account-provider")
+                yield Static(self._acct_text(hk), id=f"acct-head-{hk}", classes="account-status")
+            if self.owns_local_harness_storage:
+                spacer = Static("", id=f"spacer-logout-{hk}", classes="logout-spacer")
+                spacer.display = (not can_logout) or (not status.signed_in)
+                with Horizontal(classes="account-actions-row"):
+                    yield _ApiKeyToggleButton(
+                        hk,
+                        apikey_toggle_action_label(
+                            hk,
+                            self.session_directory,
+                            expanded=(hk in self.expanded_key_harnesses),
+                            auth_status=auth,
+                        ),
+                        api_key_active=(auth is not None and auth.mode == "api_key"),
                     )
-                else:
-                    with Horizontal(id="budget-footer-secondary"):
-                        yield Button(
-                            bracket_button_label("取消 (Esc)" if zh else "Cancel (Esc)"),
-                            id="btn-cancel",
+                    yield _HarnessLoginButton(
+                        hk,
+                        primary_login_action_label(hk, signed_in=status.signed_in, is_zh=zh),
+                    )
+                    if can_logout:
+                        yield _HarnessLogoutButton(
+                            hk,
+                            logout_action_label(is_zh=zh),
+                            visible=status.signed_in,
                         )
-                        if self.workflow_state != WorkflowState.RUNNING:
-                            yield Button(
-                                bracket_button_label("仅保存" if zh else "Save Only"),
-                                id="btn-save-only",
+                    yield spacer
+        if show_pool:
+            quota_label = Static(id=f"quota-{hk}", classes="account-quota")
+            quota_label.display = False
+            yield quota_label
+        if self.owns_local_harness_storage:
+            auth_row = Container(id=f"auth-row-{hk}", classes="harness-auth-row")
+            auth_row.display = hk in self.expanded_key_harnesses
+            with auth_row:
+                with Horizontal(classes="harness-auth-head"):
+                    yield Static(
+                        Text(bilingual_text(zh, "  会话凭据", "  Auth mode"), style="dim"),
+                        classes="account-provider",
+                    )
+                    yield _UseOAuthModeButton(
+                        hk,
+                        oauth_mode_action_label(
+                            hk, self.session_directory, is_zh=zh, auth_status=auth
+                        ),
+                    )
+                with Horizontal(classes="harness-auth-key-row"):
+                    yield Input(
+                        value="",
+                        password=True,
+                        placeholder=format_session_api_keys_placeholder(
+                            hk, self.session_directory, is_zh=zh, auth_status=auth
+                        ),
+                        id=f"in-apikeys-{hk}",
+                        classes="role-input",
+                    )
+                    yield _ApplyApiKeysButton(hk, is_zh=zh)
+            if hk == "antigravity":
+                yield DesktopAgySyncRow(
+                    is_zh=zh,
+                    session_directory=self.session_directory,
+                    desktop_status=self._desktop_agy_status,
+                    api_key_mode=(auth is not None and auth.mode == "api_key"),
+                    in_session_pool=self._desktop_in_pool,
+                )
+        if show_pool and can_logout:
+            desktop_match = (
+                self._desktop_agy_status.matched_profile_id
+                if (
+                    self.owns_local_harness_storage
+                    and hk == "antigravity"
+                    and self._desktop_agy_status
+                    and self._desktop_agy_status.signed_in
+                )
+                else None
+            )
+            yield SavedProfileRow(
+                hk,
+                is_zh=zh,
+                narrow=self._is_narrow(),
+                desktop_matched_profile_id=desktop_match,
+                session_directory=self.session_directory,
+                remote_ssh=self.is_remote_ssh,
+                initial_view=self._pool_snapshot.harnesses.get(hk),
+                pi_providers_by_profile=(self._pi_providers if hk == "pi" else None),
+            )
+
+    def _compose_per_backend_caps(self, norm_hb: Mapping[str, HarnessBudgetSpec]) -> ComposeResult:
+        zh = self.is_zh
+        caps_box = Vertical(id="per-backend-caps-box")
+        caps_box.display = self.caps_expanded
+        with caps_box:
+            for hk in ALL_HARNESS_KEYS:
+                hb = norm_hb.get(hk)
+                with Container(classes="cap-row"):
+                    yield Static(
+                        f"  {self.account_statuses[hk].provider_title}",
+                        classes="cap-label",
+                    )
+                    with Horizontal(classes="field-control-row"):
+                        for val, placeholder, input_id in (
+                            (
+                                f"{hb.cost_budget:g}" if hb and hb.cost_budget is not None else "",
+                                bilingual_text(zh, "USD 不限", "USD unlimited"),
+                                f"in-hcost-{hk}",
+                            ),
+                            (
+                                format_token_input(hb.token_budget if hb else None),
+                                bilingual_text(zh, "Token 不限", "Tokens unlimited"),
+                                f"in-htok-{hk}",
+                            ),
+                        ):
+                            inp = Input(
+                                value=val,
+                                placeholder=placeholder,
+                                id=input_id,
+                                classes="harness-input",
                             )
-                    if self.workflow_state == WorkflowState.RUNNING:
+                            inp.display = self.caps_expanded
+                            yield inp
+
+    def _compose_roles_section(self, sub: Any) -> ComposeResult:
+        zh = self.is_zh
+        with Horizontal(classes="section-header-row"):
+            yield Static(
+                bilingual_text(zh, "2. 角色并发与模型", "2. Role concurrency & models"),
+                classes="section-title",
+            )
+        with Container(id="preset-bar"):
+            with Horizontal(id="preset-primary-row", classes="preset-cluster"):
+                yield _PresetSwitchButton(
+                    button_id="preset-switch-agy",
+                    label=bilingual_text(zh, "用 agy", "Use agy"),
+                    harness_alias="antigravity",
+                    lead_effort="high",
+                    pool_effort="high",
+                )
+                yield _PresetSwitchButton(
+                    button_id="preset-switch-codex",
+                    label=bilingual_text(zh, "用 Codex", "Use Codex"),
+                    harness_alias="codex",
+                )
+                yield _PresetSwitchButton(
+                    button_id="preset-switch-claude",
+                    label=bilingual_text(zh, "用 Claude", "Use Claude"),
+                    harness_alias="claude",
+                )
+            with Horizontal(id="preset-aux-row", classes="preset-cluster"):
+                yield _StandbyHarnessButton("codex", "+Codex")
+                yield _StandbyHarnessButton("claude", "+Claude")
+                yield Button(
+                    bracket_button_label(bilingual_text(zh, "清 x0", "Drop x0")),
+                    id="quick-prune-zero",
+                    classes="preset-btn",
+                )
+
+        for idx, (primary, grouped) in enumerate(self.role_groups):
+            allocs = sub.agent_team.roles[primary]
+            disp = localize_role_noun(primary, "zh") if zh else primary
+            if len(grouped) > 1:
+                disp = f"{disp} (×{len(grouped)})"
+            with Container(classes="field-row"):
+                yield Label(disp, classes="field-label")
+                with Horizontal(classes="field-control-row"):
+                    yield Input(
+                        value=format_allocation_spec(allocs, default_harness=self.default_harness),
+                        id=f"in-role-{idx}",
+                        classes="role-input",
+                    )
+                    yield _RoleStepButton(idx, -1)
+                    yield Static(
+                        count_active_role_slots(allocs),
+                        id=f"role-count-{idx}",
+                        classes="role-count",
+                    )
+                    yield _RoleStepButton(idx, 1)
+
+    def _compose_limits_section(self, sub: Any) -> ComposeResult:
+        zh = self.is_zh
+        constraints, total_usage = sub.constraints, self.usage_summary.total
+        section_title = bilingual_text(
+            zh,
+            f"3. 时长、预算与增量意图（已运行 {format_seconds(round(self._elapsed_seconds))}，{format_usd(total_usage.cost_usd)}，{format_token_count(total_usage.total_tokens)} Token）",
+            f"3. Limits & incremental intent ({format_seconds(round(self._elapsed_seconds))}, {format_usd(total_usage.cost_usd)}, {format_token_count(total_usage.total_tokens)} tok)",
+        )
+        with Horizontal(classes="section-header-row"):
+            yield Static(section_title, classes="section-title")
+        pause_at = (
+            self._pause_state.active_target_cost_usd if self._pause_state is not None else None
+        )
+        pause_val = f"{pause_at:g}" if pause_at is not None else ""
+        limit_specs = (
+            (
+                bilingual_text(zh, "运行时间上限", "Time limit"),
+                "in-time-budget",
+                format_duration_input(constraints.time_budget),
+                (("bump-time-2h", "+2h"), ("bump-time-6h", "+6h")),
+                "clear-time",
+            ),
+            (
+                bilingual_text(zh, "总费用上限 (USD)", "Total USD cap"),
+                "in-cost-budget",
+                f"{constraints.cost_budget:g}" if constraints.cost_budget is not None else "",
+                (("bump-cost-200", "+$200"), ("bump-cost-500", "+$500")),
+                "clear-cost",
+            ),
+            (
+                bilingual_text(zh, "阶段暂停 (--pause-after-cost)", "Pause after cost ($)"),
+                "in-pause-after-cost",
+                pause_val,
+                (("bump-pause-cost-50", "+$50"), ("bump-pause-cost-100", "+$100")),
+                "clear-pause-cost",
+            ),
+            (
+                bilingual_text(zh, "总 Token 上限", "Total token cap"),
+                "in-token-budget",
+                format_token_input(constraints.token_budget),
+                (("bump-token-500m", "+500M"), ("bump-token-2b", "+2B")),
+                "clear-token",
+            ),
+        )
+        for label_text, input_id, initial_val, bumps, clear_id in limit_specs:
+            clear_label = (
+                bilingual_text(zh, "关闭", "Off")
+                if clear_id == "clear-pause-cost"
+                else bilingual_text(zh, "不限", "None")
+            )
+            with Container(classes="field-row"):
+                yield Label(label_text, classes="field-label")
+                with Horizontal(classes="field-control-row"):
+                    yield Input(
+                        value=initial_val,
+                        placeholder=bilingual_text(zh, "不限", "Unlimited"),
+                        id=input_id,
+                        classes="compact-input",
+                    )
+                    for bump_id, bump_label in bumps:
                         yield Button(
-                            bracket_button_label("保存并热生效" if zh else "Save & Apply Live"),
-                            id="btn-save-live",
+                            bracket_button_label(bump_label), id=bump_id, classes="quick-btn"
                         )
-                    else:
-                        yield Button(
-                            bracket_button_label("▶ 保存并恢复运行" if zh else "▶ Save & Resume"),
-                            id="btn-save-resume",
-                        )
+                    yield Button(
+                        bracket_button_label(clear_label), id=clear_id, classes="quick-btn"
+                    )
+        with Container(classes="field-row"):
+            yield Label(
+                bilingual_text(zh, "增量意图追加", "Incremental intent"), classes="field-label"
+            )
+            with Horizontal(classes="field-control-row"):
+                yield Input(
+                    value="",
+                    placeholder=bilingual_text(
+                        zh,
+                        "仅追加到 operator_intent.md，不改角色系统提示以保热缓存",
+                        "Appends to operator_intent.md without busting prompt cache",
+                    ),
+                    id="in-operator-intent",
+                    classes="role-input",
+                )
+        with Horizontal(classes="field-row -inline-narrow"):
+            yield Label(
+                bilingual_text(zh, "额度重置自动续跑", "Quota auto-resume"), classes="field-label"
+            )
+            yield Button(
+                self.auto_resume_toggle_label(),
+                id="toggle-quota-autoresume",
+                classes="quick-btn",
+            )
+
+    def _compose_footer(self) -> ComposeResult:
+        zh = self.is_zh
+        with Container(id="budget-footer"):
+            if self.latest_revision is None:
+                yield Button(
+                    bracket_button_label(bilingual_text(zh, "关闭 (Esc)", "Close (Esc)")),
+                    id="btn-cancel",
+                )
+                return
+            with Horizontal(id="budget-footer-secondary"):
+                yield Button(
+                    bracket_button_label(bilingual_text(zh, "取消 (Esc)", "Cancel (Esc)")),
+                    id="btn-cancel",
+                )
+                if self.workflow_state != WorkflowState.RUNNING:
+                    yield Button(
+                        bracket_button_label(bilingual_text(zh, "仅保存", "Save Only")),
+                        id="btn-save-only",
+                    )
+            if self.workflow_state == WorkflowState.RUNNING:
+                yield Button(
+                    bracket_button_label(bilingual_text(zh, "保存并热生效", "Save & Apply Live")),
+                    id="btn-save-live",
+                )
+            else:
+                yield Button(
+                    bracket_button_label(bilingual_text(zh, "▶ 保存并恢复运行", "▶ Save & Resume")),
+                    id="btn-save-resume",
+                )
 
     def _dismiss_without_revision(self) -> None:
         self.dismiss(
@@ -1269,14 +1244,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             deleted, msg = await execute_saved_profile_delete(btn.profile, is_zh=self.is_zh)
             if deleted:
                 await self._finish_account_mutation(notice=msg, refresh_hk=btn.profile.harness)
-        elif bid.startswith("btn-keytoggle-") and self.owns_local_harness_storage:
-            self._toggle_key_row(bid.removeprefix("btn-keytoggle-"))
-        elif bid.startswith("btn-use-oauth-") and self.owns_local_harness_storage:
-            await self._apply_oauth_mode(bid.removeprefix("btn-use-oauth-"))
-        elif bid.startswith("btn-apply-keys-") and self.owns_local_harness_storage:
-            await self._apply_api_keys(bid.removeprefix("btn-apply-keys-"))
-        elif bid.startswith("btn-login-") and self.owns_local_harness_storage:
-            hk = bid.removeprefix("btn-login-")
+        elif isinstance(btn, _ApiKeyToggleButton) and self.owns_local_harness_storage:
+            self._toggle_key_row(btn.harness)
+        elif isinstance(btn, _UseOAuthModeButton) and self.owns_local_harness_storage:
+            await self._apply_oauth_mode(btn.harness)
+        elif isinstance(btn, _ApplyApiKeysButton) and self.owns_local_harness_storage:
+            await self._apply_api_keys(btn.harness)
+        elif isinstance(btn, _HarnessLoginButton) and self.owns_local_harness_storage:
+            hk = btn.harness
             mode = (
                 "add"
                 if (self.account_statuses[hk].signed_in and hk in ISOLATED_PROFILE_HARNESSES)
@@ -1296,13 +1271,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 )
             else:
                 self.query_one("#budget-error", Static).update(msg)
-        elif bid.startswith("btn-logout-") and self.owns_local_harness_storage:
-            hk = bid.removeprefix("btn-logout-")
-            await asyncio.to_thread(sign_out_active_profile, hk)
-            await self._finish_account_mutation(refresh_hk=hk, clear_q=True)
-        elif bid.startswith(("role-dec-", "role-inc-")):
-            delta = -1 if bid.startswith("role-dec-") else 1
-            self._adjust_role(int(bid.rsplit("-", 1)[1]), delta)
+        elif isinstance(btn, _HarnessLogoutButton) and self.owns_local_harness_storage:
+            await asyncio.to_thread(sign_out_active_profile, btn.harness)
+            await self._finish_account_mutation(refresh_hk=btn.harness, clear_q=True)
+        elif isinstance(btn, _RoleStepButton):
+            self._adjust_role(btn.role_index, btn.delta)
         elif self._apply_limit_action(bid):
             return
         elif bid == "toggle-quota-autoresume":
@@ -1310,12 +1283,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.query_one(
                 "#toggle-quota-autoresume", Button
             ).label = self.auto_resume_toggle_label()
-        elif bid.startswith("quick-standby-"):
+        elif isinstance(btn, _StandbyHarnessButton):
             for i in range(len(self.role_keys)):
                 inp = self.query_one(f"#in-role-{i}", Input)
-                inp.value = append_standby_harness_spec(
-                    inp.value, bid.removeprefix("quick-standby-")
-                )
+                inp.value = append_standby_harness_spec(inp.value, btn.harness_alias)
         elif bid == "quick-prune-zero":
             self._map_roles(
                 lambda _r, a: (
@@ -1326,18 +1297,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 ),
                 skip_invalid=True,
             )
-        elif preset := {
-            "preset-switch-agy": ("antigravity", "high", "high"),
-            "preset-switch-codex": ("codex", None, None),
-            "preset-switch-claude": ("claude", None, None),
-        }.get(bid):
+        elif isinstance(btn, _PresetSwitchButton):
             self._map_roles(
-                lambda r, a, p=preset: build_backend_preset_role_spec(
+                lambda r, a, b=btn: build_backend_preset_role_spec(
                     r,
                     a,
-                    harness_alias=p[0],
-                    lead_effort=p[1],
-                    pool_effort=p[2],
+                    harness_alias=b.harness_alias,
+                    lead_effort=b.lead_effort,
+                    pool_effort=b.pool_effort,
                 )
             )
         elif bid in ("btn-save-only", "btn-save-live", "btn-save-resume"):

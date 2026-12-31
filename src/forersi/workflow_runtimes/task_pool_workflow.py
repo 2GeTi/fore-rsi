@@ -756,9 +756,13 @@ class TaskPoolWorkflow(BaseWorkflow):
             pass
         return updated_quotas
 
+    def clear_watchdog_quota_overrides(self) -> None:
+        """Reset RAM-cached Watchdog runtime quota overrides."""
+        self._watchdog_quota_overrides = (0, {})
+
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
-        self._watchdog_quota_overrides = (0, {})
+        self.clear_watchdog_quota_overrides()
         sub = revision.task_submission
         team = sub.agent_team
         if sub.constraints.auto_resume_on_quota_reset is not None:

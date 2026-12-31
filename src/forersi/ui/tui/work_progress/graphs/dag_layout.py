@@ -69,7 +69,6 @@ __all__ = [
     "RenderedCard",
     "abbreviate_metric_name",
     "bake_node_card",
-    "cell_width",
     "compact_condition_label",
     "filter_distinct_reference_measurements",
     "format_card_delta",
@@ -80,7 +79,6 @@ __all__ = [
     "layout",
     "layout_card_rows",
     "layout_elastic_dag",
-    "layout_parent_dag",
     "measure_card_natural_width",
     "merge_branch_rows",
     "nodes_equal",
@@ -451,7 +449,9 @@ def layout_parent_dag(
     cur = 0
     for k in cols[0]:
         ys[k], cur = cur, cur + heights[k] + row_gap
-    mid_of = lambda k: node_midpoint(ys[k], heights[k])  # noqa: E731
+
+    def mid_of(node_key: object) -> int:
+        return node_midpoint(ys[node_key], heights[node_key])
 
     for _ in range(3):
         for d in range(1, max_d + 1):

@@ -326,13 +326,11 @@ def load_account_pool_snapshot(
     *,
     remote_ssh: bool = False,
     remote_ssh_target: str | None = None,
-    owns_local_storage: bool = True,
     target_harness: str | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> AccountPoolSnapshot:
     """Build a read-only `AccountPoolSnapshot` from local state or synced `--ssh` JSON."""
-    del owns_local_storage
     base_now = time.time() if now is None else now
     node_label = _normalize_node_host(remote_ssh_target) or _default_node_label()
     harnesses = (
@@ -693,12 +691,10 @@ def healthy_family_canonical_slugs(
     short_harness: str,
     family: str,
     *,
-    is_api_key: bool = False,
     default_harness: str | None = None,
     entry_model: str | None = None,
 ) -> tuple[str, ...]:
     """Return canonical model slugs belonging to `(short_harness, family)`."""
-    del is_api_key
     slugs = list(_FAMILY_SLUGS.get((short_harness.strip().lower(), family), ()))
     if (
         entry_model

@@ -699,14 +699,13 @@ def build_default_healthy_role_skeleton(
         entry_model=entry_model,
     )
     healthy_candidates: list[tuple[CanonicalHarness, str]] = []
-    for short_harness, family, healthy_n, _, _, is_api_key in rows:
+    for short_harness, family, healthy_n, _, _, _ in rows:
         if healthy_n <= 0:
             continue
         cand_harness = canonical_harness_name(short_harness)
         for slug in healthy_family_canonical_slugs(
             short_harness,
             family,
-            is_api_key=is_api_key,
             default_harness=default_harness,
             entry_model=entry_model,
         ):
@@ -1397,12 +1396,7 @@ async def commit_coordinator_task_submission(
             auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
-            clear_overrides = getattr(workflow, "clear_watchdog_quota_overrides", None)
-            if callable(clear_overrides):
-                clear_overrides()
-            else:
-                # Fallback until `TaskPoolWorkflow` exposes `clear_watchdog_quota_overrides()`.
-                workflow._watchdog_quota_overrides = (0, {})
+            workflow.clear_watchdog_quota_overrides()
             previous = workflow.task.current_task
             force_new_revision = False
             if previous is not None and explicit_cadence_fields:

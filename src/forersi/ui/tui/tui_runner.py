@@ -27,8 +27,6 @@ from forersi.utils.terminal import (
 )
 
 __all__ = [
-    "OUTER_AGENT_HOST_ENV_PREFIX",
-    "OUTER_MULTIPLEXER_ENV_VARS",
     "TuiRunner",
     "active_terminal_session_name",
     "inside_forersi_pane",

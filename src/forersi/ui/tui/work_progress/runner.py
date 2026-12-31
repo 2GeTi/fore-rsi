@@ -23,7 +23,6 @@ from forersi.utils.process import process_create_time
 from forersi.utils.terminal import ensure_terminal_pane, terminal_socket_path
 
 __all__ = [
-    "RESUMABLE_STATES",
     "enclosing_viewer_pane_alive",
     "ensure_work_progress_pane",
     "run_embedded_page",

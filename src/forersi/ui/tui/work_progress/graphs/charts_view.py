@@ -604,7 +604,6 @@ class ProgressChartsView(Static):
             y_mode=eff,
             only_kind=only_kind,
             write_svg=False,
-            animate=False,
             dpi=rdpi,
             wide_layout=True,
             viewport_aspect=asp,

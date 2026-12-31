@@ -3588,7 +3588,6 @@ class BaseAgent:
             self.workgroup.workgroup_name,
             self.agent_name,
             default_model=model,
-            allow_idle_ignition=True,
         )
         had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
         purged_stub = False

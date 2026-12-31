@@ -254,6 +254,9 @@ class SessionReadModel:
         self._res_cache: tuple[object, _rs.ResourceTelemetrySnapshot] | None = None
         self._pulse_cache: tuple[object, _rs.InnerExperimentPulse | None] | None = None
         self._inner_act_cache: dict[Path, tuple[object, _nt.ActivityIndex]] = {}
+        self._root_pool_cache: (
+            tuple[Path, tuple[int, int], tuple[int, int] | None, list[ExplorationItem]] | None
+        ) = None
         self.reload_poll_tick = self.pool_revision = self.cached_ui_package_mtime_ns = 0
         self._closed = False
         self.pool: ExplorationPool | None = None
@@ -348,9 +351,39 @@ class SessionReadModel:
     ) -> SessionViewSnapshot:
         return await asyncio.to_thread(self._poll_sync, is_root_view, language, entry_archive_path)
 
+    def _read_root_pool_items(self, root_dir: Path) -> list[ExplorationItem]:
+        """Read root `ExplorationPool` items with `(lineage.sqlite3, lineage.sqlite3-wal)` mtime caching."""
+        db_path = root_dir / "explorations" / "lineage.sqlite3"
+        wal_path = Path(f"{db_path}-wal")
+        db_sig = _sw.file_stat_signature(db_path)
+        if db_sig is None:
+            self._root_pool_cache = None
+            return []
+        wal_sig = _sw.file_stat_signature(wal_path)
+        cached = self._root_pool_cache
+        if (
+            cached is not None
+            and cached[0] == root_dir
+            and cached[1] == db_sig
+            and cached[2] == wal_sig
+        ):
+            return cached[3]
+        items: list[ExplorationItem] = []
+        with suppress(OSError, sqlite3.Error, ValueError):
+            items = ExplorationPool(root_dir, read_only=True).list()
+        post_db_sig = _sw.file_stat_signature(db_path) or db_sig
+        post_wal_sig = _sw.file_stat_signature(wal_path)
+        self._root_pool_cache = (root_dir, post_db_sig, post_wal_sig, items)
+        return items
+
     def _poll_sync(
         self, is_root_view: bool, language: UiLanguage, entry_archive_path: Path | None
     ) -> SessionViewSnapshot:
+        """Poll all session stores, SQLite pools, usage ledgers, timing, and alerts off the UI loop.
+
+        Called by `SessionReadModel.poll` inside a worker thread on every 1.0s refresh tick.
+        Returns an immutable `SessionViewSnapshot` with per-tick JSON/file memoization and mtime caches.
+        """
         self._ensure_stores_sync()
         assert (
             self.pool
@@ -359,238 +392,296 @@ class SessionReadModel:
             and self.knowledge_store
             and self.shared_docs
         )
-        bag, sdir, rdir = _TickBag(), self.session_directory, self.root_session_directory
-        wf = bag.wf(sdir)
-        raw_st = None if wf is None else str(wf.get("state", WorkflowState.UNKNOWN))
-        st_changed = raw_st != self.last_raw_state
-        self.last_raw_state = raw_st
+        tick_bag = _TickBag()
+        session_dir, root_dir = self.session_directory, self.root_session_directory
+        workflow_record = tick_bag.wf(session_dir)
+        raw_state = (
+            None
+            if workflow_record is None
+            else str(workflow_record.get("state", WorkflowState.UNKNOWN))
+        )
+        state_changed = raw_state != self.last_raw_state
+        self.last_raw_state = raw_state
 
         pool_changed = self.pool_monitor.poll()
-        if pool_changed or st_changed:
+        if pool_changed or state_changed:
             try:
-                n_items, n_prog = self.pool.read_progress()
+                next_items, next_progress = self.pool.read_progress()
             except (OSError, sqlite3.Error, ValueError):
                 self.pool_monitor.mark_dirty()
                 pool_changed = False
             else:
-                if pool_changed or n_items != self.items or n_prog != self.session_progress:
+                if (
+                    pool_changed
+                    or next_items != self.items
+                    or next_progress != self.session_progress
+                ):
                     self.pool_revision += 1
                     pool_changed = True
-                self.items, self.session_progress = n_items, n_prog
-                proot = self.pool.directory.resolve()
+                self.items, self.session_progress = next_items, next_progress
+                pool_root = self.pool.directory.resolve()
                 self.item_record_paths = {
-                    it.exploration_id: (
-                        self.pool.exploration_record_path(it.exploration_id, name=it.name),
-                        proot,
+                    item.exploration_id: (
+                        self.pool.exploration_record_path(item.exploration_id, name=item.name),
+                        pool_root,
                     )
-                    for it in self.items
-                    if it.exploration_id is not None
+                    for item in self.items
+                    if item.exploration_id is not None
                 }
-                b_idx, groups = _rep.group_measurements(self.items)
+                baseline_index, groups = _rep.group_measurements(self.items)
                 self.comparable_groups = _rep.comparable_groups(self.items, groups)
                 self.baselines = {
-                    k: b
-                    for k, obs in groups.items()
-                    if (b := _rep.comparison_baseline(obs, b_idx)) is not None
+                    key: baseline
+                    for key, observations in groups.items()
+                    if (baseline := _rep.comparison_baseline(observations, baseline_index))
+                    is not None
                 }
-                for it in self.items:
+                for item in self.items:
                     if (
-                        it.reused_from
-                        and not it.explorer_model
-                        and it.reused_from not in self.reference_models
+                        item.reused_from
+                        and not item.explorer_model
+                        and item.reused_from not in self.reference_models
                     ):
-                        self.reference_models[it.reused_from] = _ref_creator_model(
-                            sdir, it.reused_from
+                        self.reference_models[item.reused_from] = _ref_creator_model(
+                            session_dir, item.reused_from
                         )
 
-        ckpt, states, subs = (
-            bag.json_obj(self.checkpoint_path),
-            bag.json_obj(self.agent_states_path),
-            bag.subs(sdir),
+        checkpoint = tick_bag.json_obj(self.checkpoint_path)
+        agent_states = tick_bag.json_obj(self.agent_states_path)
+        subworkflows = tick_bag.subs(session_dir)
+        raw_workflow_name = (
+            str(workflow_record.get("workflow_name") or "").strip()
+            if isinstance(workflow_record, Mapping)
+            else ""
         )
-        raw_wfn = str(wf.get("workflow_name") or "").strip() if isinstance(wf, Mapping) else ""
-        wd_dir = _watchdog_dir(sdir, ckpt, raw_wfn)
-        if wd_dir / "watchdog" != self.watchdog_reports.directory:
-            self.watchdog_reports = WatchdogReports(wd_dir)
-        rpaths = tuple(self.watchdog_reports.list())
-        rstamps = self._report_ts(rpaths)
-        goal, budgets = self._read_task_meta(bag)
-        tstop, has_rep = bag.stop(sdir), self.task_report_path.is_file()
+        watchdog_dir = _watchdog_dir(session_dir, checkpoint, raw_workflow_name)
+        if watchdog_dir / "watchdog" != self.watchdog_reports.directory:
+            self.watchdog_reports = WatchdogReports(watchdog_dir)
+        report_paths = tuple(self.watchdog_reports.list())
+        report_stamps = self._report_ts(report_paths)
+        task_goal, task_budgets = self._read_task_meta(tick_bag)
+        task_stop = tick_bag.stop(session_dir)
+        has_task_report = self.task_report_path.is_file()
 
-        kb_dir = _sg.resolve_viewer_knowledge_directory(sdir, ckpt, root_session_directory=rdir)
-        if kb_dir != self.knowledge_store.directory:
-            self.knowledge_store = KnowledgeStore(sdir, directory=kb_dir)
-        self.knowledge_store.package_roots = discover_effective_session_knowledge_roots(sdir)
-        kb_entries, sh_entries = (
-            tuple(self.knowledge_store.list_all()),
-            tuple(self.shared_docs.list_entries()),
+        knowledge_dir = _sg.resolve_viewer_knowledge_directory(
+            session_dir, checkpoint, root_session_directory=root_dir
         )
+        if knowledge_dir != self.knowledge_store.directory:
+            self.knowledge_store = KnowledgeStore(session_dir, directory=knowledge_dir)
+        self.knowledge_store.package_roots = discover_effective_session_knowledge_roots(session_dir)
+        knowledge_entries = tuple(self.knowledge_store.list_all())
+        shared_entries = tuple(self.shared_docs.list_entries())
 
-        tctx = self._poll_timing(bag, states, ckpt, subs)
-        wf_name, sup_ch, wf_st, sb_live, stop_r = _parse_wf(wf, bool(self.items and not rpaths))
-        sp = self.sidecar_graph_cache.poll(
-            session_directory=sdir,
-            root_session_directory=rdir,
-            workflow_name=wf_name,
-            raw_ckpt=ckpt,
-            knowledge_entries=kb_entries,
-            report_paths=rpaths,
+        timing_ctx = self._poll_timing(tick_bag, agent_states, checkpoint, subworkflows)
+        workflow_name, supports_charts, workflow_state, standby_live, stop_reason = _parse_wf(
+            workflow_record, bool(self.items and not report_paths)
+        )
+        sidecar_projection = self.sidecar_graph_cache.poll(
+            session_directory=session_dir,
+            root_session_directory=root_dir,
+            workflow_name=workflow_name,
+            raw_ckpt=checkpoint,
+            knowledge_entries=knowledge_entries,
+            report_paths=report_paths,
             language=language,
         )
-        rec_paths = {
-            **(sp.target_record_paths if (sp and sp.target_record_paths) else {}),
+        record_paths = {
+            **(
+                sidecar_projection.target_record_paths
+                if (sidecar_projection and sidecar_projection.target_record_paths)
+                else {}
+            ),
             **self.item_record_paths,
         }
-        team = self._poll_team(rpaths, states, ckpt, wf, tctx, language, sp)
-        node_in = _sw.resolve_node_inner_sessions(
-            sdir, self.items, ckpt, stats_cache=self.inner_stats_cache, discovered_subworkflows=subs
+        team_snapshot = self._poll_team(
+            report_paths,
+            agent_states,
+            checkpoint,
+            workflow_record,
+            timing_ctx,
+            language,
+            sidecar_projection,
         )
-        wf_sig = _sw.file_stat_signature(
-            WorkflowRunner.runtime_directory(sdir) / WorkflowConfig.SESSION_RECORD_NAME
+        node_inner_sessions = _sw.resolve_node_inner_sessions(
+            session_dir,
+            self.items,
+            checkpoint,
+            stats_cache=self.inner_stats_cache,
+            discovered_subworkflows=subworkflows,
+        )
+        workflow_sig = _sw.file_stat_signature(
+            WorkflowRunner.runtime_directory(session_dir) / WorkflowConfig.SESSION_RECORD_NAME
         )
 
         if is_root_view:
-            rwf, rstop, rsig = wf, tstop, wf_sig
-            r_inner = _sw.summarize_inner_sessions(
-                sdir,
+            root_workflow, root_task_stop, root_workflow_sig = (
+                workflow_record,
+                task_stop,
+                workflow_sig,
+            )
+            root_inner_sessions = _sw.summarize_inner_sessions(
+                session_dir,
                 self.items,
-                ckpt,
-                node_in,
+                checkpoint,
+                node_inner_sessions,
                 stats_cache=self.inner_stats_cache,
-                discovered_subworkflows=subs,
+                discovered_subworkflows=subworkflows,
             )
-            pulse = self._poll_pulse(bag, ckpt)
+            inner_pulse = self._poll_pulse(tick_bag, checkpoint)
         else:
-            rwf, rstop = bag.wf(rdir), bag.stop(rdir)
-            rsig = _sw.file_stat_signature(
-                WorkflowRunner.runtime_directory(rdir) / WorkflowConfig.SESSION_RECORD_NAME
+            root_workflow, root_task_stop = tick_bag.wf(root_dir), tick_bag.stop(root_dir)
+            root_workflow_sig = _sw.file_stat_signature(
+                WorkflowRunner.runtime_directory(root_dir) / WorkflowConfig.SESSION_RECORD_NAME
             )
-            rckpt, rsubs, ritems = (
-                bag.json_obj(_rt(rdir) / "workflow" / "checkpoint.json"),
-                bag.subs(rdir),
-                [],
-            )
-            if (rdir / "explorations" / "lineage.sqlite3").is_file():
-                with suppress(OSError, sqlite3.Error, ValueError):
-                    ritems = ExplorationPool(rdir, read_only=True).list()
-            rn = _sw.resolve_node_inner_sessions(
-                rdir,
-                ritems,
-                rckpt,
+            root_checkpoint = tick_bag.json_obj(_rt(root_dir) / "workflow" / "checkpoint.json")
+            root_subworkflows = tick_bag.subs(root_dir)
+            root_items = self._read_root_pool_items(root_dir)
+            root_node_inner = _sw.resolve_node_inner_sessions(
+                root_dir,
+                root_items,
+                root_checkpoint,
                 stats_cache=self.inner_stats_cache,
-                discovered_subworkflows=rsubs,
+                discovered_subworkflows=root_subworkflows,
             )
-            r_inner = _sw.summarize_inner_sessions(
-                rdir,
-                ritems,
-                rckpt,
-                rn,
+            root_inner_sessions = _sw.summarize_inner_sessions(
+                root_dir,
+                root_items,
+                root_checkpoint,
+                root_node_inner,
                 stats_cache=self.inner_stats_cache,
-                discovered_subworkflows=rsubs,
+                discovered_subworkflows=root_subworkflows,
             )
-            pulse = None
+            inner_pulse = None
 
-        usage = self._poll_usage(raw_st, pool_changed, st_changed)
-        res_tel = self._poll_resources(bag, ckpt)
-        _, _, r_st, r_sb, r_sr = _parse_wf(rwf, False)
-        r_stopping = _stopping_mode(rwf, r_st, rdir)
-        ssh_e = _ssh_err(sdir)
-        r_ssh_e = ssh_e if is_root_view else _ssh_err(rdir)
-        r_auto = effective_quota_auto_resume_enabled(rdir)
-        v_auto = (
-            r_auto
+        usage_summary = self._poll_usage(raw_state, pool_changed, state_changed)
+        resource_telemetry = self._poll_resources(tick_bag, checkpoint)
+        _, _, root_state, root_standby_live, root_stop_reason = _parse_wf(root_workflow, False)
+        root_stopping_mode = _stopping_mode(root_workflow, root_state, root_dir)
+        ssh_error = _ssh_err(session_dir)
+        root_ssh_error = ssh_error if is_root_view else _ssh_err(root_dir)
+        root_auto_resume = effective_quota_auto_resume_enabled(root_dir)
+        viewed_auto_resume = (
+            root_auto_resume
             if is_root_view
             else effective_quota_auto_resume_enabled(
-                sdir,
-                fallback_enabled=r_auto
-                and any(c.managed and c.directory.resolve() == sdir for c in r_inner),
+                session_dir,
+                fallback_enabled=root_auto_resume
+                and any(
+                    c.managed and c.directory.resolve() == session_dir for c in root_inner_sessions
+                ),
             )
         )
-        v_op = bag.op_pause(sdir)
-        r_op = v_op if is_root_view else bag.op_pause(rdir)
-        v_pa = v_op.active_target_cost_usd if v_op is not None else None
-        r_pa = r_op.active_target_cost_usd if r_op is not None else None
-        is_managed_inner = not is_root_view and any(
-            c.managed and c.directory.resolve() == sdir for c in r_inner
+        viewed_op_pause = tick_bag.op_pause(session_dir)
+        root_op_pause = viewed_op_pause if is_root_view else tick_bag.op_pause(root_dir)
+        viewed_pause_at = (
+            viewed_op_pause.active_target_cost_usd if viewed_op_pause is not None else None
         )
-        inherited_root_pause = v_pa is None and is_managed_inner and r_pa is not None
-        active_op = r_op if inherited_root_pause else v_op
-        pa_usd = r_pa if inherited_root_pause else v_pa
-        pa_spent = (
+        root_pause_at = root_op_pause.active_target_cost_usd if root_op_pause is not None else None
+        is_managed_inner = not is_root_view and any(
+            c.managed and c.directory.resolve() == session_dir for c in root_inner_sessions
+        )
+        inherited_root_pause = (
+            viewed_pause_at is None and is_managed_inner and root_pause_at is not None
+        )
+        active_op_pause = root_op_pause if inherited_root_pause else viewed_op_pause
+        pause_at_usd = root_pause_at if inherited_root_pause else viewed_pause_at
+        pause_spent_usd = (
             resolve_effective_session_budget_and_usage(
-                rdir if inherited_root_pause else sdir,
-                own_usage=None if inherited_root_pause else usage,
+                root_dir if inherited_root_pause else session_dir,
+                own_usage=None if inherited_root_pause else usage_summary,
             ).combined_usage.total.cost_usd
-            if pa_usd is not None
+            if pause_at_usd is not None
             else None
         )
-        pa_seg = (
+        pause_segment_usd = (
             (
-                max(0.0, (pa_spent if pa_spent is not None else 0.0) - active_op.baseline_cost_usd),
-                active_op.pause_after_cost_usd,
+                max(
+                    0.0,
+                    (pause_spent_usd if pause_spent_usd is not None else 0.0)
+                    - active_op_pause.baseline_cost_usd,
+                ),
+                active_op_pause.pause_after_cost_usd,
             )
-            if (pa_usd is not None and active_op is not None)
+            if (pause_at_usd is not None and active_op_pause is not None)
             else None
         )
 
-        pdiag = _pr.diagnose_session_pause(
-            sdir,
-            state_value=wf_st.value if wf_st else None,
-            stop_reason=stop_r,
-            task_stop=tstop,
-            workflow_signature=wf_sig,
+        pause_diag = _pr.diagnose_session_pause(
+            session_dir,
+            state_value=workflow_state.value if workflow_state else None,
+            stop_reason=stop_reason,
+            task_stop=task_stop,
+            workflow_signature=workflow_sig,
             language=language,
-            auto_resume_enabled=v_auto,
-            ssh_disconnect_error=ssh_e,
-            operator_pause_state=v_op,
+            auto_resume_enabled=viewed_auto_resume,
+            ssh_disconnect_error=ssh_error,
+            operator_pause_state=viewed_op_pause,
         )
-        rpdiag = (
-            pdiag
+        root_pause_diag = (
+            pause_diag
             if is_root_view
             else _pr.diagnose_session_pause(
-                rdir,
-                state_value=r_st.value if r_st else None,
-                stop_reason=r_sr,
-                task_stop=rstop,
-                workflow_signature=rsig,
+                root_dir,
+                state_value=root_state.value if root_state else None,
+                stop_reason=root_stop_reason,
+                task_stop=root_task_stop,
+                workflow_signature=root_workflow_sig,
                 language=language,
-                auto_resume_enabled=r_auto,
-                ssh_disconnect_error=r_ssh_e,
-                operator_pause_state=r_op,
+                auto_resume_enabled=root_auto_resume,
+                ssh_disconnect_error=root_ssh_error,
+                operator_pause_state=root_op_pause,
             )
         )
-        v_live = tstop is None and ssh_e is None and wf_st in (None, WorkflowState.RUNNING)
-        v_done = wf_st == WorkflowState.COMPLETED or bool(tstop and tstop.is_natural_completion)
-        nproj = _ts.build_node_status_projection(
+        viewed_live = (
+            task_stop is None
+            and ssh_error is None
+            and workflow_state in (None, WorkflowState.RUNNING)
+        )
+        viewed_completed = workflow_state == WorkflowState.COMPLETED or bool(
+            task_stop and task_stop.is_natural_completion
+        )
+        node_projection = _ts.build_node_status_projection(
             self.items,
-            team_snapshot=team,
-            phase_timing_context=tctx,
+            team_snapshot=team_snapshot,
+            phase_timing_context=timing_ctx,
             session_progress=self.session_progress,
             baselines=self.baselines,
-            live=v_live,
-            completed=v_done,
-            terminal_stopped=bool(tstop and not tstop.is_budget_limit),
+            live=viewed_live,
+            completed=viewed_completed,
+            terminal_stopped=bool(task_stop and not task_stop.is_budget_limit),
             language=language,
         )
-        r_live = r_st in (None, WorkflowState.RUNNING) and rstop is None and r_ssh_e is None
-        palerts = _pr.resolve_pause_alert_targets(
-            viewed_directory=sdir,
-            root_directory=rdir,
+        root_live = (
+            root_state in (None, WorkflowState.RUNNING)
+            and root_task_stop is None
+            and root_ssh_error is None
+        )
+        pause_alerts = _pr.resolve_pause_alert_targets(
+            viewed_directory=session_dir,
+            root_directory=root_dir,
             is_root_view=is_root_view,
-            viewed_live=v_live,
-            root_live=r_live,
-            viewed_diagnostic=pdiag,
-            root_diagnostic=rpdiag,
-            inner_sessions=r_inner,
+            viewed_live=viewed_live,
+            root_live=root_live,
+            viewed_diagnostic=pause_diag,
+            root_diagnostic=root_pause_diag,
+            inner_sessions=root_inner_sessions,
             language=language,
-            viewed_auto_resume=v_auto,
-            root_auto_resume=r_auto,
-            viewed_budgets=budgets,
-            viewed_usage=usage,
+            viewed_auto_resume=viewed_auto_resume,
+            root_auto_resume=root_auto_resume,
+            viewed_budgets=task_budgets,
+            viewed_usage=usage_summary,
         )
-        due_ch = _due_child_resumes(rdir, r_inner, rstop, r_st, rpdiag, r_stopping, r_auto)
-        csig = _read_client_signals_snapshot(rdir)
-        astamp = (
+        due_child_resumes = _due_child_resumes(
+            root_dir,
+            root_inner_sessions,
+            root_task_stop,
+            root_state,
+            root_pause_diag,
+            root_stopping_mode,
+            root_auto_resume,
+        )
+        client_signals = _read_client_signals_snapshot(root_dir)
+        archive_stamp = (
             _sw.file_stat_signature(progress_runtime_stamp_path(entry_archive_path))
             if entry_archive_path
             else None
@@ -606,51 +697,51 @@ class SessionReadModel:
             self.session_progress,
             dict(self.baselines),
             {k: list(v) for k, v in self.comparable_groups.items()},
-            rpaths,
-            goal,
-            budgets,
-            tstop,
-            wf_name,
-            sup_ch,
-            wf_st,
-            sb_live,
-            stop_r,
-            wf_sig,
-            has_rep,
-            usage,
-            kb_entries,
-            sh_entries,
-            team,
-            nproj,
-            tctx,
-            node_in,
-            r_inner,
-            r_st,
-            r_sb,
-            r_sr,
-            rstop,
-            rsig,
-            r_stopping,
-            ssh_e,
-            r_ssh_e,
-            res_tel,
-            pulse,
+            report_paths,
+            task_goal,
+            task_budgets,
+            task_stop,
+            workflow_name,
+            supports_charts,
+            workflow_state,
+            standby_live,
+            stop_reason,
+            workflow_sig,
+            has_task_report,
+            usage_summary,
+            knowledge_entries,
+            shared_entries,
+            team_snapshot,
+            node_projection,
+            timing_ctx,
+            node_inner_sessions,
+            root_inner_sessions,
+            root_state,
+            root_standby_live,
+            root_stop_reason,
+            root_task_stop,
+            root_workflow_sig,
+            root_stopping_mode,
+            ssh_error,
+            root_ssh_error,
+            resource_telemetry,
+            inner_pulse,
             dict(self.reference_models),
-            v_auto,
-            r_auto,
-            pdiag,
-            rpdiag,
-            palerts,
-            due_ch,
-            astamp,
+            viewed_auto_resume,
+            root_auto_resume,
+            pause_diag,
+            root_pause_diag,
+            pause_alerts,
+            due_child_resumes,
+            archive_stamp,
             self.cached_ui_package_mtime_ns,
-            csig,
-            pa_usd,
-            pa_spent,
-            pa_seg,
-            sp,
-            rstamps,
-            rec_paths,
+            client_signals,
+            pause_at_usd,
+            pause_spent_usd,
+            pause_segment_usd,
+            sidecar_projection,
+            report_stamps,
+            record_paths,
         )
 
     def _report_ts(self, paths: Sequence[Path]) -> dict[Path, str]:
@@ -735,12 +826,14 @@ class SessionReadModel:
             (p.name, _sw.file_stat_signature(p))
             for p in (sorted(t_task.glob("revision_*.json")) if t_task.is_dir() else ())
         )
+        db_path = tdir / "explorations" / "lineage.sqlite3"
         sig = (
             tdir,
             delegated,
             rssh,
             _sw.file_stat_signature(t_rt / "workflow" / "checkpoint.json"),
-            _sw.file_stat_signature(tdir / "explorations" / "lineage.sqlite3"),
+            _sw.file_stat_signature(db_path),
+            _sw.file_stat_signature(Path(f"{db_path}-wal")),
             rsigs,
             _sw.file_stat_signature(rroot / REMOTE_HOST_RESOURCES_RELATIVE_PATH) if rssh else None,
             len(self.items),
@@ -796,6 +889,7 @@ class SessionReadModel:
             _sw.file_stat_signature(self.checkpoint_path),
             tdir,
             _sw.file_stat_signature(dbp),
+            _sw.file_stat_signature(Path(f"{dbp}-wal")),
             _sw.file_stat_signature(rt / "workflow" / "checkpoint.json"),
             _sw.file_stat_signature(rt / "agent_states.json"),
             _sw.file_stat_signature(ap),
@@ -962,7 +1056,7 @@ class SessionReadModel:
             and "experimenter_pool_agents" not in ckpt
         )
         done = (self.last_raw_state or "").strip().lower() in COMPLETED_WORKFLOW_TOKENS
-        if rm is None or (legacy and not done):
+        if raw_rm is None or (legacy and not done):
             for wg, ag in discover_saved_members(self.session_directory):
                 disc[wg, ag] = (infer_member_role_name(wg, ag), "retired" if done else "paused")
                 if (wg, ag) not in rec:
@@ -1144,76 +1238,95 @@ def _ssh_err(sdir: Path) -> str | None:
 
 
 def _enrich_oauth_pools(
-    sdir: Path,
+    session_dir: Path,
     raw_states: Mapping[str, object] | None,
-    cb: _sg.CompanionSidecarBundle,
-    wf: Mapping[str, object] | None,
+    companion_bundle: _sg.CompanionSidecarBundle,
+    workflow_record: Mapping[str, object] | None,
 ) -> tuple[dict[str, object] | None, _sg.CompanionSidecarBundle]:
-    owns = owns_native_harness_storage(sdir)
-    if raw_states is None and not cb.raw_members and not owns:
-        return (None, cb)
+    """Attach live or recorded OAuth pool summaries and per-seat account bindings onto team states."""
+    owns_storage = owns_native_harness_storage(session_dir)
+    if raw_states is None and not companion_bundle.raw_members and not owns_storage:
+        return (None, companion_bundle)
     merged: dict[str, object] = dict(raw_states) if isinstance(raw_states, Mapping) else {}
-    raw_ml = merged.get("members")
-    mlist = [dict(m) for m in raw_ml if isinstance(m, Mapping)] if isinstance(raw_ml, list) else []
-    cpairs = [(sn, dict(rm)) for sn, rm in cb.raw_members]
-    all_m = [*mlist, *(rm for _, rm in cpairs)]
-    if mlist:
-        merged["members"] = mlist
+    raw_members = merged.get("members")
+    member_list = (
+        [dict(m) for m in raw_members if isinstance(m, Mapping)]
+        if isinstance(raw_members, list)
+        else []
+    )
+    companion_pairs = [(name, dict(raw_m)) for name, raw_m in companion_bundle.raw_members]
+    all_members = [*member_list, *(raw_m for _, raw_m in companion_pairs)]
+    if member_list:
+        merged["members"] = member_list
 
-    ep = merged.get("oauth_pools")
+    existing_pools = merged.get("oauth_pools")
     pools: dict[str, dict[str, object]] = (
-        {str(k): dict(v) for k, v in ep.items() if isinstance(k, str) and isinstance(v, Mapping)}
-        if isinstance(ep, Mapping)
+        {
+            str(k): dict(v)
+            for k, v in existing_pools.items()
+            if isinstance(k, str) and isinstance(v, Mapping)
+        }
+        if isinstance(existing_pools, Mapping)
         else (
             {
                 str(e["harness"]): dict(e)
-                for e in ep
+                for e in existing_pools
                 if isinstance(e, Mapping) and isinstance(e.get("harness"), str)
             }
-            if isinstance(ep, list)
+            if isinstance(existing_pools, list)
             else {}
         )
     )
-    wfr = wf or {}
-    def_h = _tst.normalize_budget_harness_key(str(wfr.get("harness") or "antigravity"))
-    inact = str(wfr.get("state") or "").strip().lower() in ("stopped", "completed", "failed")
+    wf_map = workflow_record or {}
+    default_harness = _tst.normalize_budget_harness_key(str(wf_map.get("harness") or "antigravity"))
+    session_inactive = str(wf_map.get("state") or "").strip().lower() in (
+        "stopped",
+        "completed",
+        "failed",
+    )
 
-    def _m_harness(m: Mapping[str, object]) -> str:
-        rh = str(m.get("harness") or "").strip()
-        return _tst.normalize_budget_harness_key(rh) if rh else def_h
+    def _member_harness(member: Mapping[str, object]) -> str:
+        raw_harness = str(member.get("harness") or "").strip()
+        return _tst.normalize_budget_harness_key(raw_harness) if raw_harness else default_harness
 
-    if not owns:
-        for h, pe in pools.items():
-            raw_ep = pe.get("enabled_profiles")
-            ep_list = raw_ep if isinstance(raw_ep, list) else []
-            lmap = {
+    if not owns_storage:
+        for harness, pool_entry in pools.items():
+            raw_enabled = pool_entry.get("enabled_profiles")
+            enabled_list = raw_enabled if isinstance(raw_enabled, list) else []
+            label_by_id = {
                 str(e["profile_id"]).strip(): str(e.get("label") or e["profile_id"]).strip()
-                for e in ep_list
+                for e in enabled_list
                 if isinstance(e, Mapping) and e.get("profile_id")
             }
-            raw_sb = pe.get("seat_bindings")
-            sb = (
-                {str(k).strip().lower(): str(v).strip() for k, v in raw_sb.items() if k and v}
-                if isinstance(raw_sb, Mapping)
+            raw_bindings = pool_entry.get("seat_bindings")
+            seat_bindings = (
+                {str(k).strip().lower(): str(v).strip() for k, v in raw_bindings.items() if k and v}
+                if isinstance(raw_bindings, Mapping)
                 else {}
             )
-            for m in all_m:
-                wg, ag = str(m.get("workgroup") or "").strip(), str(m.get("agent") or "").strip()
-                if _m_harness(m) != h or not wg or not ag:
+            for member in all_members:
+                workgroup = str(member.get("workgroup") or "").strip()
+                agent = str(member.get("agent") or "").strip()
+                if _member_harness(member) != harness or not workgroup or not agent:
                     continue
-                pid = str(m.get("account_profile") or "").strip()
-                if not pid:
-                    _, _, _, bf = _ap.normalize_member_base_seat(wg, ag)
-                    if bnd := sb.get(f"{wg}/{ag}".lower()) or sb.get(bf):
-                        m["account_profile"], m["account_label"] = bnd, lmap.get(bnd, bnd)
-                elif not str(m.get("account_label") or "").strip() and pid in lmap:
-                    m["account_label"] = lmap[pid]
+                profile_id = str(member.get("account_profile") or "").strip()
+                if not profile_id:
+                    _, _, _, base_full_seat = _ap.normalize_member_base_seat(workgroup, agent)
+                    if bound := seat_bindings.get(
+                        f"{workgroup}/{agent}".lower()
+                    ) or seat_bindings.get(base_full_seat):
+                        member["account_profile"] = bound
+                        member["account_label"] = label_by_id.get(bound, bound)
+                elif (
+                    not str(member.get("account_label") or "").strip() and profile_id in label_by_id
+                ):
+                    member["account_label"] = label_by_id[profile_id]
     else:
-        for h in sorted(_ap.ISOLATED_PROFILE_HARNESSES):
-            if _ap.describe_session_auth(h, sdir).mode == "api_key":
-                pools.pop(h, None)
+        for harness in sorted(_ap.ISOLATED_PROFILE_HARNESSES):
+            if _ap.describe_session_auth(harness, session_dir).mode == "api_key":
+                pools.pop(harness, None)
                 continue
-            pool = _ap.describe_session_oauth_pool(h, sdir)
+            pool = _ap.describe_session_oauth_pool(harness, session_dir)
             if (
                 len(pool.enabled_profiles) < 2
                 and not pool.restrict_profiles
@@ -1221,118 +1334,147 @@ def _enrich_oauth_pools(
                 and not pool.assignments
             ):
                 continue
-            saved_id = {p.profile_id: p for p in _ap.list_account_profiles(h)}
-            en_id = {p.profile_id: p for p in pool.enabled_profiles}
-            en_fp = {p.fingerprint: p.profile_id for p in pool.enabled_profiles if p.fingerprint}
-            hlth = _ap.summarize_session_oauth_pool_health(h, sdir, members=all_m)
-            psb = pools.get(h, {}).get("seat_bindings")
-            sb = (
-                {str(k).strip().lower(): str(v).strip() for k, v in psb.items() if k and v}
-                if isinstance(psb, Mapping)
+            saved_by_id = {p.profile_id: p for p in _ap.list_account_profiles(harness)}
+            enabled_by_id = {p.profile_id: p for p in pool.enabled_profiles}
+            enabled_by_fp = {
+                p.fingerprint: p.profile_id for p in pool.enabled_profiles if p.fingerprint
+            }
+            health = _ap.summarize_session_oauth_pool_health(
+                harness, session_dir, members=all_members
+            )
+            prior_bindings = pools.get(harness, {}).get("seat_bindings")
+            seat_bindings = (
+                {
+                    str(k).strip().lower(): str(v).strip()
+                    for k, v in prior_bindings.items()
+                    if k and v
+                }
+                if isinstance(prior_bindings, Mapping)
                 else {}
             )
-            for sk, lse in pool.seat_leases.items():
-                if rpid := (
-                    en_fp.get(lse.fingerprint, lse.profile_id)
-                    if lse.fingerprint
-                    else lse.profile_id
+            for seat_key, lease in pool.seat_leases.items():
+                if resolved_pid := (
+                    enabled_by_fp.get(lease.fingerprint, lease.profile_id)
+                    if lease.fingerprint
+                    else lease.profile_id
                 ):
-                    sb[sk] = rpid
-            for m in all_m:
-                wg, ag = str(m.get("workgroup") or "").strip(), str(m.get("agent") or "").strip()
-                if _m_harness(m) != h or not wg or not ag:
+                    seat_bindings[seat_key] = resolved_pid
+            for member in all_members:
+                workgroup = str(member.get("workgroup") or "").strip()
+                agent = str(member.get("agent") or "").strip()
+                if _member_harness(member) != harness or not workgroup or not agent:
                     continue
-                _, _, _, bf = _ap.normalize_member_base_seat(wg, ag)
-                ek, stm, pid = (
-                    f"{wg}/{ag}".lower(),
-                    str(m.get("state") or "ready").strip().lower(),
-                    str(m.get("account_profile") or "").strip(),
-                )
-                mod = str(m["model"]).strip() if m.get("model") else None
-                if stm in TERMINAL_PANE_STATES:
-                    if pid and not pid.startswith("api_key:"):
-                        sb.setdefault(ek, pid)
-                        sb.setdefault(bf, pid)
+                _, _, _, base_full_seat = _ap.normalize_member_base_seat(workgroup, agent)
+                exact_key = f"{workgroup}/{agent}".lower()
+                member_state = str(member.get("state") or "ready").strip().lower()
+                profile_id = str(member.get("account_profile") or "").strip()
+                model_name = str(member["model"]).strip() if member.get("model") else None
+                if member_state in TERMINAL_PANE_STATES:
+                    if profile_id and not profile_id.startswith("api_key:"):
+                        seat_bindings.setdefault(exact_key, profile_id)
+                        seat_bindings.setdefault(base_full_seat, profile_id)
                         if (
-                            not str(m.get("account_label") or "").strip()
-                            and (po := saved_id.get(pid))
-                            and po.label
+                            not str(member.get("account_label") or "").strip()
+                            and (profile_obj := saved_by_id.get(profile_id))
+                            and profile_obj.label
                         ):
-                            m["account_label"] = po.label
-                    elif not pid and (fb := sb.get(ek) or sb.get(bf)):
-                        po = saved_id.get(fb)
-                        m["account_profile"], m["account_label"] = (
-                            fb,
-                            (po.label if (po and po.label) else fb),
+                            member["account_label"] = profile_obj.label
+                    elif not profile_id and (
+                        fallback_pid := seat_bindings.get(exact_key)
+                        or seat_bindings.get(base_full_seat)
+                    ):
+                        profile_obj = saved_by_id.get(fallback_pid)
+                        member["account_profile"] = fallback_pid
+                        member["account_label"] = (
+                            profile_obj.label
+                            if (profile_obj and profile_obj.label)
+                            else fallback_pid
                         )
                     continue
-                ids = (
-                    tuple(str(x).strip() for x in m["item_ids"] if x is not None and str(x).strip())
-                    if isinstance(m.get("item_ids"), list)
+                active_ids = (
+                    tuple(
+                        str(x).strip()
+                        for x in member["item_ids"]
+                        if x is not None and str(x).strip()
+                    )
+                    if isinstance(member.get("item_ids"), list)
                     else ()
                 )
-                mid = _ap.is_member_mid_conversation(
-                    member_state=stm,
-                    active_item_ids=ids,
+                mid_conv = _ap.is_member_mid_conversation(
+                    member_state=member_state,
+                    active_item_ids=active_ids,
                     has_saved_conversation=bool(
-                        m.get("native_session_id") or m.get("transcript_path")
+                        member.get("native_session_id") or member.get("transcript_path")
                     ),
-                    inactive_all=inact,
+                    inactive_all=session_inactive,
                 )
-                keep = bool(
-                    mid
-                    and pid
-                    and not pid.startswith("api_key:")
+                keep_current = bool(
+                    mid_conv
+                    and profile_id
+                    and not profile_id.startswith("api_key:")
                     and (
-                        (not inact and stm in ("running", "queued"))
-                        or (pid in en_id and is_profile_quota_healthy(h, en_id[pid], model=mod))
+                        (not session_inactive and member_state in ("running", "queued"))
+                        or (
+                            profile_id in enabled_by_id
+                            and is_profile_quota_healthy(
+                                harness, enabled_by_id[profile_id], model=model_name
+                            )
+                        )
                     )
                 )
-                rpid = (
+                resolved_pid = (
                     None
-                    if keep
+                    if keep_current
                     else _ap.resolve_member_session_oauth_profile_id(
-                        h, sdir, wg, ag, default_model=mod
+                        harness, session_dir, workgroup, agent, default_model=model_name
                     )
                 )
-                epid = (
-                    pid if keep else (rpid if (rpid and rpid != _ap.SIGNED_OUT_PROFILE_ID) else pid)
-                )
-                if epid and not epid.startswith("api_key:"):
-                    po = en_id.get(epid) or saved_id.get(epid)
-                    m["account_profile"], m["account_label"] = (
-                        epid,
-                        (po.label if (po and po.label) else epid),
+                effective_pid = (
+                    profile_id
+                    if keep_current
+                    else (
+                        resolved_pid
+                        if (resolved_pid and resolved_pid != _ap.SIGNED_OUT_PROFILE_ID)
+                        else profile_id
                     )
-                    sb[ek] = sb[bf] = epid
-            pools[h] = {
+                )
+                if effective_pid and not effective_pid.startswith("api_key:"):
+                    profile_obj = enabled_by_id.get(effective_pid) or saved_by_id.get(effective_pid)
+                    member["account_profile"] = effective_pid
+                    member["account_label"] = (
+                        profile_obj.label if (profile_obj and profile_obj.label) else effective_pid
+                    )
+                    seat_bindings[exact_key] = seat_bindings[base_full_seat] = effective_pid
+            pools[harness] = {
                 "restrict_profiles": pool.restrict_profiles,
-                "enabled_count": hlth.enabled_count,
-                "total_saved_count": hlth.total_saved_count,
-                "healthy_count": hlth.healthy_count,
-                "cooling_count": hlth.cooling_count,
-                "earliest_reset_eta": hlth.earliest_reset_eta,
+                "enabled_count": health.enabled_count,
+                "total_saved_count": health.total_saved_count,
+                "healthy_count": health.healthy_count,
+                "cooling_count": health.cooling_count,
+                "earliest_reset_eta": health.earliest_reset_eta,
                 "family_pools": [
                     {
-                        "family": f.family,
-                        "enabled_count": f.enabled_count,
-                        "healthy_count": f.healthy_count,
-                        "cooling_count": f.cooling_count,
-                        "earliest_reset_eta": f.earliest_reset_eta,
+                        "family": fam.family,
+                        "enabled_count": fam.enabled_count,
+                        "healthy_count": fam.healthy_count,
+                        "cooling_count": fam.cooling_count,
+                        "earliest_reset_eta": fam.earliest_reset_eta,
                     }
-                    for f in hlth.family_pools
+                    for fam in health.family_pools
                 ],
                 "enabled_profiles": [
                     {"profile_id": p.profile_id, "label": p.label} for p in pool.enabled_profiles
                 ],
                 "assignments": dict(pool.assignments),
-                "seat_bindings": sb,
+                "seat_bindings": seat_bindings,
             }
     if pools:
         merged["oauth_pools"] = pools
     return (
         merged or (dict(raw_states) if raw_states is not None else None),
-        replace(cb, raw_members=tuple(cpairs)) if cpairs else cb,
+        replace(companion_bundle, raw_members=tuple(companion_pairs))
+        if companion_pairs
+        else companion_bundle,
     )
 
 
