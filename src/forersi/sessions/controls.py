@@ -24,6 +24,7 @@ from forersi.agent_runtimes.usage.summary import (
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
+from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.exploration_pool.task import (
     HarnessBudget,
     Task,
@@ -343,11 +344,18 @@ def persist_session_budget_revision(
         session_directory,
         pause_at_cost_usd=pause_at_cost_usd,
     )
-    if intent_note:
+    if cleaned_intent := intent_note.strip():
         record_operator_intent(
             session_directory,
             source="Operator intent update (TUI)",
-            note=intent_note,
+            note=cleaned_intent,
+        )
+        enqueue_coordinator_event(
+            session_directory,
+            kind="intent_notice",
+            summary=cleaned_intent,
+            source="Operator intent update (TUI)",
+            relay_to_team=True,
         )
     if not is_remote_ssh:
         if auto_resume_on_quota:

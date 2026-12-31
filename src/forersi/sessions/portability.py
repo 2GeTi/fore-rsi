@@ -306,7 +306,8 @@ def _rebase_relocated_session_directory_status(
             prior_session_name=prior_name,
         )
 
-    all_ok &= _rebase_parent_outer_session_pointer(session_root, output_root=output_root)
+    if not is_ssh:
+        all_ok &= _rebase_parent_outer_session_pointer(session_root, output_root=output_root)
     rebased_refs = record.get("references") if isinstance(record.get("references"), list) else None
     all_ok &= _rebase_workflow_checkpoint_file(
         session_root,
@@ -314,6 +315,7 @@ def _rebase_relocated_session_directory_status(
         relocated_copy=relocated,
         rebased_references=rebased_refs,
         enclosing_parent=enclosing_parent,
+        is_ssh=is_ssh,
     )
     all_ok &= _rebase_subworkflow_records(
         session_root,
@@ -586,7 +588,7 @@ def _rebase_workflow_record_fields(
             record["working_directory"] = next_wd
             changed = True
 
-    if any(
+    if not is_ssh and any(
         k in record
         for k in ("agent_working_directory", "session_uuid", "binds_launch_repository_cwd")
     ):
@@ -663,7 +665,7 @@ def _rebase_workflow_record_fields(
             record["workflow_spec"] = rebased_spec
             changed = True
 
-    if _rebase_workflow_record_references(
+    if not is_ssh and _rebase_workflow_record_references(
         record, session_root=session_root, output_root=output_root, relocated_copy=relocated_copy
     ):
         changed = True
@@ -1058,6 +1060,7 @@ def _rebase_workflow_checkpoint_file(
     relocated_copy: bool,
     rebased_references: Sequence[object] | None,
     enclosing_parent: Path | None,
+    is_ssh: bool = False,
 ) -> bool:
     ckpt_path = (
         session_root
@@ -1090,10 +1093,11 @@ def _rebase_workflow_checkpoint_file(
             sib = (output_root / leaf).resolve()
             if sib != session_root and sib.is_dir():
                 return str(sib) if looks_path else leaf
-            with suppress(OSError, sqlite3.Error):
-                bound = (resolve_session_storage(leaf, output_root).resolve() / leaf).resolve()
-                if bound != session_root and bound.is_dir():
-                    return str(bound)
+            if not is_ssh:
+                with suppress(OSError, sqlite3.Error):
+                    bound = (resolve_session_storage(leaf, output_root).resolve() / leaf).resolve()
+                    if bound != session_root and bound.is_dir():
+                        return str(bound)
         return raw_ref
 
     if isinstance(raw_t := payload.get("target_session"), str) and raw_t.strip():
@@ -1101,7 +1105,12 @@ def _rebase_workflow_checkpoint_file(
             next_t = str(enclosing_parent.resolve())
         else:
             next_t = _rebase_ext(raw_t)
-            if next_t == raw_t and rebased_references and isinstance(rebased_references[0], dict):
+            if (
+                next_t == raw_t
+                and not is_ssh
+                and rebased_references
+                and isinstance(rebased_references[0], dict)
+            ):
                 first_dir = str(rebased_references[0].get("directory") or "").strip()
                 if (
                     first_dir

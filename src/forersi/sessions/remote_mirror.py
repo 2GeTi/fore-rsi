@@ -19,7 +19,7 @@ import tempfile
 import time
 import zlib
 from collections import OrderedDict, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing, suppress
 from pathlib import Path
 
@@ -64,6 +64,7 @@ from forersi.utils.terminal import (
     remove_terminal_pane,
     subscribe_terminal_events,
 )
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
 from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
@@ -88,6 +89,7 @@ MAX_CACHED_REMOTE_MIRRORS = 16
 REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
 MAX_PROTOCOL_FRAME_BYTES = 134_217_728
 REMOTE_HANDSHAKE_TIMEOUT_SECONDS = 60.0
+REMOTE_CONTROL_HANDSHAKE_TIMEOUT_SECONDS = 135.0
 # Responder emits keepalives every 15s; 45s read timeout detects silently dropped TCP pipes (#64).
 REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS = HEARTBEAT_INTERVAL_SECONDS * 3.0
 REMOTE_STDIN_DRAIN_TIMEOUT_SECONDS = 15.0
@@ -101,10 +103,11 @@ _REMOTE_PYTHON_MISSING_MARKERS: tuple[str, ...] = (
     ": not found",
     "syntaxerror",
 )
-# Preserve local viewer markers AND pending user controls (.resume-request/.stop-request) across reconnects (#64).
+# Preserve local viewer markers, live flock locks, AND pending user controls across reconnects (#64).
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
-        ".account-control.jsonl",
+        REMOTE_ACCOUNT_CONTROL_FILENAME,
+        f".{REMOTE_ACCOUNT_CONTROL_FILENAME}.lock",
         ".client-kitty",
         ".client-light",
         ".client-ssh",
@@ -113,6 +116,7 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
         ".host-location.json",
         ".resume-request",
         ".stop-request",
+        f"{WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME}/{BaseWorkflow.COORDINATOR_ROTATE_REQUEST_NAME}",
     }
 )
 
@@ -185,6 +189,7 @@ class RemoteSessionMirror:
             "session": self.remote_session_name,
             "output_dir": self.remote_output_dir,
         }
+        handshake_timeout = _handshake_timeout_for_mode(payload["mode"])
         last_error: Exception | None = None
         first_frame: dict[str, object] | None = None
         candidates = _remote_python_candidates()
@@ -211,7 +216,7 @@ class RemoteSessionMirror:
                 first_frame = await read_next_protocol_frame(
                     self.process,
                     ssh_target=self.ssh_target,
-                    timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+                    timeout_seconds=handshake_timeout,
                 )
                 break
             except _RemoteStreamClosedError as error:
@@ -471,18 +476,20 @@ class RemoteSessionMirror:
             or self.process.stdin is None
             or self.process.returncode is not None
         ):
-            return
+            raise BrokenPipeError(f"SSH control pipe to {self.ssh_target} is closed.")
         encoded = (json.dumps(dict(payload), separators=(",", ":")) + "\n").encode("utf-8")
         await _write_stdin_with_timeout(
             self.process.stdin,
             encoded,
             timeout_seconds=REMOTE_STDIN_DRAIN_TIMEOUT_SECONDS,
             context=f"sending control command to {self.ssh_target}",
-            ignore_broken_pipe=True,
+            ignore_broken_pipe=False,
         )
 
-    def _collect_local_control_commands(self) -> list[dict[str, object]]:
-        commands: list[dict[str, object]] = []
+    def _collect_local_control_commands(
+        self,
+    ) -> list[tuple[dict[str, object], Callable[[], None]]]:
+        commands: list[tuple[dict[str, object], Callable[[], None]]] = []
         workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
         for scope, target_root in workflow_roots:
             prefix = _workflow_scope_prefix(scope)
@@ -494,29 +501,38 @@ class RemoteSessionMirror:
                         continue
                     with suppress(OSError):
                         content_b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
-                        self.synced_task_files[rel_key] = None
+
+                        def _commit_rev(key: str = rel_key) -> None:
+                            self.synced_task_files[key] = None
+
                         commands.append(
-                            {
-                                "cmd": "push_task_revision",
-                                "subworkflow": scope,
-                                "filename": cand.name,
-                                "content_b64": content_b64,
-                            }
+                            (
+                                {
+                                    "cmd": "push_task_revision",
+                                    "subworkflow": scope,
+                                    "filename": cand.name,
+                                    "content_b64": content_b64,
+                                },
+                                _commit_rev,
+                            )
                         )
             stop_key = (
                 f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
             )
             if stop_key in self.synced_task_files and not (task_dir / TASK_STOP_FILENAME).is_file():
-                stop_summary = self.synced_task_files.pop(stop_key)
+                stop_summary = self.synced_task_files[stop_key]
                 clear_cmd: dict[str, object] = {"cmd": "clear_task_stop", "subworkflow": scope}
                 if stop_summary is not None:
                     clear_cmd["cause"], clear_cmd["revision_number"] = stop_summary
-                commands.append(clear_cmd)
+
+                def _commit_clear_stop(key: str = stop_key) -> None:
+                    self.synced_task_files.pop(key, None)
+
+                commands.append((clear_cmd, _commit_clear_stop))
 
             cur_prefs = _read_local_workflow_preferences(target_root)
             prev_prefs = self.synced_preferences.get(scope)
             if prev_prefs is not None and cur_prefs != prev_prefs:
-                self.synced_preferences[scope] = cur_prefs
                 auto_res, harness, model = cur_prefs
                 pref_cmd: dict[str, object] = {
                     "cmd": "update_workflow_preferences",
@@ -526,43 +542,98 @@ class RemoteSessionMirror:
                 }
                 if auto_res is not None:
                     pref_cmd["auto_resume_on_quota_reset"] = auto_res
-                commands.append(pref_cmd)
+
+                def _commit_prefs(
+                    target_scope: str = scope,
+                    prefs: tuple[bool | None, str | None, str | None] = cur_prefs,
+                ) -> None:
+                    self.synced_preferences[target_scope] = prefs
+
+                commands.append((pref_cmd, _commit_prefs))
 
             if scope in self.synced_operator_pause:
                 cur_op = _read_local_operator_pause_bytes(target_root)
                 if cur_op != self.synced_operator_pause[scope]:
-                    self.synced_operator_pause[scope] = cur_op
+
+                    def _commit_op_pause(
+                        target_scope: str = scope,
+                        raw_op: bytes | None = cur_op,
+                    ) -> None:
+                        self.synced_operator_pause[target_scope] = raw_op
+
                     commands.append(
-                        {
-                            "cmd": "set_operator_pause",
-                            "subworkflow": scope,
-                            "content_b64": (
-                                base64.b64encode(cur_op).decode("ascii")
-                                if cur_op is not None
-                                else None
-                            ),
-                        }
+                        (
+                            {
+                                "cmd": "set_operator_pause",
+                                "subworkflow": scope,
+                                "content_b64": (
+                                    base64.b64encode(cur_op).decode("ascii")
+                                    if cur_op is not None
+                                    else None
+                                ),
+                            },
+                            _commit_op_pause,
+                        )
                     )
 
         for scope, target_root in workflow_roots:
             stop_file = WorkflowRunner.stop_request_path(target_root)
             if stop_file.is_file():
                 try:
-                    mode = stop_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    raw_stop = stop_file.read_bytes()
                 except OSError:
-                    mode = "pause"
-                stop_file.unlink(missing_ok=True)
-                commands.append(
-                    {
-                        "cmd": "stop_request",
-                        "subworkflow": scope,
-                        "mode": "finish" if mode == "finish" else "pause",
-                    }
-                )
+                    raw_stop = None
+                if raw_stop is not None:
+                    mode = raw_stop.decode("utf-8", errors="replace").strip().lower()
+                    commands.append(
+                        (
+                            {
+                                "cmd": "stop_request",
+                                "subworkflow": scope,
+                                "mode": "finish" if mode == "finish" else "pause",
+                            },
+                            lambda sf=stop_file, expected=raw_stop: _unlink_if_unchanged(
+                                sf, expected
+                            ),
+                        )
+                    )
             resume_file = WorkflowRunner.resume_request_path(target_root)
             if resume_file.is_file():
-                resume_file.unlink(missing_ok=True)
-                commands.append({"cmd": "resume_request", "subworkflow": scope})
+                try:
+                    raw_resume = resume_file.read_bytes()
+                except OSError:
+                    raw_resume = None
+                if raw_resume is not None:
+                    commands.append(
+                        (
+                            {"cmd": "resume_request", "subworkflow": scope},
+                            lambda rf=resume_file, expected=raw_resume: _unlink_if_unchanged(
+                                rf, expected
+                            ),
+                        )
+                    )
+            rotate_file = BaseWorkflow.coordinator_rotate_request_path(target_root)
+            if rotate_file.is_file():
+                try:
+                    raw_rotate = rotate_file.read_bytes()
+                except OSError:
+                    raw_rotate = None
+                if raw_rotate is not None:
+                    agent_name = (
+                        raw_rotate.decode("utf-8", errors="replace").strip() or "coordinator"
+                    )
+                    commands.append(
+                        (
+                            {
+                                "cmd": "rotate_coordinator",
+                                "subworkflow": scope,
+                                "agent": agent_name,
+                            },
+                            lambda rot=rotate_file, expected=raw_rotate: _unlink_if_unchanged(
+                                rot, expected
+                            ),
+                        )
+                    )
             acct_outbox = (
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
             )
@@ -574,27 +645,37 @@ class RemoteSessionMirror:
                         lines = acct_outbox.read_text(
                             encoding="utf-8", errors="replace"
                         ).splitlines()
-                        acct_outbox.unlink(missing_ok=True)
                 for raw_line in lines:
                     if cleaned := raw_line.strip():
                         commands.append(
-                            {
-                                "cmd": "account_control",
-                                "subworkflow": scope,
-                                "payload_b64": base64.b64encode(cleaned.encode("utf-8")).decode(
-                                    "ascii"
+                            (
+                                {
+                                    "cmd": "account_control",
+                                    "subworkflow": scope,
+                                    "payload_b64": base64.b64encode(cleaned.encode("utf-8")).decode(
+                                        "ascii"
+                                    ),
+                                },
+                                lambda outbox=acct_outbox, lock=lock_file, expected=cleaned: (
+                                    _consume_account_control_line(outbox, lock, expected)
                                 ),
-                            }
+                            )
                         )
         return commands
 
     async def forward_local_controls(self) -> None:
         """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume."""
-        if self.batch_in_progress:
+        if (
+            self.batch_in_progress
+            or self.process is None
+            or self.process.stdin is None
+            or self.process.returncode is not None
+        ):
             return
-        commands = await asyncio.to_thread(self._collect_local_control_commands)
-        for command in commands:
+        pending = await asyncio.to_thread(self._collect_local_control_commands)
+        for command, commit in pending:
             await self.send_command(command)
+            await asyncio.to_thread(commit)
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
         """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
@@ -853,12 +934,12 @@ class RemoteSessionMirror:
                             )
                         )
                     done, _ = await asyncio.wait({reader_task}, timeout=0.25)
-                    await self.forward_local_controls()
                     if reader_task in done:
                         frame = reader_task.result()
                         reader_task = None
                         backoff_seconds = 1.5
-                        if frame.get("type") == "delta":
+                        frame_type = frame.get("type")
+                        if frame_type == "delta":
                             changed = await asyncio.to_thread(
                                 self.apply_delta_frame,
                                 frame,
@@ -866,6 +947,11 @@ class RemoteSessionMirror:
                             )
                             if changed:
                                 await self.refresh_member_panes(changed)
+                        elif frame_type == "ack":
+                            self._handle_remote_ack_frame(frame)
+                        elif frame_type == "error":
+                            self._handle_remote_error_frame(frame)
+                    await self.forward_local_controls()
                 if self._closing:
                     break
                 exit_code = self.process.returncode if self.process is not None else None
@@ -907,6 +993,32 @@ class RemoteSessionMirror:
                     break
                 self._record_ssh_disconnect_notice(str(reconnect_err))
                 backoff_seconds = min(15.0, backoff_seconds * 1.8)
+
+    def _handle_remote_ack_frame(self, frame: Mapping[str, object]) -> None:
+        raw_error = frame.get("error")
+        if raw_error is not None and (error_text := str(raw_error).strip()):
+            cmd_name = str(frame.get("cmd") or "control").strip() or "control"
+            detail = f"Remote {cmd_name} failed: {error_text}"
+            logger.warning("Remote SSH control command failed ({}): {}", self.ssh_target, detail)
+            self._record_ssh_disconnect_notice(detail)
+        else:
+            with suppress(OSError):
+                self._ssh_error_marker.unlink(missing_ok=True)
+
+    def _handle_remote_error_frame(self, frame: Mapping[str, object]) -> None:
+        raw_msg = frame.get("message") or frame.get("error")
+        error_text = str(raw_msg).strip() if raw_msg is not None else ""
+        cmd_name = str(frame.get("cmd") or "").strip()
+        if cmd_name and error_text:
+            detail = f"Remote {cmd_name} failed: {error_text}"
+        elif error_text:
+            detail = error_text
+        elif cmd_name:
+            detail = f"Remote {cmd_name} failed."
+        else:
+            detail = f"Remote SSH responder error on {self.ssh_target}."
+        logger.warning("Remote SSH responder error ({}): {}", self.ssh_target, detail)
+        self._record_ssh_disconnect_notice(detail)
 
     def _record_ssh_disconnect_notice(self, error_text: str) -> None:
         payload = json.dumps(
@@ -1020,6 +1132,7 @@ async def run_oneshot_remote_query(
     ssh_target: str, payload: Mapping[str, object]
 ) -> dict[str, object]:
     """Run one non-streaming remote SSH query and return its parsed `FORERSI_SYNC:` JSON frame."""
+    query_timeout = _handshake_timeout_for_mode(payload.get("mode"))
     last_error: Exception | None = None
     frame: dict[str, object] | None = None
     responder_line = _encode_remote_responder_stdin_line()
@@ -1046,7 +1159,7 @@ async def run_oneshot_remote_query(
                 ignore_broken_pipe=True,
             )
             frame = await read_next_protocol_frame(
-                proc, ssh_target=ssh_target, timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS
+                proc, ssh_target=ssh_target, timeout_seconds=query_timeout
             )
             break
         except _RemoteStreamClosedError as error:
@@ -1133,6 +1246,38 @@ def local_mirror_identity(ssh_target: str, remote_session_name: str) -> tuple[st
 # ------------------------------------------------------------------
 # Internal SSH transport, stdin bundling, and mirror-file helpers
 # ------------------------------------------------------------------
+
+
+def _handshake_timeout_for_mode(mode: object) -> float:
+    if mode in ("stop", "resume_detach", "resume_and_stream"):
+        return REMOTE_CONTROL_HANDSHAKE_TIMEOUT_SECONDS
+    return REMOTE_HANDSHAKE_TIMEOUT_SECONDS
+
+
+def _unlink_if_unchanged(path: Path, expected_bytes: bytes) -> None:
+    with suppress(OSError):
+        if path.is_file() and path.read_bytes() == expected_bytes:
+            path.unlink(missing_ok=True)
+
+
+def _consume_account_control_line(outbox: Path, lock_file: Path, expected_line: str) -> None:
+    with suppress(OSError, TimeoutError), exclusive_file_lock(lock_file):
+        if not outbox.is_file():
+            return
+        remaining: list[str] = []
+        removed = False
+        for raw_line in outbox.read_text(encoding="utf-8", errors="replace").splitlines():
+            cleaned = raw_line.strip()
+            if not cleaned:
+                continue
+            if not removed and cleaned == expected_line:
+                removed = True
+                continue
+            remaining.append(cleaned)
+        if remaining:
+            write_private_bytes(outbox, ("\n".join(remaining) + "\n").encode("utf-8"))
+        else:
+            outbox.unlink(missing_ok=True)
 
 
 def _should_fallback_remote_python(error: _RemoteStreamClosedError) -> bool:
@@ -1332,13 +1477,13 @@ def _parse_task_stop_summary(raw_bytes: bytes) -> tuple[str, int] | None:
 
 
 def _is_local_viewer_transient_path(parts: tuple[str, ...]) -> bool:
-    if len(parts) == 2 and parts[0] == "runtime":
-        return parts[1] in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
+    if len(parts) >= 2 and parts[0] == WorkflowConfig.RUNTIME_DIR_NAME:
+        return "/".join(parts[1:]) in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
     return (
-        len(parts) == 4
-        and parts[0] == "subworkflows"
-        and parts[2] == "runtime"
-        and parts[3] in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
+        len(parts) >= 4
+        and parts[0] == WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        and parts[2] == WorkflowConfig.RUNTIME_DIR_NAME
+        and "/".join(parts[3:]) in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
     )
 
 

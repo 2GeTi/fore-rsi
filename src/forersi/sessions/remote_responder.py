@@ -76,6 +76,7 @@ _WINDOWS_REPLACE_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _CACHED_FORERSI_PYTHON: str | None = None
 _ACCOUNT_SNAPSHOT_LOCK = threading.Lock()
+_EMIT_FRAME_LOCK = threading.Lock()
 _STATE_CODES: dict[str, int] = {
     "running": 1,
     "stopped": 2,
@@ -119,6 +120,7 @@ _EXCLUDED_FILES = frozenset(
         ".resume-request",
         ".stop-request",
         ".workflow-switch",
+        "coordinator_rotate.request",
         "remote_host_resources.json",
         "transcript_full.jsonl",
     }
@@ -367,18 +369,67 @@ def resolve_workflow_record_python(record: Mapping[str, object], *, session_dire
 # ------------------------------------------------------------------
 
 
-def _spawn_reaped_background(argv: Sequence[str], *, start_new_session: bool = False) -> None:
-    """Spawn a background child and immediately attach a daemon reaper thread (zero zombies #51)."""
-    with suppress(OSError, subprocess.SubprocessError):
-        proc = subprocess.Popen(
-            list(argv),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=(start_new_session and os.name != "nt"),
-            creationflags=_SUBPROCESS_FLAGS,
-        )
-        threading.Thread(target=proc.wait, daemon=True).start()
+def _spawn_checked_background(
+    argv: Sequence[str],
+    *,
+    cmd_name: str,
+    start_new_session: bool = False,
+    timeout_seconds: float = 120.0,
+) -> None:
+    """Spawn a detached command, reap it on a daemon thread, and emit an `error` frame on failure."""
+    proc = subprocess.Popen(
+        list(argv),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=(start_new_session and os.name != "nt"),
+        creationflags=_SUBPROCESS_FLAGS,
+    )
+
+    def _reap_and_report() -> None:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(OSError, subprocess.SubprocessError):
+                proc.communicate(timeout=5.0)
+            with suppress(OSError, ValueError):
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "cmd": cmd_name,
+                        "message": f"Remote {cmd_name} timed out after {timeout_seconds:.0f}s.",
+                    }
+                )
+            return
+        except (OSError, subprocess.SubprocessError) as error:
+            with suppress(OSError, ValueError):
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "cmd": cmd_name,
+                        "message": str(error) or f"Remote {cmd_name} failed.",
+                    }
+                )
+            return
+        if proc.returncode != 0:
+            detail = (stderr or stdout or "").strip()
+            with suppress(OSError, ValueError):
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "cmd": cmd_name,
+                        "message": (
+                            detail or f"Remote {cmd_name} failed (exit status {proc.returncode})."
+                        ),
+                    }
+                )
+
+    threading.Thread(target=_reap_and_report, daemon=True).start()
 
 
 def _refresh_account_pools_snapshot(session_directory: Path, *, background: bool) -> None:
@@ -453,14 +504,16 @@ def _handle_control_command(
                 finalized_ok = res.returncode == 0
             if not finalized_ok:
                 _write_atomic_bytes(target_dir / "runtime" / ".stop-request", b"finish\n")
-                _spawn_reaped_background(
+                _spawn_checked_background(
                     _build_cli_cmd(
                         "stop",
                         session_name=target_name,
                         session_directory=target_dir,
                         record=raw_rec,
                     ),
+                    cmd_name="stop_request",
                     start_new_session=True,
+                    timeout_seconds=120.0,
                 )
         else:
             _write_atomic_bytes(target_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode())
@@ -470,7 +523,7 @@ def _handle_control_command(
         if standby_live:
             _write_atomic_bytes(target_dir / "runtime" / ".resume-request", b"resume\n")
         else:
-            _spawn_reaped_background(
+            _spawn_checked_background(
                 _build_cli_cmd(
                     "resume",
                     "--detach",
@@ -478,8 +531,19 @@ def _handle_control_command(
                     session_directory=target_dir,
                     record=raw_rec,
                 ),
+                cmd_name="resume_request",
                 start_new_session=True,
+                timeout_seconds=120.0,
             )
+    elif kind == "rotate_coordinator":
+        raw_agent = msg.get("agent")
+        agent_name = (
+            raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else "coordinator"
+        )
+        _write_atomic_bytes(
+            target_dir / "runtime" / "workflow" / "coordinator_rotate.request",
+            f"{agent_name}\n".encode(),
+        )
     elif kind == "push_task_revision":
         fname = str(msg.get("filename") or "")
         if (
@@ -519,21 +583,28 @@ def _handle_control_command(
                 op_path.unlink(missing_ok=True)
     elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
         py = resolve_workflow_record_python(_read_json(rec_file), session_directory=target_dir)
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                [
-                    py,
-                    "-m",
-                    "forersi.agent_runtimes.account_profiles.pool_bridge",
-                    "--apply-account-control",
-                    str(target_dir),
-                    payload_b64,
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=30.0,
-                check=False,
-                creationflags=_SUBPROCESS_FLAGS,
+        res = subprocess.run(
+            [
+                py,
+                "-m",
+                "forersi.agent_runtimes.account_profiles.pool_bridge",
+                "--apply-account-control",
+                str(target_dir),
+                payload_b64,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+            check=False,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(
+                detail or f"Remote account_control failed (exit status {res.returncode})."
             )
 
 
@@ -594,22 +665,30 @@ def _apply_workflow_preferences(
         )
     ):
         py = resolve_workflow_record_python(parsed, session_directory=session_dir)
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                [
-                    py,
-                    "-m",
-                    "forersi.workflow_runtimes.handoffs.quota_recovery",
-                    "--set-auto-resume",
-                    session_name,
-                    str(session_dir),
-                    "1" if auto_res else "0",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15.0,
-                check=False,
-                creationflags=_SUBPROCESS_FLAGS,
+        res = subprocess.run(
+            [
+                py,
+                "-m",
+                "forersi.workflow_runtimes.handoffs.quota_recovery",
+                "--set-auto-resume",
+                session_name,
+                str(session_dir),
+                "1" if auto_res else "0",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            check=False,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(
+                detail
+                or f"Remote update_workflow_preferences failed (exit status {res.returncode})."
             )
 
 
@@ -1068,8 +1147,9 @@ def _emit_frame(payload: Mapping[str, object]) -> None:
     line = (
         REMOTE_PROTOCOL_PREFIX + json.dumps(dict(payload), separators=(",", ":")) + "\n"
     ).encode("utf-8")
-    sys.stdout.buffer.write(line)
-    sys.stdout.buffer.flush()
+    with _EMIT_FRAME_LOCK:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
 
 
 def _emit_delta_frames(
