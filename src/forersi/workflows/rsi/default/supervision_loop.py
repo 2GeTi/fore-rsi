@@ -1,88 +1,82 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Declarative `RSI_STATE_GRAPH` evolution loop and spend-isolated 2-pass blind `Checker`.
-
-Owns the `RsiStep` state graph, outer `Supervisor` sleep/diagnose/evolve orchestration, and fresh
-zero-history 2-pass blind `Checker` verification (with zero USD spend leakage in Pass 2). Inner
-session bootstrap and lifecycle live in `inner_sessions.py`; wake filtering, stagnation detection,
-and first-lap `.workflow-switch` rollback recovery live in `inner_telemetry.py`.
-"""
+"""Declarative 3-state `RSI_STATE_GRAPH` supervision loop with pause-safe timers and auto-rollback."""
 
 from __future__ import annotations
 
 import asyncio
+import shlex
 import sqlite3
+import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from enum import StrEnum
 from pathlib import Path
-from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from loguru import logger
+
+from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.account_profiles import export_session_account_profile_specs
+from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.prompt_renderer import merge_prompts
-from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
-from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
-from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-from forersi.workflow_runtimes.handoffs.briefing import (
-    TURN1_DISK_VERIFICATION_CONTRACT,
-    DeadEndAutopsy,
-    KickDirective,
-    Turn1Briefing,
-    VerifiedFact,
+from forersi.sessions.manager import (
+    find_terminal_session,
+    read_session_bindings,
+    stop_workflow_and_terminal,
+    unbind_session_storage,
 )
-from forersi.workflow_runtimes.handoffs.quota_recovery import effective_quota_auto_resume_enabled
-from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.utils.paths import remove_directory_tree
+from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.terminal import run_terminal
+from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    ExplorationPool,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
-    AgentStepSubmissionError,
     is_closed_runtime_turn_race,
 )
-from forersi.workflow_runtimes.monitoring.budget_pacing import resolve_session_proportional_pacing
-from forersi.workflow_runtimes.monitoring.session_monitor import (
-    SessionSnapshot,
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    UPSTREAM_ISSUES_FILENAME,
+    resolve_session_brief_path,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    ensure_inner_session_attachable,
+    is_owned_by_outer_session,
+)
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_monitored_session_context,
-    count_settled_nodes_for_workflow_source,
+    build_status_header,
+    resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.status_header import (
-    build_checker_header,
-    build_status_header,
-)
-from forersi.workflow_runtimes.runtime.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.standards import resolve_principle_paths
-from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
+from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 from forersi.workflow_runtimes.types import WorkflowState
-from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.workspaces.change_ledger import compute_directory_overlay_ledger
 
-from .candidate_overlay import supervisor_principle_file_paths
-from .inner_bootstrap import (
-    bootstrap_managed_inner_session_zero_token,
-    build_inner_launch_defaults,
-    build_inner_primary_paths,
-)
-from .inner_sessions import resolve_active_inner_dir
-from .inner_telemetry import (
-    compute_first_lap_slot_summary,
-    derive_inner_verification_horizon_seconds,
-    evaluate_inner_process_imbalance_wakeups,
-    filter_macro_outer_wake_reasons,
-    read_inner_full_evaluation_summary,
-    read_inner_graduation_bytes,
-    read_inner_kick_counts,
-    read_settled_non_baseline_count,
-    recover_first_lap_switch_on_inner_fault,
-    revert_inner_workflow_if_active,
-    sanitize_inner_context_for_blind_checker,
-)
 from .tools import (
     CheckerAgent,
-    EvidenceAndDynamicsReview,
     SupervisionTurnDecision,
     SupervisorAgent,
     WorkflowCheckDecision,
+    allocate_workflow_candidate,
+    commit_supervision_turn,
+    read_inner_workflow_dir,
+    reload_inner_session_with_workflow,
+    run_detached_inner_cli,
+    stage_managed_inner_session_files,
+    supervisor_principle_file_paths,
+    validate_non_recursive_inner_session,
+    validate_workflow_check,
 )
 
 if TYPE_CHECKING:
@@ -91,21 +85,18 @@ if TYPE_CHECKING:
 __all__ = [
     "RSI_STATE_GRAPH",
     "RsiStep",
-    "can_complete_single_step_observation",
+    "compute_remaining_sleep_seconds",
     "run_supervision_subflow",
 ]
 
-
-_SUPPRESSED_POLL_BACKOFF_SECONDS: tuple[float, ...] = (2.5, 5.0, 15.0, 30.0)
+_GENTLE_POLL_SECONDS = 2.0
 
 
 class RsiStep(StrEnum):
-    """Explicit small-step cognitive states for Workflow-layer `RsiDefaultWorkflow`."""
+    """Minimal 3-state supervision graph for Workflow-layer `RsiDefaultWorkflow`."""
 
-    BOOTSTRAP_BASELINE = "bootstrap_baseline"
+    SUPERVISE = "supervise"
     SLEEP_MONITOR_INNER = "sleep_monitor_inner"
-    DIAGNOSE_INNER = "diagnose_inner"
-    EVOLVE_OR_OBSERVE = "evolve_or_observe"
     BLIND_CHECK = "blind_check"
 
 
@@ -113,353 +104,104 @@ RSI_STATE_GRAPH: StateGraph[RsiStep] = StateGraph(
     "rsi-default/supervisor",
     (
         StepSpec(
-            state=RsiStep.BOOTSTRAP_BASELINE,
-            purpose="Register #0 workflow baseline and attach or launch the monitored inner task session.",
-            template="supervisor/supervise.j2",
-            exit_tools=frozenset({"submit_supervision_turn"}),
-            allowed_next=frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.BLIND_CHECK}),
+            RsiStep.SUPERVISE,
+            "Inspect firsthand inner trajectories, observe healthy runs, or evolve immutable workflow versions.",
+            "supervisor/supervise.j2",
+            frozenset({SupervisionTurnDecision.tool_name}),
+            frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.BLIND_CHECK, RsiStep.SUPERVISE}),
         ),
         StepSpec(
-            state=RsiStep.SLEEP_MONITOR_INNER,
-            purpose="Sleep at 0 LLM tokens until SessionMonitor fires a macro wave or structural inner inflection.",
-            template=None,
-            exit_tools=frozenset(),
-            allowed_next=frozenset({RsiStep.DIAGNOSE_INNER}),
+            RsiStep.SLEEP_MONITOR_INNER,
+            "Sleep at 0 tokens preserving elapsed time across pauses until timer, wave, or fault.",
+            None,
+            frozenset(),
+            frozenset({RsiStep.SUPERVISE}),
         ),
         StepSpec(
-            state=RsiStep.DIAGNOSE_INNER,
-            purpose="Inspect the natural situational briefing and primary inner corpus, candidate source, and raw artifacts to observe in 1 step or scope workflow evolution.",
-            template="supervisor/inspect_and_diagnose.j2",
-            exit_tools=frozenset({"submit_evidence_and_dynamics_review"}),
-            allowed_next=frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.EVOLVE_OR_OBSERVE}),
-        ),
-        StepSpec(
-            state=RsiStep.EVOLVE_OR_OBSERVE,
-            purpose="Observe healthy inner run or author delta-only workflow candidate and stage .workflow-switch.",
-            template="supervisor/decide_turn.j2",
-            exit_tools=frozenset({"submit_supervision_turn"}),
-            allowed_next=frozenset(
-                {
-                    RsiStep.SLEEP_MONITOR_INNER,
-                    RsiStep.DIAGNOSE_INNER,
-                    RsiStep.BLIND_CHECK,
-                }
-            ),
-        ),
-        StepSpec(
-            state=RsiStep.BLIND_CHECK,
-            purpose="2-pass fresh cross-family blind Checker audit of candidate workflow craft and inner primary evidence.",
-            template=None,
-            exit_tools=frozenset(),
-            allowed_next=frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.DIAGNOSE_INNER}),
+            RsiStep.BLIND_CHECK,
+            "Zero-history blind Checker audit comparing candidate against clean v0 and inner evidence.",
+            None,
+            frozenset(),
+            frozenset({RsiStep.SLEEP_MONITOR_INNER, RsiStep.SUPERVISE}),
         ),
     ),
-    reset_origins=frozenset({RsiStep.BOOTSTRAP_BASELINE, RsiStep.DIAGNOSE_INNER}),
+    reset_origins=frozenset({RsiStep.SUPERVISE}),
 )
 
 
-# ------------------------------------------------------------------
-# Primary state-driven supervision loop and 2-pass blind Checker
-# ------------------------------------------------------------------
+def _enter_stage(workflow: RsiDefaultWorkflow, current: RsiStep, target: RsiStep) -> RsiStep:
+    RSI_STATE_GRAPH.validate_transition(current, target)
+    if target == RsiStep.SLEEP_MONITOR_INNER:
+        workflow.checkpoint.sleep_started_elapsed_seconds = round(workflow.task.elapsed_seconds, 3)
+    workflow.checkpoint.current_stage = target.value
+    workflow.save_checkpoint()
+    return target
 
 
-async def run_supervision_subflow(
-    workflow: RsiDefaultWorkflow,
-    workspace_id: str,
-    *,
-    resumed_inner_sessions: Sequence[str] = (),
-) -> bool:
-    """Drive `RsiDefaultWorkflow` across `RSI_STATE_GRAPH` with zero-token cold start and lazy macro wakeups.
-
-    Called by `RsiDefaultWorkflow.run_lead_subflow`. Returns `True` when a verified whole-task stop
-    condition or explicit session finalization settles cleanly, and `False` on pause/shutdown.
-
-    Supervision loop:
-        [direct co-evolution] --> 0-token `#0` seed + pre-seeded inner launch --> SLEEP_MONITOR_INNER
-        [offline `--reference` / cold-start custom workflow] --> BOOTSTRAP_BASELINE (`Supervisor`)
-            --> SLEEP_MONITOR_INNER (0-token sleep; wakes on `upstream_graduation.md`, repeated
-                structural hitting-walls, overlay fault/horizon, inner exit, or full settled wave)
-                +-- [first-lap overlay fault] --> `<1ms` `.workflow-switch` auto-rollback to stable
-                +-> DIAGNOSE_INNER (primary corpus/source/artifacts -> submit_evidence_and_dynamics_review)
-                    +-- requires_workflow_change=False & no pending candidate/stop --> SLEEP_MONITOR_INNER
-                    +-> EVOLVE_OR_OBSERVE (create_workflow_candidate / switch_inner_workflow / settle)
-                            +-- observe / retire_candidate --> SLEEP_MONITOR_INNER | DIAGNOSE_INNER
-                            +-> promote_candidate / finish --> 2-pass spend-isolated BLIND_CHECK
-                                                                   +-- approved --> mature + L3 graduation
-                                                                   +-> rejected --> kick/rework -> DIAGNOSE_INNER
-    """
-    if await bootstrap_managed_inner_session_zero_token(workflow):
+async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
+    """Drive `RSI_STATE_GRAPH` with 0-token bootstrap/attach, pause-safe sleep timers, and auto-rollback."""
+    bootstrap_mode = await _bootstrap_inner_zero_token(workflow)
+    if bootstrap_mode == "sleep":
         workflow.checkpoint.pending_wake_reasons.clear()
-        workflow.mark_prenode_cycle_settled()
         workflow.save_checkpoint()
         state = RsiStep.SLEEP_MONITOR_INNER
+    elif bootstrap_mode == "supervise":
+        state = RsiStep.SUPERVISE
     elif (
         not workflow.exploration_pool.is_empty()
-        and (workflow.has_live_running_inner_session() or bool(resumed_inner_sessions))
-        and not workflow.checkpoint.pending_wake_reasons
-        and not workflow.checkpoint.pending_feedback
-        and not workflow.checkpoint.pending_closeout_due
+        and workflow.has_live_running_inner_session()
+        and not (
+            workflow.checkpoint.pending_wake_reasons
+            or workflow.checkpoint.pending_feedback
+            or workflow.checkpoint.pending_closeout_due
+        )
     ):
         state = RsiStep.SLEEP_MONITOR_INNER
     else:
-        has_bound_inner = bool(
-            workflow.checkpoint.active_inner_session or workflow.checkpoint.managed_inner_sessions
-        )
-        state = (
-            RsiStep.BOOTSTRAP_BASELINE
-            if (workflow.exploration_pool.is_empty() or not has_bound_inner)
-            else RsiStep.DIAGNOSE_INNER
-        )
+        state = RsiStep.SUPERVISE
 
-    initial_inner_dir = resolve_active_inner_dir(workflow)
-    last_reviewed_kicks = read_inner_kick_counts(initial_inner_dir)
-    last_reviewed_overlay_settled = (
-        await asyncio.to_thread(
-            count_settled_nodes_for_workflow_source,
-            initial_inner_dir,
-            workflow.checkpoint.first_lap_hypothesis.switched_workflow_dir,
-        )
-        if workflow.checkpoint.first_lap_hypothesis is not None
-        else 0
-    )
-    last_stagnation_settled_count = 0
-    last_self_retire_escalation_watermark = 0
-    last_review_completed_monotonic = 0.0
-    wake_reasons = _drain_pending_outer_wake_reasons(workflow, ("initial_supervision_entry",))
-    feedback: str | None = workflow.checkpoint.pending_feedback
-    workflow.checkpoint.pending_feedback = None
+    wake_reasons = _drain_wake_reasons(workflow, ("initial_supervision_entry",))
+    feedback, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
+    last_pre_paused_alert: tuple[str, str] | None = None
     if feedback is not None:
         workflow.save_checkpoint()
 
     if workflow.checkpoint.pending_closeout_due:
-        approved_resumed, resumed_feedback = await workflow.await_coordinator_closeout_verdict(
+        approved, resumed_fb = await workflow.await_coordinator_closeout_verdict(
             candidate_id=workflow.checkpoint.pending_closeout_candidate_id,
             stop_condition=workflow.checkpoint.pending_closeout_stop_condition,
-            evidence=workflow.checkpoint.pending_closeout_evidence or "Resumed RSI closeout audit.",
+            evidence=workflow.checkpoint.pending_closeout_evidence or "Resumed RSI closeout.",
             summary=workflow.describe_pending_closeout_request(),
         )
-        if approved_resumed:
+        if approved:
             return True
-        feedback = resumed_feedback
-        workflow.checkpoint.pending_feedback = None
-        wake_reasons = _drain_pending_outer_wake_reasons(
-            workflow,
-            ("coordinator_closeout_rejected",),
+        feedback, wake_reasons, state = (
+            resumed_fb,
+            ["coordinator_closeout_rejected"],
+            RsiStep.SUPERVISE,
         )
-        state = RsiStep.DIAGNOSE_INNER
 
-    while (
-        not workflow.shutting_down
-        and not workflow.stop_requested.is_set()
-        and not workflow.task.should_stop
+    while not (
+        workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop
     ):
         rev = workflow.task.current_task
         assert rev is not None
-
         if state == RsiStep.SLEEP_MONITOR_INNER:
             if workflow.has_pending_lead_wakeup():
                 workflow.operator_interrupt.clear()
-                wake_reasons = _drain_pending_outer_wake_reasons(workflow, ("operator_steering",))
-                feedback = workflow.checkpoint.pending_feedback
-                workflow.checkpoint.pending_feedback = None
-                RSI_STATE_GRAPH.validate_transition(state, RsiStep.DIAGNOSE_INNER)
-                state = RsiStep.DIAGNOSE_INNER
-                workflow.checkpoint.current_stage = state.value
-                workflow.save_checkpoint()
-                continue
-
-            workflow.checkpoint.current_stage = RsiStep.SLEEP_MONITOR_INNER.value
-            workflow.save_checkpoint()
-            workflow.operator_interrupt.clear()
-            workflow.publish_agent_states()
-            await sync_workflow_sidebar_panes(workflow)
-            sleep_inner_dir = resolve_active_inner_dir(workflow)
-            pre_sleep_snap = (
-                await workflow.inner_monitor.snapshot_async(
-                    workflow.checkpoint.active_inner_session
-                )
-                if workflow.checkpoint.active_inner_session
-                else None
-            )
-            outer_pacing = await asyncio.to_thread(
-                resolve_session_proportional_pacing,
-                workflow.session_directory,
-                active_seconds=workflow.task.elapsed_seconds,
-                node_duration_p50_seconds=(
-                    pre_sleep_snap.settled_node_p50_seconds
-                    if pre_sleep_snap is not None and pre_sleep_snap.settled_node_p50_seconds > 0
-                    else None
-                ),
-                companion_session_directory=sleep_inner_dir,
-            )
-            pacing_refreshed_at = monotonic()
-            has_pending_overlay_observation = (
-                workflow.checkpoint.first_lap_hypothesis is not None
-                or bool(workflow.checkpoint.observing_candidate_id)
-            )
-            inner_healthy_running = (
-                pre_sleep_snap is not None and pre_sleep_snap.state == WorkflowState.RUNNING.value
-            )
-            in_outer_cooldown = (
-                last_review_completed_monotonic > 0.0
-                and (monotonic() - last_review_completed_monotonic)
-                < outer_pacing.outer_min_review_gap_seconds
-            )
-            cur_grad_bytes = read_inner_graduation_bytes(sleep_inner_dir)
-            if (
-                cur_grad_bytes > workflow.checkpoint.last_reviewed_graduation_bytes
-                and not in_outer_cooldown
-                and not has_pending_overlay_observation
-            ):
-                wake_reasons = ["inner_upstream_graduation_updated"]
-                feedback = workflow.checkpoint.pending_feedback
-                workflow.checkpoint.pending_feedback = None
-                workflow.save_checkpoint()
-                RSI_STATE_GRAPH.validate_transition(state, RsiStep.DIAGNOSE_INNER)
-                state = RsiStep.DIAGNOSE_INNER
-                continue
-
-            macro_wave_target = max(
-                workflow.default_outer_wave_events(sleep_inner_dir),
-                workflow.checkpoint.wake_after_inner_events,
-            )
-            pre_sleep_settled = (
-                pre_sleep_snap.hardware_settled_items
-                if pre_sleep_snap is not None
-                else read_settled_non_baseline_count(sleep_inner_dir)
-            )
-            configured_check_sec = int(workflow.checkpoint.next_check_after_seconds or 0)
-            if not inner_healthy_running:
-                horizon_sec: float | None = float(max(30, min(configured_check_sec or 300, 300)))
-            elif has_pending_overlay_observation:
-                horizon_sec = float(
-                    max(
-                        outer_pacing.outer_verification_horizon_seconds,
-                        configured_check_sec or outer_pacing.outer_verification_horizon_seconds,
-                    )
-                )
-            elif configured_check_sec > 0:
-                horizon_sec = float(
-                    max(
-                        round(outer_pacing.outer_min_review_gap_seconds),
-                        round(configured_check_sec * outer_pacing.outer_overhead_dilation),
-                    )
+                wake_reasons = _drain_wake_reasons(workflow, ("operator_steering",))
+                feedback, workflow.checkpoint.pending_feedback = (
+                    workflow.checkpoint.pending_feedback,
+                    None,
                 )
             else:
-                horizon_sec = None
-            sleep_baselines: dict[str, SessionSnapshot] = {}
-            active_ref = (workflow.checkpoint.active_inner_session or "").strip()
-            if active_ref and pre_sleep_snap is not None:
-                sleep_baselines[active_ref] = pre_sleep_snap
-            for managed_ref in workflow.checkpoint.managed_inner_sessions:
-                clean_ref = (managed_ref or "").strip()
-                if clean_ref and clean_ref not in sleep_baselines:
-                    managed_snap = await workflow.inner_monitor.snapshot_async(clean_ref)
-                    if managed_snap is not None:
-                        sleep_baselines[clean_ref] = managed_snap
-
-            sleep_deadline = monotonic() + horizon_sec if horizon_sec is not None else None
-            macro_reasons: list[str] = []
-            suppressed_backoff_index = 0
-            while not macro_reasons:
-                remaining_seconds: float | None = None
-                if sleep_deadline is not None:
-                    remaining_seconds = sleep_deadline - monotonic()
-                    if remaining_seconds <= 0.5:
-                        cur_check_snap = (
-                            await workflow.inner_monitor.snapshot_async(
-                                workflow.checkpoint.active_inner_session
-                            )
-                            if workflow.checkpoint.active_inner_session
-                            else None
-                        )
-                        if (
-                            cur_check_snap is not None
-                            and cur_check_snap.state == WorkflowState.RUNNING.value
-                            and not cur_check_snap.baseline_settled
-                            and not has_pending_overlay_observation
-                            and workflow.task.elapsed_seconds
-                            < float(outer_pacing.cold_start_stall_seconds)
-                        ):
-                            sleep_deadline = monotonic() + max(
-                                60.0,
-                                float(outer_pacing.cold_start_stall_seconds)
-                                - workflow.task.elapsed_seconds,
-                            )
-                            continue
-                        macro_reasons = ["scheduled_check_window"]
-                        break
-                poll_window = (
-                    min(remaining_seconds, 30.0) if remaining_seconds is not None else 30.0
-                )
-                cur_snap = (
-                    await workflow.inner_monitor.snapshot_async(
-                        workflow.checkpoint.active_inner_session
-                    )
-                    if workflow.checkpoint.active_inner_session
-                    else None
-                )
-                for candidate_ref in (
-                    workflow.checkpoint.active_inner_session,
-                    *workflow.checkpoint.managed_inner_sessions,
-                ):
-                    clean_cand = (candidate_ref or "").strip()
-                    if clean_cand and clean_cand not in sleep_baselines:
-                        cand_snap = (
-                            cur_snap
-                            if clean_cand == (workflow.checkpoint.active_inner_session or "").strip()
-                            and cur_snap is not None
-                            else await workflow.inner_monitor.snapshot_async(clean_cand)
-                        )
-                        if cand_snap is not None:
-                            sleep_baselines[clean_cand] = cand_snap
-                active_hyp = workflow.checkpoint.first_lap_hypothesis
-                if monotonic() - pacing_refreshed_at >= 60.0:
-                    outer_pacing = await asyncio.to_thread(
-                        resolve_session_proportional_pacing,
-                        workflow.session_directory,
-                        active_seconds=workflow.task.elapsed_seconds,
-                        node_duration_p50_seconds=(
-                            cur_snap.settled_node_p50_seconds
-                            if cur_snap is not None and cur_snap.settled_node_p50_seconds > 0
-                            else None
-                        ),
-                        companion_session_directory=sleep_inner_dir,
-                    )
-                    pacing_refreshed_at = monotonic()
-                cooldown_remaining_now = (
-                    max(
-                        0.0,
-                        outer_pacing.outer_min_review_gap_seconds
-                        - (monotonic() - last_review_completed_monotonic),
-                    )
-                    if last_review_completed_monotonic > 0.0
-                    else 0.0
-                )
-                in_cooldown_now = cooldown_remaining_now > 0.0
-                _, raw_reasons = await workflow.inner_monitor.wait_for_wakeup(
-                    workflow.checkpoint.active_inner_session,
-                    extra_session_refs=workflow.checkpoint.managed_inner_sessions,
-                    baselines=sleep_baselines,
-                    timeout_seconds=poll_window,
-                    wake_after_events=macro_wave_target,
-                    min_routine_interval_seconds=cooldown_remaining_now,
-                    wake_on_upstream_graduation=(
-                        not in_cooldown_now and not has_pending_overlay_observation
-                    ),
-                    wake_on_stagnation_streaks=True,
-                    stall_threshold=macro_wave_target,
-                    wake_on_watchdog_reports=False,
-                    wake_on_inflight_pulses=False,
-                    include_stage_delta=False,
-                    overlay_workflow_dir=(
-                        active_hyp.switched_workflow_dir if active_hyp is not None else None
-                    ),
-                    overlay_settled_baseline=(
-                        last_reviewed_overlay_settled if active_hyp is not None else None
-                    ),
-                    interrupt_event=workflow.operator_interrupt,
-                    on_poll=workflow.refresh_combined_budget_usage_async,
+                (
+                    wake_reasons,
+                    rollback_note,
+                    last_pre_paused_alert,
+                ) = await _sleep_until_macro_wakeup(
+                    workflow,
+                    last_pre_paused_alert=last_pre_paused_alert,
                 )
                 if (
                     workflow.shutting_down
@@ -467,463 +209,93 @@ async def run_supervision_subflow(
                     or workflow.task.should_stop
                 ):
                     return False
-                if workflow.operator_interrupt.is_set():
-                    workflow.operator_interrupt.clear()
-                suppressed_non_timeout_reasons = bool(
-                    raw_reasons and raw_reasons != ["scheduled_check_window"]
+                feedback, workflow.checkpoint.pending_feedback = (
+                    rollback_note or workflow.checkpoint.pending_feedback,
+                    None,
                 )
-                if raw_reasons == ["scheduled_check_window"] and (
-                    sleep_deadline is None or monotonic() < sleep_deadline - 0.5
-                ):
-                    raw_reasons = []
-                if any("inner_session_stopped" in r for r in raw_reasons):
-                    await workflow.refresh_combined_budget_usage_async(force=True)
-                    if (
-                        workflow.shutting_down
-                        or workflow.stop_requested.is_set()
-                        or workflow.task.should_stop
-                    ):
-                        return False
-                resolved_raw_reasons = _drain_pending_outer_wake_reasons(workflow, raw_reasons)
-                sleep_inner_dir = resolve_active_inner_dir(workflow)
-                spend_snapshot = workflow.combined_spend_telemetry()
-                (
-                    imbalance_reasons,
-                    next_zero_eval_bucket,
-                    next_imbalance_bucket,
-                ) = await asyncio.to_thread(
-                    evaluate_inner_process_imbalance_wakeups,
-                    workflow,
-                    sleep_inner_dir,
-                    pacing=outer_pacing,
-                    spend_telemetry=spend_snapshot,
-                    last_zero_eval_burn_bucket=workflow.checkpoint.last_zero_eval_burn_bucket,
-                    last_process_imbalance_bucket=workflow.checkpoint.last_process_imbalance_bucket,
-                )
-                if imbalance_reasons:
-                    resolved_raw_reasons = list(
-                        dict.fromkeys([*resolved_raw_reasons, *imbalance_reasons])
-                    )
-                (
-                    macro_reasons,
-                    last_stagnation_settled_count,
-                    last_self_retire_escalation_watermark,
-                ) = filter_macro_outer_wake_reasons(
-                    resolved_raw_reasons,
-                    workflow=workflow,
-                    inner_dir=sleep_inner_dir,
-                    pre_sleep_settled=pre_sleep_settled,
-                    last_reviewed_kicks=last_reviewed_kicks,
-                    last_stagnation_settled_count=last_stagnation_settled_count,
-                    last_self_retire_escalation_watermark=last_self_retire_escalation_watermark,
-                    in_outer_cooldown=in_cooldown_now,
-                )
-                if next_zero_eval_bucket == 0:
-                    workflow.checkpoint.last_zero_eval_burn_bucket = 0
-                elif next_zero_eval_bucket is not None and any(
-                    r.startswith("inner_zero_eval_burn(") for r in macro_reasons
-                ):
-                    workflow.checkpoint.last_zero_eval_burn_bucket = next_zero_eval_bucket
-                if next_imbalance_bucket is not None and any(
-                    r.startswith("inner_process_imbalance(") for r in macro_reasons
-                ):
-                    workflow.checkpoint.last_process_imbalance_bucket = next_imbalance_bucket
-                if not macro_reasons and suppressed_non_timeout_reasons:
-                    backoff_sec = _SUPPRESSED_POLL_BACKOFF_SECONDS[
-                        min(suppressed_backoff_index, len(_SUPPRESSED_POLL_BACKOFF_SECONDS) - 1)
-                    ]
-                    suppressed_backoff_index += 1
-                    pace_sleep = (
-                        min(backoff_sec, max(0.2, sleep_deadline - monotonic()))
-                        if sleep_deadline is not None
-                        else backoff_sec
-                    )
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            workflow.wait_for_first_signal(
-                                workflow.operator_interrupt.wait(),
-                                workflow.stop_requested.wait(),
-                                workflow.task.wait_for_stop(),
-                            ),
-                            timeout=pace_sleep,
-                        )
-                elif not suppressed_non_timeout_reasons:
-                    suppressed_backoff_index = 0
-
-            woken_inner_dir = resolve_active_inner_dir(workflow)
-            last_reviewed_kicks = read_inner_kick_counts(woken_inner_dir)
-            wake_reasons = macro_reasons
-            rollback_notice = await asyncio.to_thread(
-                recover_first_lap_switch_on_inner_fault,
-                workflow,
-                woken_inner_dir,
-                wake_reasons,
-            )
-            pending_fb = workflow.checkpoint.pending_feedback
-            workflow.checkpoint.pending_feedback = None
-            feedback = "\n\n".join(part for part in (rollback_notice, pending_fb) if part) or None
-            RSI_STATE_GRAPH.validate_transition(state, RsiStep.DIAGNOSE_INNER)
-            state = RsiStep.DIAGNOSE_INNER
-            workflow.checkpoint.current_stage = state.value
-            workflow.save_checkpoint()
+            workflow.checkpoint.sleep_started_elapsed_seconds = None
+            state = _enter_stage(workflow, state, RsiStep.SUPERVISE)
             continue
-
-        if workflow.checkpoint.pending_wake_reasons:
-            wake_reasons = _drain_pending_outer_wake_reasons(workflow, wake_reasons)
-            workflow.save_checkpoint()
 
         supervisor = await workflow.ensure_lead_member(workspace_id)
         supervisor.refresh_system_prompt()
-        inner_dir = resolve_active_inner_dir(workflow)
-        pulses = (
-            await workflow.inner_monitor.sample_inflight_pulses_async(
-                workflow.checkpoint.active_inner_session
-            )
-            if workflow.checkpoint.active_inner_session
-            else ()
-        )
-        first_lap_summary = compute_first_lap_slot_summary(
-            inner_dir, workflow.checkpoint.first_lap_hypothesis
-        )
-        rsi_principle_paths = [
-            operator_intent_file_path(workflow.session_directory),
-            *supervisor_principle_file_paths(),
-        ]
-        inner_header = (
-            await asyncio.to_thread(
-                build_status_header,
-                inner_dir,
-                pulses=pulses,
-                wake_reasons=wake_reasons,
-                first_lap_summary=first_lap_summary,
-                principle_reanchor_paths=[str(p) for p in rsi_principle_paths],
-            )
-            if inner_dir is not None
-            else (
-                "No active inner task session is bound on disk yet. Once you launch and attach "
-                "one via `attach_inner_session`, its live on-disk metrics, code footprint, and "
-                "node artifacts will appear right here."
-            )
-        )
-        user_hdr = workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": supervisor.workgroup.workgroup_name,
-                "viewer_member": supervisor.get_full_name(),
-            },
-        )
-        output_root = workflow.session_directory.parent.resolve()
+        inner_dir = _resolve_active_inner_dir(workflow)
         inner_snap = (
             await workflow.inner_monitor.snapshot_async(workflow.checkpoint.active_inner_session)
             if workflow.checkpoint.active_inner_session
             else None
         )
         inner_ctx = (
-            build_monitored_session_context(output_root, str(inner_dir))
-            or {"session_directory": str(inner_dir)}
-            if inner_dir is not None
+            (
+                build_monitored_session_context(
+                    workflow.session_directory.parent.resolve(), str(inner_dir)
+                )
+                or {"session_directory": str(inner_dir)}
+            )
+            if inner_dir
             else {}
         )
-        intent_path = operator_intent_file_path(workflow.session_directory)
-        _, inner_full_eval_durations = read_inner_full_evaluation_summary(inner_dir)
-        register_reanchor_due = supervisor.reanchor_due
-        compacted_now = supervisor.compaction_reanchor_due
-        refresh_reason_stage1 = supervisor.principles_refresh_reason(state.value)
-        is_diagnose_cycle = state != RsiStep.BOOTSTRAP_BASELINE
-        next_review_num = (
-            workflow.checkpoint.supervisor_review_number + 1
-            if is_diagnose_cycle
-            else workflow.checkpoint.supervisor_review_number
-        )
-        active_cadence = workflow.effective_exploration_policy(inner_dir)
-        base_refl_interval = active_cadence.watchdog_reflection_interval
-        diag_pacing = await asyncio.to_thread(
-            resolve_session_proportional_pacing,
-            workflow.session_directory,
-            active_seconds=workflow.task.elapsed_seconds,
-            companion_session_directory=inner_dir,
-        )
-        refl_interval = (
-            max(base_refl_interval, round(base_refl_interval * diag_pacing.outer_overhead_dilation))
-            if base_refl_interval > 0 and diag_pacing.outer_overhead_dilation > 1.2
-            else base_refl_interval
-        )
-        is_owner_reflection_turn = (
-            is_diagnose_cycle
-            and refl_interval > 0
-            and next_review_num > 0
-            and next_review_num % refl_interval == 0
-        )
-        reflection_cycle_number = (
-            next_review_num // refl_interval if is_owner_reflection_turn else 0
-        )
-        launch_defaults = await asyncio.to_thread(build_inner_launch_defaults, workflow)
-        common_ctx: dict[str, Any] = {
+        prompt_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
-            "supervisor_review_number": next_review_num,
-            "watchdog_reflection_interval": refl_interval,
-            "is_owner_reflection_turn": is_owner_reflection_turn,
-            "reflection_cycle_number": reflection_cycle_number,
             "task_file": rev.revision_file_path.resolve(),
-            "output_directory": output_root,
+            "output_directory": workflow.session_directory.parent.resolve(),
             "active_inner_session": workflow.checkpoint.active_inner_session,
             "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
-            "auto_resume_on_quota_reset": bool(
-                workflow.config.auto_resume_on_quota_reset
-                or effective_quota_auto_resume_enabled(workflow.session_directory)
-            ),
-            "inner_launch_defaults": launch_defaults,
-            "inner_primary_paths": build_inner_primary_paths(inner_dir),
-            "inner_full_eval_durations": inner_full_eval_durations,
+            "inner_launch_defaults": _inner_launch_defaults(workflow),
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
-            "first_lap_hypothesis": first_lap_summary,
-            "compaction_reanchor_due": compacted_now,
-            "principles_refresh_due": refresh_reason_stage1 is not None,
-            "principles_refresh_reason": refresh_reason_stage1 or "",
-            "principle_reanchor_paths": rsi_principle_paths,
+            "first_lap_hypothesis": workflow.checkpoint.first_lap_hypothesis.model_dump(mode="json")
+            if workflow.checkpoint.first_lap_hypothesis
+            else None,
             "wake_reasons": wake_reasons,
             "feedback": feedback,
             "pool_items": workflow.exploration_pool.list(),
             "spend_telemetry": workflow.combined_spend_telemetry(),
-            "budget_status": workflow.combined_spend_telemetry(),
             "workspaces_directory": workflow.workspaces_directory.resolve(),
+            "upstream_issues_path": workflow.upstream_issues_path(),
+            "operator_intent_path": operator_intent_file_path(workflow.session_directory),
+            "principle_paths": supervisor_principle_file_paths(),
             "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
-            "inner_snapshot": inner_snap.to_dict() if inner_snap is not None else None,
+            "inner_snapshot": inner_snap.to_dict() if inner_snap else None,
             "inner_context": inner_ctx,
-            "coordinator_transcript_paths": (
-                list(raw_coord_tx)
-                if isinstance(
-                    raw_coord_tx := inner_ctx.get("coordinator_transcript_paths"),
-                    list,
-                )
-                else []
-            ),
-            "operator_intent_path": intent_path,
-            "operator_intent_exists": intent_path.is_file(),
-            "inner_telemetry_header": inner_header,
+            "inner_telemetry_header": await asyncio.to_thread(
+                build_status_header, inner_dir, wake_reasons=wake_reasons
+            )
+            if inner_dir
+            else "No active inner task session bound yet.",
+            "create_tool": "create_workflow_candidate",
+            "tool": SupervisionTurnDecision.tool_name,
         }
-
         try:
-            if state == RsiStep.BOOTSTRAP_BASELINE:
-                workflow.checkpoint.current_stage = RsiStep.BOOTSTRAP_BASELINE.value
-                workflow.save_checkpoint()
-                supervisor.pending_turn_decision = None
-                body = workflow.render_role_prompt(
-                    "supervisor/supervise.j2",
-                    {
-                        **common_ctx,
-                        "create_tool": "create_workflow_candidate",
-                        "tool": "submit_supervision_turn",
-                    },
-                )
-                bootstrap_prompt = await asyncio.to_thread(
-                    append_rsi_working_register,
-                    merge_prompts([user_hdr, body]),
-                    workflow=workflow,
-                    supervisor=supervisor,
-                    step_label=RsiStep.BOOTSTRAP_BASELINE.value,
-                    inner_dir=inner_dir,
-                    wake_reasons=wake_reasons,
-                    first_lap_summary=first_lap_summary,
-                    compaction_reanchor_due=register_reanchor_due,
-                    feedback=feedback,
-                )
-                ok_boot = await supervisor.request_submission(
-                    bootstrap_prompt,
-                    RSI_STATE_GRAPH.get(RsiStep.BOOTSTRAP_BASELINE).expected_tool_calls(),
-                    retry_prompt=(
-                        "Your visible analysis is already in context: register `#0` via "
-                        "`create_workflow_candidate` if not yet created and call "
-                        "`submit_supervision_turn` directly now without repeating your prose."
-                    ),
-                )
-                decision = supervisor.pending_turn_decision
-                if not ok_boot or decision is None:
-                    raise AgentStepSubmissionError(
-                        f"{supervisor.get_full_name()} did not call `submit_supervision_turn` in `{RsiStep.BOOTSTRAP_BASELINE}`.",
-                        agent=supervisor,
-                        step=RsiStep.BOOTSTRAP_BASELINE.value,
-                    )
-            else:
-                workflow.checkpoint.current_stage = RsiStep.DIAGNOSE_INNER.value
-                workflow.save_checkpoint()
-                supervisor.current_review = None
-                s1_body = workflow.render_role_prompt(
-                    "supervisor/inspect_and_diagnose.j2",
-                    {
-                        **common_ctx,
-                        "step_tool": "submit_evidence_and_dynamics_review",
-                    },
-                )
-                s1_prompt = await asyncio.to_thread(
-                    append_rsi_working_register,
-                    merge_prompts([user_hdr, s1_body]),
-                    workflow=workflow,
-                    supervisor=supervisor,
-                    step_label=RsiStep.DIAGNOSE_INNER.value,
-                    inner_dir=inner_dir,
-                    wake_reasons=wake_reasons,
-                    first_lap_summary=first_lap_summary,
-                    compaction_reanchor_due=register_reanchor_due,
-                    feedback=feedback,
-                )
-                ok_s1 = await supervisor.request_submission(
-                    s1_prompt,
-                    RSI_STATE_GRAPH.get(RsiStep.DIAGNOSE_INNER).expected_tool_calls(),
-                    retry_prompt=(
-                        "Your visible diagnosis is already in context: call "
-                        "`submit_evidence_and_dynamics_review` directly now without repeating "
-                        "your prose."
-                    ),
-                )
-                review = supervisor.current_review
-                if not ok_s1 or review is None:
-                    raise AgentStepSubmissionError(
-                        f"{supervisor.get_full_name()} did not call `submit_evidence_and_dynamics_review` in `{RsiStep.DIAGNOSE_INNER}`.",
-                        agent=supervisor,
-                        step=RsiStep.DIAGNOSE_INNER.value,
-                    )
-                workflow.checkpoint.last_reviewed_graduation_bytes = read_inner_graduation_bytes(
-                    inner_dir
-                )
-                last_reviewed_kicks = read_inner_kick_counts(inner_dir)
-                last_reviewed_overlay_settled = (
-                    await asyncio.to_thread(
-                        count_settled_nodes_for_workflow_source,
-                        inner_dir,
-                        workflow.checkpoint.first_lap_hypothesis.switched_workflow_dir,
-                    )
-                    if workflow.checkpoint.first_lap_hypothesis is not None
-                    else 0
-                )
-                if can_complete_single_step_observation(
-                    workflow,
-                    supervisor,
-                    review,
-                    inner_dir=inner_dir,
-                    inner_snap=inner_snap,
-                ):
-                    _clear_settled_or_baseline_active_candidate(workflow, supervisor)
-                    workflow.checkpoint.supervisor_review_number = next_review_num
-                    workflow.checkpoint.next_check_after_seconds = review.next_check_after_seconds
-                    workflow.checkpoint.wake_after_inner_events = review.wake_after_inner_events
-                    last_review_completed_monotonic = monotonic()
-                    feedback = None
-                    RSI_STATE_GRAPH.validate_transition(
-                        RsiStep.DIAGNOSE_INNER, RsiStep.SLEEP_MONITOR_INNER
-                    )
-                    state = RsiStep.SLEEP_MONITOR_INNER
-                    workflow.mark_prenode_cycle_settled()
-                    workflow.checkpoint.current_stage = state.value
-                    workflow.save_checkpoint()
-                    await workflow.rotate_lead_if_needed(
-                        supervisor,
-                        allow_active_worktree_relay=True,
-                        relay_briefing=build_supervisor_observe_briefing(
-                            workflow, inner_dir=inner_dir
-                        ),
-                    )
-                    continue
-
-                RSI_STATE_GRAPH.validate_transition(
-                    RsiStep.DIAGNOSE_INNER, RsiStep.EVOLVE_OR_OBSERVE
-                )
-                state = RsiStep.EVOLVE_OR_OBSERVE
-                workflow.checkpoint.current_stage = state.value
-                workflow.save_checkpoint()
-
-                supervisor.pending_turn_decision = None
-                register_stage2 = supervisor.reanchor_due
-                compacted_stage2 = supervisor.compaction_reanchor_due
-                refresh_stage2 = supervisor.principles_refresh_reason(
-                    RsiStep.EVOLVE_OR_OBSERVE.value
-                )
-                s2_ctx = {
-                    **common_ctx,
-                    "compaction_reanchor_due": compacted_stage2,
-                    "principles_refresh_due": refresh_stage2 is not None,
-                    "principles_refresh_reason": refresh_stage2 or "",
-                }
-                s2_body = workflow.render_role_prompt(
-                    "supervisor/decide_turn.j2",
-                    {
-                        **s2_ctx,
-                        "review": supervisor.current_review,
-                        "step1_review": supervisor.current_review,
-                        "review_path": workflow.shared_directory / "latest_rsi_review.md",
-                        "requires_workflow_change": bool(
-                            supervisor.current_review
-                            and supervisor.current_review.requires_workflow_change
-                        ),
-                        "create_tool": "create_workflow_candidate",
-                        "tool": "submit_supervision_turn",
-                    },
-                )
-                s2_prompt = await asyncio.to_thread(
-                    append_rsi_working_register,
-                    s2_body,
-                    workflow=workflow,
-                    supervisor=supervisor,
-                    step_label=RsiStep.EVOLVE_OR_OBSERVE.value,
-                    inner_dir=inner_dir,
-                    wake_reasons=wake_reasons,
-                    first_lap_summary=first_lap_summary,
-                    compaction_reanchor_due=register_stage2,
-                    feedback=feedback,
-                )
-                ok_s2 = await supervisor.request_submission(
-                    s2_prompt,
-                    ExpectedToolCalls(
-                        step="evolve_or_observe",
-                        tools=frozenset({"submit_supervision_turn"}),
-                    ),
-                    retry_prompt=(
-                        "Your visible analysis is already in context: call "
-                        "`submit_supervision_turn` directly now without repeating your prose."
-                    ),
-                )
-                decision = supervisor.pending_turn_decision
-                if not ok_s2 or decision is None:
-                    raise AgentStepSubmissionError(
-                        f"{supervisor.get_full_name()} did not call `submit_supervision_turn` in `{RsiStep.EVOLVE_OR_OBSERVE}`.",
-                        agent=supervisor,
-                        step=RsiStep.EVOLVE_OR_OBSERVE.value,
-                    )
+            workflow.checkpoint.current_stage = RsiStep.SUPERVISE.value
+            workflow.save_checkpoint()
+            user_hdr = workflow.render_role_prompt(
+                "common/user.j2",
+                {
+                    "viewer_workgroup": supervisor.workgroup.workgroup_name,
+                    "viewer_member": supervisor.get_full_name(),
+                },
+            )
+            decision = await supervisor.ask(
+                merge_prompts(
+                    [user_hdr, workflow.render_role_prompt("supervisor/supervise.j2", prompt_ctx)]
+                ),
+                SupervisionTurnDecision,
+                step=RsiStep.SUPERVISE.value,
+                validate=lambda item, sup=supervisor: commit_supervision_turn(sup, item),
+                retry_prompt=f"Call `{SupervisionTurnDecision.tool_name}` directly now.",
+            )
         except AgentKickedTurnError:
-            has_bound_inner = bool(
-                workflow.checkpoint.active_inner_session
-                or workflow.checkpoint.managed_inner_sessions
+            wake_reasons = _drain_wake_reasons(workflow, ("supervisor_kicked_respawn",))
+            feedback, workflow.checkpoint.pending_feedback = (
+                workflow.checkpoint.pending_feedback,
+                None,
             )
-            state = (
-                RsiStep.BOOTSTRAP_BASELINE
-                if (workflow.exploration_pool.is_empty() or not has_bound_inner)
-                else RsiStep.DIAGNOSE_INNER
-            )
-            workflow.checkpoint.current_stage = state.value
-            wake_reasons = _drain_pending_outer_wake_reasons(
-                workflow,
-                ("supervisor_kicked_respawn",),
-            )
-            feedback = workflow.checkpoint.pending_feedback
-            workflow.checkpoint.pending_feedback = None
-            workflow.mark_prenode_cycle_settled()
             workflow.save_checkpoint()
             continue
-        except AgentQuotaExhaustedError as quota_error:
+        except AgentQuotaExhaustedError as quota_err:
             if await workflow.failover_exhausted_agent(
-                quota_error,
-                required_roles=(SupervisorAgent,),
+                quota_err, required_roles=(SupervisorAgent,)
             ):
-                has_bound_inner = bool(
-                    workflow.checkpoint.active_inner_session
-                    or workflow.checkpoint.managed_inner_sessions
-                )
-                state = (
-                    RsiStep.BOOTSTRAP_BASELINE
-                    if (workflow.exploration_pool.is_empty() or not has_bound_inner)
-                    else RsiStep.DIAGNOSE_INNER
-                )
-                workflow.checkpoint.current_stage = state.value
                 wake_reasons = ["quota_failover_retry"]
                 workflow.save_checkpoint()
                 continue
@@ -943,487 +315,290 @@ async def run_supervision_subflow(
                 continue
             raise
 
-        if is_diagnose_cycle:
-            workflow.checkpoint.supervisor_review_number = next_review_num
+        workflow.checkpoint.supervisor_review_number += 1
         workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
         workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
+        workflow.checkpoint.last_review_elapsed_seconds = round(workflow.task.elapsed_seconds, 3)
+        workflow.checkpoint.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
         if decision.first_lap_hypothesis is not None:
             workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
-            last_reviewed_overlay_settled = await asyncio.to_thread(
-                count_settled_nodes_for_workflow_source,
-                inner_dir,
-                decision.first_lap_hypothesis.switched_workflow_dir,
-            )
-        prior_observing_cid = workflow.checkpoint.observing_candidate_id
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
-        active_hyp = workflow.checkpoint.first_lap_hypothesis
-        if active_hyp is not None and decision.action == "observe":
-            effective_horizon = (
-                active_hyp.verification_horizon_sec
-                if active_hyp.verification_horizon_sec is not None
-                else derive_inner_verification_horizon_seconds(workflow, inner_dir)
-            )
-            if effective_horizon is not None:
-                workflow.checkpoint.next_check_after_seconds = min(
-                    workflow.checkpoint.next_check_after_seconds,
-                    effective_horizon,
-                )
-        elif decision.action == "retire_candidate":
-            workflow.checkpoint.first_lap_hypothesis = None
-            last_reviewed_overlay_settled = 0
-            if decision.observing_candidate_id is None:
-                workflow.checkpoint.observing_candidate_id = None
-
-        workflow.checkpoint.last_reviewed_graduation_bytes = max(
-            workflow.checkpoint.last_reviewed_graduation_bytes,
-            read_inner_graduation_bytes(inner_dir),
+        concluded, state, feedback, wake_reasons = await _apply_decision(
+            workflow, workspace_id, supervisor, decision, state
         )
-        if decision.action == "observe":
-            _clear_settled_or_baseline_active_candidate(workflow, supervisor)
-            if active_hyp is not None:
-                last_reviewed_overlay_settled = await asyncio.to_thread(
-                    count_settled_nodes_for_workflow_source,
-                    inner_dir,
-                    active_hyp.switched_workflow_dir,
-                )
-            last_review_completed_monotonic = monotonic()
-            feedback = None
-            RSI_STATE_GRAPH.validate_transition(state, RsiStep.SLEEP_MONITOR_INNER)
-            state = RsiStep.SLEEP_MONITOR_INNER
-            workflow.mark_prenode_cycle_settled()
-            workflow.checkpoint.current_stage = state.value
-            workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(
-                supervisor,
-                allow_active_worktree_relay=True,
-                relay_briefing=build_supervisor_observe_briefing(workflow, inner_dir=inner_dir),
-            )
-            continue
-
-        if decision.action == "retire_candidate":
-            cid = (
-                (
-                    decision.candidate_id
-                    or supervisor.active_candidate_id
-                    or prior_observing_cid
-                    or ""
-                )
-                .strip()
-                .lstrip("#")
-            )
-            if cid and cid != BASELINE_ID:
-                workflow.exploration_pool.update(
-                    cid,
-                    status="retired",
-                    branch_stop_reason=decision.analysis_summary or "Retired by Supervisor",
-                    analysis_summary=decision.analysis_summary,
-                )
-                if workflow.checkpoint.observing_candidate_id == cid:
-                    workflow.checkpoint.observing_candidate_id = None
-                await asyncio.to_thread(
-                    revert_inner_workflow_if_active,
-                    workflow,
-                    inner_dir,
-                    cid,
-                    reason=decision.analysis_summary or "Retired by Supervisor",
-                )
-                workflow.notify_knowledge_curation_progress()
-            supervisor.active_candidate_id = None
-            next_s = (
-                RsiStep.DIAGNOSE_INNER
-                if decision.continue_immediately
-                else RsiStep.SLEEP_MONITOR_INNER
-            )
-            if next_s == RsiStep.SLEEP_MONITOR_INNER:
-                last_review_completed_monotonic = monotonic()
-            RSI_STATE_GRAPH.validate_transition(state, next_s)
-            state = next_s
-            workflow.mark_prenode_cycle_settled()
-            workflow.checkpoint.current_stage = state.value
-            workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(supervisor)
-            continue
-
-        cid = (
-            (
-                decision.candidate_id
-                or supervisor.active_candidate_id
-                or workflow.checkpoint.observing_candidate_id
-                or ""
-            )
-            .strip()
-            .lstrip("#")
-        ) or None
-        if cid is None and decision.action == "finish":
-            mature_cands = [
-                it.exploration_id
-                for it in workflow.exploration_pool.list()
-                if it.exploration_id is not None
-                and it.exploration_id != BASELINE_ID
-                and it.status == "mature"
-                and not it.branch_stop_reason
-            ]
-            cid = mature_cands[-1] if mature_cands else None
-        if cid is not None and decision.candidate_id != cid:
-            decision = decision.model_copy(update={"candidate_id": cid})
-        prior_cand_status: str | None = None
-        if cid:
-            with suppress(FileNotFoundError):
-                existing_cand = workflow.exploration_pool.get(cid)
-                if (
-                    existing_cand.status in ACTIVE_EXPLORATION_STATUSES
-                    and existing_cand.status != "pending_confirmation"
-                ):
-                    prior_cand_status = existing_cand.status
-                    workflow.exploration_pool.update(cid, status="pending_confirmation")
-
-        RSI_STATE_GRAPH.validate_transition(state, RsiStep.BLIND_CHECK)
-        state = RsiStep.BLIND_CHECK
-        target_blind_cid = cid or BASELINE_ID
-        workflow.mark_prenode_cycle_settled()
-        workflow.checkpoint.current_stage = state.value
-        workflow.checkpoint.blind_check_candidate_id = target_blind_cid
-        workflow.save_checkpoint()
-        supervisor.awaiting_blind_check = True
-        supervisor.blind_check_candidate_id = target_blind_cid
-        workflow.publish_agent_states()
-        try:
-            checker, verdict = await run_blind_rsi_checker(workflow, workspace_id, decision)
-        except BaseException:
-            if cid and prior_cand_status is not None:
-                with suppress(FileNotFoundError):
-                    if workflow.exploration_pool.get(cid).status == "pending_confirmation":
-                        workflow.exploration_pool.update(cid, status=prior_cand_status)
-            raise
-        finally:
-            workflow.checkpoint.blind_check_candidate_id = None
-            workflow.save_checkpoint()
-            supervisor.awaiting_blind_check = False
-            supervisor.blind_check_candidate_id = None
-            workflow.publish_agent_states()
-
-        if cid and cid != BASELINE_ID:
-            latest_cand = None
-            with suppress(FileNotFoundError):
-                latest_cand = workflow.exploration_pool.get(cid)
-            if latest_cand is None or latest_cand.status == "retired":
-                workflow.checkpoint.first_lap_hypothesis = None
-                last_reviewed_overlay_settled = 0
-                if workflow.checkpoint.observing_candidate_id == cid:
-                    workflow.checkpoint.observing_candidate_id = None
-                if supervisor.active_candidate_id == cid:
-                    supervisor.active_candidate_id = None
-                await asyncio.to_thread(
-                    revert_inner_workflow_if_active,
-                    workflow,
-                    inner_dir,
-                    cid,
-                    reason="Candidate retired out-of-band during blind review",
-                )
-                wake_reasons = ["candidate_retired_during_blind_check"]
-                feedback = (
-                    f"Workflow candidate `#{cid}` was retired out-of-band during blind review; "
-                    "discarding the stale blind verdict."
-                )
-                RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.DIAGNOSE_INNER)
-                state = RsiStep.DIAGNOSE_INNER
-                workflow.checkpoint.current_stage = state.value
-                workflow.save_checkpoint()
-                continue
-
-        if verdict.approved:
-            workflow.checkpoint.first_lap_hypothesis = None
-            last_reviewed_overlay_settled = 0
-            if (
-                decision.observing_candidate_id is None
-                or workflow.checkpoint.observing_candidate_id == cid
-            ):
-                workflow.checkpoint.observing_candidate_id = None
-            if cid:
-                cand_item = workflow.exploration_pool.get(cid)
-                workflow.exploration_pool.update(
-                    cid,
-                    status="mature",
-                    analysis_summary=decision.analysis_summary or verdict.reason,
-                    experiment_summary=decision.experiment_summary,
-                    measurements=decision.measurements or cand_item.measurements,
-                    checker_name=checker.get_full_name(),
-                    checker_model=checker.agent_runtime.agent_config.model,
-                )
-            supervisor.active_candidate_id = None
-            workflow.notify_knowledge_curation_progress()
-            await asyncio.to_thread(workflow.write_upstream_graduation_handoff)
-            is_rsi_closeout = bool(
-                verdict.confirmed_stop_condition
-                or decision.finalize_session
-                or decision.action == "finish"
-            )
-            if is_rsi_closeout:
-                await workflow.knowledge_live_sidecar.flush_tail_before_closeout()
-                stop_cond_txt = (
-                    verdict.confirmed_stop_condition or decision.confirmed_stop_condition
-                )
-                (
-                    approved_closeout,
-                    closeout_feedback,
-                ) = await workflow.await_coordinator_closeout_verdict(
-                    candidate_id=cid,
-                    stop_condition=stop_cond_txt,
-                    evidence=verdict.reason,
-                    summary=(
-                        f"Blind RSI Checker approved closeout on candidate `#{cid or '0'}`"
-                        + (f" (`{stop_cond_txt}`)" if stop_cond_txt else "")
-                        + f": {verdict.reason}"
-                    ),
-                )
-                if approved_closeout:
-                    workflow.checkpoint.current_stage = None
-                    workflow.save_checkpoint()
-                    return True
-                feedback = closeout_feedback
-                workflow.checkpoint.pending_feedback = None
-                RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.DIAGNOSE_INNER)
-                state = RsiStep.DIAGNOSE_INNER
-                workflow.checkpoint.current_stage = state.value
-                workflow.save_checkpoint()
-                continue
-            if workflow.is_resident_coordinator_enabled():
-                workflow.emit_coordinator_event(
-                    kind="checkpoint_review",
-                    source="rsi-blind-checker",
-                    candidate_id=cid,
-                    coalesce_key="stage_checkpoint",
-                    summary=f"Promoted workflow candidate `#{cid or '0'}` to `mature`: {verdict.reason}",
-                )
-            feedback = None
-            last_review_completed_monotonic = monotonic()
-            RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.SLEEP_MONITOR_INNER)
-            state = RsiStep.SLEEP_MONITOR_INNER
-            workflow.checkpoint.current_stage = state.value
-            workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(supervisor)
-            continue
-
-        if cid and cid != BASELINE_ID and verdict.rejection_kind == "premise_or_bloat":
-            workflow.checkpoint.first_lap_hypothesis = None
-            last_reviewed_overlay_settled = 0
-            if (
-                decision.observing_candidate_id is None
-                or workflow.checkpoint.observing_candidate_id == cid
-            ):
-                workflow.checkpoint.observing_candidate_id = None
-            workflow.record_checker_directional_rejection(cid, verdict.reason)
-            cand_item = workflow.exploration_pool.get(cid)
-            workflow.exploration_pool.update(
-                cid,
-                status="retired",
-                branch_stop_reason=f"Blind RSI Checker rejected: {verdict.reason}",
-                checker_name=checker.get_full_name(),
-                checker_model=checker.agent_runtime.agent_config.model,
-            )
-            await asyncio.to_thread(
-                revert_inner_workflow_if_active,
-                workflow,
-                inner_dir,
-                cid,
-                reason=f"Blind RSI Checker premise/bloat rejection: {verdict.reason}",
-            )
-            supervisor.active_candidate_id = None
-            workflow.notify_knowledge_curation_progress()
-            await supervisor.kick_and_respawn(
-                KickDirective(
-                    reason=f"RSI Checker Option-A rejection on #{cid}: {verdict.reason[:180]}",
-                    sender=checker.get_full_name(),
-                    briefing=Turn1Briefing(
-                        kind="kick",
-                        attribution_categories=("stochastic_worker_drift",),
-                        clarified_stage_goal=(
-                            "Re-read `workflow_runtimes/standards/` and `docs/code-style.md` plus inner "
-                            "`shared/target_profile.md`, `knowledge/`, candidate business source "
-                            "files, and raw `artifacts/` in full from a blank sheet, and author a "
-                            "minimal, task-agnostic delta-only workflow overlay."
-                        ),
-                        applicable_principles=(
-                            "Never inspect `git diff` hunks alone or trust self-authored `0 fail / PASS` checks: read complete inner candidate source modules, `shared/target_profile.md`, `knowledge/`, and raw training/experiment `artifacts/` plus complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompt cross-sections outside `git diff`, and `workflow_runtimes/standards/` + `docs/code-style.md` in full.",
-                            "Work macro-to-micro from zero-based necessity: delete dead wrappers or obsolete rules instead of stacking dead thresholds or single-symptom regex patches, and reconcile every workflow evolution against the prior strongest version across stability, knowledge compounding, and real frontier output.",
-                            "Store only delta files in candidate overlays while subtracting superseded prose in the same edit, with zero hardcoded task answers or trivial plumbing micromanagement.",
-                        ),
-                        verified_code_and_env_facts=tuple(
-                            VerifiedFact(
-                                source=str(p), fact="Primary principle standard (re-read in full)."
-                            )
-                            for p in supervisor_principle_file_paths()
-                        ),
-                        observed_defect_phenomena=(verdict.reason[:400],),
-                        falsified_dead_ends=(
-                            DeadEndAutopsy(
-                                attempted_route=f"#{cid} ({cand_item.name})",
-                                physical_falsification=verdict.reason,
-                            ),
-                        ),
-                    ),
-                )
-            )
-            feedback = None
-        else:
-            if cid and prior_cand_status is not None:
-                with suppress(FileNotFoundError):
-                    if workflow.exploration_pool.get(cid).status == "pending_confirmation":
-                        workflow.exploration_pool.update(
-                            cid,
-                            status=prior_cand_status,
-                            checker_name=checker.get_full_name(),
-                            checker_model=checker.agent_runtime.agent_config.model,
-                        )
-            feedback = f"Blind RSI Checker requested fixes: {verdict.reason}"
-
-        wake_reasons = ["checker_rework_requested"]
-        RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.DIAGNOSE_INNER)
-        state = RsiStep.DIAGNOSE_INNER
-        workflow.checkpoint.current_stage = state.value
-        workflow.save_checkpoint()
+        if concluded:
+            return True
     return False
 
 
-async def run_blind_rsi_checker(
+async def _rollback_observing_candidate_if_active(
+    workflow: RsiDefaultWorkflow, candidate_id: str
+) -> str | None:
+    """When retiring/rejecting the live `observing_candidate_id`, switch inner back to previous/v0 first."""
+    if workflow.checkpoint.observing_candidate_id != candidate_id:
+        return None
+    hyp = workflow.checkpoint.first_lap_hypothesis
+    inner_dir = _resolve_active_inner_dir(workflow)
+    note: str | None = None
+    if inner_dir is not None:
+        cand_dir: Path | None = None
+        with suppress(FileNotFoundError):
+            raw_ws = workflow.exploration_pool.get(candidate_id).code_workspace_path
+            if raw_ws:
+                cand_dir = Path(raw_ws).resolve()
+        current_dir = read_inner_workflow_dir(inner_dir)
+        if (
+            cand_dir is not None
+            and current_dir is not None
+            and Path(current_dir).resolve() == cand_dir
+        ):
+            fallback_dir = (
+                Path(hyp.previous_workflow_dir)
+                if hyp and hyp.previous_workflow_dir and Path(hyp.previous_workflow_dir).is_dir()
+                else workflow.baseline_workspace_path()
+            )
+            if (
+                fallback_dir is not None
+                and fallback_dir.is_dir()
+                and fallback_dir.resolve() != cand_dir
+            ):
+                rb_ok, rb_err = await reload_inner_session_with_workflow(
+                    inner_dir, target_workflow_dir=fallback_dir, previous_workflow_dir=cand_dir
+                )
+                note = (
+                    f"Auto-rolled inner `{inner_dir.name}` back to `{fallback_dir}`."
+                    if rb_ok
+                    else f"Failed to auto-roll inner `{inner_dir.name}` back to `{fallback_dir}`: {rb_err}"
+                )
+    workflow.checkpoint.observing_candidate_id = None
+    workflow.checkpoint.first_lap_hypothesis = None
+    workflow.save_checkpoint()
+    return note
+
+
+async def _apply_decision(
     workflow: RsiDefaultWorkflow,
     workspace_id: str,
+    supervisor: SupervisorAgent,
     decision: SupervisionTurnDecision,
-) -> tuple[CheckerAgent, WorkflowCheckDecision]:
-    """Execute fresh-context 2-pass cross-family blind `Checker` verification with zero USD leakage.
+    state: RsiStep,
+) -> tuple[bool, RsiStep, str | None, list[str]]:
+    if decision.action == "observe":
+        await workflow.rotate_lead_if_needed(supervisor)
+        return False, _enter_stage(workflow, state, RsiStep.SLEEP_MONITOR_INNER), None, []
+    if decision.action == "retire_candidate":
+        cid = (decision.candidate_id or supervisor.active_candidate_id or "").strip().lstrip("#")
+        rb_note: str | None = None
+        if cid and cid != BASELINE_ID:
+            rb_note = await _rollback_observing_candidate_if_active(workflow, cid)
+            workflow.exploration_pool.update(
+                cid,
+                status="retired",
+                branch_stop_reason=decision.analysis_summary or "Retired by Supervisor",
+                analysis_summary=decision.analysis_summary,
+            )
+        supervisor.active_candidate_id = None
+        await workflow.rotate_lead_if_needed(supervisor)
+        return (
+            False,
+            _enter_stage(
+                workflow,
+                state,
+                RsiStep.SUPERVISE if decision.continue_immediately else RsiStep.SLEEP_MONITOR_INNER,
+            ),
+            rb_note,
+            ["retired_candidate_rolled_back"] if rb_note else [],
+        )
 
-    Uses `build_checker_header(inner_dir)` (spend-free), omits `spend_telemetry`, and strips all
-    USD cost/budget keys from `inner_context` before rendering Pass 2 so blind review evaluates
-    strictly on primary code, templates, and raw inner `artifacts/`.
-    """
+    cid = (
+        decision.candidate_id
+        or supervisor.active_candidate_id
+        or workflow.checkpoint.observing_candidate_id
+        or ""
+    ).strip().lstrip("#") or None
+    if cid is not None and decision.candidate_id != cid:
+        decision = decision.model_copy(update={"candidate_id": cid})
+    prior_status: str | None = None
+    if cid:
+        with suppress(FileNotFoundError):
+            if (
+                cand := workflow.exploration_pool.get(cid)
+            ).status in ACTIVE_EXPLORATION_STATUSES and cand.status != "pending_confirmation":
+                prior_status = cand.status
+                workflow.exploration_pool.update(cid, status="pending_confirmation")
+
+    workflow.checkpoint.blind_check_candidate_id = cid or BASELINE_ID
+    _enter_stage(workflow, state, RsiStep.BLIND_CHECK)
+    supervisor.awaiting_blind_check, supervisor.blind_check_candidate_id = True, cid or BASELINE_ID
+    workflow.publish_agent_states()
+    try:
+        checker, verdict = await _run_blind_checker(workflow, workspace_id, decision)
+    except BaseException:
+        if cid and prior_status is not None:
+            with suppress(FileNotFoundError):
+                if workflow.exploration_pool.get(cid).status == "pending_confirmation":
+                    workflow.exploration_pool.update(cid, status=prior_status)
+        raise
+    finally:
+        workflow.checkpoint.blind_check_candidate_id = None
+        workflow.save_checkpoint()
+        supervisor.awaiting_blind_check, supervisor.blind_check_candidate_id = False, None
+        workflow.publish_agent_states()
+
+    if verdict.approved:
+        workflow.checkpoint.first_lap_hypothesis = None
+        if workflow.checkpoint.observing_candidate_id == cid:
+            workflow.checkpoint.observing_candidate_id = None
+        if cid:
+            item = workflow.exploration_pool.get(cid)
+            workflow.exploration_pool.update(
+                cid,
+                status="mature",
+                analysis_summary=decision.analysis_summary,
+                checker_conclusion=verdict.reason,
+                experiment_summary=decision.experiment_summary,
+                measurements=decision.measurements or item.measurements,
+                checker_name=checker.get_full_name(),
+                checker_model=checker.agent_runtime.agent_config.model,
+            )
+        supervisor.active_candidate_id = None
+        if (
+            verdict.confirmed_stop_condition
+            or decision.finalize_session
+            or decision.action == "finish"
+        ):
+            ok_close, close_fb = await workflow.await_coordinator_closeout_verdict(
+                candidate_id=cid,
+                stop_condition=verdict.confirmed_stop_condition
+                or decision.confirmed_stop_condition,
+                evidence=verdict.reason,
+                summary=f"Blind Checker approved closeout on #{cid or '0'}: {verdict.reason}",
+            )
+            if ok_close:
+                workflow.checkpoint.current_stage = None
+                workflow.save_checkpoint()
+                return True, RsiStep.BLIND_CHECK, None, []
+            return (
+                False,
+                _enter_stage(workflow, RsiStep.BLIND_CHECK, RsiStep.SUPERVISE),
+                close_fb,
+                ["coordinator_closeout_rejected"],
+            )
+        await workflow.rotate_lead_if_needed(supervisor)
+        return (
+            False,
+            _enter_stage(workflow, RsiStep.BLIND_CHECK, RsiStep.SLEEP_MONITOR_INNER),
+            None,
+            [],
+        )
+
+    rb_note: str | None = None
+    if cid and cid != BASELINE_ID and verdict.rejection_kind == "premise_or_bloat":
+        rb_note = await _rollback_observing_candidate_if_active(workflow, cid)
+        workflow.exploration_pool.update(
+            cid,
+            status="retired",
+            checker_conclusion=verdict.reason,
+            branch_stop_reason=f"Blind Checker rejected (premise/bloat): {verdict.reason}",
+            checker_name=checker.get_full_name(),
+            checker_model=checker.agent_runtime.agent_config.model,
+        )
+        supervisor.active_candidate_id = None
+    elif cid and prior_status is not None:
+        with suppress(FileNotFoundError):
+            if workflow.exploration_pool.get(cid).status == "pending_confirmation":
+                workflow.exploration_pool.update(cid, status=prior_status)
+    reject_msg = f"Blind Checker rejected #{cid or '0'}: {verdict.reason}"
+    if rb_note:
+        reject_msg = f"{reject_msg}\n{rb_note}"
+    return (
+        False,
+        _enter_stage(workflow, RsiStep.BLIND_CHECK, RsiStep.SUPERVISE),
+        reject_msg,
+        ["checker_rework_requested"],
+    )
+
+
+async def _run_blind_checker(
+    workflow: RsiDefaultWorkflow, workspace_id: str, decision: SupervisionTurnDecision
+) -> tuple[CheckerAgent, WorkflowCheckDecision]:
+    """Run zero-history blind `Checker` with First-Screen Physical Inversion and `proposed_measurements` (#107)."""
     rev = workflow.task.current_task
     assert rev is not None
     cid = decision.candidate_id
     candidate = workflow.exploration_pool.get(cid) if cid else None
     cand_dir = (
         Path(candidate.code_workspace_path).resolve()
-        if (
-            candidate
-            and candidate.code_workspace_path
-            and Path(candidate.code_workspace_path).is_dir()
-        )
+        if candidate
+        and candidate.code_workspace_path
+        and Path(candidate.code_workspace_path).is_dir()
         else None
     )
     base_dir = workflow.baseline_workspace_path()
-    inherited_prompt_dirs: list[str] = []
-    if cand_dir is not None:
-        with suppress(Exception):
-            loaded_cand_cls = await asyncio.to_thread(load_workflow_class_from_directory, cand_dir)
-            seen_dirs: set[Path] = set()
-            for raw_prompt_dir in getattr(loaded_cand_cls, "prompts_dirs", ()):
-                resolved_p = Path(raw_prompt_dir).resolve()
-                if resolved_p in seen_dirs or resolved_p.is_relative_to(cand_dir):
-                    continue
-                seen_dirs.add(resolved_p)
-                inherited_prompt_dirs.append(str(resolved_p))
-    ledger_headline = "Objective change ledger: session finish review"
-    if cand_dir is not None and base_dir is not None and cand_dir != base_dir:
-        ledger = await asyncio.to_thread(
-            compute_directory_overlay_ledger,
-            cand_dir,
-            base_dir,
-            effective_j2_delta_bytes=None,
-        )
-        ledger_headline = ledger.format_headline()
-
-    inner_dir = resolve_active_inner_dir(workflow)
+    headline = "Objective change ledger vs clean v0: session finish review"
+    if cand_dir and base_dir and cand_dir != base_dir:
+        headline = (
+            await asyncio.to_thread(
+                compute_directory_overlay_ledger, cand_dir, base_dir, effective_j2_delta_bytes=None
+            )
+        ).format_headline()
+    inner_dir = _resolve_active_inner_dir(workflow)
     inner_header = (
-        await asyncio.to_thread(build_checker_header, inner_dir)
-        if inner_dir is not None
-        else "No active inner task session is present on disk yet."
+        await asyncio.to_thread(build_status_header, inner_dir)
+        if inner_dir
+        else "No active inner task session on disk."
     )
-    output_root = workflow.session_directory.parent.resolve()
-    raw_inner_ctx = (
-        build_monitored_session_context(output_root, str(inner_dir))
-        or {"session_directory": str(inner_dir)}
-        if inner_dir is not None
+    inner_ctx = (
+        (
+            build_monitored_session_context(
+                workflow.session_directory.parent.resolve(), str(inner_dir)
+            )
+            or {"session_directory": str(inner_dir)}
+        )
+        if inner_dir
         else {}
     )
-    blind_inner_ctx = sanitize_inner_context_for_blind_checker(raw_inner_ctx)
 
     async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
         await checker.reset_conversation()
-        checker.pending_pass1 = None
-        checker.pending_pass2 = None
-        checker.audit_candidate_dir = cand_dir
         checker.active_candidate_id = cid or BASELINE_ID
         workflow.publish_agent_states()
         try:
-            p1_body = workflow.render_role_prompt(
-                "checker/pass1_code_and_craft.j2",
+            prompt = workflow.render_role_prompt(
+                "checker/review.j2",
                 {
-                    "change_ledger_headline": ledger_headline,
-                    "revision": rev.revision_number,
-                    "task_file": rev.revision_file_path.resolve(),
-                    "is_finish": decision.action == "finish",
-                    "candidate": candidate,
-                    "baseline_path": base_dir,
-                    "inherited_prompt_directories": inherited_prompt_dirs,
-                    "operator_intent_path": operator_intent_file_path(workflow.session_directory),
-                    "principle_paths": resolve_principle_paths(
-                        ("code_review", "code_style", "oversight")
-                    ),
-                    "pool_items": workflow.exploration_pool.list(),
-                    "step_tool": "submit_workflow_code_and_craft_audit",
-                },
-            )
-            ok_p1 = await checker.request_submission(
-                p1_body,
-                checker.pass1_tools,
-                retry_prompt=(
-                    "Your visible Pass-1 analysis is already in context: call "
-                    "`submit_workflow_code_and_craft_audit` directly now without repeating prior "
-                    "checks or prose."
-                ),
-            )
-            if not ok_p1 or checker.pending_pass1 is None:
-                raise AgentStepSubmissionError(
-                    "RSI Checker did not call `submit_workflow_code_and_craft_audit`.",
-                    agent=checker,
-                    step=checker.pass1_tools.step,
-                )
-
-            p2_body = workflow.render_role_prompt(
-                "checker/pass2_evidence_and_verdict.j2",
-                {
+                    "change_ledger_headline": headline,
                     "inner_telemetry_header": inner_header,
                     "revision": rev.revision_number,
                     "task_file": rev.revision_file_path.resolve(),
                     "is_finish": decision.action == "finish",
                     "candidate": candidate,
-                    "pass1": checker.pending_pass1,
+                    "baseline_path": base_dir,
+                    "operator_intent_path": operator_intent_file_path(workflow.session_directory),
+                    "principle_paths": resolve_principle_paths(
+                        ("code_review", "code_style", "oversight")
+                    ),
                     "active_inner_session": workflow.checkpoint.active_inner_session,
                     "output_directory": workflow.session_directory.parent.resolve(),
-                    "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
-                    "candidate_inner_sessions": workflow.checkpoint.candidate_inner_sessions,
-                    "inner_context": blind_inner_ctx,
+                    "inner_context": inner_ctx,
+                    "spend_telemetry": workflow.combined_spend_telemetry(),
+                    "proposed_measurements": list(decision.measurements),
+                    "author_summary": decision.analysis_summary,
                     "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
                     "confirmed_stop_condition": decision.confirmed_stop_condition,
-                    "step_tool": "submit_workflow_check",
-                    "tool": "submit_workflow_check",
+                    "tool": WorkflowCheckDecision.tool_name,
                 },
             )
-            ok_p2 = await checker.request_submission(
-                p2_body,
-                checker.pass2_tools,
-                retry_prompt=(
-                    "Your visible Pass-2 analysis is already in context: call "
-                    "`submit_workflow_check` directly now without repeating prior checks or prose."
+            return await checker.ask(
+                prompt,
+                WorkflowCheckDecision,
+                step=RsiStep.BLIND_CHECK.value,
+                validate=lambda item: asyncio.to_thread(
+                    validate_workflow_check, workflow, item, audit_candidate_dir=cand_dir
                 ),
+                retry_prompt=f"Call `{WorkflowCheckDecision.tool_name}` directly now.",
             )
-            if not ok_p2 or checker.pending_pass2 is None:
-                raise AgentStepSubmissionError(
-                    "RSI Checker did not call `submit_workflow_check`.",
-                    agent=checker,
-                    step=checker.pass2_tools.step,
-                )
-            return checker.pending_pass2
         finally:
             checker.active_candidate_id = None
             workflow.publish_agent_states()
@@ -1431,226 +606,456 @@ async def run_blind_rsi_checker(
     return await workflow.run_resilient_checker_turn(workspace_id, invoke)
 
 
-# ------------------------------------------------------------------
-# Single-step observation check, briefings, and working register
-# ------------------------------------------------------------------
+def compute_remaining_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
+    """Compute remaining sleep horizon preserving elapsed active time across pauses (#70)."""
+    configured = float(max(60, int(workflow.checkpoint.next_check_after_seconds or 1800)))
+    if (started := workflow.checkpoint.sleep_started_elapsed_seconds) is None:
+        workflow.checkpoint.sleep_started_elapsed_seconds = round(workflow.task.elapsed_seconds, 3)
+        workflow.save_checkpoint()
+        return configured
+    return max(0.0, configured - max(0.0, workflow.task.elapsed_seconds - float(started)))
 
 
-def _drain_pending_outer_wake_reasons(
+async def _sleep_until_macro_wakeup(
     workflow: RsiDefaultWorkflow,
-    base_reasons: Sequence[str],
-) -> list[str]:
-    """Drain `workflow.checkpoint.pending_wake_reasons` and replace generic `operator_or_stop_signal` tokens."""
+    *,
+    last_pre_paused_alert: tuple[str, str] | None = None,
+) -> tuple[list[str], str | None, tuple[str, str] | None]:
+    """Sleep at 0 tokens preserving elapsed time across pauses, waking on timer, wave, or fault."""
+    workflow.checkpoint.current_stage = RsiStep.SLEEP_MONITOR_INNER.value
+    workflow.save_checkpoint()
+    workflow.operator_interrupt.clear()
+    workflow.publish_agent_states()
+    await sync_workflow_sidebar_panes(workflow)
+
+    inner_dir = _resolve_active_inner_dir(workflow)
+    pre_settled = _settled_non_baseline_count(inner_dir)
+    wave_target = max(
+        workflow.default_outer_wave_events(), workflow.checkpoint.wake_after_inner_events
+    )
+    was_running = workflow.has_live_running_inner_session()
+    if was_running:
+        last_pre_paused_alert = None
+
+    while not (
+        workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop
+    ):
+        workflow.refresh_combined_budget_usage()
+        if workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop:
+            return [], None, last_pre_paused_alert
+        if workflow.operator_interrupt.is_set() or workflow.has_pending_lead_wakeup():
+            workflow.operator_interrupt.clear()
+            return (
+                _drain_wake_reasons(workflow, ("operator_steering",)),
+                None,
+                last_pre_paused_alert,
+            )
+        inner_dir = _resolve_active_inner_dir(workflow)
+        if _inner_issues_bytes(inner_dir) > workflow.checkpoint.last_reviewed_issues_bytes:
+            return ["inner_upstream_issues_updated"], None, last_pre_paused_alert
+        snap = (
+            await workflow.inner_monitor.snapshot_async(workflow.checkpoint.active_inner_session)
+            if workflow.checkpoint.active_inner_session
+            else None
+        )
+        if snap is not None:
+            hyp = workflow.checkpoint.first_lap_hypothesis
+            if (
+                hyp
+                and inner_dir
+                and snap.state in (WorkflowState.FAILED.value, WorkflowState.INTERRUPTED.value)
+                and read_task_stop(inner_dir) is None
+            ):
+                prev_dir = (
+                    Path(hyp.previous_workflow_dir)
+                    if hyp.previous_workflow_dir
+                    else workflow.baseline_workspace_path()
+                )
+                if prev_dir and prev_dir.is_dir():
+                    rb_ok, rb_err = await reload_inner_session_with_workflow(
+                        inner_dir,
+                        target_workflow_dir=prev_dir,
+                        previous_workflow_dir=Path(hyp.switched_workflow_dir),
+                    )
+                    workflow.checkpoint.first_lap_hypothesis = None
+                    workflow.save_checkpoint()
+                    if rb_ok:
+                        return (
+                            ["switched_workflow_crashed_rolled_back"],
+                            f"Switched workflow `{hyp.switched_workflow_dir}` crashed ({snap.stop_reason or snap.state}) and rolled back to `{prev_dir}`.",
+                            None,
+                        )
+                    return (
+                        ["switched_workflow_crash_rollback_failed"],
+                        f"Switched workflow `{hyp.switched_workflow_dir}` crashed ({snap.stop_reason or snap.state}) and rollback to `{prev_dir}` failed: {rb_err}",
+                        None,
+                    )
+            if was_running and snap.state != WorkflowState.RUNNING.value:
+                return [f"inner_session_{snap.state}"], None, None
+            if snap.state == WorkflowState.RUNNING.value:
+                was_running = True
+                last_pre_paused_alert = None
+            elif (
+                not was_running
+                and inner_dir is not None
+                and snap.state
+                in (
+                    WorkflowState.STOPPED.value,
+                    WorkflowState.INTERRUPTED.value,
+                    WorkflowState.FAILED.value,
+                )
+                and read_task_stop(inner_dir) is None
+            ):
+                alert_key = (str(inner_dir), snap.state)
+                if alert_key != last_pre_paused_alert:
+                    return [f"inner_session_pre_{snap.state}"], None, alert_key
+        if (_settled_non_baseline_count(inner_dir) - pre_settled) >= wave_target:
+            return [f"inner_wave_settled(+{wave_target})"], None, last_pre_paused_alert
+        if (remaining := compute_remaining_sleep_seconds(workflow)) <= 0.5:
+            return ["scheduled_check_window"], None, last_pre_paused_alert
+        with suppress(TimeoutError):
+            await asyncio.wait_for(
+                workflow.operator_interrupt.wait(), timeout=min(_GENTLE_POLL_SECONDS, remaining)
+            )
+    return [], None, last_pre_paused_alert
+
+
+def _resolve_active_inner_dir(workflow: RsiDefaultWorkflow) -> Path | None:
+    if not workflow.checkpoint.active_inner_session:
+        return None
+    target = resolve_monitored_session_target(
+        workflow.session_directory.parent.resolve(), workflow.checkpoint.active_inner_session
+    )[2].resolve()
+    return (
+        target
+        if target.is_dir()
+        and target != workflow.session_directory.resolve()
+        and target not in workflow.reference_session_directories()
+        and is_owned_by_outer_session(target, workflow.session_directory)
+        else None
+    )
+
+
+def _inner_issues_bytes(inner_dir: Path | None) -> int:
+    if inner_dir is None:
+        return 0
+    for name in (UPSTREAM_ISSUES_FILENAME, "upstream_graduation.md"):
+        if (p := resolve_session_brief_path(inner_dir, name)).is_file():
+            with suppress(OSError):
+                return max(0, int(p.stat().st_size))
+    return 0
+
+
+def _settled_non_baseline_count(inner_dir: Path | None) -> int:
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return 0
+    with suppress(OSError, sqlite3.Error, ValueError):
+        return sum(
+            1
+            for it in ExplorationPool(inner_dir, read_only=True).list()
+            if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired", "rejected")
+        )
+    return 0
+
+
+def _drain_wake_reasons(workflow: RsiDefaultWorkflow, base: Sequence[str]) -> list[str]:
     queued = [r.strip() for r in workflow.checkpoint.pending_wake_reasons if r and r.strip()]
     workflow.checkpoint.pending_wake_reasons.clear()
-    if not queued:
-        return list(dict.fromkeys(r for r in base_reasons if r))
-    merged: list[str] = []
-    replaced_signal = False
-    for reason in base_reasons:
-        if reason == "operator_or_stop_signal":
-            merged.extend(queued)
-            replaced_signal = True
-        elif reason:
-            merged.append(reason)
-    if not replaced_signal:
-        merged.extend(queued)
-    return list(dict.fromkeys(merged))
+    return list(dict.fromkeys([*base, *queued]))
 
 
-def _clear_settled_or_baseline_active_candidate(
+def _inner_domain_knowledge_specs(workflow: RsiDefaultWorkflow) -> list[str]:
+    """Collect deduplicated domain `--knowledge` specs for inner task runs (excluding outer `workflows`)."""
+    specs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: object) -> None:
+        if not isinstance(raw, str):
+            return
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        low = cleaned.lower()
+        if low == "workflows" or low.startswith("workflows/"):
+            return
+        if cleaned not in seen:
+            seen.add(cleaned)
+            specs.append(cleaned)
+
+    for entry in workflow.config.knowledge:
+        _add(entry)
+    if (rev := workflow.task.current_task) is not None:
+        for entry in rev.task_submission.extra_knowledge:
+            _add(entry)
+    for allocs in workflow.checkpoint.staged_inner_roles.values():
+        for alloc in allocs:
+            raw_kbs = alloc.get("knowledge")
+            if isinstance(raw_kbs, list | tuple):
+                for entry in raw_kbs:
+                    _add(entry)
+    return specs
+
+
+def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
+    out_dir = str(workflow.session_directory.parent.resolve())
+    cache_dir = str(workflow.cache_directory.resolve())
+    harness = canonical_harness_name(
+        workflow.config.harness or workflow.default_agent_config.harness
+    )
+    wf_target = (
+        str(p)
+        if (p := workflow.baseline_workspace_path())
+        else (
+            workflow.checkpoint.staged_inner_workflow
+            or workflow.resolve_coupled_inner_workflow_spec()
+            or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+        )
+    )
+    tokens = [
+        "--workflow",
+        wf_target,
+        "--output-dir",
+        out_dir,
+        "--cache-dir",
+        cache_dir,
+        "--harness",
+        harness,
+    ]
+    if workflow.config.entry_model:
+        tokens.extend(["--model", workflow.config.entry_model])
+    if workflow.config.entry_effort:
+        tokens.extend(["--effort", str(workflow.config.entry_effort)])
+    seen_refs: set[Path] = set()
+    outer_root = workflow.session_directory.resolve()
+    ref_dirs = [ref.directory for ref in workflow.reference_sessions] or sorted(
+        workflow.reference_session_directories()
+    )
+    for raw_ref_dir in ref_dirs:
+        resolved_ref = raw_ref_dir.expanduser().resolve()
+        if resolved_ref != outer_root and resolved_ref not in seen_refs:
+            seen_refs.add(resolved_ref)
+            tokens.extend(["--reference", str(resolved_ref)])
+    for kb_spec in _inner_domain_knowledge_specs(workflow):
+        tokens.extend(["--knowledge", kb_spec])
+    return tokens
+
+
+def _inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, str]:
+    tokens = _inner_launch_tokens(workflow)
+    return {
+        "workflow": tokens[1],
+        "output_dir": tokens[3],
+        "cache_dir": tokens[5],
+        "harness": tokens[7],
+        "cli_flags": " ".join(shlex.quote(t) for t in tokens),
+    }
+
+
+def _inner_exploration_count(inner_dir: Path) -> int:
+    """Return total explorations recorded in `<inner>/explorations/lineage.sqlite3`, or 0 if absent."""
+    db_path = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    if not db_path.is_file():
+        return 0
+    with suppress(OSError, sqlite3.Error, ValueError):
+        return len(ExplorationPool(inner_dir).list())
+    return 0
+
+
+async def _adopt_existing_inner_zero_token(
     workflow: RsiDefaultWorkflow,
-    supervisor: SupervisorAgent,
-) -> None:
-    """Clear `supervisor.active_candidate_id` before `SLEEP_MONITOR_INNER` when `#0` or settled."""
-    cid = supervisor.active_candidate_id
-    if not cid:
-        return
-    if cid == BASELINE_ID:
-        supervisor.active_candidate_id = None
-        return
-    with suppress(FileNotFoundError, OSError, sqlite3.Error, ValueError):
-        item = workflow.exploration_pool.get(cid)
-        if item.status not in ACTIVE_EXPLORATION_STATUSES or item.branch_stop_reason:
-            supervisor.active_candidate_id = None
+    target_ref: str,
+) -> str | None:
+    """Adopt an existing mid-run Task-layer session cleanly into a fresh outer `rsi-default` session."""
+    ckpt = workflow.checkpoint
+    ws0_dir: Path | None = None
+    try:
+        inner_dir, inner_wf_name = await validate_non_recursive_inner_session(
+            workflow, target_ref, require_existing_record=True
+        )
+        if inner_dir.resolve() in workflow.reference_session_directories():
+            raise ValueError(f"Refusing to adopt read-only `--reference` session `{target_ref}`.")
+        ensure_inner_session_attachable(inner_dir, workflow.session_directory)
+
+        explicit_wf = (
+            ckpt.staged_inner_workflow.strip()
+            if ckpt.staged_inner_workflow and ckpt.staged_inner_workflow.strip()
+            else None
+        )
+        current_wf_dir = read_inner_workflow_dir(inner_dir)
+        inner_rec = WorkflowRunner.read_workflow_session(inner_dir) or {}
+        saved_spec = str(inner_rec.get("workflow_spec") or "").strip() or None
+        source_wf = (
+            explicit_wf
+            or current_wf_dir
+            or saved_spec
+            or inner_wf_name
+            or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+        )
+        seeded = await allocate_workflow_candidate(
+            workflow,
+            source_workflow=source_wf,
+            actor_name="host-bootstrap",
+            actor_model=workflow.config.entry_model,
+        )
+        ws0_dir = Path(str(seeded["workspace_path"])).resolve()
+        workflow.register_managed_inner_session(str(inner_dir), make_active=True)
+        workflow.record_candidate_inner_session(BASELINE_ID, str(inner_dir), register_managed=True)
+        workflow.reanchor_operator_pause_for_attached_inner()
+
+        if explicit_wf is not None and (
+            current_wf_dir is None or Path(current_wf_dir).resolve() != ws0_dir
+        ):
+            ok, err = await reload_inner_session_with_workflow(
+                inner_dir,
+                target_workflow_dir=ws0_dir,
+                previous_workflow_dir=Path(current_wf_dir) if current_wf_dir else None,
+            )
+            if not ok:
+                logger.warning(
+                    "Attached inner session `{}` kept its existing workflow after switch error: {}",
+                    inner_dir.name,
+                    err,
+                )
+        else:
+            is_live = (
+                str(inner_rec.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
+            )
+            if not is_live:
+                await workflow.resume_paused_managed_inner_sessions()
+
+        ckpt.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
+        has_midrun_history = _inner_exploration_count(inner_dir) >= 1
+        if has_midrun_history:
+            ckpt.pending_wake_reasons.append("attached_existing_inner_session")
+        workflow.save_checkpoint()
+        workflow.publish_agent_states()
+        await sync_workflow_sidebar_panes(workflow)
+        return "supervise" if has_midrun_history else "sleep"
+    except Exception as error:
+        logger.warning("Zero-token existing-inner adoption fell back to SUPERVISE: {}", error)
+        if (
+            workflow.exploration_pool.remove_unsettled_baseline(allow_settled_bootstrap=True)
+            and ws0_dir
+        ):
+            remove_directory_tree(ws0_dir, ignore_errors=True)
+        workflow.save_checkpoint()
+        return None
 
 
-def can_complete_single_step_observation(
-    workflow: RsiDefaultWorkflow,
-    supervisor: SupervisorAgent,
-    review: EvidenceAndDynamicsReview,
-    *,
-    inner_dir: Path | None,
-    inner_snap: SessionSnapshot | None,
-) -> bool:
-    """Return `True` when `DIAGNOSE_INNER` can transition directly to `SLEEP_MONITOR_INNER` in 1 LLM call."""
-    if review.requires_workflow_change or review.ready_to_settle_candidate_or_finish:
-        return False
-    if workflow.checkpoint.observing_candidate_id:
-        return False
-    if supervisor.active_candidate_id and supervisor.active_candidate_id != BASELINE_ID:
-        return False
-    if any(
-        item.exploration_id != BASELINE_ID and item.status in ACTIVE_EXPLORATION_STATUSES
-        for item in workflow.exploration_pool.list()
+async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> str | None:
+    """Seed `#0` (`v0`) and attach an existing mid-run inner session or launch a new inner session."""
+    ckpt = workflow.checkpoint
+    attach_target = (ckpt.staged_inner_session or workflow.config.attach_inner or "").strip()
+    if (
+        not workflow.exploration_pool.is_empty()
+        or ckpt.active_inner_session
+        or ckpt.managed_inner_sessions
+        or ckpt.pending_closeout_due
+        or workflow.task.current_task is None
     ):
-        return False
-    if inner_snap is not None and inner_snap.state == WorkflowState.COMPLETED.value:
-        return False
-    return not (inner_dir is not None and read_task_stop(inner_dir) is not None)
-
-
-def build_supervisor_observe_briefing(
-    workflow: RsiDefaultWorkflow,
-    *,
-    inner_dir: Path | None,
-) -> Turn1Briefing:
-    """Build a clean-boundary Turn-1 briefing preserving active overlays, principles, and primary inner paths."""
-    facts: list[VerifiedFact] = []
-    if inner_dir is not None:
-        facts.append(
-            VerifiedFact(
-                source=str(inner_dir),
-                fact=(
-                    f"Monitored inner session `{workflow.checkpoint.active_inner_session or inner_dir.name}`; "
-                    f"read `{inner_dir / 'shared' / 'target_profile.md'}`, "
-                    f"`{inner_dir / 'knowledge'}` (`index.md`, 9-section `<category>/<slug>.md` cards, and `<category>/<slug>/` companion files), "
-                    f"`{inner_dir / 'shared' / 'reference_landmarks.json'}`, "
-                    f"`{inner_dir / 'workspaces'}`, and `{inner_dir / 'explorations'}` raw `artifacts/` directly."
-                ),
-            )
+        return None
+    if attach_target:
+        workflow.inner_bootstrap_in_progress = True
+        try:
+            return await _adopt_existing_inner_zero_token(workflow, attach_target)
+        finally:
+            workflow.inner_bootstrap_in_progress = False
+    if ckpt.auto_launch_inner_session is False or (
+        ckpt.auto_launch_inner_session is None
+        and not (
+            ckpt.staged_inner_workflow or ckpt.staged_inner_roles or ckpt.staged_inner_task_file
         )
-    outer_intent_file = operator_intent_file_path(workflow.session_directory)
-    if outer_intent_file.is_file():
-        facts.append(
-            VerifiedFact(
-                source=str(outer_intent_file.resolve()),
-                fact="Complete outer task requirements & constraints (`shared/operator_intent.md`).",
-            )
+        and bool(workflow.reference_sessions)
+    ):
+        return None
+    workflow.inner_bootstrap_in_progress = True
+    try:
+        harness = canonical_harness_name(
+            workflow.config.harness or workflow.default_agent_config.harness
         )
-    if inner_dir is not None:
-        inner_intent = operator_intent_file_path(inner_dir)
-        if inner_intent.is_file():
-            facts.append(
-                VerifiedFact(
-                    source=str(inner_intent.resolve()),
-                    fact="Complete inner session task requirements & active notes (`shared/operator_intent.md`).",
+        with suppress(Exception):
+            if not await get_agent_runtime_class(harness).can_open_standby(
+                model=workflow.config.entry_model, session_dir=workflow.session_directory
+            ):
+                return None
+        output_root = workflow.session_directory.parent.resolve()
+        bound: set[str] = set()
+        with suppress(OSError, sqlite3.Error):
+            bound = set(read_session_bindings())
+        inner_name, suffix = f"{workflow.session_directory.name}-inner", 2
+        while (output_root / inner_name).exists() or inner_name in bound:
+            inner_name, suffix = f"{workflow.session_directory.name}-inner-{suffix}", suffix + 1
+        inner_dir, ws0_dir = (output_root / inner_name).resolve(), None
+        try:
+            source_wf = (
+                ckpt.staged_inner_workflow
+                or workflow.resolve_coupled_inner_workflow_spec()
+                or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+            )
+            seeded = await allocate_workflow_candidate(
+                workflow,
+                source_workflow=source_wf,
+                actor_name="host-bootstrap",
+                actor_model=workflow.config.entry_model,
+            )
+            ws0_dir = Path(str(seeded["workspace_path"])).resolve()
+            staged = await stage_managed_inner_session_files(
+                workflow,
+                inner_name,
+                candidate_id=BASELINE_ID,
+                inner_task_file=ckpt.staged_inner_task_file,
+                register_managed=False,
+            )
+            cmd = [
+                sys.executable,
+                "-m",
+                "forersi",
+                "run",
+                "--detach",
+                "--session",
+                inner_name,
+                *_inner_launch_tokens(workflow),
+            ]
+            if isinstance(dt := staged.get("inner_task_file"), str) and Path(dt).is_file():
+                cmd.extend(["--task", dt])
+            elif workflow.config.task and workflow.config.task.is_file():
+                cmd.extend(["--task", str(workflow.config.task.resolve())])
+            for spec in export_session_account_profile_specs(
+                workflow.session_directory, fallback_specs=workflow.config.account_profiles
+            ):
+                cmd.extend(["--account-profile", spec])
+            ok, _ = await run_detached_inner_cli(inner_dir, cmd, cwd=workflow.working_directory)
+            if not ok:
+                raise RuntimeError("Detached inner bootstrap did not reach RUNNING.")
+        except Exception as error:
+            logger.warning("Zero-token inner bootstrap fell back to SUPERVISE: {}", error)
+            with suppress(Exception):
+                term = await find_terminal_session(inner_name)
+                await stop_workflow_and_terminal(
+                    inner_name, output_root, term, best_effort=True, allow_relocated_record=True
                 )
-            )
-    for principle_path in supervisor_principle_file_paths():
-        facts.append(
-            VerifiedFact(
-                source=str(principle_path),
-                fact="Primary workflow principle & code-style standard (re-read in full on Turn 1 and periodically).",
-            )
-        )
-    obs_id = workflow.checkpoint.observing_candidate_id
-    if obs_id:
-        with suppress(FileNotFoundError):
-            cand = workflow.exploration_pool.get(obs_id)
-            if cand.code_workspace_path:
-                facts.append(
-                    VerifiedFact(
-                        source=str(cand.code_workspace_path),
-                        fact=f"In-flight observing workflow candidate `#{obs_id}` (`{cand.name}`).",
-                    )
-                )
-    latest_review = (workflow.shared_directory / "latest_rsi_review.md").resolve()
-    if latest_review.is_file():
-        facts.append(
-            VerifiedFact(
-                source=str(latest_review),
-                fact="Latest outer principle & primary-evidence review ledger.",
-            )
-        )
-    hyp = workflow.checkpoint.first_lap_hypothesis
-    invariants = [
-        TURN1_DISK_VERIFICATION_CONTRACT,
-        "Keep every user requirement from outer/inner `shared/operator_intent.md` active across turns, track solved bottlenecks versus open floor or convergence gaps, and inspect full-module source, full rendered `.j2` prompts, and raw `artifacts/` outputs beyond `git diff`.",
-    ]
-    if hyp is not None:
-        invariants.append(
-            f"Active First-Lap Hypothesis on `{hyp.switched_workflow_dir}`: "
-            f"mechanism=`{hyp.target_mechanism}`, expected_delta=`{hyp.expected_observable_delta}`, "
-            f"falsification_signal=`{hyp.falsification_signal}`. Do not prematurely roll back "
-            "this candidate without primary inner falsification evidence."
-        )
-    return Turn1Briefing(
-        kind="boundary",
-        clarified_stage_goal=(
-            "Resume Workflow-layer inner session supervision from a clean observation boundary, "
-            "re-reading primary principles and raw inner corpus/source/artifacts in full."
-        ),
-        applicable_principles=(
-            "Never inspect `git diff` hunks alone or trust self-authored `0 fail / PASS` checks: read complete inner `shared/target_profile.md`, `knowledge/`, `shared/reference_landmarks.json`, complete candidate business source modules, and raw experiment/training `artifacts/` directly, plus complete target workflow `.py` files, upstream/downstream runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
-            "Re-read `workflow_runtimes/standards/` and `docs/code-style.md` in full at stage transitions, periodic check-ins, and post-compaction recovery, speaking user intent and governing principles aloud in plain words.",
-            "Keep workflow overlays minimal, task-agnostic, and delta-only, studying official tutorials and primary source when hitting unfamiliar mechanisms instead of stacking dead thresholds or regex patches, and reconciling stability, knowledge compounding, and real frontier output against the prior strongest workflow.",
-        ),
-        verified_code_and_env_facts=tuple(facts),
-        invariants_and_acceptance=tuple(invariants),
-    )
-
-
-def append_rsi_working_register(
-    raw_prompt: str,
-    *,
-    workflow: RsiDefaultWorkflow,
-    supervisor: SupervisorAgent,
-    step_label: str,
-    inner_dir: Path | None,
-    wake_reasons: Sequence[str],
-    first_lap_summary: dict[str, object] | None,
-    compaction_reanchor_due: bool,
-    feedback: str | None,
-) -> str:
-    """Append the Workflow-layer live working register as a plain closing note to `Supervisor` step prompts."""
-    active_cand_ws: Path | None = None
-    active_cand_touched: list[Path] = []
-    cand_id = supervisor.active_candidate_id or workflow.checkpoint.observing_candidate_id
-    authoring_overlay = bool(
-        supervisor.active_candidate_id or step_label == RsiStep.EVOLVE_OR_OBSERVE.value
-    )
-    if cand_id:
-        with suppress(FileNotFoundError):
-            reg_cand = workflow.exploration_pool.get(cand_id)
-            if reg_cand.code_workspace_path and Path(reg_cand.code_workspace_path).is_dir():
-                active_cand_ws = Path(reg_cand.code_workspace_path).resolve()
-                if authoring_overlay:
-                    active_cand_touched = [
-                        p
-                        for p in active_cand_ws.rglob("*")
-                        if p.is_file() and p.suffix in {".py", ".j2", ".md"}
-                    ][:24]
-
-    rsi_dyn_rows: list[str] = [
-        (
-            f"- Monitored inner session: `{workflow.checkpoint.active_inner_session or 'none'}` "
-            f"(`{inner_dir}`)"
-            if inner_dir is not None
-            else "- Monitored inner session: `none`"
-        ),
-        f"- Wake reasons: {list(wake_reasons)}",
-        f"- Active/observing workflow candidate: `{cand_id or 'none'}`",
-        "- Full-source & raw-artifact discipline (never inspect `git diff` hunks alone): re-read `workflow_runtimes/standards/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery alongside complete inner `shared/target_profile.md` and `knowledge/`, complete candidate business source files, raw training/experiment `artifacts/`, complete target workflow `.py` modules + runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
-    ]
-    if first_lap_summary is not None:
-        rsi_dyn_rows.append(
-            f"- Active First-Lap Hypothesis: `{first_lap_summary['target_mechanism']}` | "
-            f"expected_delta=`{first_lap_summary['expected_observable_delta']}` | "
-            f"slots_active={first_lap_summary['slots_on_active_workflow']}, "
-            f"slots_legacy={first_lap_summary['slots_pinned_to_legacy_workflow']}"
-        )
-    return append_working_register_reminder(
-        raw_prompt,
-        workflow.session_directory,
-        active_step=step_label,
-        active_member=supervisor.get_full_name(),
-        compaction_events=supervisor.observed_compaction_events,
-        compaction_reanchor_due=compaction_reanchor_due,
-        latest_steers=[feedback] if feedback else (),
-        dynamic_sections=(("Workflow-Layer Supervision State", rsi_dyn_rows),),
-        touched_paths=active_cand_touched,
-        active_workspace=active_cand_ws,
-        default_topics=("oversight", "eval", "code_style"),
-        items=tuple(workflow.exploration_pool.list()),
-    )
+                if term is not None:
+                    await run_terminal(["session", "delete", "--", inner_name], capture_output=True)
+            with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
+                unbind_session_storage(inner_name, output_root)
+            if inner_dir.is_dir():
+                remove_directory_tree(inner_dir, ignore_errors=True)
+            if (
+                workflow.exploration_pool.remove_unsettled_baseline(allow_settled_bootstrap=True)
+                and ws0_dir
+            ):
+                remove_directory_tree(ws0_dir, ignore_errors=True)
+            workflow.save_checkpoint()
+            return None
+        workflow.register_managed_inner_session(inner_name, make_active=True)
+        workflow.record_candidate_inner_session(BASELINE_ID, inner_name, register_managed=True)
+        ckpt.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
+        workflow.save_checkpoint()
+        workflow.publish_agent_states()
+        await sync_workflow_sidebar_panes(workflow)
+        return "sleep"
+    finally:
+        workflow.inner_bootstrap_in_progress = False

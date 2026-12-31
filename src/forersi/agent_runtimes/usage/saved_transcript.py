@@ -10,11 +10,13 @@ import base64
 import json
 import re
 import sqlite3
+import subprocess
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -23,7 +25,7 @@ from forersi.agent_runtimes import (
     find_saved_member_harnesses,
     get_agent_runtime_class,
 )
-from forersi.agent_runtimes.pane_state import (
+from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
     member_pane_key,
 )
@@ -65,18 +67,26 @@ from forersi.sessions.location import rebase_session_internal_path
 from forersi.utils.math_text import render_markdown_math
 from forersi.utils.terminal import (
     DORMANT_JSON_WIRE_BYTE_CAP,
+    PANE_FOCUS_EVENTS,
+    PANE_FOCUS_SUBSCRIPTIONS,
     PaneLocation,
+    can_subscribe_terminal_events,
     clamp_dormant_text_to_json_budget,
     ensure_terminal_pane,
     report_terminal_metadata,
+    subscribe_terminal_events,
 )
 
 __all__ = [
+    "MAX_HYDRATED_MEMBER_PANES",
     "TranscriptTurnRecord",
     "agent_sort_key",
+    "cancel_lazy_pane_hydration",
     "clip_fold_tool_output",
     "collect_mirrored_codex_thread_ids",
     "collect_seat_lineage_transcripts",
+    "count_member_tool_breakdown",
+    "count_member_tool_calls",
     "discover_saved_members",
     "encode_dormant_fold_marker",
     "extract_human_dialogue_heritage",
@@ -91,6 +101,7 @@ __all__ = [
     "infer_member_role_name",
     "inspect_transcript_principle_reads",
     "is_transient_continuation_prompt",
+    "iter_transcript_tool_calls",
     "list_saved_member_transcript_files",
     "member_transcript_signature",
     "mount_saved_member_panes",
@@ -150,6 +161,40 @@ def _transcript_dedup_key(resolved_path: Path) -> str:
     return f"path:{resolved_path}"
 
 
+MAX_HYDRATED_MEMBER_PANES = 6
+_LAZY_STUB_MOUNT_CONCURRENCY = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _LazySavedPaneSpec:
+    """Metadata needed to lazily render or evict one dormant saved member pane on focus."""
+
+    session_directory: Path
+    workspace_id: str
+    workgroup_name: str
+    agent_name: str
+    pane_label: str
+    model_label: str
+    tokens: dict[str, str]
+    tool_calls: int = 0
+
+
+_LAZY_PANE_REGISTRY: dict[str, dict[str, _LazySavedPaneSpec]] = {}
+_LAZY_HYDRATION_TASKS: dict[str, asyncio.Task[None]] = {}
+_LAZY_HYDRATION_LIMITS: dict[str, int] = {}
+
+
+async def cancel_lazy_pane_hydration(terminal_session_name: str) -> None:
+    """Cancel any active lazy-pane hydration watcher and clear registered specs for `terminal_session_name`."""
+    _LAZY_PANE_REGISTRY.pop(terminal_session_name, None)
+    _LAZY_HYDRATION_LIMITS.pop(terminal_session_name, None)
+    task = _LAZY_HYDRATION_TASKS.pop(terminal_session_name, None)
+    if task is not None and not task.done():
+        task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+
+
 async def mount_saved_member_panes(
     terminal_session_name: str,
     session_directory: Path,
@@ -158,25 +203,21 @@ async def mount_saved_member_panes(
     paused_members: AbstractSet[tuple[str, str]] | None = None,
     member_states: Mapping[tuple[str, str], str] | None = None,
     member_tool_calls: Mapping[tuple[str, str], int] | None = None,
+    member_models: Mapping[tuple[str, str], str] | None = None,
     default_state: str = "retired",
     role_configs: Mapping[str, AgentConfig] | None = None,
     skip_members: Collection[tuple[str, str]] = (),
     inner_session_name: str | None = None,
+    max_hydrated: int = MAX_HYDRATED_MEMBER_PANES,
 ) -> None:
-    """Mount zero-PTY transcript panes on canonical `member_pane_key`s for saved workflow members.
+    """Mount 100% lazy zero-PTY metadata stubs for saved workflow members and hydrate on focus (#109).
 
-    Called during `standby`, `resume`, offline archived viewing, and post-run shutdown. Because
-    every pane uses the exact same `member_pane_key(workgroup, agent)` as `AgentRuntime.pane_key`,
-    any member that later wakes up during `resume` or standby promotion updates its existing
-    sidebar entry in place without creating duplicate tabs.
-
-    Mount flow:
-        scan `<session>/runtime/harnesses/*` for saved `(workgroup, agent)` pairs
-            --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
-            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state})`
+    Single canonical implementation shared by `standby`, `resume`, post-run settlement, and offline
+    archived viewing. Avoids startup transcript rendering and file scans across dozens of retired
+    members by mounting lightweight placeholder stubs under a bounded `Semaphore(8)` concurrency
+    limit and hydrating only focused panes via a bounded LRU (`max_hydrated`, default 6) that
+    evicts least-recently-used unviewed panes back to stubs.
     """
-    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
-
     skipped = set(skip_members)
     discovered = await asyncio.to_thread(discover_saved_members, session_directory)
     active_unspawned: set[tuple[str, str]] = set()
@@ -199,7 +240,8 @@ async def mount_saved_member_panes(
     role_lookup = {name.lower(): name for name in configs_by_role}
     cwd = session_directory.resolve()
 
-    async def mount_member(workgroup_name: str, agent_name: str) -> None:
+    specs: dict[str, _LazySavedPaneSpec] = {}
+    for workgroup_name, agent_name in ordered:
         explicit_state = (
             member_states.get((workgroup_name, agent_name)) if member_states is not None else None
         )
@@ -214,15 +256,7 @@ async def mount_saved_member_panes(
             if member_tool_calls is not None
             else None
         )
-        if explicit_steps is not None:
-            tool_calls = max(0, int(explicit_steps))
-        else:
-            tool_calls = await asyncio.to_thread(
-                count_member_tool_calls,
-                session_directory,
-                workgroup_name,
-                agent_name,
-            )
+        tool_calls = max(0, int(explicit_steps)) if explicit_steps is not None else 0
         tokens = {
             "forersi_group": workgroup_name,
             "forersi_group_order": workgroup_order(workgroup_name),
@@ -237,34 +271,181 @@ async def mount_saved_member_panes(
         else:
             pane_key = base_key
             pane_label = f"{workgroup_name}/{agent_name}"
-        role_cfg = configs_by_role.get(
-            infer_member_role_name(workgroup_name, agent_name, role_lookup)
-        )
         model_label = ""
-        if role_cfg is not None:
-            model_label = normalize_transcript_model_label(role_cfg.model, role_cfg.effort)
-        rendered = await asyncio.to_thread(
-            format_dormant_member_transcript,
-            session_directory,
-            workgroup_name,
-            agent_name,
+        if member_models is not None and (workgroup_name, agent_name) in member_models:
+            model_label = member_models[(workgroup_name, agent_name)]
+        else:
+            role_cfg = configs_by_role.get(
+                infer_member_role_name(workgroup_name, agent_name, role_lookup)
+            )
+            if role_cfg is not None:
+                model_label = normalize_transcript_model_label(role_cfg.model, role_cfg.effort)
+        specs[pane_key] = _LazySavedPaneSpec(
+            session_directory=cwd,
+            workspace_id=workspace_id,
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            pane_label=pane_label,
             model_label=model_label,
+            tokens=tokens,
             tool_calls=tool_calls,
         )
-        await ensure_terminal_pane(
-            terminal_session_name,
-            key=pane_key,
-            working_directory=cwd,
-            workspace_id=workspace_id,
-            label=pane_label,
-            tokens=tokens,
-            dormant=True,
-            dormant_text=rendered,
+
+    # Stage 1: mount ultra-lightweight placeholder stubs under bounded concurrency (zero transcript I/O).
+    mount_sem = asyncio.Semaphore(_LAZY_STUB_MOUNT_CONCURRENCY)
+
+    async def _mount_stub(pane_key: str, spec: _LazySavedPaneSpec) -> None:
+        stub_text = format_dormant_member_header(
+            spec.workgroup_name,
+            spec.agent_name,
+            model_label=spec.model_label,
+            tool_calls=spec.tool_calls,
+            live_headless=False,
+            placeholder=True,
+        )
+        async with mount_sem:
+            await ensure_terminal_pane(
+                terminal_session_name,
+                key=pane_key,
+                working_directory=spec.session_directory,
+                workspace_id=spec.workspace_id,
+                label=spec.pane_label,
+                tokens=spec.tokens,
+                dormant=True,
+                dormant_text=stub_text,
+            )
+
+    await asyncio.gather(*(_mount_stub(k, spec) for k, spec in specs.items()))
+
+    # Stage 2: merge specs into the per-session registry and ensure one focus hydration watcher runs.
+    registry = _LAZY_PANE_REGISTRY.setdefault(terminal_session_name, {})
+    registry.update(specs)
+    _LAZY_HYDRATION_LIMITS[terminal_session_name] = max(1, max_hydrated)
+    existing = _LAZY_HYDRATION_TASKS.get(terminal_session_name)
+    if existing is None or existing.done():
+        task = asyncio.create_task(_watch_and_hydrate_lazy_panes(terminal_session_name))
+        _LAZY_HYDRATION_TASKS[terminal_session_name] = task
+        task.add_done_callback(
+            lambda t: (
+                _LAZY_HYDRATION_TASKS.pop(terminal_session_name, None)
+                if _LAZY_HYDRATION_TASKS.get(terminal_session_name) is t
+                else None
+            )
         )
 
-    await asyncio.gather(
-        *(mount_member(workgroup_name, agent_name) for workgroup_name, agent_name in ordered)
-    )
+
+async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
+    """Hydrate focused dormant saved member panes on demand and evict oldest LRU panes back to stubs."""
+    from forersi.ui.tui.coordinator_attach import query_outer_pane_views
+
+    hydrated_lru: OrderedDict[str, None] = OrderedDict()
+
+    async def _sync_focused() -> None:
+        registry = _LAZY_PANE_REGISTRY.get(terminal_session_name)
+        if not registry:
+            return
+        max_hydrated = _LAZY_HYDRATION_LIMITS.get(terminal_session_name, MAX_HYDRATED_MEMBER_PANES)
+        viewed_ids, panes_by_key = await query_outer_pane_views(terminal_session_name)
+        viewed_keys = {
+            pane_key
+            for pane_key, view in panes_by_key.items()
+            if view.pane_id in viewed_ids and view.dormant and pane_key in registry
+        }
+        # Drop any pane from LRU that was promoted into a live PTY, removed, or evicted by the server LRU.
+        for tracked_key in list(hydrated_lru):
+            pane_info = panes_by_key.get(tracked_key)
+            if (
+                pane_info is None
+                or not pane_info.dormant
+                or not pane_info.dormant_text_loaded
+                or tracked_key not in registry
+            ):
+                hydrated_lru.pop(tracked_key, None)
+
+        for pane_key in viewed_keys:
+            if pane_key in hydrated_lru:
+                hydrated_lru.move_to_end(pane_key)
+                continue
+            spec = registry.get(pane_key)
+            if spec is None:
+                continue
+            tokens = dict(spec.tokens)
+            rendered = await asyncio.to_thread(
+                format_dormant_member_transcript,
+                spec.session_directory,
+                spec.workgroup_name,
+                spec.agent_name,
+                model_label=spec.model_label,
+                tool_calls=spec.tool_calls,
+            )
+            # Re-verify pane is still dormant before updating so a concurrently resumed PTY wins.
+            _, fresh_panes = await query_outer_pane_views(terminal_session_name)
+            fresh_info = fresh_panes.get(pane_key)
+            if fresh_info is not None and not fresh_info.dormant:
+                continue
+            await ensure_terminal_pane(
+                terminal_session_name,
+                key=pane_key,
+                working_directory=spec.session_directory,
+                workspace_id=spec.workspace_id,
+                label=spec.pane_label,
+                tokens=tokens,
+                dormant=True,
+                dormant_text=rendered,
+            )
+            hydrated_lru[pane_key] = None
+            hydrated_lru.move_to_end(pane_key)
+
+        while len(hydrated_lru) > max_hydrated:
+            evict_key = next((k for k in hydrated_lru if k not in viewed_keys), None)
+            if evict_key is None:
+                break
+            hydrated_lru.pop(evict_key, None)
+            spec = registry.get(evict_key)
+            if spec is None:
+                continue
+            pane_info = panes_by_key.get(evict_key)
+            if pane_info is not None and not pane_info.dormant:
+                continue
+            stub = format_dormant_member_header(
+                spec.workgroup_name,
+                spec.agent_name,
+                model_label=spec.model_label,
+                tool_calls=spec.tool_calls,
+                live_headless=False,
+                placeholder=True,
+            )
+            with suppress(OSError, subprocess.CalledProcessError):
+                await ensure_terminal_pane(
+                    terminal_session_name,
+                    key=evict_key,
+                    working_directory=spec.session_directory,
+                    workspace_id=spec.workspace_id,
+                    label=spec.pane_label,
+                    tokens=spec.tokens,
+                    dormant=True,
+                    dormant_text=stub,
+                )
+
+    try:
+        await _sync_focused()
+        if can_subscribe_terminal_events(terminal_session_name):
+            async for envelope in subscribe_terminal_events(
+                terminal_session_name, PANE_FOCUS_SUBSCRIPTIONS
+            ):
+                if envelope.get("event") in PANE_FOCUS_EVENTS:
+                    await _sync_focused()
+        else:
+            prior_viewed: frozenset[str] | None = None
+            while True:
+                await asyncio.sleep(0.5)
+                viewed_now, _ = await query_outer_pane_views(terminal_session_name)
+                frozen = frozenset(viewed_now)
+                if frozen != prior_viewed:
+                    prior_viewed = frozen
+                    await _sync_focused()
+    except (asyncio.CancelledError, OSError, subprocess.CalledProcessError):
+        return
 
 
 def clip_fold_tool_output(raw_output: str) -> str:
@@ -447,8 +628,6 @@ def format_dormant_member_transcript(
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, full Turn-1-onward transcript body, and optional live footer."""
-    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
-
     is_zh = read_ui_language(ui_language_path()) == "zh"
     counted_steps = count_member_tool_calls(session_directory, workgroup_name, agent_name)
     resolved_steps = max(max(0, int(tool_calls or 0)), counted_steps)
@@ -658,8 +837,8 @@ def collect_seat_lineage_transcripts(
             )
             if not has_settled:
                 continue
-        earliest_mtime = min((_safe_mtime(f) for f in files), default=0.0)
-        matched_generations.append((cand_gen, earliest_mtime, cand_agent, files))
+        latest_mtime = max((_safe_mtime(f) for f in files), default=0.0)
+        matched_generations.append((cand_gen, latest_mtime, cand_agent, files))
 
     matched_generations.sort(key=lambda row: (row[0], row[1], row[2]))
     if not matched_generations:
@@ -707,8 +886,9 @@ def list_saved_member_transcript_files(
 
     discovered: list[Path] = []
     index_by_key: dict[str, int] = {}
+    active_keys: set[str] = set()
 
-    def add_path(candidate: Path) -> None:
+    def add_path(candidate: Path, *, is_active: bool = False) -> None:
         try:
             if not candidate.is_file():
                 return
@@ -717,6 +897,8 @@ def list_saved_member_transcript_files(
         except OSError:
             return
         dedup_key = _transcript_dedup_key(resolved)
+        if is_active:
+            active_keys.add(dedup_key)
         existing_idx = index_by_key.get(dedup_key)
         if existing_idx is None:
             index_by_key[dedup_key] = len(discovered)
@@ -783,6 +965,7 @@ def list_saved_member_transcript_files(
                     for owned_dir in owned_dirs:
                         if owned_dir.name not in root_conversation_ids:
                             root_conversation_ids.append(owned_dir.name)
+            active_id = ""
             with suppress(OSError):
                 if id_path.is_file():
                     active_id = id_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -795,7 +978,7 @@ def list_saved_member_transcript_files(
                     if transcript_path := find_agy_transcript(
                         conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
                     ):
-                        add_path(transcript_path)
+                        add_path(transcript_path, is_active=(conversation_id == active_id))
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
             with suppress(OSError):
@@ -806,8 +989,8 @@ def list_saved_member_transcript_files(
                     )
                     for path in archived:
                         add_path(path)
-                    add_path(member_dir / "session.jsonl")
-                    for path in sorted(member_dir.glob("*.jsonl")):
+                    add_path(member_dir / "session.jsonl", is_active=True)
+                    for path in sorted(member_dir.glob("*.jsonl"), key=_safe_mtime):
                         add_path(path)
         elif runtime_cls.harness_name == "claude":
             from forersi.agent_runtimes.account_profiles import (
@@ -927,6 +1110,14 @@ def list_saved_member_transcript_files(
             for rollout in merge_codex_rollout_files(native_rollouts, mirrored_rollouts):
                 add_path(rollout)
 
+    # Return trajectories in strict chronological order (oldest -> newest) so `[-1]` is always latest.
+    discovered.sort(
+        key=lambda path: (
+            _safe_mtime(path),
+            1 if _transcript_dedup_key(path) in active_keys else 0,
+            path.name,
+        )
+    )
     return discovered
 
 
@@ -1904,6 +2095,93 @@ def transcript_files_have_substantive_work(paths: Sequence[Path]) -> bool:
     return False
 
 
+def iter_transcript_tool_calls(
+    transcript_paths: Sequence[Path],
+) -> Iterator[tuple[str, object]]:
+    """Yield `(tool_name, args_payload)` structurally across all four harness JSONL formats."""
+    for tx_path in transcript_paths:
+        try:
+            text = tx_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped.startswith("{"):
+                continue
+            try:
+                entry = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("type") in {"function_call", "tool_call"} and isinstance(
+                entry.get("name"), str
+            ):
+                yield entry["name"], entry.get("arguments") or entry.get("input")
+            for key in ("toolCall", "tool_info", "payload"):
+                obj = entry.get(key)
+                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                    yield (
+                        obj["name"],
+                        obj.get("parameters") or obj.get("arguments") or obj.get("input"),
+                    )
+            msg = entry.get("message")
+            blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
+            if isinstance(blocks, list):
+                for blk in blocks:
+                    if (
+                        isinstance(blk, dict)
+                        and blk.get("type") in {"tool_use", "toolCall", "function_call"}
+                        and isinstance(blk.get("name"), str)
+                    ):
+                        yield blk["name"], blk.get("input") or blk.get("arguments")
+
+
+def count_member_tool_breakdown(
+    session_directory: Path,
+    workgroup: str,
+    agent_name: str,
+    *,
+    active_files: Sequence[Path] = (),
+) -> tuple[int, int]:
+    """Count `(total_tool_calls, non_mcp_tool_calls)` across saved and active JSONL transcripts."""
+    seen_files: list[Path] = []
+    seen_set: set[Path] = set()
+    for raw in (
+        *active_files,
+        *list_saved_member_transcript_files(session_directory, workgroup, agent_name),
+    ):
+        resolved = raw.expanduser().resolve()
+        if resolved not in seen_set and resolved.is_file():
+            seen_set.add(resolved)
+            seen_files.append(resolved)
+
+    total = 0
+    non_mcp = 0
+    for name, _ in iter_transcript_tool_calls(seen_files):
+        total += 1
+        if not name.lower().startswith(("mcp__", "forersi")):
+            non_mcp += 1
+    return total, non_mcp
+
+
+def count_member_tool_calls(
+    session_directory: Path,
+    workgroup: str,
+    agent_name: str,
+    *,
+    active_files: Sequence[Path] = (),
+) -> int:
+    """Count total tool calls recorded across saved and active JSONL transcripts."""
+    total, _ = count_member_tool_breakdown(
+        session_directory,
+        workgroup,
+        agent_name,
+        active_files=active_files,
+    )
+    return total
+
+
 def has_substantive_saved_member_work(
     session_directory: Path,
     workgroup_name: str,
@@ -1912,8 +2190,6 @@ def has_substantive_saved_member_work(
     extra_files: Sequence[Path] = (),
 ) -> bool:
     """Return `True` when `(workgroup_name, agent_name)` recorded any tool step or assistant reply."""
-    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
-
     if (
         count_member_tool_calls(
             session_directory,

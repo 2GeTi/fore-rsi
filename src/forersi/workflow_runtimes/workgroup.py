@@ -14,13 +14,13 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.account_profiles import release_member_session_oauth_lease
 from forersi.agent_runtimes.usage.store import (
     next_seat_member_name,
     parse_member_seat_and_generation,
     split_member_reference,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.knowledge.shared_docs import MESSAGES_DIR_NAME
 from forersi.workflow_runtimes.state_graph import (
     InboxMessage,
     coalesce_inbox_messages,
@@ -47,6 +47,7 @@ class InboxNoticeCheckpoint(BaseModel):
     message: str
     coalesce_key: str | None = None
     recipient: str | None = None
+    urgent: bool = False
 
 
 class Workgroup:
@@ -60,7 +61,7 @@ class Workgroup:
         saved_member_names: Sequence[str] = (),
         messages_directory: Path | None = None,
     ) -> None:
-        """Bind `workgroup_name`, optional saved resume member names, and `shared/messages/` root."""
+        """Bind `workgroup_name`, optional saved resume member names, and `runtime/messages/` root."""
         self.workgroup_name = workgroup_name
         self.saved_agent_names: dict[str, str] = dict(saved_agent_names or {})
         self.saved_member_names: list[str] = list(dict.fromkeys(saved_member_names))
@@ -300,6 +301,27 @@ class Workgroup:
             extra_reserved_names=extra_reserved_names,
             consume=True,
         )
+
+    def drain_saved_inbox_into(
+        self,
+        agent: BaseAgent,
+        *,
+        role_prefix: str | None = None,
+        extra_reserved_names: Sequence[str] = (),
+    ) -> int:
+        """Drain eligible `saved_inboxes` notices for live `agent` into `agent.inbox` in place."""
+        queued = self.pop_saved_inbox(
+            agent.agent_name,
+            role_prefix=role_prefix or agent.role_name.lower(),
+            extra_reserved_names=extra_reserved_names,
+        )
+        if not queued:
+            return 0
+        agent.inbox = coalesce_inbox_messages(
+            [*agent.inbox, *queued],
+            max_messages=BaseAgent.MAX_INBOX_MESSAGES,
+        )
+        return len(queued)
 
     def _collect_saved_inbox(
         self,
@@ -547,6 +569,13 @@ class Workgroup:
                 self.retired_records[key] = tuple(
                     dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
                 )
+                await asyncio.to_thread(
+                    release_member_session_oauth_lease,
+                    agent.agent_runtime.harness_name,
+                    agent.base_workflow.session_directory,
+                    self.workgroup_name,
+                    agent.agent_name,
+                )
             self.agents.pop(agent.agent_name, None)
 
     async def discard_failed_members(
@@ -597,13 +626,13 @@ class Workgroups(Mapping[str, Workgroup]):
         self.workgroups_by_name = {self.global_workgroup.workgroup_name: self.global_workgroup}
 
     def _resolve_messages_directory(self) -> Path | None:
-        """Return `<team_root>/shared/messages` so restored worker mail verifies 1-to-1 provenance."""
+        """Return `<team_root>/runtime/messages` for 1-to-1 mail provenance."""
         with suppress(Exception):
             root_wf = self.workflow.team_root_workflow()
             shared_docs = getattr(root_wf, "shared_docs", None)
-            shared_dir = getattr(shared_docs, "directory", None)
-            if isinstance(shared_dir, Path):
-                return shared_dir / MESSAGES_DIR_NAME
+            messages_dir = getattr(shared_docs, "messages_directory", None)
+            if isinstance(messages_dir, Path):
+                return messages_dir
         return None
 
     def __getitem__(self, workgroup_name: str) -> Workgroup:
@@ -720,6 +749,7 @@ class Workgroups(Mapping[str, Workgroup]):
                         and str(entry["recipient"]).strip()
                         else None
                     ),
+                    urgent=bool(entry.get("urgent")),
                 )
                 for entry in coalesced
                 if entry.get("message")
@@ -745,6 +775,8 @@ class Workgroups(Mapping[str, Workgroup]):
                     item["coalesce_key"] = notice.coalesce_key
                 if notice.recipient:
                     item["recipient"] = notice.recipient
+                if notice.urgent:
+                    item["urgent"] = True
                 restored.append(item)
             group.stash_saved_inbox(member_name, restored)
 

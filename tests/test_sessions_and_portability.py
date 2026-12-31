@@ -421,10 +421,10 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert (remote_runtime / ".resume-request").read_text(encoding="utf-8") == "resume\n"
 
             # Verify live incremental delta streaming from `remote_responder.py` to `mirror_directory`.
-            write_private_text(remote_session / "frontier_brief.md", "# Live Frontier\n")
+            write_private_text(remote_session / "exploration_map.md", "# Live Exploration Map\n")
             try:
                 async with asyncio.timeout(10.0):
-                    while not (mirror.mirror_directory / "frontier_brief.md").is_file():
+                    while not (mirror.mirror_directory / "exploration_map.md").is_file():
                         frame = await read_next_protocol_frame(
                             mirror.process,
                             ssh_target="gpu-host",
@@ -434,11 +434,11 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                             mirror.apply_delta_frame(frame, initial=False)
             except TimeoutError as error:
                 raise AssertionError(
-                    "Timed out waiting for incremental frontier_brief.md delta frame"
+                    "Timed out waiting for incremental exploration_map.md delta frame"
                 ) from error
-            assert (mirror.mirror_directory / "frontier_brief.md").read_text(
+            assert (mirror.mirror_directory / "exploration_map.md").read_text(
                 encoding="utf-8"
-            ) == "# Live Frontier\n"
+            ) == "# Live Exploration Map\n"
 
             # Verify `@inner/` sibling mirror, `harnesses/` sync, stale purge, controls, and `> 2 MB` append streaming.
             inner_local, inner_output_dir = local_mirror_identity("gpu-host", "remote-exp-inner-r1")

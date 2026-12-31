@@ -71,7 +71,12 @@ async def main(args: Sequence[str] | None = None) -> None:
         return
 
     # Import session host and TUI modules only on the interactive/detached workflow launch route.
-    from forersi.sessions.host import resume_existing_workflow, run_new_workflow
+    from forersi.sessions.host import (
+        cancel_lazy_pane_hydration,
+        resume_existing_workflow,
+        run_new_workflow,
+        strip_pause_after_cost_args,
+    )
     from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
     )
@@ -93,7 +98,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         TuiRunner,
         nested_forersi_blocked,
     )
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     if not config.detach:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -113,6 +118,12 @@ async def main(args: Sequence[str] | None = None) -> None:
     except (OSError, ValueError, RuntimeError) as error:
         usage_error(str(error))
 
+    if not inspected_target.saved_record_exists and config.workflow.harness is None:
+        from forersi.agent_runtimes.authentication import detect_default_harness
+
+        if (detected_harness := await asyncio.to_thread(detect_default_harness)) is not None:
+            config.workflow.harness = detected_harness
+
     validate_session_launch_state(
         config,
         arguments,
@@ -126,14 +137,52 @@ async def main(args: Sequence[str] | None = None) -> None:
         explicit_output_dir=explicit_output_dir,
     )
 
-    if not config.detach and (
-        handed_off := maybe_handoff_to_gpu_terminal(
+    if not config.detach:
+        handoff_args = tuple(strip_pause_after_cost_args(arguments))
+        prearmed_pause_path: Path | None = None
+        prior_pause_bytes: bytes | None = None
+        if config.pause_after_cost is not None and (
+            not inspected_target.saved_record_exists or config.session_action == "resume"
+        ):
+            from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                arm_operator_pause_after_cost,
+                collect_richer_session_usage,
+                operator_pause_state_path,
+            )
+
+            target_session_dir = WorkflowRunner.session_directory(
+                inspected_target.output_dir,
+                inspected_target.session_name,
+            )
+            prearmed_pause_path = operator_pause_state_path(target_session_dir)
+            if prearmed_pause_path.is_file():
+                prior_pause_bytes = prearmed_pause_path.read_bytes()
+            initial_cost: float | None = None
+            if not inspected_target.saved_record_exists:
+                if config.workflow.attach_inner and Path(config.workflow.attach_inner).is_dir():
+                    initial_cost = collect_richer_session_usage(
+                        Path(config.workflow.attach_inner)
+                    ).total.cost_usd
+                else:
+                    initial_cost = 0.0
+            arm_operator_pause_after_cost(
+                target_session_dir,
+                config.pause_after_cost,
+                current_cost_usd=initial_cost,
+            )
+        if handed_off := maybe_handoff_to_gpu_terminal(
             inspected_target.session_name,
-            tuple(arguments),
-        )
-    ):
-        print(handed_off)
-        return
+            handoff_args,
+        ):
+            print(handed_off)
+            return
+        if prearmed_pause_path is not None:
+            if prior_pause_bytes is not None:
+                from forersi.utils.paths import write_private_bytes
+
+                write_private_bytes(prearmed_pause_path, prior_pause_bytes)
+            else:
+                prearmed_pause_path.unlink(missing_ok=True)
 
     try:
         with session_startup(inspected_target.session_name):
@@ -187,6 +236,7 @@ async def main(args: Sequence[str] | None = None) -> None:
     try:
         stop_requested = await terminal.run(progress=focus_progress, live=live)
     finally:
+        await cancel_lazy_pane_hydration(name)
         try:
             with session_startup(name):
                 stopping = asyncio.create_task(
@@ -209,20 +259,15 @@ async def dispatch_workflow_check(
     *,
     explicit_output_dir: bool = False,
 ) -> None:
-    """Execute `forersi check` across `--static-only`, `--detach`/non-TTY, or interactive TUI modes.
+    """Execute `forersi check`: Layer-1 physical static check followed by read-only LLM walkthrough.
 
     Dispatch flow:
-        resolve `--reference` dirs --> run Layer-1 `verify_workflow_contracts` (< 2.0s, 0 tokens)
-          +-- `--static-only`          --> print static report (exit 1 on violations, else 0)
-          +-- `--detach` or non-TTY    --> exit 1 on violations; else run read-only source-mounted
-                                           three-pillar gate & print report + USD cost
-                                           (exit 0 on READY, 3 on RISK or 0 with `--allow-risk`,
-                                           1 on BLOCKED or incomplete/unverified matrix)
-          +-- interactive TTY          --> mount `WorkflowCheckApp` immediately
-                                           while Layer-2 runs asynchronously in background
-                                       --> on `q` / `Ctrl+C`, print static + completed report
-                                           into terminal scrollback and exit 0 / 3 / 1 under the
-                                           same Layer-2 verdict gate
+        resolve `--reference` dirs --> run Layer-1 `verify_workflow_contracts` (0 tokens)
+          +-- violations present       --> print static report to stderr (exit 1)
+          +-- `--static-only`          --> print static report (exit 0)
+          +-- full pre-flight check    --> print static report --> run zero-history read-only
+                                           source walkthrough --> print report + usage
+                                           (exit 0 READY, 3 RISK or 0 with `--allow-risk`, 1 BLOCKED)
     """
     from forersi.logging import setup_logging
     from forersi.sessions.manager import read_session_bindings
@@ -264,7 +309,6 @@ async def dispatch_workflow_check(
             verify_workflow_contracts,
             config.workflow.workflow_name,
             task_file=config.workflow.task,
-            reference_directories=reference_dirs,
             skills=config.workflow.skills,
             knowledge=config.workflow.knowledge,
         )
@@ -272,57 +316,27 @@ async def dispatch_workflow_check(
         raise SystemExit(f"forersi: {error}") from None
 
     static_report = bundle.format_static_report()
-    if config.static_only:
-        if bundle.violations:
-            print(static_report, file=sys.stderr)
-            raise SystemExit(1)
-        print(static_report)
-        return
-
-    interactive_tty = not config.detach and sys.stdin.isatty() and sys.stdout.isatty()
-    if not interactive_tty:
-        if bundle.violations:
-            print(static_report, file=sys.stderr)
-            raise SystemExit(1)
-        print(static_report)
-        try:
-            cognitive = await run_workflow_cognitive_check(
-                bundle,
-                config=config,
-                reference_directories=reference_dirs,
-            )
-        except (OSError, ValueError, RuntimeError) as error:
-            raise SystemExit(f"forersi: {error}") from None
-        print(format_walkthrough_terminal_report(cognitive))
-        gate_code = cognitive.exit_code(allow_risk=config.allow_risk)
-        if gate_code:
-            raise SystemExit(gate_code)
-        return
-
-    from forersi.ui.tui.workflow_check import WorkflowCheckApp
-
-    inspector_app = WorkflowCheckApp(
-        bundle=bundle,
-        config=config,
-        reference_directories=reference_dirs,
-    )
-    exit_code = await inspector_app.run_async()
-
     if bundle.violations:
         print(static_report, file=sys.stderr)
         raise SystemExit(1)
 
     print(static_report)
-    if inspector_app.cognitive_result is not None:
-        print(format_walkthrough_terminal_report(inspector_app.cognitive_result))
-        gate_code = inspector_app.cognitive_result.exit_code(allow_risk=config.allow_risk)
-        if gate_code:
-            raise SystemExit(gate_code)
-    elif inspector_app.cognitive_error:
-        print(f"forersi: {inspector_app.cognitive_error}", file=sys.stderr)
-        raise SystemExit(1)
-    if exit_code:
-        raise SystemExit(exit_code)
+    if config.static_only:
+        return
+
+    try:
+        cognitive = await run_workflow_cognitive_check(
+            bundle,
+            config=config,
+            reference_directories=reference_dirs,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise SystemExit(f"forersi: {error}") from None
+
+    print(format_walkthrough_terminal_report(cognitive))
+    gate_code = cognitive.exit_code(allow_risk=config.allow_risk)
+    if gate_code:
+        raise SystemExit(gate_code)
 
 
 async def dispatch_local_session_action(
@@ -390,7 +404,7 @@ def validate_session_launch_state(
 ) -> None:
     """Verify existing vs new session invariants before allocating terminal or host processes."""
     # Lazy-import `WorkflowRunner` after `parse_args` fast-exit paths.
-    from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     if saved and (
         config.session_action == "run" or (config.detach and config.session_action is None)

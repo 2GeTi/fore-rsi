@@ -6,28 +6,26 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {{ inner_telemetry_header }}
 
 {% endif %}
-Bootstrap Workflow-layer supervision (`BOOTSTRAP_BASELINE`) for task revision {{ revision }} (`{{ task_file }}`; woke on {{ (wake_reasons | default([])) | human_wake_reasons }}). Direct co-evolution tasks auto-seed `#0` and launch the inner session at 0 tokens; you enter this step for offline `--reference` evolution, cold-start custom workflow authoring, or unlaunched inner session recovery.
-{% if rsi_stage is defined and rsi_stage %}- Current stage (`{{ rsi_stage.stage }}` from `{{ rsi_stage.prior_stage }}`): {{ rsi_stage.focus_objective }} ({{ rsi_stage | human_kv }}).
-{% endif %}- Inner session: active=`{{ active_inner_session | default(none) or "none yet" }}` (managed: {{ (managed_inner_sessions | default([])) | human_list(empty="none yet", code=true) }}; quota auto-resume={{ "enabled" if (auto_resume_on_quota_reset | default(false)) else "disabled" }}).
-{% if inner_launch_defaults is defined and inner_launch_defaults %}- Host-inherited inner launch defaults: {{ inner_launch_defaults | human_kv }}.
-{% endif %}{% if principle_reanchor_paths is defined and principle_reanchor_paths %}- Principle and style guides: {% for p in principle_reanchor_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}.
-{% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Task charter ({{ "on disk" if (operator_intent_exists | default(false)) else "pending" }}): `{{ operator_intent_path }}`.
-{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Inner `Coordinator` transcripts: {{ coordinator_transcript_paths | human_list(code=true) }}.
-{% endif %}{% if stop_conditions is defined and stop_conditions %}- Whole-task stop conditions: {{ stop_conditions | human_list(code=true) }}.
-{% endif %}{% if inner_snapshot is defined and inner_snapshot %}- Inner live status: {{ inner_snapshot | human_inner_snapshot }}.
-{% endif %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if (inner_context is defined and inner_context and inner_context.snapshot_path is defined) else none) %}{% if resolved_snapshot_path %}- Inner snapshot file: `{{ resolved_snapshot_path }}`.
-{% endif %}{% if inner_context is defined and inner_context %}- Inner summary:
-  {{ inner_context | human_inner_context }}
-{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Combined spend: {{ spend_telemetry | human_budget }}.
-{% elif budget_status is defined and budget_status %}- Budget status: {{ budget_status | human_budget }}.
+Supervision turn for task revision {{ revision }} (`{{ task_file }}`; woke on {{ (wake_reasons | default([])) | human_wake_reasons }}).
+- Active inner session: `{{ active_inner_session | default(none) or "none" }}` (observing candidate: `{{ ("#" ~ observing_candidate_id) if (observing_candidate_id is defined and observing_candidate_id) else "none (v0 active)" }}`).
+- Combined spend: {{ spend_telemetry | human_budget }}.
+{% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`.
+{% endif %}{% if upstream_issues_path is defined and upstream_issues_path %}- Platform bug list (`record_upstream_issue`): `{{ upstream_issues_path }}`.
+{% endif %}{% if inner_launch_defaults is defined and inner_launch_defaults %}- Inner launch flags: `{{ inner_launch_defaults.cli_flags }}`.
+{% endif %}{% if first_lap_hypothesis is defined and first_lap_hypothesis %}- Active hypothesis on `{{ first_lap_hypothesis.switched_workflow_dir }}`: mechanism `{{ first_lap_hypothesis.target_mechanism }}`, expected `{{ first_lap_hypothesis.expected_observable_delta }}`, falsified if `{{ first_lap_hypothesis.falsification_signal }}`.
 {% endif %}{% if feedback is defined and feedback %}
+Feedback:
 {{ feedback }}
 {% endif %}
-Workflow candidates in outer pool:
-{% if pool_items is defined and pool_items %}{% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, directory `{{ item.code_workspace_path }}`)
-{% endfor %}{% else %}- Pool is empty; initialize `#0` via `{{ create_tool | default("create_workflow_candidate") }}`.
-{% endif %}{% block extra_supervise_context %}{% endblock %}
+Workflow versions in pool:
+{% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, dir `{{ item.code_workspace_path }}`)
+{% else %}- None registered yet (seed `#0` v0 or cold-start `v1/` first).
+{% endfor %}
 
-1. Read `{{ task_file }}`, principle guides, any `--reference` `shared/`, `knowledge/`, `lineage.sqlite3`, and raw `artifacts/`, plus existing sessions under `{{ output_directory }}`.
-2. Register `#0` via `{{ create_tool | default("create_workflow_candidate") }}` (delta-only `source_workflow=...` from a Task-layer workflow, or a lean custom workflow verified with `forersi check --static-only`, without pre-`#0` wrapper bloat). Pre-stage any new managed inner run via `prepare_managed_inner_session` (`inner_task_submission` / `submission_file` or `inner_task_file`, scaling cadence to physical eval-to-budget ratio), launch the detached inner session with an explicit Task-layer `--workflow` (never bare `forersi`), and bind it via `attach_inner_session`.
-3. Explain your `#0` and inner-launch setup plainly in visible prose, then call `{{ tool }}` (`observe` to sleep at 0 tokens until the first macro wave settles, or `promote_candidate` for a verified cold-start `#0`).{% block extra_bootstrap_instructions %}{% endblock %}
+1. If no `#0` baseline or inner session exists yet: seed `#0` (`create_workflow_candidate(..., source_workflow=...)`), optionally derive a clean cold-start `v1/` for domains needing a custom loop, pre-stage via `prepare_managed_inner_session`, launch the detached inner session with an explicit Task-layer `--workflow`, and bind it with `attach_inner_session`.
+2. Otherwise, inspect firsthand inner raw trajectories (`<inner>/runtime/harnesses/`), code under `<inner>/workspaces/`, raw `artifacts/`, `lineage.sqlite3`, and `runtime/workflow_archive/history.jsonl` FIRST:
+   - If the inner session is healthy, leave it untouched and call `{{ tool }}(action="observe")`.
+   - If you find a platform/runtime bug, log it via `record_upstream_issue` instead of patching around it in the workflow.
+   - If a recurring cross-node workflow flaw warrants a new version, delete superseded rules first, write a clean immutable directory (`{{ create_tool }}`), verify syntax/imports, and switch cleanly via `switch_inner_workflow` with an explicit behavioral expectation (`expected_observable_delta`). Roll back to clean `v0` (`switch_inner_workflow(candidate_id="0")`) anytime evolution gets messy.
+   - When an observed version proved its expected behavioral gain firsthand, submit `action="promote_candidate"` (including objective `measurements` if applicable); if falsified, roll back and submit `action="retire_candidate"`.
+3. Explain your firsthand findings plainly, then call `{{ tool }}` in this same turn.{% block extra_bootstrap_instructions %}{% endblock %}

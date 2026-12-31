@@ -113,20 +113,20 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <aside class="tui-sidebar">
                 <div class="sb-kicker mono" data-i18n="sbWorkspace">WORKSPACE</div>
                 <div class="sb-ws">
-                  <span>▾ <span>muxi-1p2d-glm53</span></span>
+                  <span>▾ <span>sglang-serving</span></span>
                   <span class="sb-dot"></span>
                 </div>
                 <button type="button" class="sb-nav" id="wt-nav-wp" aria-pressed="false">▣ <span id="wt-lbl-wp">Work progress</span></button>
                 <button type="button" class="sb-nav active" id="wt-nav-tm" aria-pressed="true">&gt;_ <span id="wt-lbl-tm">Terminal</span></button>
                 <div class="sb-tree" id="wt-sb-tree"></div>
                 <div class="sb-foot">
-                  <div class="sb-state" id="wt-sb-state">● Running 24×C500X</div>
-                  <div class="sb-meta mono" data-i18n="wtSbMeta">24×C500X 1P2D, isolated branches</div>
+                  <div class="sb-state" id="wt-sb-state">● Running SGLang</div>
+                  <div class="sb-meta mono" data-i18n="wtSbMeta">Distributed SGLang, isolated branches</div>
                 </div>
               </aside>
 
               <div class="mobile-view-bar" id="wt-mobile-view" role="group" aria-label="Workspace view">
-                <span class="mv-session mono"><span class="sb-dot" aria-hidden="true"></span><span class="mv-session-name">muxi-1p2d-glm53</span></span>
+                <span class="mv-session mono"><span class="sb-dot" aria-hidden="true"></span><span class="mv-session-name">sglang-serving</span></span>
                 <div class="mv-seg">
                   <button type="button" class="mv-btn" id="wt-mob-wp" aria-pressed="false">Work progress</button>
                   <button type="button" class="mv-btn active" id="wt-mob-tm" aria-pressed="true">&gt;_ Terminal</button>
@@ -154,7 +154,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                     <button type="button" class="t-tab" id="wt-utab-team" role="tab" aria-selected="false">Agent team</button>
                   </div>
                   <div class="tui-graph-stage wt-graph-stage">
-                    <svg id="wt-svg" viewBox="0 0 1020 340" preserveAspectRatio="xMidYMid meet" role="img" aria-label="ForeRSI live vector walkthrough"></svg>
+                    <svg id="wt-svg" viewBox="0 0 1180 340" preserveAspectRatio="xMidYMid meet" role="img" aria-label="ForeRSI live vector walkthrough"></svg>
                   </div>
                   <div class="tui-tabbar lower" id="wt-ltabs" role="tablist" aria-label="Session details"></div>
                   <div class="tui-detail wt-detail" id="wt-detail-box"></div>
@@ -181,7 +181,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <aside class="tui-sidebar">
               <div class="sb-kicker mono" data-i18n="sbWorkspace">WORKSPACE</div>
               <div class="sb-ws">
-                <span>▾ <span id="sb-session">muxi-1p2d-glm53</span></span>
+                <span>▾ <span id="sb-session">sglang-serving</span></span>
                 <span class="sb-dot"></span>
               </div>
               <button type="button" class="sb-nav active" id="tui-nav-wp" aria-pressed="true">▣ <span data-i18n="tuiWp">Work progress</span></button>
@@ -194,7 +194,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </aside>
 
             <div class="mobile-view-bar" id="tui-mobile-view" role="group" aria-label="Workspace view">
-              <span class="mv-session mono"><span class="sb-dot" aria-hidden="true"></span><span class="mv-session-name" id="tui-mob-session">muxi-1p2d-glm53</span></span>
+              <span class="mv-session mono"><span class="sb-dot" aria-hidden="true"></span><span class="mv-session-name" id="tui-mob-session">sglang-serving</span></span>
               <div class="mv-seg">
                 <button type="button" class="mv-btn active" id="tui-mob-wp" aria-pressed="true" data-i18n="tuiWp">Work progress</button>
                 <button type="button" class="mv-btn" id="tui-mob-tm" aria-pressed="false">&gt;_ <span data-i18n="tuiTerm">Terminal</span></button>
@@ -220,7 +220,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
                 <div class="tui-tabbar lower" id="lower-tabbar" role="tablist" aria-label="Session details">
                   <button type="button" class="t-tab active" data-lower="overview" role="tab" aria-selected="true" data-i18n="tabOverview">Overview</button>
-                  <button type="button" class="t-tab" data-lower="node" id="tab-node-label" role="tab" aria-selected="false">Node #81</button>
+                  <button type="button" class="t-tab" data-lower="node" id="tab-node-label" role="tab" aria-selected="false">Node #231</button>
                   <button type="button" class="t-tab" data-lower="knowledge" role="tab" aria-selected="false" data-i18n="tabKnowledge">Knowledge</button>
                   <button type="button" class="t-tab" data-lower="cost" role="tab" aria-selected="false" data-i18n="tabCost">Cost &amp; usage</button>
                 </div>
@@ -252,39 +252,39 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
         <!-- Three Cross-Domain Empirical Progression Cards -->
         <div class="traj-grid">
-          <!-- Card 1: Disaggregated 24-GPU LLM Serving Optimization -->
+          <!-- Card 1: Distributed Disaggregated SGLang Serving Optimization -->
           <article class="traj-card">
-            <span class="traj-kicker mono" data-i18n="tr1Tag">SGLang / GLM-5.3-Flash (24×C500X 1P2D)</span>
+            <span class="traj-kicker mono" data-i18n="tr1Tag">SGLang / GLM-5.3-Flash (Disaggregated)</span>
             <div class="traj-top">
               <div class="traj-title-wrap">
-                <h3 data-i18n="tr1Title">1P2D serving</h3>
+                <h3 data-i18n="tr1Title">SGLang throughput</h3>
               </div>
               <div class="traj-hero-stat">
-                <strong class="stat-big emerald" data-i18n="tr1Delta">+77.9%</strong>
-                <span class="mono" data-i18n="tr1Sub">3633.5 to 6465.2 tok/s</span>
+                <strong class="stat-big emerald" data-i18n="tr1Delta">1.78×</strong>
+                <span class="mono" data-i18n="tr1Sub">+77.9% vs #0 baseline</span>
               </div>
             </div>
 
             <div class="bar-list">
               <div>
-                <div class="bar-meta"><span data-i18n="tr1B0">#0 W8A8 + CP8 + NextN</span><code class="mono">3633.5 tok/s</code></div>
+                <div class="bar-meta"><span data-i18n="tr1B0">#0 W8A8 + CP8 + NextN</span><code class="mono">1.00×</code></div>
                 <div class="bar-track"><div class="bar-fill base" style="width: 56.2%"></div></div>
               </div>
               <div>
-                <div class="bar-meta"><span data-i18n="tr1B1">#184 WY6 + 45-FFN + 4-NIC</span><code class="mono">5770.3 tok/s</code></div>
+                <div class="bar-meta"><span data-i18n="tr1B1">#87 WY6 + 45-FFN + 4-NIC</span><code class="mono">1.59×</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 89.3%"></div></div>
               </div>
               <div>
-                <div class="bar-meta"><span data-i18n="tr1B2">#209 MX1 island + int64</span><code class="mono">6006.1 tok/s</code></div>
-                <div class="bar-track"><div class="bar-fill step" style="width: 92.9%"></div></div>
+                <div class="bar-meta"><span data-i18n="tr1B2">#122 Island head + int64</span><code class="mono">1.65×</code></div>
+                <div class="bar-track"><div class="bar-fill step" style="width: 92.7%"></div></div>
               </div>
               <div>
-                <div class="bar-meta"><strong data-i18n="tr1B3">#81 Merged trunk (c=128)</strong><code class="mono win">6465.2 tok/s</code></div>
+                <div class="bar-meta"><strong data-i18n="tr1B3">#231 Merged trunk (c=128)</strong><code class="mono win">1.78×</code></div>
                 <div class="bar-track"><div class="bar-fill win" style="width: 100%"></div></div>
               </div>
             </div>
 
-            <p class="traj-note mono" data-i18n="tr1Note">c=32 #69: 3052.8 (+67.9%, 8.96ms) | GSM8K 29/30</p>
+            <p class="traj-note mono" data-i18n="tr1Note">c=32 #217: 1.68× (+67.9%, TPOT -40.1%) | GSM8K 29/30</p>
 
             <div class="traj-foot">
               <a href="#workbench" class="traj-jump-link" data-jump-sc="sglang" data-jump-tab="dag" data-i18n="trInspect">Inspect graph</a>

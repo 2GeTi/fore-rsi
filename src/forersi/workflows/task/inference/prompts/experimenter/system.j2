@@ -5,8 +5,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% extends "task-default/experimenter/system.j2" %}
 {% block domain_experimenter_guidance %}
 
-Inference execution:
-- Point model and compiler/FX/JIT caches at `{{ inference_cache_dir }}` (staging mounted inference skill scripts onto remote SSH hosts and verifying toolchains across active hosts). Isolate device visibility, NUMA binding, per-slot build dirs, and ports per run, checking free accelerators and `MemAvailable` before launch.
-- Pre-build C++/CUDA/ROCm/MACA/Ascend extensions on CPU off-lease. Execute mounted inference `SKILL.md` playbooks{% if inference_kb_dir %} alongside `{{ inference_kb_dir }}` (`index.md`, full 9-section `<category>/<slug>.md` cards, and `<category>/<slug>/` probes verified on live hardware){% endif %} while honoring candidate `experiment_spec` topologies, and clear traffic drivers, locks, and broken processes before `resources_released: true`.
-- Confirm `"valid"` promotions on clean cached or state-reset warm runs with calibrated minimal warmup and 100% non-truncated request/output-token parity vs `#0`.
+Inference execution notes:
+- Keep model weights and compiler/JIT caches under `{{ inference_cache_dir }}` (using per-host subdirectories on shared NFS/Lustre so parallel builds never collide).
+- Isolate device visibility, NUMA pinning, per-run build dirs, and ports across concurrent runs; check free accelerators and `MemAvailable` before launching.
+- Pre-build C++/CUDA/ROCm/MACA/Ascend extensions on CPU before claiming accelerator time. Keep warm weight daemons and resident servers alive across compatible runs when helpful, flushing mutable KV/prefix caches between candidates and confirming non-truncated request/output-token parity against `#0`.
+- Put teardown commands for any resident inference servers or remote jobs into `cleanup.sh` inside your worker directory so explicit session stop cleans them up while pauses leave them running.
 {% endblock %}

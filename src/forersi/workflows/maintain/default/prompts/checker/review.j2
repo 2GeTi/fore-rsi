@@ -1,0 +1,22 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{{ change_ledger_headline | default("Objective change ledger: unavailable") }}
+
+Zero-history blind Infrastructure review for task revision {{ revision }} (`{{ task_file }}`; finish={{ "yes" if (is_finish is defined and is_finish) else "no" }}).
+- Candidate `#{{ candidate.exploration_id }}` (`{{ candidate.name }}`) worktree: `{{ worktree_path }}` (do not modify this worktree; pre/post git fingerprint is enforced).
+- Repository root: `{{ repository_root }}` | Remote PR actions: `{{ "allowed" if (allow_remote_pr_actions | default(false)) else "disabled" }}`.
+{% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`.
+{% endif %}{% if upstream_issues_paths is defined and upstream_issues_paths %}- `upstream_issues.md` file(s): {{ upstream_issues_paths | human_list(code=true) }}.
+{% endif %}{% if principle_paths is defined and principle_paths %}- Standards: {{ principle_paths | human_list(code=true) }}.
+{% endif %}{% if stop_conditions is defined and stop_conditions %}- Stop conditions: {{ stop_conditions | human_list(code=true) }} (claimed: `{{ confirmed_stop_condition | default("none") }}`).
+{% endif %}
+
+1. Inspect `git diff --stat` strictly to list touched paths, then read complete post-edit modules, callers, rendered prompts, and paired EN/ZH docs firsthand (`inspected_files`).
+2. Verify Pass-0 net subtraction, preserved `git log -S/-L` invariants, zero newly added isolated unit tests or mocks in `tests/`, clean worktree (zero stray `dist/`/`build/`/`*.egg-info`), and real `scripts/verify_local.py` compliance.
+{% if author_summary is defined and author_summary %}
+Author claim list (treat strictly as unverified claims to check against the worktree above):
+{{ author_summary }}
+{% endif %}
+3. Explain your independent findings plainly, then call `{{ tool | default("submit_maintenance_check") }}` in this same turn.

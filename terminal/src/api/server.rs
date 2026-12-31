@@ -1241,6 +1241,7 @@ mod tests {
             managed_key: None,
             created: false,
             dormant: false,
+            dormant_text_loaded: false,
             pane_id: pane_id.into(),
             terminal_id: "term_1".into(),
             workspace_id: "ws_1".into(),
@@ -1331,8 +1332,8 @@ mod tests {
     #[test]
     fn socket_path_defaults_to_config_dir_even_when_xdg_runtime_dir_is_set() {
         let _guard = env_lock().lock().unwrap();
-        let config_home = unique_test_path("socket-default-config-home");
-        let runtime_dir = unique_test_path("socket-default-runtime");
+        let config_home = PathBuf::from(format!("/tmp/hs-def-{}", std::process::id()));
+        let runtime_dir = PathBuf::from(format!("/tmp/hs-rt-{}", std::process::id()));
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
@@ -1351,7 +1352,7 @@ mod tests {
     #[test]
     fn socket_path_uses_named_session_dir() {
         let _guard = env_lock().lock().unwrap();
-        let config_home = unique_test_path("socket-named-config-home");
+        let config_home = PathBuf::from(format!("/tmp/hs-named-{}", std::process::id()));
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
         std::env::set_var(crate::session::SESSION_ENV_VAR, "work");

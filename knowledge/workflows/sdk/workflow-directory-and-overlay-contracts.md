@@ -169,7 +169,7 @@ Within the workflows knowledge package, pair this packaging contract with [live-
 
 ## References
 
-- [1] ForeRSI Synthetic Package Workflow Loader (`load_workflow_class_from_directory`). [shiweijiezero/fore-rsi (loader.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/workflow_runtimes/runtime/loader.py)
+- [1] ForeRSI Synthetic Package Workflow Loader (`load_workflow_class_from_directory`). [shiweijiezero/fore-rsi (loader.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/workflow_runtimes/loader.py)
 - [2] ForeRSI Live Workflow Overlay Compiler and Rollback Guard (`WorkflowOverlay` and `compile_workflow_overlay`). [shiweijiezero/fore-rsi (overlay.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/workflows/task/default/overlay.py)
 - [3] ForeRSI Prefix-Isolated Jinja2 Template Renderer (`PrefixLoader` and `StrictUndefined`) and Official Jinja2 Template Inheritance Specification. [shiweijiezero/fore-rsi (prompt_renderer.py)](https://github.com/shiweijiezero/fore-rsi/blob/main/src/forersi/utils/prompt_renderer.py); [Jinja2 Template Designer Documentation](https://jinja.palletsprojects.com/en/stable/templates/#template-inheritance)
 - [4] ForeRSI Custom Workflow Authoring and SDK Reference. [shiweijiezero/fore-rsi (docs/workflows.md)](https://github.com/shiweijiezero/fore-rsi/blob/main/docs/workflows.md)

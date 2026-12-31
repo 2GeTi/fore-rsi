@@ -31,8 +31,6 @@ pub(crate) use theme_sync::{
 };
 
 use std::collections::HashMap;
-#[cfg(unix)]
-use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,8 +46,8 @@ pub use state::{AppState, Mode, ToastKind, ViewState};
 pub(crate) const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(16);
 pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
+#[cfg(test)]
 const GIT_REMOTE_STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
-const GIT_REPO_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const PENDING_AGENT_RESUME_THEME_WAIT: Duration = Duration::from_millis(750);
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
@@ -89,12 +87,6 @@ impl AppPolicy {
         persist_session: false,
         background_updates: false,
     };
-
-    #[cfg(unix)]
-    pub(crate) const HANDOFF_REPLACEMENT: Self = Self {
-        restore_session: false,
-        ..Self::PRODUCTION
-    };
 }
 
 /// Full server application combining deterministic `AppState` with PTY runtimes, event channels, and persistence.
@@ -113,9 +105,11 @@ pub struct App {
     pub(crate) config_diagnostic_deadline: Option<Instant>,
     pub(crate) toast_deadline: Option<Instant>,
     pub(crate) last_api_notification_at: Option<Instant>,
+    #[cfg(test)]
     pub(crate) last_git_remote_status_refresh: Instant,
-    pub(crate) last_git_repo_discovery_refresh: Instant,
+    #[cfg(test)]
     pub(crate) git_refresh_in_flight: bool,
+    #[cfg(test)]
     pub(crate) git_refresh_due_after_in_flight: bool,
     pub(crate) git_identity_refresh_requested: bool,
     /// A refresh worker failed to start; retry it even without a client.
@@ -123,6 +117,7 @@ pub struct App {
     pub(crate) pending_restored_worktree_spaces:
         Vec<(String, crate::workspace::WorktreeSpaceMembership)>,
     pub(crate) restored_worktree_validation_retry_at: Option<Instant>,
+    #[cfg(test)]
     pub(crate) git_status_cache: HashMap<std::path::PathBuf, crate::workspace::GitStatusCacheEntry>,
     pub(crate) pending_expected_runtime_exits: HashMap<crate::layout::PaneId, usize>,
     pub(crate) next_agent_manifest_update_check: Option<Instant>,
@@ -326,6 +321,7 @@ impl App {
                 crate::integration::integration_recommendations()
             },
             agent_manifest_summaries,
+            #[cfg(test)]
             agent_manifest_update_status: crate::detect::manifest_update::load_status(),
             popup_pane: None,
             host_terminal_theme: crate::host_term::theme::TerminalTheme::default(),
@@ -370,14 +366,17 @@ impl App {
             terminal_runtimes: restored_terminal_runtimes,
             event_tx,
             event_rx,
+            #[cfg(test)]
             last_git_remote_status_refresh: Instant::now() - GIT_REMOTE_STATUS_REFRESH_INTERVAL,
-            last_git_repo_discovery_refresh: Instant::now(),
+            #[cfg(test)]
             git_refresh_in_flight: false,
+            #[cfg(test)]
             git_refresh_due_after_in_flight: false,
             git_identity_refresh_requested: false,
             git_refresh_spawn_retry_pending: false,
             pending_restored_worktree_spaces: Vec::new(),
             restored_worktree_validation_retry_at: None,
+            #[cfg(test)]
             git_status_cache: HashMap::new(),
             pending_expected_runtime_exits: HashMap::new(),
             next_agent_manifest_update_check: manifest_check_enabled
@@ -426,72 +425,6 @@ impl App {
         app.configure_window_title(&config.ui.window_title);
         app.refresh_restored_workspace_git_metadata();
         Ok(app)
-    }
-
-    #[cfg(unix)]
-    pub fn new_from_handoff(
-        config: &Config,
-        config_diagnostic: Option<String>,
-        api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
-        event_hub: crate::api::EventHub,
-        snapshot: &crate::persist::SessionSnapshot,
-        imports: &mut std::collections::HashMap<
-            u32,
-            crate::handoff_runtime::ImportedHandoffRuntime,
-        >,
-    ) -> io::Result<Self> {
-        let mut app = Self::try_new(
-            config,
-            AppPolicy::HANDOFF_REPLACEMENT,
-            config_diagnostic,
-            api_rx,
-            event_hub,
-        )?;
-        let (workspaces, terminals, runtimes) = crate::persist::restore_handoff(
-            snapshot,
-            config.advanced.scrollback_limit_bytes,
-            &config.terminal.default_shell,
-            config.terminal.shell_mode,
-            imports,
-            app.event_tx.clone(),
-            app.render_notify.clone(),
-            app.render_dirty.clone(),
-        )?;
-        let pane_id_aliases = crate::persist::handoff_pane_aliases(snapshot, &workspaces);
-
-        app.state.pane_id_aliases = pane_id_aliases;
-        app.state.workspaces = workspaces;
-        app.state.terminals = terminals;
-        app.terminal_runtimes = runtimes.into();
-        app.state.active = snapshot
-            .active
-            .filter(|&idx| idx < app.state.workspaces.len());
-        app.state.selected = snapshot
-            .selected
-            .min(app.state.workspaces.len().saturating_sub(1));
-        app.state.mode = if app.state.active.is_some() {
-            state::Mode::Terminal
-        } else {
-            state::Mode::Navigate
-        };
-        app.last_focus = app.state.active.and_then(|idx| {
-            app.state
-                .workspaces
-                .get(idx)
-                .and_then(|ws| ws.focused_pane_id().map(|pane_id| (idx, pane_id)))
-        });
-        app.refresh_restored_workspace_git_metadata();
-        Ok(app)
-    }
-
-    #[cfg(unix)]
-    pub fn unpause_handoff_readers(&self) {
-        self.terminal_runtimes.set_handoff_readers_paused(false);
-    }
-
-    #[cfg(unix)]
-    pub fn assume_handoff_ownership(&mut self) {
-        self.terminal_runtimes.assume_handoff_ownership();
     }
 
     pub(crate) fn ensure_default_workspace(&mut self) -> bool {

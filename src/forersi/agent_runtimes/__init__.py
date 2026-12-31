@@ -16,11 +16,8 @@ from forersi.config import AgentConfig, CanonicalHarness, WorkflowConfig
 if TYPE_CHECKING:
     from forersi.agent_runtimes.base_runtime import AgentRuntime
     from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
-        CacheGapSample,
-        EndpointCacheSamplePool,
         VendorCacheProfile,
         WindowLifecycleDecision,
-        calibrate_effective_cache_horizon,
         evaluate_window_lifecycle,
         resolve_vendor_cache_profile,
     )
@@ -43,12 +40,9 @@ HARNESS_STORAGE_DIRS: dict[CanonicalHarness, str] = {
 LAZY_RUNTIME_EXPORTS: dict[str, str] = {
     "AgentRuntime": "forersi.agent_runtimes.base_runtime:AgentRuntime",
     "AgentTool": "forersi.agent_runtimes.tools.tool_mcp:AgentTool",
-    "CacheGapSample": "forersi.agent_runtimes.lifecycle.cache_lifecycle:CacheGapSample",
-    "EndpointCacheSamplePool": "forersi.agent_runtimes.lifecycle.cache_lifecycle:EndpointCacheSamplePool",
     "ToolMcpHost": "forersi.agent_runtimes.tools.tool_mcp:ToolMcpHost",
     "VendorCacheProfile": "forersi.agent_runtimes.lifecycle.cache_lifecycle:VendorCacheProfile",
     "WindowLifecycleDecision": "forersi.agent_runtimes.lifecycle.cache_lifecycle:WindowLifecycleDecision",
-    "calibrate_effective_cache_horizon": "forersi.agent_runtimes.lifecycle.cache_lifecycle:calibrate_effective_cache_horizon",
     "evaluate_window_lifecycle": "forersi.agent_runtimes.lifecycle.cache_lifecycle:evaluate_window_lifecycle",
     "resolve_vendor_cache_profile": "forersi.agent_runtimes.lifecycle.cache_lifecycle:resolve_vendor_cache_profile",
 }
@@ -58,12 +52,9 @@ __all__ = [
     "HARNESS_STORAGE_DIRS",
     "AgentRuntime",
     "AgentTool",
-    "CacheGapSample",
-    "EndpointCacheSamplePool",
     "ToolMcpHost",
     "VendorCacheProfile",
     "WindowLifecycleDecision",
-    "calibrate_effective_cache_horizon",
     "canonical_harness_name",
     "create_agent_runtime",
     "evaluate_window_lifecycle",

@@ -5,9 +5,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-distill`
 
-`sidecar-knowledge-distill` runs a one-shot distillation pass over one or more `--reference` sessions, merging generalizable mechanisms and verified failure boundaries into a target nine-section knowledge package and exiting `COMPLETED`.
+`sidecar-knowledge-distill` runs a one-shot pass over one or more `--reference` sessions, consolidates reusable mechanisms and conditioned failure boundaries into a target knowledge package, and exits `COMPLETED`.
 
-## Launch
+## Quick start
+
+Distill findings from a completed session into a local package:
 
 ```bash
 forersi run --workflow sidecar-knowledge-distill \
@@ -15,7 +17,8 @@ forersi run --workflow sidecar-knowledge-distill \
   --task "Distill reusable KV-cache and kernel mechanisms into local/knowledge/inference"
 ```
 
-## Responsibilities
+## How it works
 
-- Primary-source synthesis: Mounts `general/research-and-learning` plus any domain packages snapshotted on `--reference` sessions. Inspects full-lifecycle trajectories across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside complete owning workspace modules, official specs, cached papers or repos, and raw `artifacts/` rather than paraphrasing `record.md`, stripping single-session constants and chronological node diaries.
-- Write-time belief revision and verified updates: Writes to the target directory declared via `submit_task(output_dir=...)` across private (`local/knowledge/`), public (`knowledge/`), user-level, or session scopes (including meta-knowledge packages when targeted). Keeps `<category>/<slug>.md` purely cognitive, stores `code_refs.md` and optional 15-second `verify_probe.py` scripts in companion folders, blocks machine-local path leaks on public packages, supports split `local/knowledge/` companion overlays, revises or deletes disproved cards in place, cleans bytecode residue and runs deterministic nine-section, link, citation-range, and 15-second probe pre-checks, and verifies atomically with `sidecar-checker` using sub-millisecond memory rollback on rejection.
+- Primary evidence first: Mounts `general/research-and-learning` plus domain packages snapshotted on the reference sessions. `knowledge-1` inspects workspace modules, patches, raw `artifacts/`, `experiment_report.json`, transcripts, and cached papers before reading prior cards or `record.md`.
+- Deduplication and structure: Inside `runtime/workflow/draft/`, it queries `search_knowledge` to merge overlapping cards, retire obsolete entries, overwrite `code_refs.md` in place, and split directories past 30 to 50 cards into topic subdirectories.
+- Scoped atomic publishing: Targets the package declared via `submit_task(output_dir=...)`, blocks machine-local path leaks in public packages while supporting `local/knowledge/` companion overlays, rebuilds recursive `index.md` files, verifies path and relative-link safety, and publishes atomically.

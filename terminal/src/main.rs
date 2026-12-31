@@ -21,7 +21,6 @@ mod config;
 mod detect;
 mod events;
 use ghostty_vt as ghostty;
-mod handoff_runtime;
 mod host_term;
 mod input;
 mod integration;

@@ -27,7 +27,7 @@ from forersi.agent_runtimes.account_profiles import (
     select_member_session_api_key,
     summarize_session_oauth_pool_health,
 )
-from forersi.agent_runtimes.pane_state import (
+from forersi.agent_runtimes.base_runtime import (
     PAUSED_PANE_STATES,
     PRESERVED_PAUSE_MEMBER_STATES,
     TERMINAL_PANE_STATES,
@@ -169,7 +169,7 @@ def build_member_state_entry(
         "tool_calls": max(0, int(tool_calls)),
         "account_profile": account_profile,
         "account_label": account_label,
-        "compaction_events": compaction_events,
+        "compaction_events": max(0, int(compaction_events)),
         "rotation_recommended": False if inactive_all else rotation_recommended,
     }
 
@@ -229,6 +229,14 @@ def build_live_member_state_entry(
         launched_profile_id=launched_pid,
         actively_executing=actively_executing,
     )
+    compaction_events = agent.observed_compaction_events
+    if inactive_all and compaction_events == 0:
+        prior_entry = _read_preserved_member_entry(
+            workflow.runtime_directory,
+            workgroup,
+            agent.agent_name,
+        )
+        compaction_events = _preserved_compaction_events(prior_entry)
     return build_member_state_entry(
         workgroup=agent.workgroup.workgroup_name,
         agent_name=agent.agent_name,
@@ -251,7 +259,7 @@ def build_live_member_state_entry(
         tool_calls=tool_calls,
         account_profile=acct_profile,
         account_label=acct_label,
-        compaction_events=agent.observed_compaction_events,
+        compaction_events=compaction_events,
         rotation_recommended=rotation_due,
         paused_all=paused_all,
         completed_all=completed_all,
@@ -379,20 +387,18 @@ def build_saved_member_state_entry(
             if (generic_role_cfg is not None and generic_role_cfg.skills)
             else set()
         )
-        if not any(tok.strip().lower() == "none" for tok in requested):
-            saved_skills = [
-                skill.slug
-                for skill in workflow.session_skills
-                if not requested or skill.slug in requested or skill.name in requested
-            ]
+        saved_skills = [
+            skill.slug
+            for skill in workflow.session_skills
+            if not requested or skill.slug in requested or skill.name in requested
+        ]
     mounts_kbs = (
         role_cls.mounts_session_knowledge if role_cls is not None else (role_name != "Checker")
     )
     saved_kbs: list[str] = []
     if mounts_kbs and workflow.session_knowledge:
-        if generic_role_cfg is not None and generic_role_cfg.knowledge:
-            if not any(tok.strip().lower() == "none" for tok in generic_role_cfg.knowledge):
-                saved_kbs = list(generic_role_cfg.knowledge)
+        if role_cfg is not None and role_cfg.knowledge:
+            saved_kbs = list(role_cfg.knowledge)
         else:
             saved_kbs = [kb.slug for kb in workflow.session_knowledge]
     transcript_files = list_saved_member_transcript_files(
@@ -407,11 +413,8 @@ def build_saved_member_state_entry(
         if (generic_role_cfg is not None and generic_role_cfg.max_subagents is not None)
         else AgentConfig.DEFAULT_MAX_SUBAGENTS
     )
-    preserved_acct = (
-        _read_preserved_member_account(workflow.runtime_directory, workgroup, agent_name)
-        if state in ("retired", "failed")
-        else None
-    )
+    prior_entry = _read_preserved_member_entry(workflow.runtime_directory, workgroup, agent_name)
+    preserved_acct = _preserved_member_account(prior_entry) if state in ("retired", "failed") else None
     if preserved_acct is not None:
         acct_profile, acct_label = preserved_acct
     else:
@@ -441,6 +444,7 @@ def build_saved_member_state_entry(
         tool_calls=tool_calls,
         account_profile=acct_profile,
         account_label=acct_label,
+        compaction_events=_preserved_compaction_events(prior_entry),
         paused_all=paused_all,
         completed_all=completed_all,
     )
@@ -929,12 +933,12 @@ def _schedule_pane_badge_updates(
     task.add_done_callback(workflow.auth_badge_sync_tasks.discard)
 
 
-def _read_preserved_member_account(
+def _read_preserved_member_entry(
     runtime_directory: Path,
     workgroup_name: str,
     agent_name: str,
-) -> tuple[str, str | None] | None:
-    """Read `(account_profile, account_label)` recorded on disk before a member retired."""
+) -> dict[str, object] | None:
+    """Read the last persisted `agent_states.json` entry matching `(workgroup_name, agent_name)`."""
     states_file = runtime_directory / "agent_states.json"
     if not states_file.is_file():
         return None
@@ -947,17 +951,29 @@ def _read_preserved_member_account(
                     isinstance(entry, dict)
                     and entry.get("workgroup") == workgroup_name
                     and entry.get("agent") == agent_name
-                    and isinstance(entry.get("account_profile"), str)
-                    and entry["account_profile"].strip()
                 ):
-                    lbl = (
-                        entry["account_label"].strip()
-                        if isinstance(entry.get("account_label"), str)
-                        and entry["account_label"].strip()
-                        else None
-                    )
-                    return (entry["account_profile"].strip(), lbl)
+                    return entry
     return None
+
+
+def _preserved_member_account(entry: Mapping[str, object] | None) -> tuple[str, str | None] | None:
+    """Extract `(account_profile, account_label)` from a prior on-disk member entry."""
+    if entry is None:
+        return None
+    raw_profile = entry.get("account_profile")
+    if not isinstance(raw_profile, str) or not raw_profile.strip():
+        return None
+    raw_label = entry.get("account_label")
+    label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
+    return (raw_profile.strip(), label)
+
+
+def _preserved_compaction_events(entry: Mapping[str, object] | None) -> int:
+    """Extract non-negative `compaction_events` from a prior on-disk member entry."""
+    if entry is None:
+        return 0
+    raw = entry.get("compaction_events")
+    return max(0, raw) if isinstance(raw, int) and not isinstance(raw, bool) else 0
 
 
 def _describe_member_bound_account(

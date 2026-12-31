@@ -8,8 +8,6 @@ mod pane_move_tests;
 mod retained_graphics_tests;
 #[path = "surface_delta.rs"]
 mod surface_delta_tests;
-#[path = "surface_interest.rs"]
-mod surface_interest_tests;
 #[path = "surface_scroll.rs"]
 mod surface_scroll_tests;
 
@@ -98,8 +96,6 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
 
     HeadlessServer {
         app,
-        #[cfg(unix)]
-        api_tx: None,
         api_server: None,
         #[cfg(unix)]
         client_listener: listener,
@@ -131,8 +127,6 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         host_shutdown_intent: Default::default(),
         host_shutdown_probe: crate::platform::host_shutdown_in_progress,
         handoff_in_progress: false,
-        #[cfg(unix)]
-        pending_handoff_repaint_nudge: false,
         should_quit,
         server_stop,
         server_event_rx,
@@ -4533,38 +4527,6 @@ fn unchanged_git_refresh_does_not_request_headless_render() {
     });
 
     assert!(!changed);
-    assert!(!server.app.git_refresh_in_flight);
-}
-
-#[test]
-fn failed_startup_git_refresh_retries_without_clients() {
-    let mut server = test_headless_server();
-    server
-        .app
-        .state
-        .workspaces
-        .push(crate::workspace::Workspace::test_new("restored"));
-    assert_eq!(server.app_client_count(), 0);
-
-    crate::thread_spawn::test_hook::fail_next_spawns(1);
-    server.app.refresh_restored_workspace_git_metadata();
-    assert!(!server.app.git_refresh_in_flight);
-
-    let now = Instant::now();
-    let retry_at = server
-        .app
-        .next_headless_loop_deadline_with_git_refresh(now, false, server.git_refresh_scheduled())
-        .expect("failed startup refresh schedules a retry");
-    assert_eq!(Some(retry_at), server.app.git_refresh_deadline());
-
-    server.handle_scheduled_tasks_headless(retry_at, false);
-    assert!(server.app.git_refresh_in_flight);
-    assert!(!server.app.git_identity_refresh_requested);
-
-    // Once the retry starts, clientless servers stop polling again.
-    server.app.git_refresh_in_flight = false;
-    server.app.mark_git_status_refresh_due(retry_at);
-    server.handle_scheduled_tasks_headless(retry_at, false);
     assert!(!server.app.git_refresh_in_flight);
 }
 

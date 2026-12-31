@@ -5,17 +5,24 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 {% include "principles/periodic_principles_refresh.j2" -%}
 {% if steering_feedback %}
-Operator steering update:
+Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
-Distill durable 9-section knowledge from `--reference` session(s) {{ reference_session_dirs | human_list(code=true) }} into `{{ target_knowledge_dir }}` (task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}; guides: {{ principle_paths | human_list(code=true) }}).
+Distill durable 9-section knowledge from `--reference` session(s) {{ reference_session_dirs | human_list(code=true) }} into `{{ target_knowledge_dir }}` (task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}).
 
-- Multi-role `0..N` dossier: `{{ dossier_path }}`
-{% if reference_knowledge_dirs %}- Reference `<ref>/knowledge/` trees to verify against raw `artifacts/` and source: {{ reference_knowledge_dirs | human_list(code=true) }}
-{% endif %}- Target directory to edit in place: `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`)
-{% if paired_overlay_dir %}- Paired local companion overlay (private `<category>/<slug>/` only; keep `.md` and `index.md` in `{{ target_knowledge_dir }}`): `{{ paired_overlay_dir }}`
-{% endif %}
-1. Open mounted `general/research-and-learning` cards alongside `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}, `{{ local_operator_intent_path }}`{% endif %}, `{{ target_index_path }}`, overlapping cards in `{{ target_knowledge_dir }}`{% if paired_overlay_dir %} (plus existing files under `{{ paired_overlay_dir }}`){% endif %}, `{{ dossier_path }}`, and underlying `0..N` transcripts, complete owning modules, cached repos/papers, and raw `artifacts/` in parallel.
-2. Adjudicate write-time contradictions first (revising, upgrading single-SKU narrowed cards to three-tier cross-platform bounds, or `rm`-ing disproved cards and fixing `../<category>/<slug>.md` links), then author or merge atomic 9-section cards per the shared contract (coordinates in `<category>/<slug>/code_refs.md`{% if paired_overlay_dir %} or `{{ paired_overlay_dir }}/<category>/<slug>/local_code_refs.md`{% endif %}; touched `verify_probe.py` verified under `python3 -B` in `<15s`).
-3. Explain your primary-evidence verification and boundary choices plainly in visible prose, then call `{{ tool }}` in this same turn.
+- Edit inside private draft directory: `{{ draft_knowledge_dir }}` (index: `{{ draft_index_path }}`; published atomically to `{{ target_knowledge_dir }}` on `{{ tool }}`)
+{% if draft_overlay_dir %}- Private local overlay draft: `{{ draft_overlay_dir }}` (published atomically to `{{ paired_overlay_dir }}`; never create `index.md` here)
+{% endif %}- Primary evidence coordinates (inspect FIRST):
+  - Reference session transcripts: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/harnesses/`{% if not loop.last %}, {% endif %}{% endfor %}
+  - External primary cache: `{{ shared_cache.repos_dir }}`, `{{ shared_cache.literature_dir }}`
+{% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
+{% endfor %}{% endif %}
+1. Inspect primary workspace modules, patches, raw `artifacts/`, `experiment_report.json`, transcripts, and cached repos/papers FIRST alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.
+2. Execute write-time maintenance first: merge or rewrite same-mechanism updates in place (pruning superseded trial chronicles), split distinct sub-mechanisms, paradigms, or failure families into focused single-topic sibling cards cross-linked via `Related Work` instead of packing one catch-all card per subdomain, overwrite `<category>/<slug>/code_refs.md` in place (NEVER append), actively delete or update disproved/obsolete cards and repair `../<category>/<slug>.md` links, keep `<category>/<slug>/` optional for real long code examples, and state all failure boundaries strictly as conditioned hypotheses (never permanent dead walls).
+3. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
+{% if reference_knowledge_dirs or record_claim_lines %}
+Secondary narratives & session cards (unverified claims — inspect ONLY AFTER primary evidence above):
+{% if reference_knowledge_dirs %}- Reference `<ref>/knowledge/` trees: {{ reference_knowledge_dirs | human_list(code=true) }}
+{% endif %}{% for line in record_claim_lines %}{{ line }}
+{% endfor %}{% endif %}

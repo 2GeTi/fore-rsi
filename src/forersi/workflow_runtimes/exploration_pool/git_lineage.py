@@ -104,8 +104,8 @@ SESSION_SNAPSHOT_REF_PREFIX = "refs/forersi/sessions/"
 SNAPSHOT_BASE_HEAD_TRAILER = "Forersi-Base-Head"
 SAFE_NODE_REF_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-MAX_SNAPSHOT_UNTRACKED_FILE_BYTES = 32 * 1024 * 1024
-MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES = 128 * 1024 * 1024
+MAX_SNAPSHOT_UNTRACKED_FILE_BYTES = 256 * 1024 * 1024
+MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES = 512 * 1024 * 1024
 LINEAGE_LOCK_TIMEOUT_SECONDS = 180.0
 SNAPSHOT_CACHE_VERSION = 1
 
@@ -498,7 +498,7 @@ def snapshot_git_lineage_nodes(
         if (
             item_id is None
             or item.cleanup_pending
-            or item.status not in ("mature", "retired", "rejected")
+            or item.status not in ("mature", "reference", "retired", "rejected")
             or item_id not in durable_git_common_by_id
             or item_id not in existing_checkout_by_id
         ):
@@ -681,12 +681,7 @@ def sync_external_lineage_bundles(
 
 
 def snapshot_portable_git_lineage(session_root: Path) -> bool:
-    """Refresh Git snapshot refs and `<session>/runtime/git_lineage/lineage.bundle` for portability.
-
-    Returns `True` only when lineage inspection, snapshot ref creation, bundle export, and cache
-    persistence completed without error so session snapshots never stamp `.host-location.json`
-    over incomplete Git bundles.
-    """
+    """Refresh Git snapshot refs and `<session>/runtime/git_lineage/lineage.bundle` for portability."""
     resolved_session = session_root.resolve()
     database_path = resolved_session / "explorations" / "lineage.sqlite3"
     if not database_path.is_file():
@@ -747,27 +742,21 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
                         cache["primary_common_dir"] = str(primary_local)
                         snap_dirty = True
                     bundle_commons = {primary_local}
-            failed_dirs, bundle_dirty = sync_external_lineage_bundles(
+            failed_bundles, bundle_dirty = sync_external_lineage_bundles(
                 resolved_session,
                 external_common_dirs=bundle_commons,
                 session_namespace=session_ns,
                 cache=cache,
             )
-            if snap_dirty or bundle_dirty:
+            cache_ok = (
                 save_snapshot_cache(resolved_session, cache)
-            if failed_dirs:
-                logger.warning(
-                    "Portable Git lineage bundle export failed for {} repository(s) under {}",
-                    len(failed_dirs),
-                    resolved_session,
-                )
-                return False
-            return True
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
+                if (snap_dirty or bundle_dirty)
+                else True
+            )
+            return cache_ok and not failed_bundles
+        except (OSError, ValueError) as error:
             logger.warning(
-                "Failed to snapshot portable Git lineage for {}: {}",
-                resolved_session,
-                error,
+                "Portable Git lineage snapshot failed for {}: {}", resolved_session, error
             )
             return False
 
@@ -1152,15 +1141,19 @@ def load_snapshot_cache(session_root: Path) -> dict[str, Any]:
     return default_snapshot_cache()
 
 
-def save_snapshot_cache(session_root: Path, cache: Mapping[str, Any]) -> None:
-    """Atomically write `<session>/runtime/git_lineage/snapshot-cache.json`."""
+def save_snapshot_cache(session_root: Path, cache: Mapping[str, Any]) -> bool:
+    """Atomically write `<session>/runtime/git_lineage/snapshot-cache.json`, returning `False` on `OSError`."""
     lineage_dir = session_lineage_directory(session_root)
-    with suppress(OSError):
+    try:
         lineage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(
             lineage_dir / SNAPSHOT_CACHE_FILENAME,
             json.dumps(dict(cache), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         )
+        return True
+    except OSError as error:
+        logger.warning("Failed writing snapshot cache under {}: {}", lineage_dir, error)
+        return False
 
 
 # ------------------------------------------------------------------
@@ -1278,7 +1271,7 @@ def standalone_repo_holds_surviving_refs(
         other_item = items_by_id.get(node_id)
         if other_item is None:
             continue
-        if other_item.status == "mature":
+        if other_item.status in ("mature", "reference"):
             return True
         if node_id not in existing_checkout_by_id and node_id not in bundle_refs:
             return True

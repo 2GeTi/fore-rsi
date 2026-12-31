@@ -31,19 +31,27 @@
 
 - {{ '最新独立巡查：' if is_zh else 'Latest independent review: ' }}{{ report_link(('巡查报告 #' if is_zh else 'Watchdog #') ~ latest_watchdog.number, latest_watchdog.url) }}
 {%- endif %}
+{%- if review_snapshot | default([]) %}
+
+## {{ '复盘小结' if is_zh else 'Review snapshot' }}
+
+{% for bullet in review_snapshot -%}
+- {{ bullet }}
+{% endfor -%}
+{%- endif %}
 {%- if metric_progress or scoped_ladder_progress | default([]) %}
 
 ## {{ '核心指标进展' if is_zh else 'Metric progress' }}
 {%- if metric_progress %}
 
 {% if has_external_landmarks -%}
-| {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} | {{ '外部参考与差距' if is_zh else 'External anchors and gap' }} |
+| {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '已入树最高' if is_zh else 'Best settled' }} | {{ '外部参考与差距' if is_zh else 'External anchors and gap' }} |
 | --- | ---: | ---: | --- |
 {% for row in metric_progress -%}
 | {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} | {{ markdown_cell(row.external or '—') }} |
 {% endfor -%}
 {% else -%}
-| {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} |
+| {{ '工况与指标' if is_zh else 'Condition and metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '已入树最高' if is_zh else 'Best settled' }} |
 | --- | ---: | ---: |
 {% for row in metric_progress -%}
 | {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} |
@@ -106,13 +114,13 @@
 
 {% if explorations -%}
 {% if is_zh -%}
-| 节点 | 父节点 | 方案 | 状态 | 耗时 | 实验结果 | 结论 | 采纳工况 |
+| 节点 | 父节点 | 方案 | 状态 | 耗时 | 实验结果 | 结论 |
 {% else -%}
-| Node | Parents | Exploration | Status | Duration | Reported outcome | Conclusion | Adopted conditions |
+| Node | Parents | Exploration | Status | Duration | Reported outcome | Conclusion |
 {% endif -%}
-| --- | --- | --- | --- | ---: | --- | --- | --- |
+| --- | --- | --- | --- | ---: | --- | --- |
 {% for item in explorations -%}
-| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %}, {{ ('复用 ' if is_zh else 'reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %}, {{ '已停止' if is_zh else 'stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} | {{ markdown_cell(item.adopted_conditions | join(', ') or '—') }} |
+| {{ report_link('#' ~ item.id, item.progress_url) }} | {{ markdown_cell(item.parents) }} | {{ report_link(item.name, item.record_url) }}{% if item.is_baseline %} ({{ '基线' if is_zh else 'baseline' }}){% endif %} | {{ item.status }}{% if item.reused_from | default(none) %}, {{ ('复用 ' if is_zh else 'reused ') ~ markdown_cell(item.reused_from) }}{% endif %}{% if item.branch_stop_reason %}, {{ '已停止' if is_zh else 'stopped' }}{% endif %} | {{ markdown_cell(item.duration) }} | {{ markdown_cell(item.experiment) }} | {{ markdown_cell(item.analysis or '—') }} |
 {% endfor -%}
 {%- if total_explorations_count is defined and total_explorations_count > (explorations | length) %}
 
@@ -184,10 +192,14 @@
 
 {{ ('基线对照由 #' ~ markdown_cell(group.baseline_source) ~ ' 测得。') if is_zh else ('Baseline control measured in #' ~ markdown_cell(group.baseline_source) ~ '.') }}
 {% endif %}
+{% if group.milestones_url %}
 
 ![{{ ('采纳里程碑' if is_zh else 'Adopted milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_svg_url | default(group.milestones_url) }})
+{% endif -%}
+{% if group.search_url %}
 
 ![{{ ('搜索历史' if is_zh else 'Search history') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_svg_url | default(group.search_url) }})
+{% endif -%}
 {% if group.milestones_time_url and group.search_step_url %}
 
 <details>

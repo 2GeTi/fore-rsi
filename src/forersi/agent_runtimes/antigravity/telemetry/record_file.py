@@ -124,7 +124,6 @@ def _collect_owned_agy_conversation_ids(
     *conversation_ids: str | None,
     active_only: bool = False,
     include_scopes: bool = False,
-    strict: bool = False,
 ) -> tuple[Path, list[str], set[str]]:
     """Resolve `(agy_dir, root_and_descendant_uuids, active_uuid_set)` excluding foreign host IDs."""
     from forersi.agent_runtimes.antigravity.telemetry.usage import (
@@ -140,22 +139,17 @@ def _collect_owned_agy_conversation_ids(
             "",
         )
         if not raw_active and member_id_file.is_file():
-            if strict:
+            with suppress(OSError):
                 raw_active = member_id_file.read_text(encoding="utf-8", errors="replace").strip()
-            else:
-                with suppress(OSError):
-                    raw_active = member_id_file.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).strip()
         roots = _normalize_owned_uuids((raw_active,), foreign_ids=foreign_ids)
         active_set = set(roots)
     else:
-        active_id, history_ids = read_agy_member_ids(member_id_file, strict=strict)
+        active_id, history_ids = read_agy_member_ids(member_id_file)
         explicit = [c for c in conversation_ids if isinstance(c, str) and c.strip()]
         if active_id:
             explicit.append(active_id)
         scope_ids: list[str] = []
-        if include_scopes and not strict:
+        if include_scopes:
             with suppress(OSError):
                 for sf in sorted(agy_dir.glob(f"{member_id_file.stem}.scope-*.id")):
                     if sf.is_file() and (
@@ -283,25 +277,15 @@ def snapshot_agy_active_conversation(
 def snapshot_agy_member_conversations(
     member_id_file: Path,
     *conversation_ids: str | None,
-) -> bool:
+) -> None:
     """Mirror unlinked native `brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
-    try:
-        agy_dir, all_ids, _ = _collect_owned_agy_conversation_ids(
-            member_id_file,
-            *conversation_ids,
-            include_scopes=True,
-            strict=True,
-        )
-    except OSError as error:
-        logger.warning(
-            "Failed to read Antigravity member bindings for {}: {}",
-            member_id_file,
-            error,
-        )
-        return False
+    agy_dir, all_ids, _ = _collect_owned_agy_conversation_ids(
+        member_id_file,
+        *conversation_ids,
+        include_scopes=True,
+    )
     if all_ids:
-        return mirror_agy_conversation_ids(member_id_file, agy_dir, all_ids)
-    return True
+        mirror_agy_conversation_ids(member_id_file, agy_dir, all_ids)
 
 
 def read_agy_foreign_host_ids(agy_directory: Path) -> set[str]:
@@ -399,19 +383,19 @@ def remove_agy_workflow_storage(workflow_directory: Path, agy_directory: Path) -
                         ensure_agy_mcp_server_name(resolved_workflow, parsed[0], parsed[1])
                     )
     cleanup_agy_mcp_server_caches(mcp_names)
-    from forersi.workflow_runtimes.knowledge.skills import remove_isolated_agy_workflow_homes
+    from forersi.agent_runtimes.isolation import remove_isolated_agy_workflow_homes
 
     remove_isolated_agy_workflow_homes(resolved_workflow)
 
 
-def snapshot_agy_portable_storage(agy_directory: Path) -> bool:
+def snapshot_agy_portable_storage(agy_directory: Path) -> None:
     """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `agy_directory`."""
     from forersi.agent_runtimes.usage.store import decode_member_entry, encode_member_stem
 
     if not agy_directory.is_dir():
-        return True
+        return
     member_stems: set[str] = set()
-    try:
+    with suppress(OSError):
         for entry in agy_directory.iterdir():
             if (
                 entry.is_file()
@@ -420,39 +404,23 @@ def snapshot_agy_portable_storage(agy_directory: Path) -> bool:
                 and (parsed[2] in ("id", "history-ids") or parsed[2].endswith(".id"))
             ):
                 member_stems.add(encode_member_stem(parsed[0], parsed[1]))
-    except OSError as error:
-        logger.warning("Failed to list agy storage directory {}: {}", agy_directory, error)
-        return False
-    all_ok = True
     for stem in sorted(member_stems):
-        if not snapshot_agy_member_conversations(agy_directory / f"{stem}.id"):
-            all_ok = False
-    return all_ok
+        snapshot_agy_member_conversations(agy_directory / f"{stem}.id")
 
 
-def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Path) -> bool:
+def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Path) -> None:
     """Link relocated `conversations/<member>/<uuid>` trees and archive missing or foreign IDs."""
     from forersi.agent_runtimes.antigravity.telemetry.usage import discover_agy_descendant_ids
 
     if not agy_directory.is_dir():
-        return True
+        return
     resolved_workflow = workflow_directory.resolve()
     native_root = resolve_host_home() / ".gemini"
-    all_ok = True
-    try:
-        foreign_ids = read_agy_foreign_host_ids(agy_directory)
-    except OSError as error:
-        logger.warning("Failed to read agy foreign-host IDs in {}: {}", agy_directory, error)
-        return False
-    try:
+    foreign_ids = read_agy_foreign_host_ids(agy_directory)
+    with suppress(OSError):
         (agy_directory / "mcp-name").unlink(missing_ok=True)
         for member_mcp_file in agy_directory.glob("member-*.mcp-name"):
             member_mcp_file.unlink(missing_ok=True)
-    except OSError as error:
-        logger.warning(
-            "Failed to clean relocated agy MCP cache markers in {}: {}", agy_directory, error
-        )
-        all_ok = False
 
     extra_stores = iter_agy_profile_store_roots()
 
@@ -466,14 +434,10 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
 
     owned_conversations: list[tuple[str, Path]] = []
     if (conv_root := agy_directory / "conversations").is_dir():
-        try:
-            for owned_conv in sorted(conv_root.glob("member-*/*")):
-                if owned_conv.is_dir() and (uid := _normalize_uuid(owned_conv.name)):
-                    mark_if_foreign_live_brain(uid)
-                    owned_conversations.append((uid, owned_conv))
-        except OSError as error:
-            logger.warning("Failed to scan agy conversations under {}: {}", conv_root, error)
-            all_ok = False
+        for owned_conv in sorted(conv_root.glob("member-*/*")):
+            if owned_conv.is_dir() and (uid := _normalize_uuid(owned_conv.name)):
+                mark_if_foreign_live_brain(uid)
+                owned_conversations.append((uid, owned_conv))
 
     conv_stores = [
         *(native_root / s / "conversations" for s in AGY_BRAIN_STORES),
@@ -482,9 +446,7 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
     for id_file in sorted(agy_directory.glob("member-*.id")):
         try:
             cid = id_file.read_text(encoding="utf-8").strip()
-        except OSError as error:
-            logger.warning("Failed to read agy id {}: {}", id_file, error)
-            all_ok = False
+        except OSError:
             continue
         if not cid:
             continue
@@ -502,7 +464,6 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
             id_file.unlink(missing_ok=True)
         except OSError as error:
             logger.warning("Failed to archive agy id {}: {}", id_file, error)
-            all_ok = False
 
     seed_roots: list[str] = []
     for id_entry in sorted(agy_directory.glob("member-*.id")):
@@ -510,13 +471,7 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
             if uid := _normalize_uuid(id_entry.read_text(encoding="utf-8")):
                 seed_roots.append(uid)
     for history_record in sorted(agy_directory.glob("member-*.history-ids")):
-        try:
-            history_ids = read_unique_lines(history_record)
-        except OSError as error:
-            logger.warning("Failed to read agy history record {}: {}", history_record, error)
-            all_ok = False
-            continue
-        for uid in _normalize_owned_uuids(history_ids):
+        for uid in _normalize_owned_uuids(read_unique_lines(history_record)):
             mark_if_foreign_live_brain(uid)
             seed_roots.append(uid)
     for retired_id in extract_retired_agy_conversation_ids(workflow_directory):
@@ -533,7 +488,6 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
             )
         except OSError as error:
             logger.warning("Failed to record agy foreign host IDs in {}: {}", agy_directory, error)
-            all_ok = False
 
     for uid, owned_conv in owned_conversations:
         if uid in foreign_ids:
@@ -559,8 +513,6 @@ def reconcile_agy_relocated_storage(workflow_directory: Path, agy_directory: Pat
                         owned_conv,
                         error,
                     )
-                    all_ok = False
-    return all_ok
 
 
 def remove_agy_brain_entry(brain_entry: Path) -> None:
@@ -631,37 +583,34 @@ def purge_agy_unsettled_conversation(
     return removed
 
 
-def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> bool:
+def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:
     """Non-destructively mirror `transcript*.jsonl` from an unlinked `native_brain` into `owned_brain`."""
     from forersi.agent_runtimes.usage.store import mirror_transcript_file
 
     native_logs = native_brain / ".system_generated" / "logs"
     if not native_logs.is_dir():
-        return True
+        return
     owned_logs = owned_brain / ".system_generated" / "logs"
     try:
         owned_logs.mkdir(mode=0o700, parents=True, exist_ok=True)
         for log_file in sorted(native_logs.glob("transcript*.jsonl")):
             if log_file.is_file() and not log_file.is_symlink():
                 mirror_transcript_file(log_file, owned_logs / log_file.name)
-        return True
     except OSError as error:
         logger.warning(
             "Failed to mirror agy brain logs {} -> {}: {}", native_logs, owned_logs, error
         )
-        return False
 
 
 def mirror_agy_conversation_ids(
     member_id_file: Path,
     agy_dir: Path,
     conversation_ids: list[str],
-) -> bool:
+) -> None:
     """Mirror unlinked native `brain/<uuid>` logs for `conversation_ids` into workflow storage."""
     member_conv_root = agy_member_conversations_dir(member_id_file)
     native_root = resolve_host_home() / ".gemini"
     extra_brains = iter_unlinked_agy_profile_brain_dirs()
-    all_ok = True
     for cid in conversation_ids:
         owned = member_conv_root / cid
         for native in (
@@ -672,10 +621,8 @@ def mirror_agy_conversation_ids(
                 not is_link_or_junction(native)
                 and native.is_dir()
                 and can_use_native_agy_brain(cid, native, agy_dir=agy_dir)
-                and not mirror_agy_brain_logs(native, owned)
             ):
-                all_ok = False
-    return all_ok
+                mirror_agy_brain_logs(native, owned)
 
 
 def extract_retired_agy_conversation_ids(workflow_directory: Path) -> set[str]:

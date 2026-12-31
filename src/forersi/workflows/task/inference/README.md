@@ -5,13 +5,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `task-inference`
 
-`TaskInferenceWorkflow` (`--workflow task-inference`) extends [task-default](../default/README.md) to optimize LLM and deep-learning serving engines for a fixed model architecture, accelerator chip, and cluster workload. It pre-mounts the packaged `general` and `inference` knowledge packages alongside the five packaged `skills/inference/` acceleration tools so parallel branches optimize kernels, CUDA/HIP/MACA/ACL graphs, KV scheduling, speculative drafters, and collectives while preserving output parity.
+`TaskInferenceWorkflow` (`--workflow task-inference`) extends [task-default](../default/README.md) to optimize LLM serving engines for a fixed model, chip, and workload. It pairs the `general` and `inference` knowledge packages with five serving skills while preserving output parity.
 
-Pass `--workflow task-inference` for a direct single-layer serving optimization session, or name it in a task passed to default `rsi-default` when you want outer workflow supervision over the run.
+## Quick start
 
-## Launch and customization
-
-Launch a direct multi-GPU inference optimization session:
+Launch a direct multi-GPU inference optimization run:
 
 ```bash
 forersi --session sglang-throughput \
@@ -20,23 +18,34 @@ forersi --session sglang-throughput \
   --task tasks/inference/sglang-throughput.md
 ```
 
-Subclass `TaskInferenceWorkflow` instead of `TaskDefaultWorkflow` when building custom serving workflows that need the built-in inference prompt overlays, `general` and `inference` knowledge packages, default `skills/inference/` toolkit, and `inference_cache_dir` template variable.
+Specify `task-inference` inside a task file passed to `rsi-default` when you want outer workflow supervision over the serving run.
 
-## Inputs and startup discovery
+## Startup discovery and caches
 
-- Task specification: Target model ID, precision and context-window limits, concurrency regimes (such as c=1 interactivity versus high-concurrency throughput), hardware unit limits, and server plus benchmark commands (see [SGLang Throughput Optimization](../../../../../tasks/inference/sglang-throughput.md)).
-- Startup profiles: Before multi-branch iteration, `Explorer` maps model dimensions, hybrid or MoE layer layout, stage-split `EXTEND` and `DECODE` source hotspots, fusion and overlap matches, and Roofline bounds into `shared/target_profile.md`. In parallel, `Experimenter` verifies accelerator SKUs (`nvidia-smi`, `rocm-smi`, `mx-smi`, or `npu-smi`), interconnects, device leases, persistent compiler-cache mounts, and Rank-0 sublayer captures in `shared/experiment_runbook.md`.
-- Reference reuse: Compatible `--reference` sessions can seed `#0` directly or share verified profiles and runbooks when hardware capacity and constraints match.
+- Task specification: Define the target model ID, precision and context limits, interactivity and throughput concurrency tiers, hardware limits, and server plus benchmark commands (see [SGLang Throughput Optimization](../../../../../tasks/inference/sglang-throughput.md)).
+- Startup profiling: `Explorer` maps layer layout, prefill and decode hotspots, and Roofline bounds into `<session>/target_profile.md`. In parallel, `Experimenter` checks accelerator SKUs, interconnects, compiler caches, and Rank-0 sublayer captures while evaluating `#0`.
+- Reference reuse: Compatible `--reference` sessions can seed `#0` directly or share verified profiles when hardware and task constraints match.
+- Persistent caches: `<cache-dir>/workflows/task-inference/` preserves compiler caches (isolated per host and build slot on shared filesystems), warm weight helpers, stage traces, and Rank-0 `.pt` sublayer captures across `forersi delete`.
 
-## Outputs and caches
+### Packaged skills and knowledge
 
-| Output | Path and contents |
+Active sessions snapshot `knowledge/general/` and `knowledge/inference/` into `<session>/runtime/knowledge/` alongside five zero-dependency serving skills under `<session>/runtime/skills/`:
+
+| Skill | Purpose |
 | --- | --- |
-| Candidate serving code | Verified kernel, scheduler, graph, speculative-decoding, and runtime changes isolated under `workspaces/<id>-<slug>/`, summarized in `report.md` and `explorations/frontier_brief.md` |
-| Persistent compiler cache | `<cache-dir>/workflows/task-inference/` preserving host-mounted JIT/FX/TileLang/Triton/FlashInfer caches (isolated per `<hostname>` and build slot on shared NFS/Lustre), pre-warmed weight helpers, trace inventories, and Rank-0 `.pt` captures across `forersi delete` |
-| Snapshotted knowledge and skills | Nine-section `general` and `inference` packages under `runtime/knowledge/` (shardable per `Explorer` seat) plus five zero-dependency tools under `runtime/skills/`: `cache-compile-and-warm-load`, `profile-stage-bottlenecks`, `replay-layer-in-seconds`, `hot-reload-live-server`, and `fast-screen-and-kl-verify` |
+| `cache-compile-and-warm-load` | Reuse host compiler caches and warm weight loaders across runs |
+| `profile-stage-bottlenecks` | Separate prefill and decode bottlenecks and map Roofline bounds |
+| `replay-layer-in-seconds` | Replay captured Rank-0 sublayers locally before full serving sweeps |
+| `hot-reload-live-server` | Swap serving code in a live worker without reloading full checkpoints |
+| `fast-screen-and-kl-verify` | Run fast stage screens and teacher-forced KL parity checks |
 
-## Operating boundaries
+## Operating rules
 
-- Fixed constraints and probe-first branches: Declared precision limits, context windows, lossless attention or recurrent-state semantics, and quality benchmarks (such as GSM8K or teacher-forced token parity) hold end to end, while `#0`'s internal module boundaries, synchronous waits, graph capture splits, and launch flags remain open to redesign. Each non-synthesis branch registers one cohesive hypothesis quickly in `SELECT_DIRECTION`, runs a sub-15-second compile check or sub-5-second single-device sublayer replay as Step 1, verifies both target concurrency gains and non-target shape boundaries locally, and records outcomes in `record.md`.
-- Scoped evaluation waves and promotion parity: Once the serving harness registers an exclusive-service `DeterministicEvalContract` (with optional `prefill` or `decode` screening rungs feeding canonical multi-concurrency sweeps), the scheduler pre-checks queued batches off-lease to bounce broken builds in milliseconds, orders live hot reloads and warm reuses ahead of cold restarts, and settles `experiment_report.json` asynchronously while accelerators run back to back. Global `mature` leaders always require aligned canonical measurements plus cross-family blind review.
+- Fixed serving invariants: Precision limits, context windows, lossless attention or recurrent-state semantics, and accuracy checks hold end to end. Internal module boundaries, graph splits, synchronous waits, and launch flags stay open to cross-module redesign.
+- Branch verification: Explorers claim isolated checkouts with a plain-English plan and expected gain, check dispatch reachability or sublayer replays locally when helpful, queue benchmarks via `submit_experiment`, and settle promotions and retirements through blind `Checker` review.
+- Serving evaluation and pause safety: `Experimenter` manages server startup, warm reuse, hot reloads, fast prefill or decode screens, and full sweeps via scripts in `runtime/eval/workers/<seat>/`. Pausing stops LLM seats without killing warm servers or active benchmarks until an explicit `stop`.
+- Promotion bar: Global promotions require a full multi-concurrency sweep anchored against `#0` and cross-family blind verification.
+
+## Customization
+
+Subclass `TaskInferenceWorkflow` when building custom serving workflows that inherit the inference prompt overlays, default serving knowledge and skills, and the `inference_cache_dir` template variable.

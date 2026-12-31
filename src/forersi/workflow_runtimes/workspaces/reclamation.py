@@ -78,21 +78,11 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import SharedCache
 
 __all__ = [
-    "DEFAULT_CRITICAL_DISK_FREE_GIB",
-    "DEFAULT_LOW_DISK_FREE_GIB",
-    "DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION",
-    "LOW_DISK_MATURE_WORKSPACE_RETENTION",
-    "WorkspaceDiskWaterline",
     "WorkspaceReplacement",
     "archive_pool_item_workspace",
-    "inspect_workspace_disk_waterline",
-    "promote_provisioned_workspace",
     "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
-    "register_active_switch_temp_path",
-    "resolve_live_item_checkout",
     "resolve_parent_checkout_source",
-    "unregister_active_switch_temp_path",
 ]
 
 DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION = 8
@@ -626,22 +616,8 @@ def reclaim_retired_workspaces(
             has_non_baseline_git_worktrees=has_non_baseline_git_worktrees,
             cache=cache,
         ):
-            selective_reclaimed: list[str] = []
-            if initial_waterline is not None and initial_waterline.severity != "ok":
-                selective_reclaimed = _reclaim_heavy_artifacts_in_retained_retired_workspaces(
-                    pool,
-                    items=items,
-                    existing_checkout_by_id=existing_checkout_by_id,
-                    workspaces_root=workspaces_root,
-                    reclaimed_full_ids=set(),
-                    retired_protected_ids=retired_protected_ids,
-                )
             prune_affected_git_repositories(orphaned_common_dirs, shared_cache=shared_cache)
-            if (
-                not selective_reclaimed
-                and initial_waterline is not None
-                and initial_waterline.severity != "ok"
-            ):
+            if initial_waterline is not None and initial_waterline.severity != "ok":
                 logger.warning(
                     "Low host disk space ({}, {:.2f} GiB free on {}); no additional unprotected "
                     "CoW workspaces are eligible for reclamation.",
@@ -649,7 +625,7 @@ def reclaim_retired_workspaces(
                     initial_waterline.free_gib,
                     workspaces_root,
                 )
-            return selective_reclaimed
+            return []
 
         reclaim_targets, reclaim_target_ids, durable_git_common_by_id = build_reclaim_targets(
             items,
@@ -700,7 +676,7 @@ def reclaim_retired_workspaces(
                 item.exploration_id
                 for item in items
                 if item.exploration_id is not None
-                and item.status == "mature"
+                and item.status in ("mature", "reference")
                 and item.exploration_id not in reclaim_target_ids
             }
         )
@@ -717,18 +693,6 @@ def reclaim_retired_workspaces(
             bundle_paths=iter_session_lineage_bundles(session_root),
             initial_pruned_common_dirs=orphaned_common_dirs,
         )
-        if initial_waterline is not None and initial_waterline.severity != "ok":
-            selective_reclaimed = _reclaim_heavy_artifacts_in_retained_retired_workspaces(
-                pool,
-                items=items,
-                existing_checkout_by_id=existing_checkout_by_id,
-                workspaces_root=workspaces_root,
-                reclaimed_full_ids=set(reclaimed),
-                retired_protected_ids=retired_protected_ids,
-            )
-            for sid in selective_reclaimed:
-                if sid not in reclaimed:
-                    reclaimed.append(sid)
 
         # Phase 3: Prune stale `.git/worktrees` metadata across all touched repositories.
         prune_affected_git_repositories(pruned_common_dirs, shared_cache=shared_cache)
@@ -757,182 +721,6 @@ def reclaim_retired_workspaces(
 # ------------------------------------------------------------------
 # Reclamation planning, execution, locking, and orphan cleanup helpers
 # ------------------------------------------------------------------
-
-
-_UNAMBIGUOUS_HEAVY_ARTIFACT_DIR_NAMES: frozenset[str] = frozenset(
-    {
-        ".venv",
-        "venv",
-        "node_modules",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".tox",
-        ".nox",
-        "CMakeFiles",
-        ".gradle",
-        ".next",
-        ".nuxt",
-        ".cache",
-        ".parcel-cache",
-        ".turbo",
-        "htmlcov",
-        ".eggs",
-    }
-)
-_AMBIGUOUS_BUILD_DIR_NAMES: frozenset[str] = frozenset({"target", "build", "dist"})
-
-
-def _is_git_tracked_directory(repo_root: Path, child: Path) -> bool:
-    """Return `True` when `child` contains any Git-tracked file (or Git state cannot be verified)."""
-    from forersi.workflow_runtimes.workspaces.provisioning import run_git
-
-    try:
-        rel_posix = child.relative_to(repo_root).as_posix()
-        proc = run_git(repo_root, ("ls-files", "--", rel_posix))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return True
-    return proc.returncode != 0 or bool(proc.stdout.strip())
-
-
-def _looks_like_generated_build_dir(name: str, child: Path) -> bool:
-    """Verify build-artifact markers for ambiguous names (`target`, `build`, `dist`) before deletion."""
-    if name == "target":
-        return (
-            (child / "CACHEDIR.TAG").is_file()
-            or (child.parent / "Cargo.toml").is_file()
-            or (child / "debug").is_dir()
-            or (child / "release").is_dir()
-        )
-    if name == "build":
-        if (
-            (child / "CMakeCache.txt").is_file()
-            or (child / "CMakeFiles").is_dir()
-            or (child / "build.ninja").is_file()
-            or (child / "meson-info").is_dir()
-        ):
-            return True
-        with suppress(OSError):
-            return any(
-                entry.is_dir() and entry.name.startswith(("lib.", "temp.", "bdist."))
-                for entry in child.iterdir()
-            )
-        return False
-    if name == "dist":
-        with suppress(OSError):
-            entries = list(child.iterdir())
-            return bool(entries) and any(
-                entry.is_file()
-                and entry.name.endswith((".whl", ".tar.gz", ".zip", ".bundle.js", ".min.js"))
-                for entry in entries
-            )
-        return False
-    return False
-
-
-def _reclaim_heavy_artifacts_in_retained_retired_workspaces(
-    pool: ExplorationPool,
-    *,
-    items: Sequence[ExplorationItem],
-    existing_checkout_by_id: Mapping[str, Path],
-    workspaces_root: Path,
-    reclaimed_full_ids: Collection[str],
-    retired_protected_ids: Collection[str] = (),
-) -> list[str]:
-    """Selectively prune untracked build/venv/cache dirs inside unprotected retained retired checkouts.
-
-    Invoked only under low/critical disk pressure for retired checkouts skipped from whole-directory
-    deletion (such as nested-`.git` checkouts). Strictly respects `retired_protected_ids`, acquires
-    `claim_checkout_for_reclamation` against concurrent clones, verifies `workspace.patch` archival
-    before mutating, and never deletes Git-tracked source trees or ambiguous non-build directories.
-    """
-    full_ids = set(reclaimed_full_ids)
-    protected_ids = set(retired_protected_ids)
-    live_paths = [
-        Path(item.code_workspace_path).resolve()
-        for item in items
-        if item.code_workspace_path
-        and (item.cleanup_pending or item.status not in ("retired", "rejected"))
-    ]
-
-    pruned_ids: list[str] = []
-    seen_roots: set[Path] = set()
-    for item in items:
-        item_id = item.exploration_id
-        if (
-            item_id is None
-            or item_id == BASELINE_ID
-            or item_id in full_ids
-            or item_id in protected_ids
-            or item.cleanup_pending
-            or item.status not in ("retired", "rejected")
-            or item_id not in existing_checkout_by_id
-        ):
-            continue
-        resolved = existing_checkout_by_id[item_id]
-        if (
-            resolved in seen_roots
-            or not resolved.is_dir()
-            or not inside_directory(resolved, workspaces_root)
-            or same_directory(resolved, workspaces_root)
-        ):
-            continue
-        if any(
-            same_directory(resolved, live_path)
-            or inside_directory(live_path, resolved)
-            or inside_directory(resolved, live_path)
-            for live_path in live_paths
-        ):
-            continue
-        seen_roots.add(resolved)
-
-        with claim_checkout_for_reclamation(resolved) as claimed:
-            if not claimed:
-                continue
-            item_dir = pool.item_directory(item_id, item.name)
-            patch_path = item_dir / "workspace.patch"
-            if item_dir.is_dir() and not patch_path.exists():
-                try:
-                    archive_retired_workspace(resolved, patch_path, exploration_id=item_id)
-                except (OSError, ValueError, subprocess.SubprocessError) as archive_err:
-                    logger.warning(
-                        "Skipping selective artifact reclamation on retired `#{}` ({}): "
-                        "could not archive `workspace.patch`: {}",
-                        item_id,
-                        resolved,
-                        archive_err,
-                    )
-                    continue
-
-            is_git_repo = (resolved / ".git").exists()
-            removed_any = False
-            for dirpath_str, dirnames, _ in os.walk(resolved, topdown=True, followlinks=False):
-                cur_dir = Path(dirpath_str)
-                kept: list[str] = []
-                for name in list(dirnames):
-                    if name == ".git":
-                        continue
-                    child = cur_dir / name
-                    if child.is_symlink():
-                        continue
-                    is_unambiguous = (
-                        name in _UNAMBIGUOUS_HEAVY_ARTIFACT_DIR_NAMES or name.endswith(".egg-info")
-                    )
-                    is_ambiguous = name in _AMBIGUOUS_BUILD_DIR_NAMES
-                    if (
-                        (is_unambiguous or (is_ambiguous and _looks_like_generated_build_dir(name, child)))
-                        and not has_nested_git_marker(child)
-                        and (not is_git_repo or not _is_git_tracked_directory(resolved, child))
-                    ):
-                        remove_directory_tree(child, ignore_errors=True)
-                        removed_any = True
-                    else:
-                        kept.append(name)
-                dirnames[:] = kept
-            if removed_any:
-                pruned_ids.append(item_id)
-    return pruned_ids
 
 
 def compute_reclaim_protection_sets(
@@ -985,7 +773,7 @@ def compute_reclaim_protection_sets(
     )
     for item in items:
         if (
-            item.status == "mature"
+            item.status in ("mature", "reference")
             and item.exploration_id in existing_checkout_by_id
             and item.exploration_id not in git_common_by_id
         ):
@@ -1100,7 +888,7 @@ def has_pending_reclamation_or_snapshot_work(
         if (
             item_id is None
             or item.cleanup_pending
-            or item.status not in ("mature", "retired", "rejected")
+            or item.status not in ("mature", "reference", "retired", "rejected")
             or item_id not in git_common_by_id
             or item_id not in existing_checkout_by_id
         ):
@@ -1522,14 +1310,14 @@ def acquire_reclaim_workspace_lock(workspaces_root: Path) -> Generator[None]:
 
 
 def register_active_switch_temp_path(path: Path) -> None:
-    """Register an in-flight `switch_primary_parent` backup path so reclamation skips it."""
+    """Register an in-flight `WorkspaceReplacement` backup path so reclamation skips it."""
     resolved = path.resolve()
     with ACTIVE_SWITCH_TEMP_GUARD:
         ACTIVE_SWITCH_TEMP_PATHS.add(resolved)
 
 
 def unregister_active_switch_temp_path(path: Path) -> None:
-    """Unregister a settled `switch_primary_parent` backup path."""
+    """Unregister a settled `WorkspaceReplacement` backup path."""
     resolved = path.resolve()
     with ACTIVE_SWITCH_TEMP_GUARD:
         ACTIVE_SWITCH_TEMP_PATHS.discard(resolved)
@@ -1593,25 +1381,6 @@ def claim_checkout_for_reclamation(target: Path) -> Generator[bool]:
         if claimed:
             with LIVE_CHECKOUT_ACCESS_GUARD:
                 RECLAIMING_CHECKOUT_PATHS.discard(resolved)
-
-
-def promote_provisioned_workspace(source_workspace: Path, dest_workspace: Path) -> bool:
-    """Atomically promote a pre-provisioned scratch CoW checkout or Git worktree to `dest_workspace`."""
-    resolved_src = source_workspace.resolve()
-    resolved_dst = dest_workspace.resolve()
-    if not resolved_src.is_dir() or resolved_dst.exists():
-        return False
-    resolved_dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if (resolved_src / ".git").is_file():
-        common_dir = resolve_git_common_dir(resolved_src)
-        if common_dir is None:
-            return False
-        return move_git_worktree(common_dir, resolved_src, resolved_dst)
-    try:
-        replace_path(resolved_src, resolved_dst)
-        return True
-    except OSError:
-        return False
 
 
 def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:

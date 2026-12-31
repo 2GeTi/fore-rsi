@@ -13,17 +13,17 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 
 ## 内置工作流导航
 
-命令行省略 `--workflow` 时默认启动 `rsi-default`，自动托管内层任务会话并在遇到共性流程瓶颈时在线演进工作流。需要单层直接运行任务时，显式传入 `--workflow task-default` 或 `--workflow task-inference`。
+命令行省略 `--workflow` 时默认启动 `rsi-default`，自动托管内层任务会话（也可通过 `--attach-inner <会话>` 接管跑到一半的底层任务会话），并在出现共性流程瓶颈时在线演进工作流。需要单层直接运行任务时，传入 `--workflow task-default` 或 `--workflow task-inference`。
 
-每个内置工作流都在它自己的 `workflow.py` 同目录下维护一份 `README.md`，说明角色分工、目录约定与扩展点：
+每个内置工作流都在 `workflow.py` 同目录下维护一份 `README.md`，说明角色分工、目录约定与扩展点：
 
 | 所属层 | `--workflow` 参数 | 作用 | 说明文档 |
 | --- | --- | --- | --- |
 | 工作流层 | `rsi-default` | 默认入口工作流，托管并诊断真实任务运行记录，在线演进与热切换工作流 | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
-| 任务层 | `task-default` | 单层直接运行的多分支探索、实验评测与独立盲审晋级 | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
+| 任务层 | `task-default` | 单层直接运行的多分支探索、实验评测与独立审查晋级 | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | 任务层 | `task-inference` | 单层直接运行的显卡瓶颈分析与大模型推理服务优化 | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | 基础设施层 | `forersi-maintain` | 在独立 Git 工作树中演进 ForeRSI 运行时、终端与文档 | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
-| 通用子工作流 | `sidecar-checker` | 在全新会话中盲审基线、历史导入、候选晋级与知识修订差异 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
+| 通用子工作流 | `sidecar-checker` | 在全新会话中审查基线、历史导入、候选晋级与知识修订差异 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | 通用子工作流 | `sidecar-watchdog` | 执行轻量增量熔断巡检与周期战略反思，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | 通用子工作流 | `sidecar-knowledge-distill` | 从 `--reference` 历史会话提炼可迁移机制与边界，合入持久知识包 | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
@@ -40,7 +40,7 @@ BaseWorkflow（异步 Python 主循环）
 ```
 
 - `BaseWorkflow`：在异步 Python 中控制全局节奏，决定何时启动角色、下一轮发什么指令、何时结束会话。
-- `Workgroup`：把一组角色实例编入同一工作组，统一管理终端窗格、`shared/messages/` 消息板记录与点对点 `scope="member"` 收件箱投递、成员身份与收件箱持久化以及成组回收（代码副本隔离则由独立目录或 `ExplorationPool` 检出路径负责）。
+- `Workgroup`：把一组角色编入同一工作组，统一管理终端窗格、`runtime/messages/` 消息板与点对点 `scope="member"` 收件箱投递、成员身份持久化以及成组回收。代码隔离则按需交给独立目录或 `ExplorationPool` 检出路径。
 - `step_models`：绑定在 `BaseAgent` 上的 Pydantic 数据模型。每轮执行时，ForeRSI 自动把目标模型暴露为本地回环 MCP 工具，校验提交字段并把类型化结果返回给 `await agent.ask(...)`。
 
 ## 编写并运行第一个工作流
@@ -157,7 +157,7 @@ forersi --session review-1 --workflow review_workflow:ReviewWorkflow --task task
 | `supervising` | 外层工作流诊断与在线热替换演进 |
 | `working` | 编码实现、方案探索与起草（默认） |
 | `measuring` | 实验执行与基准评测窗口 |
-| `reviewing` | 独立盲审与晋升核验 |
+| `reviewing` | 独立审查与晋升核验 |
 | `oversight` | 异常唤醒巡检与熔断纠偏 |
 
 ## 添加自定义 MCP 工具
@@ -189,7 +189,7 @@ super().__init__(
 )
 ```
 
-传入 `register_agent_tool` 的关键字参数（如 `author=self`）留在 Python 进程内，模型看到的工具参数只有 `note: str`。参数不符合要求时抛出 `ToolError`，模型会在同一轮内看到原因并修正重试；处理函数内抛出的常规参数校验、查找与文件读写异常也会自动保留异常类型和提示文本转为工具错误返回。
+传入 `register_agent_tool` 的关键字参数（如 `author=self`）留在 Python 进程内，模型看到的工具参数只有 `note: str`。参数不符合要求时抛出 `ToolError`，模型会在同一轮内看到原因并修正重试；处理函数内的常规校验、查找或文件读写异常也会自动保留类型与提示转为工具错误返回。
 
 ## 文件写到哪里
 
@@ -197,29 +197,33 @@ super().__init__(
 
 - `self.session_directory`：面向用户的报告和最终产物，位于 `<output-dir>/<session>/`。
 - `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`。
-- `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话目录与隔离工作目录，保留 `self.shared_cache`。
+- `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话与隔离工作目录，保留 `self.shared_cache`。
 
-默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 中启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文；宿主启动目录仍保留在 `self.working_directory` 中用于相对路径解析与代码副本检出。只有当工作流本身就是为了直接维护启动目录所在仓库并继承其规则时（例如 `forersi-maintain`），才在 `BaseWorkflow` 子类上声明 `binds_launch_repository_cwd = True`。
+默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文，而 `self.working_directory` 保留宿主启动目录。只有工作流本身用于维护启动仓库并继承其规则时（如 `forersi-maintain`），才设置 `binds_launch_repository_cwd = True`。
 
-跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。回环 MCP 工具、`delegate_subagent` 与 Pi 原生工具钩子会自动将超过 16 KB 的超长输出折叠为头部、关键诊断行与尾部摘要，并将完整原始输出写入 `<session>/runtime/tool_outputs/`（自动按 128 个文件或 64 MB 上限滚动回收）；Codex、Claude Code 与 Antigravity 则由回环 MCP 折叠配合各自原生 CLI 的终端输出限长。
+跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮传路径，不要粘贴整段聊天记录。回环 MCP 工具、`delegate_subagent` 与 Pi 原生钩子会自动折叠超过 16 KB 的输出，并将完整原始日志保存到 `<session>/runtime/tool_outputs/`（保留最多 128 个文件或 64 MB）；Codex、Claude Code 与 Antigravity 配合各自原生 CLI 的终端限长。
 
-当工作单元在小步干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 统一满 512K Token 触发自动压缩，在未压缩与第 1 次压缩后保留热对话窗口（第 1 次压缩通过同窗 `_live_heritage.md` 轻量重锚）以维持服务端 KV 缓存命中。仅在满 2 次自动压缩且上下文回涨达到 55% 水位时，才在干净边界切换到 `-2`、`-3` 继任席位，同时把席位换班与候选方案未采纳完全解耦。
+### 上下文压缩与席位换班
 
-首轮、满 2 次压缩后 55% 水位换班、跨模型配额切换、同席位压缩与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报，配合最新世代倒序置顶的跨棒次目录与完整工作记录。同模型原地换号与 `preempt_steer` 保持在途会话不重置且不重复注入 `Turn1Briefing`，中途纠偏 `kick_and_respawn` 隔离偏航推理，独立盲审 `Checker` 始终保持零历史白纸状态：
+工作单元在干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 满 512K Token 自动压缩，在未压缩和第 1 次压缩后保留热对话窗口以命中 KV 缓存，绝不因 TTL 过期中途切窗。
+
+只有满 2 次自动压缩且上下文回涨达到 55% 水位时，席位才会带着无损原始档案切换到 `-2`、`-3` 继任席位。席位换班与候选方案未采纳完全解耦，活跃节点、工作树与在途实验始终绑定逻辑席位名。
+
+首轮、55% 水位换班、跨模型配额切换与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报。同模型原地换号与 `preempt_steer` 保持在途会话不重注 `Turn1Briefing`，`Checker` 始终保持零历史白纸，`kick_and_respawn` 隔离偏航推理：
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
-| 第 1 次同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 原窗口轻量重锚，附压缩前最后一次定案问答或步骤结论、跨棒次行号跨度、激活态 `shared/operator_intent.md` 与完整工作记录 |
-| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `workflow/heritage/<workgroup>--<seat_base>/shift_<NN>_<gen>.md`、`workflow/heritage/<workgroup>--<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录（上限 8 KB）及决策与已证伪死路、完整席位工作记录（含受保护手记区块）与小于 12 KB 的现场指针 |
+| 同窗自动压缩（未满 2 次或回涨不足 55%） | `harnesses/` 下本班完整原始记录 + `workflow/heritage/<workgroup>--<seat_base>_index.md` | 不改系统前缀、保留 KV 缓存；下回合队尾自然语言提示其重读本班一手原文、`operator_intent.md` 与当前工作记录 |
+| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `harnesses/` 下最近 3 班原始记录、`workflow/heritage/<workgroup>--<seat_base>_index.md`、`registers/<seat>.md` | 直读最近 3 班完整无损原始对话档案，按目录索引翻阅更早班次，配合完整席位工作记录（含底部受保护持久手记）与小于 12 KB 的现场指针 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
-如果任务符合多路并行探索、实验评测与盲审晋级模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类默认具备四项核心能力，用少量代码就能叠加领域提示词、知识包与提交校验：
+如果任务符合多路并行探索、实验评测与审查晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，只需少量代码叠加领域提示词、知识包与提交校验：
 
-- 双源可证伪调研：结合 `SharedCache` 中的外部源码、全文论文与已挂载 `knowledge/` 九小节正文及配套探针。所有角色先在当前代码上跑 15 秒内本地探针检验前提；一旦新结算节点证伪了已引用的知识卡片，`sidecar-knowledge-live` 会立即异步唤醒原地修订或删除错卡。
-- 探针先行与 CoW 隔离工作区：非合流分支在 `SELECT_DIRECTION` 快速核算理论上限并认领预分配的独立 CoW 工作区，进入 `IMPLEMENT_AND_PROBE` 第一步先跑 15 秒内下界探针，节点退役导出 `workspace.patch` 后自动回收大体积目录。当 `reference_landmarks.json` 中的外部地标大幅领先当前主干或下界探针暴露局部上限时，探索席位直接转向替换主导表征或算法家族。
-- 结构化记录与本地证伪计账：`ExplorationPool` 根据提交字段直接生成 8 KB 以内的 `record.md`，在头部列出外部引用与关联或被证伪的知识卡片路径，并完整保留 `causal_notes`。经真实本地探针证伪而免跑共享硬件的退役节点，同样正常计入 `impasse_restudy_streak`、Watchdog 停滞巡检与 `sidecar-knowledge-live` 批次，仅忽略零探针瞬间取消的空草稿。
-- 可选多层评测阶梯与异步共租：自带分作用域 `EvaluationLadder`、同主多单异步共租、秒级 JSON 评测交单与 `shared/` 探针约定。
+- 5 步非线性 `Explorer` 状态图：内置 `STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`，以 `WORK -> BLIND_CHECK` 作为唯一出口。各分支可从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）检出独立 CoW 工作区，退役导出 `workspace.patch` 后自动回收大体积目录。
+- 双源一手调研与错卡即时修订：结合 `SharedCache` 外部源码论文与已挂载 `knowledge/` 的九小节正文卡片和 `<category>/<slug>/` 探针。全角色将卡片、技能、论文、第三方库与前序结论都视为可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒原地修订或删除。
+- 第一性建模与干净重构并重：平等支持直面问题结构与错例的原创建模、从干净父节点或 `#0` 做大减法重建、跨分支合流互补收益与无锁 `STUDY` 调研。`WORK` 中低成本验证关键假设、通过 `submit_experiment` 提交待测问题、通读原始日志与 `artifacts/`，最终经独立 `Checker` 写下官方结论。
+- 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将全树因果总览表投影到 `explorations/exploration_map.md`。
 
 ```python
 from pathlib import Path
@@ -261,33 +265,40 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             raise WorkflowValidationError("请补充简明的实验结果摘要。")
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。在 `task-default` 与 `forersi-maintain` 候选工作树中，ForeRSI 跨语言扫描 Python、Rust、Go、JVM、C#、Swift、JS/TS、C/C++/CUDA、Zig、Ruby、Lua 与 SQL 源码，自动生成小于 4 KB 的 `shared/codebase_hotspots.md` 符号行号地图供各角色直接跳读。首屏简报与热索引还会汇总前沿相对 `#0` 的净增删行数、最大修改模块体量、实验周转耗时比、`TaskConstraints` 节律参数、相对最强父节点的预期净增幅、待合流垫脚石、头号未闭合瓶颈占比以及已证伪死路三元组。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/work.j2" %}`（或 `study.j2` / `select_direction.j2`）覆盖指定模板块。
 
-团队按任务的启动与运行耗时结构配置按需可选的 `EvaluationLadder`（`DeterministicEvalContract.ladder`）。完整评测很快时直接跑单层正式评测，免去 `#0` 重复双跑；完整评测昂贵或可拆分子问题时，可配 15 秒内微基准探针、带适用范围（如 `invsqrt`、`dqi`、`prefill`、`fold-0`）的分方向快筛与顶层正式评测。常规评测命令直通零 Token 的 `DeterministicEvalScheduler`，以只读权限和 SHA-256 锁定评测脚本与参考真值，在租约外 0.1 秒内退回语法或构建坏单，按驻留拓扑亲和度重排共租批次并在 5 秒内结算 `experiment_report.json`，让 `Experimenter` 平时保持零空闲 Token 休眠。在无独占常驻服务、评测单元空闲且快筛不超过 60 秒的场景下，探索席位可在进程内完成只读快筛，并将未改码优胜方案当轮直通正式评测。
+内置首轮简报与热索引汇总前沿节点相对 `#0` 的增删行数、最大修改模块体量、实验周转耗时比与 `TaskConstraints` 合流参数，同时列出在途候选预期净增幅、待合流垫脚石、头号未闭合瓶颈占比及已证伪死路三元组。
 
-在旧父节点上验证通过的正交子模块突破、正确性或评测保真度修复、可复用评测工具以及高上限新求解范式的干净首版地基，均可通过空 `adopted_conditions` 晋升为 `mature` 垫脚石节点，不会覆盖正式工况领跑者。全局工况领跑的 `mature` 晋升始终要求对齐的正式评测数据与跨家族盲审通过，`starting_anchors` 与 `explorations/frontier_brief.md` 会单列未并入主干的垫脚石和带可复用资产的已结算节点，直到被新晋主干合流吸纳。
+### 评测编排与垫脚石晋级
 
-基类的提交校验钩子默认核验父节点锚点、硬件资源释放状态、有效测量对应的非空 `artifacts/` 目录以及采纳工况的有效数据支撑。子类覆盖校验钩子时，先调用 `super()` 再对不合规参数抛出 `WorkflowValidationError`，即可让智能体在同一轮内修正重试；未捕获的运行期异常则会在 1 ms 内把在线热切换的工作流回滚到上一版已验证快照。
+每个有资格启动的 `Explorer` 槽位在周期伊始即自动分配真实 `#N`（`status="selecting"`）与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）。探索者可直接从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在提交方向前按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件；调用 `submit_exploration_item` 提交进入 `WORK` 后即锁定父节点），也可在 `SELECT_DIRECTION` 或 `STUDY` 直接调用 `submit_experiment` 跑剖析/边界预实验（完成后回到原步并保持 `selecting`）或通过 `submit_for_check` 交由独立 `Checker` 结算为 `reference` 或 `retire`。
 
-### 绑定技能、知识包与晋级发布钩子
+评测编排、并发批跑与后台盯防归口给 `Experimenter`。每个席位在各自的 `runtime/eval/workers/<seat>/` 目录维护脚本与日志（写隔离、同伴可读且可直发消息），通过 `list_experiment_queue()` 查看全队列，按实况单跑、并发批跑或先快筛后全量，长跑期间用 `schedule_checkin` 定时自查，空闲时零 Token 休眠。
 
-你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 与九小节认知文章 `<category>/<slug>.md` 组成，代码坐标（`code_refs.md`）、多文件实现、15 秒探针与本地私有叠加文件均放在同名 `<category>/<slug>/` 目录下（见[知识库说明](../knowledge/README_zh.md)）。在运行期整理、跨场提纯与外部调研三种模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片，在第 5 节记录实验出处并在第 2、6 节给出三层跨平台定界。ForeRSI 将已挂载知识包连同本地叠加文件快照至 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 分开存放：
+每次 `submit_result(...)` 提交不含晋升裁定的 `ExperimentResultRecord` 后立即落库 `lineage.sqlite3` 并唤醒 `Explorer`。需要隐藏留出集的任务将原题、答案与逐题日志物理隔离在 `<output-dir>/.private_eval/<session>/`（`private_eval_dir`，仅 `Experimenter`、`Checker`、`Watchdog` 可见），总分与分项仍对 `Explorer` 公开。
+
+暂停会话（含 `--pause-after-cost`）不中断在跑后台实验与热服务，仅在显式停止或删除会话时执行各席位可选的 `cleanup.sh`。采纳全局 `mature` 工况须具备对齐正式数据并通过跨家族独立审查。
+
+垫脚石成果、已验可复用算子与工具、旧父节点上的正交子模块突破、正确性或评测保真度修复、高上限新范式的干净首版地基以及高价值剖析或证伪结论均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点。`starting_anchors` 与 `explorations/exploration_map.md` 会单列未合流参考节点、正交成熟分支与可复现退役节点，直到被新主干吸纳。
+
+基类提交钩子默认核验父节点锚点、硬件释放状态、有效测量对应的非空 `artifacts/` 目录及工作区一致性。子类覆盖时先调 `super()`，对不合规参数抛 `WorkflowValidationError` 即可当轮修正重试；未捕获异常会在 1 ms 内把热切换工作流回滚到上一版快照。
+
+### 绑定技能与知识包
+
+你可以在任意 `BaseWorkflow` 子类声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。
+
+`knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 和九小节文章 `<category>/<slug>.md` 组成。代码坐标（`code_refs.md`）、多文件实现、15 秒探针及本地叠加文件放在同名 `<category>/<slug>/` 目录（见[知识库说明](../knowledge/README_zh.md)）。
+
+在运行期整理、跨场提纯与外部调研模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片。它在第 5 节记录实验数据出处，同时把主机与规模常数参数化，在第 2 节与第 6 节分层标注跨平台适用边界。
+
+ForeRSI 将已挂载知识包及本地叠加文件快照到 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 分开存放：
 
 | 扩展能力 | 类属性或可覆盖钩子 | 运行期行为 |
 | --- | --- | --- |
-| 领域技能与知识包 | `skills`、`knowledge`、`knowledge_dirs` | 按显式路径、`local/`、项目目录、用户配置与内置包五级顺序解析；Coordinator 可按席位分流切片并跨换班保留，盲审 `Checker` 始终不挂载 |
+| 领域技能与知识包 | `skills`、`knowledge`、`knowledge_dirs` | 按显式路径、`local/`、项目目录、用户配置与内置包五级顺序解析；Coordinator 可按席位分流切片并跨换班保留，审查 `Checker` 始终不挂载 |
 | 伴随边车只读工具 | `extra_role_tools(agent)` | 自动向内嵌挂载的 Watchdog、Checker 与 Knowledge 边车暴露只读检查工具，并与跨子工作流 `send_team_message` 互通 |
-| 晋级后全局交付脚本 | `shared/on_mature_promoted.py` 或 `on_mature_promoted(item)` | 节点通过盲审晋升为采纳工况的 `mature` 领跑者后执行（中途后台串行，最终 `finish` 结项前同步等待），日志写入 `runtime/hooks/on_mature_promoted-<id>.log` |
 
-执行 `shared/on_mature_promoted.py` 时，ForeRSI 自动解析任务 Python 环境（依次检查脚本 `#!` 解释器、已观测的 `experiment_commands` 或 `DeterministicEvalContract`、`experiment_runbook.md` 或 `<cache_dir>/envs/` 唯一虚拟环境，否则回退 `sys.executable`），并通过命令行参数与环境变量传入晋升节点信息：
-
-```text
-命令行参数：--session-dir  --exploration-id  --workspace
-环境变量：  FRSI_SESSION_DIR  FRSI_EXPLORATION_ID  FRSI_WORKSPACE
-            FRSI_ITEM_DIR     FRSI_ARTIFACTS_DIR   FRSI_ADOPTED_CONDITIONS
-```
-
-探索池已有工况领跑者时，纯垫脚石节点跳过全局交付导出；脚本非零退出不会回滚 `mature` 记录，而是记录日志并提醒 `Watchdog` 与 `Experimenter`。完整钩子签名见 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow`。
+完整钩子签名见 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow`。
 
 ## 调用子工作流
 
@@ -305,31 +316,25 @@ result = await self.run_subworkflow(
 
 ## 预检工作流契约
 
-正式启动长时会话前，先用 `forersi check` 核验工作流包、任务文件与 `--reference` 历史会话。第 1 层在一秒左右完成零 Token 静态核验，检查包目录与卫生契约、`StateGraph` 可达性与出口工具对齐、伴随边车契约、FastMCP 工具签名、Jinja2 语法与模板继承、展开后的提示词截面以及提示词字节概况（`prompt_growth.md`）；传入 `--reference` 时还会校验 `shared/*.py` 语法，并在临时沙盒副本上只读检查探索数据库，不改动原参考目录的任何字节或时间戳。
+正式启动长时会话前，可用 `forersi check` 核验工作流包、任务文件与 `--reference` 历史会话。第 1 层在一秒内完成零 Token 静态检查，覆盖 `StateGraph` 可达性与重置锚点活性、`.j2` 模板语法与块覆盖、活体 FastMCP 参数结构，以及包目录卫生（`__all__`、空 `__pycache__` 目录与知识库目录树）。
 
-第 2 层将工作流 Python 与 Jinja2 源码、继承基类、运行时辅助模块、展开后的提示词截面、`prompt_growth.md` 与 `--reference` 上下文连同 `INDEX.md` 索引挂载进只读沙盒，在校验 `rsi-default` 时自动联动内层任务工作流，由只读审查模型直接按行核对真实实现，排查行为、并发、状态门闩与长程效率缺陷。
+第 2 层启动零历史只读审查员，以只读权限直接开放磁盘上的工作流 Python 源码、`.j2` 模板、继承父包、伴随边车、`rsi-default` 耦合内层工作流、`--task` 与 `--reference` 目录，不拷贝也不改动任何文件。审查员通读完整源码，排查并发竞态、状态机死锁、回滚与隔离漏洞、提示词与代码矛盾以及原则违背。
 
-在交互终端运行 `forersi check` 会立即打开可视化页面，方便一边翻看状态图、MCP 工具签名、`INDEX.md` 与各阶段展开后的提示词全文，一边等待后台预检出报告：
-
-```bash
-forersi check --workflow ./my_workflow --task task.md
-```
-
-在 CI 脚本中加上 `--static-only` 可执行零开销静态校验，在自动化流水线中加上 `--detach` 则直接输出带 Token 与美元估算的纯文本报告。需要限制第 2 层开销时，可用 `--timeout` 按秒设置总超时上限，在 `pi` 后端下用 `--budget` 设定美元花费上限，或在确认条件性风险可接受后通过 `--allow-risk` 放行：
+需要快速静态检查时加上 `--static-only`，完整走查可通过 `--timeout` 限制秒数、在 `pi` 后端用 `--budget` 限制美元预算，或在确认条件性风险后传 `--allow-risk` 放行：
 
 ```bash
 forersi check --workflow ./my_workflow --static-only
-forersi check --workflow ./my_workflow --task task.md --detach --timeout 600 --budget 0.50
-forersi check --workflow ./my_workflow --task task.md --detach --allow-risk
+forersi check --workflow ./my_workflow --task task.md --timeout 600 --budget 0.50
+forersi check --workflow ./my_workflow --task task.md --allow-risk
 ```
 
-第 2 层报告开头给出三支柱裁决表，自动核对只读沙盒中每一处 `path:line` 源码行号引用，并将完整报告保存在 ForeRSI 状态目录下的 `check-reports/` 中，不改动 `--output-dir` 与 `--reference`：
+第 2 层向标准输出打印三支柱裁决表与 Token、美元估算，并将完整报告保存在 ForeRSI 状态目录下的 `check-reports/` 中：
 
 | 预检裁决结果 | 退出码 | 含义 |
 | --- | --- | --- |
-| 三项支柱全部 `READY` | `0` | 状态契约、提示词与并发链路均核验就绪 |
-| 含条件性 `RISK`（无 `BLOCKED`） | `3`（传 `--allow-risk` 时为 `0`） | 主链路成立，但在多槽、单卡或长历史下存在吞吐气泡或扎堆风险待确认 |
-| 任一支柱 `BLOCKED` 或行号失实 | `1` | 首尾打印 `Workflow pre-flight check BLOCKED` 并拦截发车 |
+| 三项支柱全部 `READY` | `0` | 静态契约与只读源码走查均通过 |
+| 含条件性 `RISK`（无 `BLOCKED`） | `3`（传 `--allow-risk` 时为 `0`） | 主链路成立，存在非阻断风险项供启动前确认 |
+| 任一支柱 `BLOCKED`、裁决表不完整或触发超时与预算上限 | `1` | 首尾打印 `Workflow check BLOCKED` 并拦截发车 |
 
 ## 打包成插件复用
 

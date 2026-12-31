@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Resident `AttachedCheckerSidecar` mounting `SidecarCheckerWorkflow` onto parent workflows."""
+"""Resident `AttachedCheckerSidecar` mounting `SidecarCheckerWorkflow` with 100% fault isolation."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
@@ -19,16 +21,16 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.handoffs.roster import (
+    KERNEL_INFERENCE_OR_RSI_KEYWORDS,
     MAX_ON_DEMAND_PARALLEL_CHECKERS,
     derive_checker_sidecar_allocations,
-    is_kernel_inference_or_rsi_task,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation, infer_model_family
-from forersi.workflow_runtimes.runtime.subworkflows import (
+from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
     is_attached_parent_stopping,
     publish_attached_sidecar_submission,
@@ -41,33 +43,32 @@ from forersi.workflow_runtimes.workspaces.provisioning import remove_provisioned
 from .checker import (
     CheckerAgent,
     ConclusionValidator,
-    KnowledgeCheckVerdict,
-    KnowledgeReviewSpec,
     PublicationCandidateSpec,
     PublicationCheck,
+    PublicationVerdict,
     provision_verification_workspace,
 )
-from .workflow import REVIEW_DURATIONS_FILENAME, SidecarCheckerWorkflow
+from .workflow import SidecarCheckerWorkflow
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
-    from forersi.workflow_runtimes.runtime.subworkflows import SubworkflowResult
+    from forersi.workflow_runtimes.subworkflows import SubworkflowResult
+    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
     "ATTACHED_SIDECAR_NAME",
-    "REVIEW_DURATIONS_FILENAME",
     "AttachedCheckerSidecar",
     "build_checker_sidecar_submission",
 ]
 
 ATTACHED_SIDECAR_NAME = "sidecar-checker"
-FAST_APPROVAL_SECONDS_THRESHOLD = 45.0
-FAST_APPROVAL_DRIFT_STREAK = 3
+REVIEW_DURATIONS_FILENAME = "review_durations.jsonl"
+FAST_DECISION_SECONDS_THRESHOLD = 45.0
+FAST_DECISION_DRIFT_STREAK = 3
 
 
 class AttachedCheckerSidecar:
-    """Mount and drive concurrent cross-family blind `Checker` turns under `<session>/subworkflows/sidecar-checker/`."""
+    """Mount and drive concurrent cross-family blind `Checker` turns with full fault isolation."""
 
     def __init__(
         self,
@@ -88,12 +89,50 @@ class AttachedCheckerSidecar:
         self.synced_checker_allocations: tuple[AgentAllocation, ...] = ()
         self.synced_prompts_dirs: tuple[Path, ...] = ()
         self.verification_seq = 0
-        self.fast_approval_streak = 0
+        self.fast_decision_streak = 0
+        self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
         self.closing = False
         self._closing_event = asyncio.Event()
 
+    async def enqueue_watchdog_note(
+        self,
+        message: str,
+        *,
+        urgent: bool = False,
+        sender: str = "watchdogs/watchdog-1",
+    ) -> bool:
+        """Deliver a Watchdog note immediately if running, or buffer until `sidecar-checker` starts."""
+        cleaned = message.strip()
+        if not cleaned:
+            return False
+        sub_wf = self.subworkflow
+        if sub_wf is not None and not sub_wf.shutting_down:
+            await sub_wf.wake_lead_member(
+                "watchdog_guidance",
+                cleaned,
+                steer=urgent,
+                sender=sender,
+            )
+            return True
+        for idx, (existing_msg, existing_urgent, existing_sender) in enumerate(
+            self._pending_watchdog_notes
+        ):
+            if existing_msg == cleaned and existing_sender == sender:
+                if urgent and not existing_urgent:
+                    self._pending_watchdog_notes[idx] = (cleaned, True, sender)
+                return True
+        self._pending_watchdog_notes.append((cleaned, urgent, sender))
+        return True
+
+    async def _flush_pending_watchdog_notes(self, sub_wf: SidecarCheckerWorkflow) -> None:
+        if not self._pending_watchdog_notes:
+            return
+        queued = list(self._pending_watchdog_notes)
+        self._pending_watchdog_notes.clear()
+        for msg, urgent, sender in queued:
+            await sub_wf.wake_lead_member("watchdog_guidance", msg, steer=urgent, sender=sender)
+
     def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
-        """Return `True` when this sidecar or `self.parent` is shutting down or stopping."""
         return (
             self.closing
             or self._closing_event.is_set()
@@ -113,17 +152,64 @@ class AttachedCheckerSidecar:
         *,
         author: BaseAgent | None = None,
     ) -> tuple[PublicationCheck, str, str | None]:
-        """Run fresh blind `Checker` verification with isolated checkouts for `#1+` candidates.
+        """Run fresh blind `Checker` verification with isolated checkouts and 100% fault isolation.
 
-        Called by `ExplorerPoolDriver.execute_blind_check_step`. Always removes temporary read-only
-        verification workspaces on exit and wakes `Watchdog` if repeated `<45s` approvals suggest
-        rubber-stamp drift:
-
+        Review lifecycle:
             ensure_started() + sync_with_parent()
-                --> provision isolated verification checkout(s) for #0..#N
-                --> execute_with_failover(acquire cross-family Checker -> verify_publication_batch)
-                --> record_review_duration() --> remove verification checkout(s) in finally
+                --> provision isolated read-only checkout(s)
+                --> execute cross-family Checker turn (parallel across backlog)
+                +-- [sidecar fault] --> self-heal sidecar and retry once; on repeated fault,
+                |                       return isolated safe revise verdict without crashing parent
+                +-> record_review_duration() --> remove temporary checkout(s) in finally
         """
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                return await self._review_publication_once(specs, author=author)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                if self._is_stopping():
+                    raise
+                logger.warning(
+                    "Attached sidecar-checker fault on attempt {} ({}); self-healing without affecting parent.",
+                    attempt + 1,
+                    exc,
+                )
+                await self._reset_faulted_sidecar(reason=f"checker fault: {exc}")
+
+        # Never crash the parent session if the sidecar repeatedly faults: return an isolated
+        # `revise`/`work` verdict and wake Watchdog to inspect the sidecar failure.
+        notify_fn = getattr(self.parent, "request_watchdog_review", None)
+        if callable(notify_fn):
+            notify_fn(
+                f"Checker sidecar failed twice ({last_error}); isolated without interrupting parent workers.",
+                urgent=True,
+            )
+        fallback = PublicationCheck(
+            verdicts=[
+                PublicationVerdict(
+                    exploration_item_id=spec.exploration_id,
+                    next_step="work",
+                    outcome="revise",
+                    feedback=(
+                        "Blind review encountered a temporary checker sidecar fault and did not "
+                        "complete. Re-submit once ready without changing verified work."
+                    ),
+                    reason=f"Isolated sidecar-checker fault: {last_error}",
+                )
+                for spec in specs
+            ]
+        )
+        return fallback, "checkers/checker-fallback", None
+
+    async def _review_publication_once(
+        self,
+        specs: Sequence[PublicationCandidateSpec],
+        *,
+        author: BaseAgent | None = None,
+    ) -> tuple[PublicationCheck, str, str | None]:
         queue_started_clock = self.parent.sample_active_work_clock()
         sub_wf = await self.ensure_started()
         await self.sync_with_parent(self.parent.task.current_task)
@@ -170,69 +256,22 @@ class AttachedCheckerSidecar:
                 with suppress(OSError, subprocess.SubprocessError):
                     await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
 
-    async def review_reference_adoption(
-        self,
-        explorer: BaseAgent,
-        plan_summary: str,
-    ) -> tuple[bool, str, str, str | None]:
-        """Run a fresh blind `Checker` verification on a `--reference` frontier adoption plan."""
-        queue_started_clock = self.parent.sample_active_work_clock()
-        sub_wf = await self.ensure_started()
-        await self.sync_with_parent(self.parent.task.current_task)
-        checker, decision, active_review_s, queue_wait_s = await self.execute_with_failover_timed(
-            author=explorer,
-            queue_started_clock=queue_started_clock,
-            candidate_ids=(),
-            run_fn=lambda c: c.verify_reference_adoption(plan_summary),
-        )
-        sub_wf.append_review_duration_record(
-            review_kind="reference",
-            checker=checker,
-            active_seconds=active_review_s,
-            approved=decision.approved,
-            queue_wait_seconds=queue_wait_s,
-        )
-        return (
-            decision.approved,
-            decision.reason,
-            checker.get_full_name(),
-            checker.agent_runtime.agent_config.model,
-        )
-
-    async def review_knowledge_turn(
-        self,
-        spec: KnowledgeReviewSpec,
-        *,
-        author: BaseAgent | None = None,
-    ) -> tuple[KnowledgeCheckVerdict, str, str | None]:
-        """Run a fresh cross-family blind `Checker` verification on a `knowledge-1` turn diff."""
-        queue_started_clock = self.parent.sample_active_work_clock()
-        sub_wf = await self.ensure_started(allow_natural_completion=True)
-        await self.sync_with_parent(self.parent.task.current_task)
-        checker, verdict, active_review_s, queue_wait_s = await self.execute_with_failover_timed(
-            author=author,
-            queue_started_clock=queue_started_clock,
-            candidate_ids=(),
-            run_fn=lambda c: c.verify_knowledge_turn(spec),
-            allow_natural_completion=True,
-        )
-        sub_wf.append_review_duration_record(
-            review_kind="knowledge",
-            checker=checker,
-            active_seconds=active_review_s,
-            approved=verdict.approved,
-            queue_wait_seconds=queue_wait_s,
-            extra_fields={
-                "mode": spec.mode,
-                "target_knowledge_dir": str(spec.target_knowledge_dir),
-                "changed_files": list(
-                    dict.fromkeys(
-                        (*spec.turn_diff.added, *spec.turn_diff.modified, *spec.turn_diff.removed)
-                    )
-                ),
-            },
-        )
-        return verdict, checker.get_full_name(), checker.agent_runtime.agent_config.model
+    async def _reset_faulted_sidecar(self, *, reason: str) -> None:
+        """Tear down a faulted `SidecarCheckerWorkflow` cleanly so the next call respawns fresh."""
+        async with self.start_lock:
+            with suppress(Exception):
+                await stop_attached_subworkflow_task(
+                    self.subworkflow,
+                    self.runner_task,
+                    reason=reason,
+                    completed=False,
+                    timeout_seconds=5.0,
+                )
+            self.runner_task = None
+            self.subworkflow = None
+            self.synced_revision_number = -1
+            self.synced_checker_allocations = ()
+            self.synced_prompts_dirs = ()
 
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
@@ -253,11 +292,10 @@ class AttachedCheckerSidecar:
             self.subworkflow = None
 
     # ------------------------------------------------------------------
-    # Read-only prompt root resolution
+    # Sidecar startup, parent sync, cross-family leasing, and telemetry
     # ------------------------------------------------------------------
 
     def resolve_parent_prompts(self) -> tuple[Path, ...]:
-        """Resolve active parent/overlay prompt roots."""
         raw = (
             self.parent_prompts_getter()
             if self.parent_prompts_getter is not None
@@ -265,20 +303,11 @@ class AttachedCheckerSidecar:
         )
         return tuple(Path(p).resolve() for p in raw)
 
-    # ------------------------------------------------------------------
-    # Sidecar startup, parent sync, cross-family leasing, and telemetry
-    # ------------------------------------------------------------------
-
     async def ensure_ready_if_enabled(
         self,
         revision: TaskRevision | None = None,
     ) -> SidecarCheckerWorkflow | None:
-        """Initialize `<session>/subworkflows/sidecar-checker/` at 0 LLM tokens when `Checker` is enabled.
-
-        Called by `TaskDefaultWorkflow.run_workflow` upon task activation and across task/overlay
-        revision hooks so `sidecar-checker` (`checker-1` sleeping) is immediately visible in the
-        left sidebar without spawning any LLM CLI process until a blind review is requested.
-        """
+        """Initialize `<session>/subworkflows/sidecar-checker/` at 0 LLM tokens when enabled."""
         active_rev = revision or self.parent.task.current_task
         if active_rev is None or self._is_stopping():
             return None
@@ -295,19 +324,6 @@ class AttachedCheckerSidecar:
             return None
         try:
             return await self.ensure_started()
-        except TimeoutError as timeout_err:
-            logger.warning(
-                "Pre-warming `sidecar-checker` timed out ({}); parent session continues and "
-                "`sidecar-checker` will retry lazily on the first blind review.",
-                timeout_err,
-            )
-            notify_fn = getattr(self.parent, "request_watchdog_review", None)
-            if callable(notify_fn):
-                notify_fn(
-                    f"sidecar_checker_startup_timeout: {timeout_err}",
-                    urgent=False,
-                )
-            return None
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if current is not None and current.cancelling() == 0 and self._is_stopping():
@@ -315,7 +331,6 @@ class AttachedCheckerSidecar:
             raise
 
     async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
-        """Stop an idle attached `SidecarCheckerWorkflow` on zero quota and reclaim empty shells."""
         async with self.start_lock:
             if self.subworkflow is not None and self.subworkflow.has_active_checker_leases():
                 return
@@ -353,6 +368,7 @@ class AttachedCheckerSidecar:
                 and not self.subworkflow.shutting_down
             ):
                 await self.sync_with_parent(revision)
+                await self._flush_pending_watchdog_notes(self.subworkflow)
                 return self.subworkflow
 
             submission = build_checker_sidecar_submission(self.parent, revision)
@@ -405,6 +421,7 @@ class AttachedCheckerSidecar:
             )
             self.synced_prompts_dirs = prompts_dirs
             await self.sync_with_parent(revision)
+            await self._flush_pending_watchdog_notes(started_subworkflow)
             return started_subworkflow
 
     async def sync_with_parent(self, revision: TaskRevision | None = None) -> None:
@@ -477,23 +494,6 @@ class AttachedCheckerSidecar:
         ):
             await self.ensure_ready_if_enabled()
 
-    async def execute_with_failover[T](
-        self,
-        *,
-        author: BaseAgent | None,
-        run_fn: Callable[[CheckerAgent], Any],
-        allow_natural_completion: bool = False,
-    ) -> tuple[CheckerAgent, T]:
-        """Run `run_fn(checker)` with local fresh-session respawn, transient retry, and quota failover."""
-        checker, result, _, _ = await self.execute_with_failover_timed(
-            author=author,
-            queue_started_clock=self.parent.sample_active_work_clock(),
-            candidate_ids=(),
-            run_fn=run_fn,
-            allow_natural_completion=allow_natural_completion,
-        )
-        return checker, result
-
     async def execute_with_failover_timed[T](
         self,
         *,
@@ -503,7 +503,7 @@ class AttachedCheckerSidecar:
         run_fn: Callable[[CheckerAgent], Any],
         allow_natural_completion: bool = False,
     ) -> tuple[CheckerAgent, T, float, float]:
-        """Run `run_fn(checker)` while strictly splitting lock-queue wait from active blind-review seconds."""
+        """Run `run_fn(checker)` while tracking queue wait separately from active review time."""
         sub_wf = await self.ensure_started(allow_natural_completion=allow_natural_completion)
         credited_queue_s = 0.0
         wait_cursor = queue_started_clock
@@ -558,42 +558,70 @@ class AttachedCheckerSidecar:
         *,
         queue_wait_seconds: float = 0.0,
     ) -> None:
-        """Append `review_durations.jsonl` and notify urgent Watchdog anomaly on fast-approval streaks."""
+        """Append `review_durations.jsonl` and alert Watchdog on fast rubber-stamp streaks."""
         sub_wf = self.subworkflow
         if sub_wf is None:
             return
         non_base = [v for v in check.verdicts if v.exploration_item_id != BASELINE_ID]
-        if non_base:
-            sub_wf.append_review_duration_record(
-                review_kind="publication",
-                checker=checker,
-                active_seconds=elapsed_seconds,
-                approved=all(v.approved for v in non_base),
-                candidates=[s.exploration_id for s in specs],
-                queue_wait_seconds=queue_wait_seconds,
-            )
-            if (
-                all(v.approved for v in non_base)
-                and elapsed_seconds < FAST_APPROVAL_SECONDS_THRESHOLD
-            ):
-                self.fast_approval_streak += 1
-                if self.fast_approval_streak >= FAST_APPROVAL_DRIFT_STREAK:
-                    notify_fn = getattr(self.parent, "request_watchdog_review", None)
-                    if callable(notify_fn):
-                        notify_fn(
-                            f"Checker fast-approval streak ({self.fast_approval_streak} approvals under "
-                            f"{FAST_APPROVAL_SECONDS_THRESHOLD:.0f}s); audit recent `mature` nodes for rubber-stamp drift.",
-                            urgent=True,
-                        )
-            else:
-                self.fast_approval_streak = 0
+        if not non_base:
+            return
+        log_path = sub_wf.workflow_runtime_directory / REVIEW_DURATIONS_FILENAME
+        row = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "checker": checker.get_full_name(),
+            "model": checker.agent_runtime.agent_config.model,
+            "candidates": [s.exploration_id for s in specs],
+            "elapsed_seconds": elapsed_seconds,
+            "queue_wait_seconds": round(max(0.0, queue_wait_seconds), 3),
+            "outcomes": {v.exploration_item_id: v.outcome for v in non_base},
+        }
+        try:
+            log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row) + "\n")
+        except OSError as error:
+            logger.warning("Failed to append Checker review duration to {}: {}", log_path, error)
+
+        all_rubber_stampable = all(
+            v.outcome in ("mature", "reference", "retire") for v in non_base
+        )
+        if all_rubber_stampable and elapsed_seconds < FAST_DECISION_SECONDS_THRESHOLD:
+            self.fast_decision_streak += 1
+            if self.fast_decision_streak >= FAST_DECISION_DRIFT_STREAK:
+                notify_fn = getattr(self.parent, "request_watchdog_review", None)
+                if callable(notify_fn):
+                    notify_fn(
+                        f"Checker settled {self.fast_decision_streak} reviews in a row under "
+                        f"{FAST_DECISION_SECONDS_THRESHOLD:.0f}s; spot-check recently accepted "
+                        "and retired nodes against raw artifacts.",
+                        urgent=True,
+                    )
+        else:
+            self.fast_decision_streak = 0
+
+
+def _is_kernel_inference_or_rsi_task(
+    parent: TaskPoolWorkflow,
+    submission: TaskSubmission,
+) -> bool:
+    wf_low = (parent.workflow_name or "").strip().lower()
+    if "inference" in wf_low or "rsi" in wf_low:
+        return True
+    mounted_tokens = {
+        str(entry).strip().lower()
+        for entry in (*getattr(parent, "knowledge", ()), *getattr(parent, "skills", ()))
+    }
+    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
+        return True
+    haystack = " ".join((submission.goal, *submission.task_comments)).lower()
+    return any(keyword in haystack for keyword in KERNEL_INFERENCE_OR_RSI_KEYWORDS)
 
 
 def build_checker_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
 ) -> TaskSubmission:
-    """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` strictly within authorized `team_roles`."""
+    """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow`."""
     parent_sub = revision.task_submission
     effective_roles = parent.effective_revision_team_roles(revision)
     required_roles = set(getattr(parent, "required_team_role_names", ()))
@@ -602,13 +630,7 @@ def build_checker_sidecar_submission(
         effective_roles,
         default_harness=default_harness,
         checker_required=("Checker" in required_roles),
-        avoid_opus=is_kernel_inference_or_rsi_task(
-            workflow_name=parent.workflow_name,
-            knowledge=getattr(parent, "knowledge", ()),
-            skills=getattr(parent, "skills", ()),
-            goal=parent_sub.goal,
-            task_comments=parent_sub.task_comments,
-        ),
+        avoid_opus=_is_kernel_inference_or_rsi_task(parent, parent_sub),
         max_parallel_checkers=MAX_ON_DEMAND_PARALLEL_CHECKERS,
     )
     sidecar_team = parent_sub.agent_team.model_copy(

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](README.md) | 简体中文
 
-ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域存放可复用的只读知识包。传入 `--knowledge` 会将指定知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。单场任务运行期间，`sidecar-knowledge-live` 将经实验确认的实证发现以及针对未闭合主瓶颈主动拓荒的一手先验写入 `<output-dir>/<session>/knowledge/`（尚未经本场全量评测的主动拓荒卡片会在第 5 节与第 6 节显式标注），把跨场输入与单场产出清晰隔开；需要跨会话长期复用时，再运行 `sidecar-knowledge-distill` 剥离单场偶然参数并合入目标持久知识包。无论在 `live`、`distill` 还是 `survey` 模式下，`submit_knowledge_turn` 都会在同回合先执行九小节结构、相对链接、第 9 节引用编号范围、字节码自动清理与 15 秒内 `verify_probe.py` 伴随探针的确定性预检，随后对所有实质文件增删改统一交由 `sidecar-checker` 在零历史上下文中独立盲审，未通过时 1 ms 内从内存快照无损回滚。
+ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域存放可复用的只读知识包。传入 `--knowledge` 会将指定知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。单场任务运行期间，`sidecar-knowledge-live` 将经实验确认的实证发现以及针对未闭合主瓶颈主动拓荒的一手先验写入 `<output-dir>/<session>/knowledge/`（尚未经本场全量评测的主动拓荒卡片会在第 5 节与第 6 节显式标注），把跨场输入与单场产出清晰隔开；需要跨会话长期复用时，再运行 `sidecar-knowledge-distill` 剥离单场偶然参数并合入目标持久知识包。无论在 `live`、`distill` 还是 `survey` 模式下，`submit_knowledge_turn` 都会在同回合先执行九小节格式、相对链接、第 9 节引用编号范围、零字节码残留与 15 秒内 `verify_probe.py` 伴随探针的确定性预检，随后对所有实质文件增删改统一交由 `sidecar-checker` 在零历史上下文中独立盲审，未通过时 1 ms 内从内存快照无损回滚。
 
 每篇知识卡片都将第 5 节的受限实验出处（如实记录测出数据的具体硬件型号、软件版本与负载分布）同标题及第 3、4 节的参数化核心机理、第 2 与第 6 节的三层适用边界（跨平台与跨框架通用不变量层、换平台或换规模时需重标定的参数层、特定厂商驱动或版本专属约束层）清晰分开。一线角色将一切知识条目当作绑定前提的可证伪先验假设：即使第 5 节数据测自其他厂商硬件，只要第一层通用不变量命中当前主瓶颈，就会代入本机参数在当前源码上跑 15 秒内本地探针验证；遇到前人记录的负面死路时，只要当初导致失败的物理前提已经改变，就会重新用秒级探针检验突破，并在实验推翻旧结论时记录一手反证，交由 `Knowledge`（`knowledge-1`）原地修订或删除过时卡片。
 
@@ -71,7 +71,7 @@ local/knowledge/inference/
 | 文档公开 + 配套本地私有叠加 | `knowledge/<pkg>/<cat>/<slug>.md` + `local/knowledge/<pkg>/<cat>/<slug>/` | 无需建 `index.md` 或分叉公开 `.md`，直接在 `local/knowledge/<pkg>/<cat>/<slug>/` 放置 `local_code_refs.md` 或私有探针；自动合并快照至 `runtime/knowledge/` 并标注本地私有，公开 Git 仓零触碰 |
 | 场内实时知识与提纯 | `<session>/knowledge/<cat>/<slug>{.md,/}` | `sidecar-knowledge-live` 在 `code_refs.md` 记录本场成熟节点相对路径、符号与提交或树指纹；`sidecar-knowledge-distill` 按目标公私作用域自动对齐校验规则 |
 
-`validate_knowledge_tree` 与 `validate_companion_overlay_tree` 会在 3 ms 内完成目录树与本地叠加层校验，并一次聚合返回整棵树的全部结构问题。九个二级小节必须非空，正文独立 `[k]` 标引须落在第 9 节编号范围内（不误杀数组、张量或量子比特下标列表），包内相对链接必须指向真实非软链接文件，且每个配套目录或本地叠加目录都对应已收录的 `<slug>.md` 卡片；文风可读性交由正向引导与 `sidecar-checker` 语义把关。提交知识回合时，`verify_knowledge_turn_precheck` 会自动清理字节码残留、解析配套 Python 语法、按 `FORERSI_PROBE_PYTHON` 或任务虚拟环境解析 Python 解释器，并以 `-B` 按内容摘要单次执行本次涉及的 `verify_probe.py` 探针脚本。
+`validate_knowledge_tree` 与 `validate_companion_overlay_tree` 会在 3 ms 内完成目录树与本地叠加层校验。九个二级小节必须非空，正文不含双星号粗体墙与行内反引号胶囊串，正文 `[k]` 标引须落在第 9 节编号范围内，包内相对链接必须指向真实非软链接文件，且每个配套目录或本地叠加目录都对应已收录的 `<slug>.md` 卡片。提交知识回合时，`verify_knowledge_turn_precheck` 还会核验目录内无字节码残留、解析配套 Python 语法，并以 `python3 -B` 在 15 秒时限内执行本次涉及的 `verify_probe.py` 探针脚本。
 
 ## 挂载知识包与子专题切片
 

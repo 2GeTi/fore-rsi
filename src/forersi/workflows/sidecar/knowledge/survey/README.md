@@ -5,20 +5,22 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-survey`
 
-`sidecar-knowledge-survey` runs a one-shot two-stage deep survey to synthesize multi-source external research into a verified nine-section knowledge package and exit `COMPLETED`.
+`sidecar-knowledge-survey` runs a one-shot two-stage deep survey that synthesizes external specifications, repositories, and full-text papers into a nine-section knowledge package and exits `COMPLETED`.
 
-## Launch
+## Quick start
+
+Survey external sources into a local knowledge package:
 
 ```bash
 forersi run --workflow sidecar-knowledge-survey \
   --task "Survey speculative decoding and paged KV-cache kernels into local/knowledge/inference"
 ```
 
-In structured YAML or JSON task files, set `output_dir: local/knowledge/inference` explicitly so target package resolution stays deterministic without free-text path parsing.
+In structured YAML or JSON task files, set `output_dir: local/knowledge/inference` so target package resolution stays deterministic.
 
 ## Two-stage pipeline
 
-`knowledge-1` mounts `general/research-and-learning` by default to anchor domain study on conservation-law mental models, cross-disciplinary isomorphisms, and severe falsification probes:
+`knowledge-1` mounts `general/research-and-learning` by default and rotates cleanly at the two-compaction 55% context watermark:
 
-1. `SURVEY_AND_SCREEN`: Pulls official manuals and full-text papers under `cache/literature/` alongside shallow-cloned open-source repositories and failure-boundary Issues or PRs under `cache/repos/`, auditing weak-baseline inflation and planning local verification probes under 15 seconds.
-2. `AUTHOR_KNOWLEDGE`: Runs those local verification probes (`python3 -B`, pairing forward checks with boundary counterexamples) and authors atomic nine-section `<category>/<slug>.md` cards inside the target writable knowledge directory (placing source coordinates in `code_refs.md` and companion modules or `verify_probe.py` probes in `./<slug>/`, with zero-fork `local/knowledge/` overlays supported). Revises or deletes disproved cards at write time, cleans bytecode residue and runs deterministic nine-section, link, citation-range, and 15-second probe pre-checks, and routes substantive file changes through `sidecar-checker` with sub-millisecond memory rollback on rejection.
+1. `SURVEY_AND_SCREEN`: Pulls official tutorials, specifications, and full-text papers into `cache/literature/` alongside shallow-cloned repositories and failure-boundary issues in `cache/repos/`. Audits weak-baseline inflation and paper-versus-code discrepancies.
+2. `AUTHOR_KNOWLEDGE`: Queries `search_knowledge` to merge, revise, retire, or author nine-section cards inside the private draft workspace, splitting directories past 30 to 50 cards into subtopics. Rebuilds recursive `index.md` files, verifies path and relative-link safety, and publishes atomically.

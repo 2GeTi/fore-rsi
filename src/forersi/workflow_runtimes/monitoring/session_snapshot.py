@@ -1,0 +1,943 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Single read-only SQLite and disk snapshot view shared by Watchdog, Checker, Coordinator, and TUI.
+
+Replaces the four legacy duplicate monitors (`host_pulse`, `activity_pulse`, `session_monitor`,
+`status_header`) with one thin WAL-token-cached view free of bash-slice regexes and heuristic
+counters, aggregating both the target session and its attached `subworkflows/*` seats.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import subprocess
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from statistics import median
+from time import monotonic
+from typing import TYPE_CHECKING
+
+from forersi.agent_runtimes.usage.saved_transcript import (
+    count_member_tool_breakdown,
+    count_member_tool_calls,
+)
+from forersi.agent_runtimes.usage.summary import (
+    SessionUsageSummary,
+    collect_session_usage,
+    format_token_count,
+    format_usd,
+)
+from forersi.agent_runtimes.usage.transcript_heritage import (
+    format_transcript_file_stats,
+    materialize_transcript_text_view,
+)
+from forersi.config import WorkflowConfig
+from forersi.reporting import BASELINE_ID
+from forersi.sessions.location import is_foreign_os_path, read_session_workflow_record
+from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.evaluation.report import (
+    PRIVATE_EVAL_CONTAINER_NAME,
+    resolve_existing_private_eval_directory,
+)
+from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    SETTLED_EXPLORATION_STATUSES,
+    DatabaseCommitToken,
+    ExplorationItem,
+    ExplorationPool,
+    database_commit_token,
+    is_unprobed_draft_retirement,
+)
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+__all__ = [
+    "READ_TOOL_TOKENS",
+    "MemberSnapshot",
+    "NodeSnapshot",
+    "SessionMonitor",
+    "SessionSnapshot",
+    "build_checker_header",
+    "build_monitored_session_context",
+    "build_session_overview",
+    "build_status_header",
+    "capture_session_snapshot",
+    "collect_session_telemetry_metrics",
+    "collect_target_accessible_directories",
+    "compute_touched_file_line_deltas",
+    "count_member_tool_breakdown",
+    "count_member_tool_calls",
+    "extract_dead_end_triples",
+    "filter_non_report_primary_paths",
+    "format_session_snapshot",
+    "read_agent_state_rows",
+    "read_pool_items_safe",
+    "resolve_cache_subdirs",
+    "resolve_monitored_session_target",
+    "write_workflow_telemetry_summary",
+]
+
+WORKFLOW_TELEMETRY_SUMMARY_FILENAME = "telemetry_summary.json"
+READ_TOOL_TOKENS: frozenset[str] = frozenset(
+    {
+        "read",
+        "read_file",
+        "grep",
+        "rg",
+        "glob",
+        "find",
+        "find_by_name",
+        "grep_search",
+        "ls",
+        "list_dir",
+        "search",
+        "view",
+        "view_file",
+        "inspect",
+    }
+)
+DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
+    {"experiment_report.md", "exploration_map.md", "frontier_brief.md", "record.md", "report.md"}
+)
+_MAX_POOL_CACHE = 64
+_POOL_CACHE_LOCK = threading.Lock()
+_POOL_CACHE: OrderedDict[Path, tuple[DatabaseCommitToken, tuple[ExplorationItem, ...]]] = (
+    OrderedDict()
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MemberSnapshot:
+    """Thin factual row for one seat loaded from `runtime/agent_states.json` or `subworkflows/*`."""
+
+    member: str
+    role: str
+    state: str
+    step: str
+    item_ids: tuple[str, ...]
+    turn_started_at_seconds: float | None = None
+    transcript_path: str = ""
+    tool_calls: int = 0
+    model: str = ""
+    effort: str = ""
+    subworkflow: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class NodeSnapshot:
+    """Thin factual row for one exploration node loaded from `explorations/lineage.sqlite3`."""
+
+    exploration_id: str
+    name: str
+    status: str
+    parent_ids: tuple[str, ...]
+    metrics: tuple[tuple[str, float | None, str], ...]
+    code_workspace_path: str = ""
+    checker_name: str = ""
+    branch_stop_reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSnapshot:
+    """Unified read-only SQLite + disk snapshot shared by Watchdog, Checker, Coordinator, and TUI."""
+
+    session_directory: Path
+    session_name: str
+    exists: bool
+    state: str
+    workflow_spec: str
+    stop_reason: str
+    baseline_settled: bool
+    nodes: tuple[NodeSnapshot, ...]
+    members: tuple[MemberSnapshot, ...]
+    usage: SessionUsageSummary
+    eval_workers_dir: Path | None
+    private_eval_dir: Path | None
+    checker_review_history_dir: Path | None
+    session_knowledge_dir: Path | None
+    watchdog_reports_count: int
+    settled_node_p50_seconds: float = 0.0
+    hardware_settled_items: int = 0
+    active_workflow_status: str | None = None
+    active_workflow_dir: str | None = None
+    active_workflow_error: str | None = None
+    pool_read_error: str = ""
+
+    @property
+    def total_items(self) -> int:
+        return len(self.nodes)
+
+    @property
+    def total_nodes(self) -> int:
+        return len(self.nodes)
+
+    @property
+    def mature_nodes(self) -> tuple[NodeSnapshot, ...]:
+        return tuple(n for n in self.nodes if n.status == "mature")
+
+    @property
+    def reference_nodes(self) -> tuple[NodeSnapshot, ...]:
+        return tuple(n for n in self.nodes if n.status == "reference")
+
+    @property
+    def mature_items(self) -> int:
+        return len(self.mature_nodes)
+
+    @property
+    def settled_nodes(self) -> tuple[NodeSnapshot, ...]:
+        return tuple(n for n in self.nodes if n.status in SETTLED_EXPLORATION_STATUSES)
+
+    @property
+    def settled_items(self) -> int:
+        return len(self.settled_nodes)
+
+    @property
+    def active_nodes(self) -> tuple[NodeSnapshot, ...]:
+        return tuple(n for n in self.nodes if n.status not in SETTLED_EXPLORATION_STATUSES)
+
+    @property
+    def live_running_agents(self) -> int:
+        return sum(1 for m in self.members if m.state == "running")
+
+    def to_dict(self) -> dict[str, object]:
+        data = asdict(self)
+        data["session_directory"] = str(self.session_directory)
+        return data
+
+
+def read_pool_items_safe(session_directory: Path) -> list[ExplorationItem]:
+    """Read `ExplorationItem` rows from SQLite using a WAL-token cache without raising on locks."""
+    resolved = session_directory.resolve()
+    db_path = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    if not db_path.is_file():
+        return []
+    token = database_commit_token(db_path)
+    if token is not None:
+        with _POOL_CACHE_LOCK:
+            cached = _POOL_CACHE.get(db_path)
+            if cached is not None and cached[0] == token:
+                _POOL_CACHE.move_to_end(db_path)
+                return list(cached[1])
+    try:
+        items = tuple(ExplorationPool(resolved, read_only=True).list())
+    except (OSError, sqlite3.Error, ValueError):
+        return []
+    if token is not None:
+        with _POOL_CACHE_LOCK:
+            _POOL_CACHE[db_path] = (token, items)
+            _POOL_CACHE.move_to_end(db_path)
+            while len(_POOL_CACHE) > _MAX_POOL_CACHE:
+                _POOL_CACHE.popitem(last=False)
+    return list(items)
+
+
+def _read_single_agent_states_file(
+    states_file: Path,
+    *,
+    subworkflow: str = "",
+) -> list[dict[str, object]]:
+    """Read and normalize rows from one `agent_states.json`, always populating `member`."""
+    if not states_file.is_file():
+        return []
+    rows: list[dict[str, object]] = []
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        payload = json.loads(states_file.read_text(encoding="utf-8"))
+        raw_members = payload.get("members") if isinstance(payload, dict) else None
+        if not isinstance(raw_members, list):
+            return []
+        for entry in raw_members:
+            if not isinstance(entry, dict):
+                continue
+            wg = str(entry.get("workgroup") or "").strip()
+            ag = str(entry.get("agent") or "").strip()
+            full = str(entry.get("member") or (f"{wg}/{ag}" if wg and ag else ag)).strip()
+            if not full:
+                continue
+            normalized = dict(entry)
+            normalized["member"] = full
+            if subworkflow and not normalized.get("subworkflow"):
+                normalized["subworkflow"] = subworkflow
+            rows.append(normalized)
+    return rows
+
+
+def read_agent_state_rows(
+    session_directory: Path,
+    *,
+    include_subworkflows: bool = True,
+) -> list[dict[str, object]]:
+    """Read live seat rows across `<session>/runtime/agent_states.json` and `subworkflows/*`."""
+    resolved = session_directory.resolve()
+    rows = _read_single_agent_states_file(
+        resolved / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+    )
+    if include_subworkflows:
+        sub_root = resolved / "subworkflows"
+        if sub_root.is_dir():
+            for child in sorted(sub_root.iterdir()):
+                if not child.is_dir():
+                    continue
+                sub_rows = _read_single_agent_states_file(
+                    child / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json",
+                    subworkflow=child.name,
+                )
+                rows.extend(sub_rows)
+    return rows
+
+
+def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
+    """Capture one WAL-cached read-only snapshot directly from SQLite and runtime JSON files."""
+    resolved = session_directory.resolve()
+    if not resolved.is_dir():
+        return SessionSnapshot(
+            session_directory=resolved,
+            session_name=resolved.name,
+            exists=False,
+            state="missing",
+            workflow_spec="",
+            stop_reason="",
+            baseline_settled=False,
+            nodes=(),
+            members=(),
+            usage=SessionUsageSummary(),
+            eval_workers_dir=None,
+            private_eval_dir=None,
+            checker_review_history_dir=None,
+            session_knowledge_dir=None,
+            watchdog_reports_count=0,
+        )
+
+    rec = read_session_workflow_record(resolved) or {}
+    state = str(rec.get("state") or "unknown")
+    workflow_spec = str(rec.get("workflow_spec") or rec.get("workflow_name") or "").strip()
+    stop_reason = str(rec.get("stop_reason") or "")
+
+    active_wf_status: str | None = None
+    active_wf_dir: str | None = None
+    active_wf_err: str | None = None
+    active_wf_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
+    if active_wf_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            raw_aw = json.loads(active_wf_file.read_text(encoding="utf-8"))
+            if isinstance(raw_aw, dict):
+                active_wf_status = str(raw_aw.get("status") or "").strip() or None
+                active_wf_dir = str(raw_aw.get("workflow_dir") or "").strip() or None
+                active_wf_err = str(raw_aw.get("error") or "").strip() or None
+
+    pool_error = ""
+    items: list[ExplorationItem] = []
+    db_path = resolved / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    if db_path.is_file():
+        items = read_pool_items_safe(resolved)
+        if not items:
+            try:
+                ExplorationPool(resolved, read_only=True).list()
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                pool_error = str(exc)
+
+    nodes: list[NodeSnapshot] = []
+    baseline_settled = False
+    for it in items:
+        eid = (it.exploration_id or "").strip()
+        if not eid:
+            continue
+        metrics_list = [
+            (m.condition or m.metric or "metric", m.value, m.status) for m in it.measurements
+        ]
+        if not metrics_list and it.experiment_results:
+            for rec in it.experiment_results:
+                for mk, mv in rec.metrics.items():
+                    metrics_list.append((f"{rec.label}:{mk}" if rec.label else mk, mv, "valid"))
+        metrics_tuple = tuple(metrics_list)
+        if eid == BASELINE_ID and (
+            it.status in SETTLED_EXPLORATION_STATUSES
+            or bool(it.experiment_results)
+            or any(
+                m.status in ("valid", "reference") and m.value is not None for m in it.measurements
+            )
+        ):
+            baseline_settled = True
+        nodes.append(
+            NodeSnapshot(
+                exploration_id=eid,
+                name=it.name,
+                status=it.status,
+                parent_ids=tuple(it.parent_exploration_ids),
+                metrics=metrics_tuple,
+                code_workspace_path=it.code_workspace_path or "",
+                checker_name=str(it.checker_name or "").strip(),
+                branch_stop_reason=str(it.branch_stop_reason or "").strip(),
+            )
+        )
+
+    members: list[MemberSnapshot] = []
+    for row in read_agent_state_rows(resolved, include_subworkflows=True):
+        full = str(row.get("member") or "").strip()
+        if not full:
+            continue
+        raw_ids = row.get("item_ids")
+        item_ids = (
+            tuple(str(cid).strip() for cid in raw_ids if str(cid).strip())
+            if isinstance(raw_ids, list)
+            else ()
+        )
+        raw_ts = row.get("turn_started_at_seconds")
+        turn_ts = (
+            float(raw_ts)
+            if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool)
+            else None
+        )
+        raw_tools = row.get("tool_calls")
+        tool_calls = (
+            int(raw_tools) if isinstance(raw_tools, int) and not isinstance(raw_tools, bool) else 0
+        )
+        members.append(
+            MemberSnapshot(
+                member=full,
+                role=str(row.get("role") or "").strip(),
+                state=str(row.get("state") or "unknown").strip(),
+                step=str(row.get("step") or "").strip(),
+                item_ids=item_ids,
+                turn_started_at_seconds=turn_ts,
+                transcript_path=str(row.get("transcript_path") or "").strip(),
+                tool_calls=tool_calls,
+                model=str(row.get("model") or "").strip(),
+                effort=str(row.get("effort") or "").strip(),
+                subworkflow=str(row.get("subworkflow") or "").strip(),
+            )
+        )
+
+    usage = collect_session_usage(resolved)
+    runtime_dir = resolved / WorkflowConfig.RUNTIME_DIR_NAME
+    eval_workers = runtime_dir / "eval" / "workers"
+    private_eval = resolve_existing_private_eval_directory(resolved)
+    checker_hist = (
+        resolved
+        / "subworkflows"
+        / "sidecar-checker"
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "review_history"
+    )
+    kb_dir = resolved / "knowledge"
+    wd_count = len(WatchdogReports(resolved).published_names())
+
+    med_dur, _ = summarize_full_evaluation_durations(items)
+    hw_settled = sum(
+        1
+        for it in items
+        if it.exploration_id != BASELINE_ID
+        and it.reused_from is None
+        and it.status in SETTLED_EXPLORATION_STATUSES
+        and not is_unprobed_draft_retirement(it)
+    )
+    return SessionSnapshot(
+        session_directory=resolved,
+        session_name=resolved.name,
+        exists=True,
+        state=state,
+        workflow_spec=workflow_spec,
+        stop_reason=stop_reason,
+        baseline_settled=baseline_settled,
+        nodes=tuple(nodes),
+        members=tuple(members),
+        usage=usage,
+        eval_workers_dir=eval_workers.resolve() if eval_workers.is_dir() else None,
+        private_eval_dir=private_eval,
+        checker_review_history_dir=checker_hist.resolve() if checker_hist.is_dir() else None,
+        session_knowledge_dir=kb_dir.resolve() if kb_dir.is_dir() else None,
+        watchdog_reports_count=wd_count,
+        settled_node_p50_seconds=med_dur or 0.0,
+        hardware_settled_items=hw_settled,
+        active_workflow_status=active_wf_status,
+        active_workflow_dir=active_wf_dir,
+        active_workflow_error=active_wf_err,
+        pool_read_error=pool_error,
+    )
+
+
+def format_session_snapshot(
+    snapshot: SessionSnapshot,
+    *,
+    include_spend: bool = True,
+    focus_node_ids: Sequence[str] = (),
+    verification_workspaces: Mapping[str, Path] | None = None,
+    transcript_text_view_dir: Path | None = None,
+) -> str:
+    """Render a compact 1-2 KB pure-fact index for Watchdog, Checker, Coordinator, and TUI."""
+    lines: list[str] = [
+        f"Session `{snapshot.session_name}` (`{snapshot.session_directory}`): "
+        f"state={snapshot.state}, workflow={snapshot.workflow_spec or 'unknown'}, "
+        f"baseline_#0={'settled' if snapshot.baseline_settled else 'pending'}, "
+        f"nodes={snapshot.total_nodes} (mature={len(snapshot.mature_nodes)}, "
+        f"reference={len(snapshot.reference_nodes)}, "
+        f"active={len(snapshot.active_nodes)})."
+    ]
+    if include_spend:
+        total = snapshot.usage.total
+        lines.append(
+            f"Spend: {format_usd(total.cost_usd)} ({format_token_count(total.total_tokens)} tok, "
+            f"active={round(snapshot.usage.active_seconds or 0.0)}s)."
+        )
+    if snapshot.pool_read_error:
+        lines.append(f"SQLite pool warning: {snapshot.pool_read_error}")
+    if snapshot.eval_workers_dir is not None:
+        lines.append(f"Eval workers dir: `{snapshot.eval_workers_dir}`")
+    if snapshot.private_eval_dir is not None:
+        lines.append(f"Private holdout eval dir (restricted): `{snapshot.private_eval_dir}`")
+    exploration_map_path = (
+        snapshot.session_directory / "explorations" / "exploration_map.md"
+    ).resolve()
+    if exploration_map_path.is_file():
+        lines.append(f"Global exploration map (full DAG & slice table): `{exploration_map_path}`")
+    if snapshot.checker_review_history_dir is not None:
+        lines.append(f"Checker verdict history dir: `{snapshot.checker_review_history_dir}`")
+    if snapshot.session_knowledge_dir is not None:
+        lines.append(f"Session knowledge dir: `{snapshot.session_knowledge_dir}`")
+
+    live_members = [m for m in snapshot.members if m.state != "retired"]
+    if live_members:
+        lines.append("Seats:")
+        for m in live_members[:24]:
+            item_clause = f" items=[{','.join('#' + i for i in m.item_ids)}]" if m.item_ids else ""
+            step_clause = f" step={m.step}" if m.step else ""
+            sub_clause = f" [{m.subworkflow}]" if m.subworkflow else ""
+            tx_clause = ""
+            if m.transcript_path:
+                tx_file = Path(m.transcript_path)
+                if transcript_text_view_dir is not None and tx_file.is_file():
+                    text_view, full_raw = materialize_transcript_text_view(
+                        tx_file,
+                        output_dir=transcript_text_view_dir,
+                        stem_hint=f"{snapshot.session_name}_{m.member}",
+                    )
+                    full_stats = format_transcript_file_stats(full_raw)
+                    if text_view is not None and text_view.is_file():
+                        text_stats = format_transcript_file_stats(text_view)
+                        tx_clause = (
+                            f" text=`{text_view}` {text_stats} "
+                            f"full=`{full_raw}` {full_stats}"
+                        )
+                    else:
+                        tx_clause = f" transcript=`{full_raw}` {full_stats}"
+                else:
+                    tx_clause = f" transcript=`{m.transcript_path}`"
+            lines.append(
+                f"  - {m.member}{sub_clause} ({m.role or 'seat'}, {m.state}{step_clause}"
+                f"{item_clause}, tools={m.tool_calls}{tx_clause})"
+            )
+
+    focus_set = {cid.strip().lstrip("#") for cid in focus_node_ids if cid.strip()}
+    nodes_to_show: list[NodeSnapshot] = []
+    seen_ids: set[str] = set()
+    for node in snapshot.nodes:
+        if (
+            node.exploration_id == BASELINE_ID
+            or node.exploration_id in focus_set
+            or node.status in ("mature", "reference")
+        ):
+            nodes_to_show.append(node)
+            seen_ids.add(node.exploration_id)
+    non_mature_added = 0
+    for node in reversed(snapshot.nodes):
+        if non_mature_added >= 10:
+            break
+        if node.exploration_id not in seen_ids:
+            nodes_to_show.append(node)
+            seen_ids.add(node.exploration_id)
+            non_mature_added += 1
+    if nodes_to_show:
+        omitted = max(0, len(snapshot.nodes) - len(nodes_to_show))
+        header = (
+            f"Key nodes (all mature + active/recent; {omitted} older non-mature in exploration_map.md):"
+            if omitted > 0
+            else "Key nodes:"
+        )
+        lines.append(header)
+        for node in nodes_to_show:
+            parents = ",".join(f"#{p}" for p in node.parent_ids) if node.parent_ids else "root"
+            metric_parts = [
+                f"{k}={v:g}({st})" if v is not None else f"{k}={st}"
+                for k, v, st in node.metrics[:6]
+            ]
+            metrics_txt = ", ".join(metric_parts) if metric_parts else "no metrics"
+            ws = (
+                str(verification_workspaces[node.exploration_id])
+                if verification_workspaces and node.exploration_id in verification_workspaces
+                else node.code_workspace_path
+            )
+            ws_clause = f" ws=`{ws}`" if ws else ""
+            chk_clause = f" checker={node.checker_name}" if node.checker_name else ""
+            stop_clause = f" note={node.branch_stop_reason[:80]}" if node.branch_stop_reason else ""
+            lines.append(
+                f"  - #{node.exploration_id} {node.name} [{node.status}] <- {parents} | "
+                f"{metrics_txt}{chk_clause}{stop_clause}{ws_clause}"
+            )
+    return "\n".join(lines)
+
+
+def build_status_header(
+    session_directory: Path,
+    *,
+    candidate_ids: Sequence[str] = (),
+    include_spend: bool = True,
+    verification_workspaces: Mapping[str, Path] | None = None,
+    first_lap_summary: Mapping[str, object] | None = None,
+    **_unused: object,
+) -> str:
+    """Thin entry point projecting `capture_session_snapshot` into a compact factual header."""
+    text = format_session_snapshot(
+        capture_session_snapshot(session_directory),
+        include_spend=include_spend,
+        focus_node_ids=candidate_ids,
+        verification_workspaces=verification_workspaces,
+    )
+    summary_file = (
+        session_directory.resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / WORKFLOW_TELEMETRY_SUMMARY_FILENAME
+    )
+    if summary_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            raw_summary = json.loads(summary_file.read_text(encoding="utf-8"))
+            raw_lines = raw_summary.get("summary_lines") if isinstance(raw_summary, dict) else None
+            if isinstance(raw_lines, list):
+                extra_lines = [str(line).strip() for line in raw_lines if str(line).strip()]
+                if extra_lines:
+                    text = f"{text}\n" + "\n".join(f"- {line}" for line in extra_lines)
+    if isinstance(first_lap_summary, Mapping) and first_lap_summary:
+        on_new = first_lap_summary.get("slots_on_active_workflow", 0)
+        on_old = first_lap_summary.get("slots_pinned_to_legacy_workflow", 0)
+        mech = str(first_lap_summary.get("target_mechanism") or "").strip()
+        text = (
+            f"{text}\nWorkflow-switch first-lap: {on_new} slot(s) on new workflow, "
+            f"{on_old} on prior workflow ({mech})."
+        )
+    return text
+
+
+def build_checker_header(
+    session_directory: Path,
+    *,
+    candidate_ids: Sequence[str] = (),
+    verification_workspaces: Mapping[str, Path] | None = None,
+) -> str:
+    """Spend-free factual snapshot header for blind Checker turns."""
+    return build_status_header(
+        session_directory,
+        candidate_ids=candidate_ids,
+        include_spend=False,
+        verification_workspaces=verification_workspaces,
+    )
+
+
+def build_session_overview(workflow: BaseWorkflow) -> str:
+    """Render a concise factual overview of `workflow.session_directory` for Coordinator."""
+    return format_session_snapshot(capture_session_snapshot(workflow.session_directory))
+
+
+def collect_session_telemetry_metrics(session_directory: Path) -> dict[str, int | float | str]:
+    """Return flat numeric counters derived directly from `capture_session_snapshot`."""
+    snap = capture_session_snapshot(session_directory)
+    return {
+        "state": snap.state,
+        "nodes_total": snap.total_nodes,
+        "mature_nodes": snap.mature_items,
+        "settled_nodes": snap.settled_items,
+        "active_nodes": len(snap.active_nodes),
+        "baseline_settled": int(snap.baseline_settled),
+        "live_running_agents": snap.live_running_agents,
+        "elapsed_seconds": round(snap.usage.active_seconds or 0.0),
+        "total_cost_usd": round(snap.usage.total.cost_usd, 6),
+        "total_tokens": snap.usage.total.total_tokens,
+        "uses_eval_pool": int(snap.eval_workers_dir is not None or snap.total_nodes > 0),
+        "formal_evaluations": sum(
+            1 for n in snap.nodes if any(st == "valid" for _, _, st in n.metrics)
+        ),
+        "off_node_spend_share_pct": 0.0,
+    }
+
+
+def write_workflow_telemetry_summary(
+    session_directory: Path,
+    summary_lines: Sequence[str],
+    *,
+    uses_experimenter: bool = False,
+) -> Path:
+    """Write lightweight `<session>/runtime/workflow/telemetry_summary.json`."""
+    out_dir = (
+        session_directory.resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    )
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = out_dir / WORKFLOW_TELEMETRY_SUMMARY_FILENAME
+    payload = {
+        "uses_experimenter": bool(uses_experimenter),
+        "summary_lines": [str(line) for line in summary_lines if str(line).strip()],
+    }
+    write_private_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return target
+
+
+def build_monitored_session_context(
+    output_dir: Path,
+    session_ref: str,
+) -> dict[str, object] | None:
+    """Build a compact JSON-serializable snapshot dictionary for a monitored session."""
+    _, _, session_dir = resolve_monitored_session_target(output_dir, session_ref)
+    snap = capture_session_snapshot(session_dir)
+    if not snap.exists:
+        return None
+    return snap.to_dict()
+
+
+class SessionMonitor:
+    """Minimal zero-LLM watcher over session directories backed solely by `capture_session_snapshot`."""
+
+    def __init__(self, output_dir: Path) -> None:
+        self.output_dir = output_dir.resolve()
+
+    def snapshot(self, session_ref: str | None) -> SessionSnapshot | None:
+        if not session_ref or not session_ref.strip():
+            return None
+        _, _, session_dir = resolve_monitored_session_target(self.output_dir, session_ref.strip())
+        return capture_session_snapshot(session_dir)
+
+    async def snapshot_async(self, session_ref: str | None) -> SessionSnapshot | None:
+        if not session_ref or not session_ref.strip():
+            return None
+        return await asyncio.to_thread(self.snapshot, session_ref)
+
+    async def wait_for_wakeup(
+        self,
+        session_ref: str | None,
+        *,
+        extra_session_refs: Sequence[str] = (),
+        timeout_seconds: float | None = None,
+        wake_after_events: int = 1,
+        interrupt_event: asyncio.Event | None = None,
+        on_poll: Callable[[], None] | None = None,
+        **_unused: object,
+    ) -> tuple[SessionSnapshot | None, list[str]]:
+        """Sleep at 0 tokens until settled progress, terminal exit, interrupt, or timeout."""
+        targets = [r.strip() for r in (session_ref, *extra_session_refs) if r and r.strip()]
+        baselines: dict[str, SessionSnapshot] = {}
+        primary: SessionSnapshot | None = None
+        for ref in targets:
+            snap = await self.snapshot_async(ref)
+            if snap is not None:
+                if primary is None:
+                    primary = snap
+                baselines[ref] = snap
+
+        deadline = monotonic() + float(timeout_seconds) if timeout_seconds is not None else None
+        event_target = max(1, int(wake_after_events))
+        while True:
+            if interrupt_event is not None and interrupt_event.is_set():
+                return primary, ["operator_or_stop_signal"]
+            if callable(on_poll):
+                on_poll()
+            for ref in targets:
+                cur = await self.snapshot_async(ref)
+                if cur is None:
+                    continue
+                if ref == (session_ref or "").strip():
+                    primary = cur
+                base = baselines.get(ref)
+                if base is None:
+                    baselines[ref] = cur
+                    continue
+                if cur.active_workflow_status in ("rolled_back", "rejected") and (
+                    cur.active_workflow_status != base.active_workflow_status
+                ):
+                    return primary, [f"overlay_{cur.active_workflow_status}"]
+                if base.state == "running" and cur.state != "running":
+                    return primary, [f"inner_session_{cur.state}"]
+                if not base.baseline_settled and cur.baseline_settled:
+                    return primary, ["baseline_settled"]
+                if cur.settled_items - base.settled_items >= event_target:
+                    return primary, ["inner_progress_advanced"]
+                if cur.watchdog_reports_count > base.watchdog_reports_count:
+                    return primary, ["inner_watchdog_report_published"]
+            if deadline is not None and monotonic() >= deadline:
+                return primary, ["scheduled_check_window"]
+            sleep_for = 1.0 if deadline is None else min(1.0, max(0.05, deadline - monotonic()))
+            if interrupt_event is not None:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(interrupt_event.wait(), timeout=sleep_for)
+            else:
+                await asyncio.sleep(sleep_for)
+
+
+def resolve_monitored_session_target(output_dir: Path, session_ref: str) -> tuple[str, Path, Path]:
+    """Resolve `session_ref` (session name or directory path) into `(name, parent_dir, resolved_dir)`."""
+    cleaned = session_ref.strip()
+    raw_path = Path(cleaned).expanduser()
+    if raw_path.is_absolute() or "/" in cleaned or "\\" in cleaned:
+        resolved = raw_path.resolve()
+        return resolved.name, resolved.parent, resolved
+    root = output_dir.resolve()
+    resolved = (root / cleaned).resolve()
+    return cleaned, root, resolved
+
+
+def collect_target_accessible_directories(
+    target_dir: Path | None,
+    *,
+    pool: ExplorationPool | None = None,
+    exclude_private_eval: bool = False,
+    include_private_eval: bool = False,
+) -> tuple[Path, ...]:
+    """Collect safe readable directories inside `target_dir`, skipping foreign-OS paths and optionally isolating `private_eval`."""
+    if target_dir is None or not target_dir.is_dir():
+        return ()
+    resolved_target = target_dir.resolve()
+    legacy_private = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval"
+    dirs: list[Path] = []
+    if exclude_private_eval and legacy_private.exists():
+        # Historical reference session contains `<ref>/runtime/private_eval`; expose non-private
+        # subdirectories individually instead of mounting `<ref>` as one covering root.
+        with suppress(OSError):
+            for child in sorted(resolved_target.iterdir()):
+                if child.is_dir() and child.name != WorkflowConfig.RUNTIME_DIR_NAME:
+                    dirs.append(child.resolve())
+            runtime_root = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+            if runtime_root.is_dir():
+                for rt_child in sorted(runtime_root.iterdir()):
+                    if rt_child.is_dir() and rt_child.name != "private_eval":
+                        dirs.append(rt_child.resolve())
+    else:
+        dirs.append(resolved_target)
+
+    items = pool.list() if pool is not None else read_pool_items_safe(resolved_target)
+    for item in items:
+        raw_ws = (item.code_workspace_path or "").strip()
+        if not raw_ws or is_foreign_os_path(raw_ws):
+            continue
+        ws_path = Path(raw_ws)
+        if ws_path.is_dir():
+            resolved_ws = ws_path.resolve()
+            if exclude_private_eval and (
+                PRIVATE_EVAL_CONTAINER_NAME in resolved_ws.parts
+                or resolved_ws.is_relative_to(legacy_private.resolve())
+            ):
+                continue
+            dirs.append(resolved_ws)
+    if (
+        include_private_eval
+        and not exclude_private_eval
+        and (priv_dir := resolve_existing_private_eval_directory(resolved_target)) is not None
+    ):
+        dirs.append(priv_dir)
+    return prune_covered_directories(dirs)
+
+
+def filter_non_report_primary_paths(paths: Sequence[str]) -> list[str]:
+    """Filter `paths` down to genuine primary files, excluding derived summary reports."""
+    primary: list[str] = []
+    for raw in paths:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if Path(cleaned).name.lower() in DERIVED_SUMMARY_REPORT_FILENAMES:
+            continue
+        primary.append(cleaned)
+    return primary
+
+
+def resolve_cache_subdirs(session_directory: Path) -> tuple[Path, Path]:
+    """Resolve `(repos_dir, literature_dir)` under the session's shared cache root."""
+    for base in (session_directory / "cache", session_directory.parent / "cache"):
+        if base.is_dir():
+            return (base / "repos").resolve(), (base / "literature").resolve()
+    default_base = (session_directory / "cache").resolve()
+    return default_base / "repos", default_base / "literature"
+
+
+def summarize_full_evaluation_durations(
+    items: Sequence[ExplorationItem],
+    *,
+    active_seconds: float = 0.0,
+) -> tuple[float | None, int]:
+    """Return `(median_seconds, sample_count)` for completed evaluations."""
+    _ = active_seconds
+    durations = [
+        float(it.experiment_duration_seconds)
+        for it in items
+        if isinstance(it.experiment_duration_seconds, int | float)
+        and it.experiment_duration_seconds > 0
+    ]
+    if not durations:
+        return None, 0
+    return float(median(durations)), len(durations)
+
+
+def extract_dead_end_triples(
+    items: Sequence[ExplorationItem],
+    items_by_id: Mapping[str, ExplorationItem] | None = None,
+    *,
+    limit: int = 4,
+) -> list[str]:
+    """Return concise `(node, parent, stop_reason)` lines for recent retired/rejected nodes."""
+    lookup = items_by_id or {it.exploration_id: it for it in items if it.exploration_id}
+    out: list[str] = []
+    for it in reversed(items):
+        if it.status not in ("retired", "rejected") or it.exploration_id == BASELINE_ID:
+            continue
+        reason = (it.branch_stop_reason or it.causal_notes or "").strip().splitlines()
+        short_reason = reason[0][:140] if reason else "retired"
+        parents = ",".join(f"#{pid}" for pid in it.parent_exploration_ids if pid in lookup) or "#0"
+        out.append(f"#{it.exploration_id} ({it.name} <- {parents}): {short_reason}")
+        if len(out) >= limit:
+            break
+    return out
+
+
+def compute_touched_file_line_deltas(
+    repo_root: Path,
+    *,
+    diff_target: str,
+    changed_rel_paths: Sequence[str],
+) -> list[tuple[str, int, int, str]]:
+    """Return `(rel_path, base_lines, current_lines, state_tag)` for touched files against `diff_target`."""
+    results: list[tuple[str, int, int, str]] = []
+    for rel in changed_rel_paths:
+        clean_rel = rel.strip()
+        if not clean_rel:
+            continue
+        cur_path = repo_root / clean_rel
+        cur_lines = cur_path.read_bytes().count(b"\n") if cur_path.is_file() else 0
+        base_lines = 0
+        existed_in_base = False
+        proc = subprocess.run(
+            ["git", "show", f"{diff_target}:{clean_rel}"],
+            cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        if proc.returncode == 0:
+            existed_in_base = True
+            base_lines = proc.stdout.count(b"\n")
+        if not existed_in_base and cur_path.is_file():
+            tag = "new"
+        elif existed_in_base and not cur_path.is_file():
+            tag = "deleted"
+        else:
+            tag = "modified"
+        results.append((clean_rel, base_lines, cur_lines, tag))
+    return results

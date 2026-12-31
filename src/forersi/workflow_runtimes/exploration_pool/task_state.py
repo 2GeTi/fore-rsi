@@ -4,7 +4,7 @@
 """Task budget, stop-latch, and session reference-landmark stores shared by runtimes and viewers.
 
 Owns lightweight JSON readers for `<session>/runtime/task/revision_<N>.json` and `stop.json`, plus
-the single-source reference landmark store `<session>/shared/reference_landmarks.json` that merges
+the single-source reference landmark store `<session>/reference_landmarks.json` that merges
 Coordinator-declared `reference_benchmarks` with primary-study calibrated external anchors.
 """
 
@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
@@ -30,16 +31,17 @@ TASK_STOP_FILENAME = "stop.json"
 TASK_ELAPSED_FILENAME = "elapsed.json"
 TASK_CADENCE_REVISIONS_FILENAME = "cadence_revisions.json"
 KNOWLEDGE_CURATION_REQUESTS_FILENAME = "knowledge_curation_requests.json"
-SHARED_SUBDIR_NAME = "shared"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
 DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
+DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS = 2
 DEFAULT_IMPASSE_RESTUDY_STREAK = 3
 DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 6
 DEFAULT_WATCHDOG_REFLECTION_INTERVAL = 5
 CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
     "max_inflight_syntheses",
     "min_non_merge_nodes_between_syntheses",
+    "max_concurrent_direction_selections",
     "impasse_restudy_streak",
     "knowledge_curation_interval",
     "watchdog_reflection_interval",
@@ -47,6 +49,7 @@ CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
 CADENCE_DEFAULT_VALUES: Mapping[str, int] = {
     "max_inflight_syntheses": DEFAULT_MAX_INFLIGHT_SYNTHESES,
     "min_non_merge_nodes_between_syntheses": DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    "max_concurrent_direction_selections": DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     "impasse_restudy_streak": DEFAULT_IMPASSE_RESTUDY_STREAK,
     "knowledge_curation_interval": DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     "watchdog_reflection_interval": DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
@@ -81,7 +84,6 @@ __all__ = [
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
-    "KNOWLEDGE_CURATION_REQUESTS_FILENAME",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_CADENCE_REVISIONS_FILENAME",
     "TASK_DIR_NAME",
@@ -97,28 +99,20 @@ __all__ = [
     "TaskBudgets",
     "TaskStop",
     "compute_cost_budget_remaining",
-    "enqueue_knowledge_curation_request",
     "is_cadence_override_superseded",
     "knowledge_curation_requests_path",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
-    "parse_reference_landmarks",
     "parse_task_budgets",
-    "parse_task_exploration_policy",
     "pop_knowledge_curation_request",
-    "read_declared_knowledge_curation_interval",
     "read_latest_task_revision",
     "read_latest_task_revision_with_number",
-    "read_no_external_benchmarks_confirmed",
     "read_reference_landmarks",
     "read_task_budgets",
     "read_task_cadence_revisions",
-    "read_task_revision_by_number",
     "read_task_stop",
-    "record_checker_falsified_landmarks",
     "resolve_default_knowledge_curation_interval",
     "resolve_effective_time_budget",
-    "resolve_effective_watchdog_interval_seconds",
     "resolve_exploration_cadence_policy",
     "write_discovered_landmarks",
 ]
@@ -200,10 +194,11 @@ class TaskBudgets:
 
 @dataclass(frozen=True, slots=True)
 class ExplorationCadencePolicy:
-    """Resolved search-tree synthesis concurrency, merge spacing, restudy, knowledge, and Watchdog reflection cadence."""
+    """Resolved search-tree synthesis concurrency, merge spacing, direction-selection concurrency, restudy, knowledge, and Watchdog reflection cadence."""
 
     max_inflight_syntheses: int = DEFAULT_MAX_INFLIGHT_SYNTHESES
     min_non_merge_nodes_between_syntheses: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
+    max_concurrent_direction_selections: int = DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS
     impasse_restudy_streak: int = DEFAULT_IMPASSE_RESTUDY_STREAK
     knowledge_curation_interval: int = DEFAULT_KNOWLEDGE_CURATION_INTERVAL
     watchdog_reflection_interval: int = DEFAULT_WATCHDOG_REFLECTION_INTERVAL
@@ -290,18 +285,21 @@ def write_discovered_landmarks(
     *,
     no_external_benchmarks: bool | None = None,
 ) -> Path:
-    """Atomically update `<session>/shared/reference_landmarks.json` with calibrated primary-study anchors.
+    """Atomically update `<session>/reference_landmarks.json` with calibrated primary-study anchors.
 
     Called by primary-study completion handlers (`complete_primary_study`) and `Coordinator::submit_task`.
     Merges incoming `discovered` entries by `(condition, metric, label)` over any earlier calibrated
     landmarks in the same session, preserves prior blind-Checker falsification flags so workers cannot
     unilaterally clear `falsified_by_checker`, unions `superseded_labels`, and returns the persisted
-    `<session>/shared/reference_landmarks.json` path.
+    `<session>/reference_landmarks.json` path.
     """
     resolved_session = session_directory.expanduser().resolve()
-    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
+    existing_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
+    landmarks_path = resolve_session_brief_path(
+        resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
+    )
     existing_landmarks, existing_superseded, existing_no_benchmarks = (
-        read_discovered_landmarks_state(landmarks_path)
+        read_discovered_landmarks_state(existing_path)
     )
 
     incoming_landmarks: list[ReferenceLandmark] = []
@@ -367,92 +365,22 @@ def write_discovered_landmarks(
     return landmarks_path
 
 
-def record_checker_falsified_landmarks(
-    session_directory: Path,
-    landmark_labels: Sequence[str],
-    *,
-    falsified_by_node_id: str,
-) -> int:
-    """Persist blind-Checker-confirmed physical disproofs onto matching `ReferenceLandmark` entries."""
-    targets = {
-        cleaned.lower()
-        for raw in landmark_labels
-        if isinstance(raw, str) and (cleaned := raw.strip())
-    }
-    if not targets:
-        return 0
-    resolved_session = session_directory.expanduser().resolve()
-    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
-    _, existing_superseded, existing_no_benchmarks = read_discovered_landmarks_state(landmarks_path)
-    active_landmarks = read_reference_landmarks(resolved_session)
-    if not active_landmarks:
-        return 0
-
-    clean_node_id = falsified_by_node_id.strip().lstrip("#")
-    updated: list[ReferenceLandmark] = []
-    falsified_count = 0
-    for lm in active_landmarks:
-        matches = (
-            lm.label.strip().lower() in targets
-            or f"{lm.condition.strip().lower()}/{lm.label.strip().lower()}" in targets
-        )
-        if matches:
-            falsified_count += 1
-            updated.append(
-                ReferenceLandmark(
-                    condition=lm.condition,
-                    metric=lm.metric,
-                    label=lm.label,
-                    value=lm.value,
-                    unit=lm.unit,
-                    direction=lm.direction,
-                    kind=lm.kind,
-                    source_ref=lm.source_ref,
-                    reproducible_in_env=lm.reproducible_in_env,
-                    falsified_by_checker=True,
-                    falsified_by_node_id=clean_node_id or lm.falsified_by_node_id,
-                )
-            )
-        else:
-            updated.append(lm)
-
-    if falsified_count > 0:
-        payload: dict[str, object] = {
-            "landmarks": [lm.to_dict() for lm in updated],
-            "superseded_labels": sorted(existing_superseded),
-            "no_external_benchmarks": existing_no_benchmarks and not bool(updated),
-        }
-        write_private_text(
-            landmarks_path,
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        )
-    return falsified_count
-
-
-def read_no_external_benchmarks_confirmed(session_directory: Path) -> bool:
-    """Return `True` when `STUDY_PRIMARY` explicitly confirmed an open problem with zero external benchmarks."""
-    resolved_session = session_directory.expanduser().resolve()
-    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
-    _, _, no_benchmarks = read_discovered_landmarks_state(landmarks_path)
-    return no_benchmarks and not bool(read_reference_landmarks(resolved_session))
-
-
 def read_reference_landmarks(
     session_directory: Path,
 ) -> tuple[ReferenceLandmark, ...]:
-    """Merge latest `TaskRevision` `reference_benchmarks` with `shared/reference_landmarks.json`.
+    """Merge latest `TaskRevision` `reference_benchmarks` with `reference_landmarks.json`.
 
-    Entries in `shared/reference_landmarks.json` override matching `(condition, metric, label)`
-    drafts from `runtime/task/revision_<N>.json`, and draft entries whose labels appear in
-    `superseded_labels` are excluded. Returns `()` when no external anchors exist.
+    Entries in `<session>/reference_landmarks.json`
+    override matching `(condition, metric, label)` drafts from `runtime/task/revision_<N>.json`,
+    and draft entries whose labels appear in `superseded_labels` are excluded.
     """
     resolved_session = session_directory.expanduser().resolve()
     revision_payload = read_latest_task_revision(resolved_session)
     revision_landmarks = (
         parse_reference_landmarks(revision_payload) if revision_payload is not None else ()
     )
-    shared_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
-    discovered_landmarks, superseded_labels = read_discovered_landmarks_file(shared_path)
+    landmarks_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
+    discovered_landmarks, superseded_labels = read_discovered_landmarks_file(landmarks_path)
 
     if not revision_landmarks and not discovered_landmarks:
         return ()
@@ -483,7 +411,7 @@ def parse_reference_landmarks(
 def read_discovered_landmarks_file(
     landmarks_path: Path,
 ) -> tuple[tuple[ReferenceLandmark, ...], frozenset[str]]:
-    """Read `(landmarks, superseded_labels)` from `shared/reference_landmarks.json` if present."""
+    """Read `(landmarks, superseded_labels)` from `reference_landmarks.json` if present."""
     landmarks, superseded, _ = read_discovered_landmarks_state(landmarks_path)
     return landmarks, superseded
 
@@ -491,7 +419,7 @@ def read_discovered_landmarks_file(
 def read_discovered_landmarks_state(
     landmarks_path: Path,
 ) -> tuple[tuple[ReferenceLandmark, ...], frozenset[str], bool]:
-    """Read `(landmarks, superseded_labels, no_external_benchmarks)` from `shared/reference_landmarks.json`."""
+    """Read `(landmarks, superseded_labels, no_external_benchmarks)` from `reference_landmarks.json`."""
     if not landmarks_path.is_file():
         return (), frozenset(), False
     try:
@@ -887,51 +815,6 @@ def resolve_effective_time_budget(
     return None
 
 
-def resolve_effective_watchdog_interval_seconds(
-    payload: Mapping[str, object] | None,
-    *,
-    session_directory: Path | None = None,
-    default: int = 1800,
-) -> int | None:
-    """Resolve Watchdog check-in interval calibrated to physical `time_budget` scale.
-
-    Returns `None` only when `agent_team.watchdog_interval_seconds` is explicitly `null`.
-    When a finite `constraints.time_budget` is present (including inherited from a coupled outer
-    RSI session), scales the default interval smoothly via `compute_proportional_pacing`
-    (`~time_budget * (0.45 - 0.15 * horizon_scale)`, saturating at `default` on multi-hour runs)
-    and caps explicit overrides at half the total task budget.
-    """
-    configured: int | None = default
-    if isinstance(payload, Mapping):
-        sub = payload.get("task_submission", payload)
-        team = sub.get("agent_team") if isinstance(sub, Mapping) else None
-        if isinstance(team, Mapping) and "watchdog_interval_seconds" in team:
-            raw_val = team.get("watchdog_interval_seconds")
-            if raw_val is None:
-                return None
-            if (
-                isinstance(raw_val, int | float)
-                and not isinstance(raw_val, bool)
-                and math.isfinite(float(raw_val))
-                and float(raw_val) > 0.0
-            ):
-                configured = max(1, round(float(raw_val)))
-    assert configured is not None
-    time_budget = resolve_effective_time_budget(session_directory, payload=payload)
-    if time_budget is None:
-        return configured
-    from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
-
-    pacing = compute_proportional_pacing(
-        time_budget_seconds=time_budget,
-        configured_watchdog_default=default,
-    )
-    if configured == default:
-        return pacing.watchdog_fallback_seconds
-    half_budget_cap = max(60, round(time_budget * 0.5))
-    return min(configured, half_budget_cap)
-
-
 def resolve_default_knowledge_curation_interval(
     session_directory: Path | None = None,
     *,
@@ -998,6 +881,11 @@ def parse_task_exploration_policy(
             constraints.get("min_non_merge_nodes_between_syntheses"),
             minimum=0,
             default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+        ),
+        max_concurrent_direction_selections=_coerce_non_negative_int(
+            constraints.get("max_concurrent_direction_selections"),
+            minimum=1,
+            default=DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
         ),
         impasse_restudy_streak=_coerce_non_negative_int(
             constraints.get("impasse_restudy_streak"),
@@ -1161,6 +1049,7 @@ def resolve_exploration_cadence_policy(
 
     raw_ovr_max = ckpt.get("max_inflight_syntheses_override")
     raw_ovr_gap = ckpt.get("min_non_merge_nodes_between_syntheses_override")
+    raw_ovr_dir = ckpt.get("max_concurrent_direction_selections_override")
     raw_ovr_streak = ckpt.get("impasse_restudy_streak_override")
     raw_ovr_kb = ckpt.get("knowledge_curation_interval_override")
     raw_ovr_wd = ckpt.get("watchdog_reflection_interval_override")
@@ -1172,6 +1061,11 @@ def resolve_exploration_cadence_policy(
     ovr_gap = (
         int(raw_ovr_gap)
         if isinstance(raw_ovr_gap, int) and not isinstance(raw_ovr_gap, bool) and raw_ovr_gap >= 0
+        else None
+    )
+    ovr_dir = (
+        int(raw_ovr_dir)
+        if isinstance(raw_ovr_dir, int) and not isinstance(raw_ovr_dir, bool) and raw_ovr_dir >= 1
         else None
     )
     ovr_streak = (
@@ -1194,6 +1088,7 @@ def resolve_exploration_cadence_policy(
     if (
         ovr_max is None
         and ovr_gap is None
+        and ovr_dir is None
         and ovr_streak is None
         and ovr_kb is None
         and ovr_wd is None
@@ -1241,6 +1136,19 @@ def resolve_exploration_cadence_policy(
         ):
             ovr_gap = None
         if is_cadence_override_superseded(
+            "max_concurrent_direction_selections",
+            policy_revision=policy_rev,
+            latest_revision=latest_num,
+            current_value=declared_now.max_concurrent_direction_selections,
+            recorded_value=(
+                declared_at_override.max_concurrent_direction_selections
+                if declared_at_override is not None
+                else None
+            ),
+            explicit_cadence_revisions=explicit_revs,
+        ):
+            ovr_dir = None
+        if is_cadence_override_superseded(
             "impasse_restudy_streak",
             policy_revision=policy_rev,
             latest_revision=latest_num,
@@ -1279,12 +1187,14 @@ def resolve_exploration_cadence_policy(
 
     eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
     eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
+    eff_dir = ovr_dir if ovr_dir is not None else declared_now.max_concurrent_direction_selections
     eff_streak = ovr_streak if ovr_streak is not None else declared_now.impasse_restudy_streak
     eff_kb = ovr_kb if ovr_kb is not None else declared_now.knowledge_curation_interval
     eff_wd = ovr_wd if ovr_wd is not None else declared_now.watchdog_reflection_interval
     has_overrides = (
         (ovr_max is not None and ovr_max != declared_now.max_inflight_syntheses)
         or (ovr_gap is not None and ovr_gap != declared_now.min_non_merge_nodes_between_syntheses)
+        or (ovr_dir is not None and ovr_dir != declared_now.max_concurrent_direction_selections)
         or (ovr_streak is not None and ovr_streak != declared_now.impasse_restudy_streak)
         or (ovr_kb is not None and ovr_kb != declared_now.knowledge_curation_interval)
         or (ovr_wd is not None and ovr_wd != declared_now.watchdog_reflection_interval)
@@ -1292,6 +1202,7 @@ def resolve_exploration_cadence_policy(
     return ExplorationCadencePolicy(
         max_inflight_syntheses=eff_max,
         min_non_merge_nodes_between_syntheses=eff_gap,
+        max_concurrent_direction_selections=eff_dir,
         impasse_restudy_streak=eff_streak,
         knowledge_curation_interval=eff_kb,
         watchdog_reflection_interval=eff_wd,
@@ -1375,53 +1286,6 @@ def _read_knowledge_curation_request_file(queue_file: Path) -> KnowledgeCuration
         scout_focuses=tuple(focuses),
         reason=reason,
     )
-
-
-def enqueue_knowledge_curation_request(
-    session_directory: Path,
-    *,
-    flush_unsettled_batch: bool = False,
-    scout_focus: str | Sequence[str] | None = None,
-    reason: str = "",
-) -> Path | None:
-    """Atomically coalesce a cross-process curation flush and/or `scout_focus` onto `session_directory`.
-
-    Called by `RsiDefaultWorkflow.request_knowledge_curation_flush` when forwarding outer
-    `Coordinator` or `Watchdog` requests into a managed `<inner_session>/` so the inner session's
-    `sidecar-knowledge-live` curates and scouts directly into `<inner_session>/knowledge/`.
-    """
-    incoming_focuses: list[str] = []
-    if isinstance(scout_focus, str):
-        if cleaned := " ".join(scout_focus.strip().split()):
-            incoming_focuses.append(cleaned)
-    elif isinstance(scout_focus, Sequence):
-        for item in scout_focus:
-            if (
-                isinstance(item, str)
-                and (cleaned := " ".join(item.strip().split()))
-                and cleaned not in incoming_focuses
-            ):
-                incoming_focuses.append(cleaned)
-    if not flush_unsettled_batch and not incoming_focuses:
-        return None
-
-    queue_file = knowledge_curation_requests_path(session_directory)
-    existing = _read_knowledge_curation_request_file(queue_file)
-    merged_focuses = list(existing.scout_focuses)
-    for foc in incoming_focuses:
-        if foc not in merged_focuses:
-            merged_focuses.append(foc)
-    clean_reason = " ".join(reason.strip().split()) or existing.reason
-    payload = {
-        "flush_unsettled_batch": bool(existing.flush_unsettled_batch or flush_unsettled_batch),
-        "scout_focuses": merged_focuses,
-        "reason": clean_reason,
-    }
-    queue_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging_file = queue_file.with_name(f".{KNOWLEDGE_CURATION_REQUESTS_FILENAME}.tmp")
-    write_private_text(staging_file, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-    replace_path(staging_file, queue_file)
-    return queue_file
 
 
 def pop_knowledge_curation_request(session_directory: Path) -> KnowledgeCurationRequest | None:

@@ -1,19 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-knowledge-live` workflow for dual-duty empirical curation and bounded blind-spot scouting."""
+"""Built-in `sidecar-knowledge-live` workflow for non-blocking live wiki curation and external scouting."""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
-from loguru import logger
 from pydantic import Field
 
 from forersi.config import WorkflowConfig
@@ -23,103 +21,93 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
-    compute_settled_since_primary_advance,
-    count_trailing_closed_door_candidates,
-    resolve_item_knowledge_refs,
 )
-from forersi.workflow_runtimes.exploration_pool.task_state import (
-    read_no_external_benchmarks_confirmed,
-    read_reference_landmarks,
-    resolve_exploration_cadence_policy,
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    TARGET_PROFILE_FILENAME,
+    probe_network_reachability,
+    resolve_session_brief_path,
 )
-from forersi.workflow_runtimes.handoffs.turn_errors import AgentTurnError
-from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.monitoring.budget_pacing import (
-    ProportionalPacingSnapshot,
-    resolve_session_proportional_pacing,
-    resolve_session_workflow_and_external_refs,
-)
-from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
-    resolve_cache_subdirs,
-    summarize_full_evaluation_durations,
-)
-from forersi.workflow_runtimes.runtime.subworkflows import read_persisted_session_references
-from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
+from forersi.workflow_runtimes.monitoring.session_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from ..agents import (
-    PENDING_REVIEW_MANIFEST_FILENAME,
     KnowledgeAgent,
     KnowledgeCheckpointBase,
     KnowledgeTurnOutcome,
     KnowledgeWorkflowBase,
+    collect_primary_node_coordinates,
 )
-from ..dossier import collect_settled_empirical_node_ids, write_empirical_dossier
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
 __all__ = [
-    "OPENING_PROFILE_SCOUT_SIGNATURE",
-    "ProactiveScoutPlan",
+    "DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS",
     "SidecarKnowledgeLiveCheckpoint",
     "SidecarKnowledgeLiveWorkflow",
-    "evaluate_proactive_scout_plan",
-    "normalize_scout_focus",
-    "scout_focus_signature",
+    "count_settled_nodes",
+    "has_settled_baseline",
+    "normalize_focus_note",
 ]
+
+DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS = 900.0
 
 
 class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
     """Durable checkpoint persisted at `<sidecar>/runtime/workflow/checkpoint.json`."""
 
-    processed_node_ids: list[str] = Field(default_factory=list)
-    scouted_trigger_signatures: list[str] = Field(default_factory=list)
-    pending_scout_focuses: list[str] = Field(default_factory=list)
-    failed_node_attempts: dict[str, int] = Field(default_factory=dict)
+    opening_pioneer_done: bool = False
+    last_seen_settled_count: int = 0
+    last_turn_epoch: float = 0.0
+    pending_focuses: list[str] = Field(default_factory=list)
 
 
-OPENING_PROFILE_SCOUT_SIGNATURE = "opening_profile"
+def normalize_focus_note(raw_focus: str | None) -> str:
+    """Collapse whitespace on an explicit colleague or Watchdog focus note."""
+    if not raw_focus:
+        return ""
+    return " ".join(str(raw_focus).strip().split())
 
 
-@dataclass(frozen=True, slots=True)
-class ProactiveScoutPlan:
-    """Bounded, signature-deduplicated proactive blind-spot scouting plan for one live turn."""
-
-    trigger_signatures: tuple[str, ...] = ()
-    trigger_descriptions: tuple[str, ...] = ()
-    explicit_focuses: tuple[str, ...] = ()
-
-    @property
-    def should_scout(self) -> bool:
-        """Return `True` when at least one deduplicated proactive scouting trigger is due."""
-        return bool(self.trigger_signatures)
+def has_settled_baseline(items: Sequence[ExplorationItem]) -> bool:
+    """Return `True` once `#0` baseline has produced measured results or settled."""
+    for item in items:
+        if (item.exploration_id or "").strip() == BASELINE_ID and (
+            item.status in ("mature", "reference", "retired") or bool(item.measurements)
+        ):
+            return True
+    return False
 
 
-_MAX_UNAPPROVED_CURATION_ATTEMPTS = 2
-_MAX_CONSECUTIVE_TURN_FAULTS = 3
-_FAULT_BACKOFF_BASE_SECONDS = 15.0
-_FAULT_BACKOFF_MAX_SECONDS = 300.0
+def count_settled_nodes(items: Sequence[ExplorationItem]) -> int:
+    """Count non-baseline settled nodes produced in the active session (excluding `--reference` imports)."""
+    return sum(
+        1
+        for item in items
+        if (eid := (item.exploration_id or "").strip())
+        and eid != BASELINE_ID
+        and item.reused_from is None
+        and item.status in ("mature", "reference", "retired")
+    )
 
 
 class SidecarKnowledgeLiveWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeLiveCheckpoint, KnowledgeAgent]
 ):
-    """Curate `<session>/knowledge/` from empirical settlements and bounded non-blocking scouting.
+    """Curate `<session>/knowledge/` asynchronously as the sole writer with private-draft atomic publish.
 
-    Dual-duty background flow (100% asynchronous, zero hardware lease claims, zero Explorer lock wait):
-        event wake (opening baseline/profile readiness | node settlement | impasse | explicit scout focus)
-            --> inspect unprocessed settled nodes (`processed_node_ids`) & `evaluate_proactive_scout_plan`
-            --> [neither empirical batch nor deduplicated scout due] --> rest at 0 tokens (`SLEEPING`)
-            +-> [batch and/or scout due] --> `curate_live_turn` (unified single turn)
-                                            --> `<0.5ms` memory snapshot -> `knowledge-1` + `<15s` probe
-                                            --> zero-context `sidecar-checker` blind diff review
-                                            --> latch `processed_node_ids` + `scouted_trigger_signatures`
-                                            --> refresh `<session>/knowledge/index.md` & `frontier_brief.md`
+    Non-blocking lifecycle:
+        `#0` baseline produces results --> async opening pioneer turn (1-3 high-leverage cards)
+            --> rest at 0 tokens until gentle periodic timer (with new progress) or direct
+                teammate/`Watchdog`/`Coordinator` message
+            --> inspect primary workspaces/`artifacts/`/transcripts/`cache/` first, scout external
+                blind spots, send 1-line tips to relevant explorers when warranted, edit private
+                `draft/` workspace (merge/rewrite/retire first), atomically publish & clear shadows
+            --> unified 2-compaction 55% lossless rotation via `rotate_lead_if_needed`
     """
 
     workflow_name = "sidecar-knowledge-live"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
     checkpoint_cls = SidecarKnowledgeLiveCheckpoint
-    knowledge_review_mode = "live"
     session_concluded_reason = "Live knowledge curation concluded."
 
     def __init__(
@@ -136,86 +124,20 @@ class SidecarKnowledgeLiveWorkflow(
         self.on_operator_interrupt: Callable[[], None] | None = None
 
     def notify_operator_interrupt(self) -> None:
-        """Wake standalone polling or forward attached steering interrupts to `AttachedKnowledgeLiveSidecar`."""
+        """Wake standalone polling or forward attached messages/steers to `AttachedKnowledgeLiveSidecar`."""
         super().notify_operator_interrupt()
         if self.on_operator_interrupt is not None:
             self.on_operator_interrupt()
 
-    def enqueue_scout_focus(self, focus: str) -> bool:
-        """Persist an explicit blind-spot scouting focus if not already pending or completed."""
-        cleaned = normalize_scout_focus(focus)
+    def enqueue_focus(self, focus: str) -> bool:
+        """Persist an explicit colleague or Watchdog focus note if not already queued."""
+        cleaned = normalize_focus_note(focus)
         if not cleaned:
             return False
-        sig = scout_focus_signature(cleaned)
-        if sig in self.checkpoint.scouted_trigger_signatures:
-            return False
-        if cleaned not in self.checkpoint.pending_scout_focuses:
-            self.checkpoint.pending_scout_focuses.append(cleaned)
+        if cleaned not in self.checkpoint.pending_focuses:
+            self.checkpoint.pending_focuses.append(cleaned)
             self.save_checkpoint()
         return True
-
-    async def _settle_live_turn_checkpoint(
-        self,
-        *,
-        batch_node_ids: Sequence[str],
-        scout_trigger_signatures: Sequence[str],
-        scout_explicit_focuses: Sequence[str],
-        approved: bool,
-    ) -> None:
-        """Persist `processed_node_ids`, `scouted_trigger_signatures`, and consumed focuses."""
-        async with self._steering_lock:
-            self.checkpoint.pending_wake_reasons.clear()
-            seen_nodes = set(self.checkpoint.processed_node_ids)
-            if approved:
-                for nid in batch_node_ids:
-                    self.checkpoint.failed_node_attempts.pop(nid, None)
-                    if nid not in seen_nodes:
-                        self.checkpoint.processed_node_ids.append(nid)
-                        seen_nodes.add(nid)
-            else:
-                for nid in batch_node_ids:
-                    attempts = self.checkpoint.failed_node_attempts.get(nid, 0) + 1
-                    if attempts >= _MAX_UNAPPROVED_CURATION_ATTEMPTS:
-                        self.checkpoint.failed_node_attempts.pop(nid, None)
-                        if nid not in seen_nodes:
-                            self.checkpoint.processed_node_ids.append(nid)
-                            seen_nodes.add(nid)
-                        logger.warning(
-                            "Advancing live knowledge watermark past #{} after {} unapproved curation attempts.",
-                            nid,
-                            attempts,
-                        )
-                    else:
-                        self.checkpoint.failed_node_attempts[nid] = attempts
-
-            seen_sigs = set(self.checkpoint.scouted_trigger_signatures)
-            for sig in scout_trigger_signatures:
-                if sig not in seen_sigs:
-                    self.checkpoint.scouted_trigger_signatures.append(sig)
-                    seen_sigs.add(sig)
-
-            if scout_explicit_focuses:
-                consumed = {normalize_scout_focus(foc) for foc in scout_explicit_focuses}
-                self.checkpoint.pending_scout_focuses = [
-                    foc
-                    for foc in self.checkpoint.pending_scout_focuses
-                    if normalize_scout_focus(foc) not in consumed
-                ]
-            self.save_checkpoint()
-
-    async def resume_pending_live_review(self) -> KnowledgeTurnOutcome | None:
-        """Finish any interrupted precheck-validated blind review at 0 `knowledge-1` tokens."""
-        resumed = await self.resume_pending_blind_review()
-        if resumed is None:
-            return None
-        manifest, outcome = resumed
-        await self._settle_live_turn_checkpoint(
-            batch_node_ids=manifest.batch_node_ids,
-            scout_trigger_signatures=manifest.scout_trigger_signatures,
-            scout_explicit_focuses=manifest.scout_explicit_focuses,
-            approved=outcome.approved,
-        )
-        return outcome
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Serve attached parent wakes, or monitor a `--reference` session standalone."""
@@ -231,11 +153,7 @@ class SidecarKnowledgeLiveWorkflow(
 
         target_dir = self.resolve_target_session_dir()
         db_file = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-        last_unapproved_batch: tuple[str, ...] = ()
-        fault_counts: dict[tuple[object, ...], int] = {}
-        exhausted_fault_keys: set[tuple[object, ...]] = set()
-        consecutive_faults = 0
-        saw_target_stopped = False
+        ran_after_stop = False
         while (
             not self.shutting_down
             and not self.stop_requested.is_set()
@@ -244,243 +162,60 @@ class SidecarKnowledgeLiveWorkflow(
             self.operator_interrupt.clear()
             rec = WorkflowRunner.read_workflow_session(target_dir)
             target_live = isinstance(rec, dict) and rec.get("state") == WorkflowState.RUNNING.value
-
-            # Stage: resume any precheck-validated `pending_review/` bundle under the same
-            # backoff and circuit-breaker guard before scheduling new authoring turns.
-            steering_feedback = (self.checkpoint.pending_feedback or "").strip()
-            wake_reasons_key = tuple(self.checkpoint.pending_wake_reasons)
-            pending_review_manifest_path = (
-                self.pending_review_directory() / PENDING_REVIEW_MANIFEST_FILENAME
-            )
-            if pending_review_manifest_path.is_file():
-                review_manifest = await asyncio.to_thread(self.read_pending_review)
-                review_trigger_key: tuple[object, ...] = (
-                    "pending_review",
-                    review_manifest.before_tree_digest if review_manifest is not None else "",
-                    tuple(review_manifest.changed_files) if review_manifest is not None else (),
-                    steering_feedback,
-                    wake_reasons_key,
-                )
-                if review_trigger_key in exhausted_fault_keys:
-                    if not target_live:
-                        return
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            self.wait_for_first_signal(
-                                self.operator_interrupt.wait(),
-                                self.stop_requested.wait(),
-                                self.task.wait_for_stop(),
-                            ),
-                            timeout=2.0,
-                        )
-                    continue
-                saw_target_stopped = False
-                try:
-                    resumed_outcome = await self.resume_pending_live_review()
-                except (TimeoutError, AgentTurnError) as err:
-                    consecutive_faults += 1
-                    attempts = max(
-                        fault_counts.get(review_trigger_key, 0) + 1,
-                        consecutive_faults,
-                    )
-                    fault_counts[review_trigger_key] = attempts
-                    if not target_live:
-                        logger.warning(
-                            "Standalone sidecar-knowledge-live stopping after pending review "
-                            "fault while target session is not live: {}",
-                            err,
-                        )
-                        return
-                    if attempts >= _MAX_CONSECUTIVE_TURN_FAULTS:
-                        exhausted_fault_keys.add(review_trigger_key)
-                        logger.warning(
-                            "Standalone sidecar-knowledge-live tripping circuit breaker after "
-                            "{} consecutive pending-review faults; waiting for new events or "
-                            "operator steering: {}",
-                            attempts,
-                            err,
-                        )
-                        continue
-                    backoff_s = min(
-                        _FAULT_BACKOFF_MAX_SECONDS,
-                        _FAULT_BACKOFF_BASE_SECONDS * (2 ** (consecutive_faults - 1)),
-                    )
-                    logger.warning(
-                        "Standalone sidecar-knowledge-live isolated transient pending-review "
-                        "fault (attempt {}/{}); preserving pending review state and backing "
-                        "off {:.0f}s before retry: {}",
-                        attempts,
-                        _MAX_CONSECUTIVE_TURN_FAULTS,
-                        backoff_s,
-                        err,
-                    )
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            self.wait_for_first_signal(
-                                self.operator_interrupt.wait(),
-                                self.stop_requested.wait(),
-                                self.task.wait_for_stop(),
-                            ),
-                            timeout=backoff_s,
-                        )
-                    continue
-                consecutive_faults = 0
-                fault_counts.clear()
-                exhausted_fault_keys.clear()
-                if resumed_outcome is not None:
-                    if (
-                        not resumed_outcome.approved
-                        and review_manifest is not None
-                        and review_manifest.batch_node_ids
-                    ):
-                        last_unapproved_batch = tuple(review_manifest.batch_node_ids)
-                    elif resumed_outcome.approved:
-                        last_unapproved_batch = ()
-                    continue
-
             items: list[ExplorationItem] = []
             if db_file.is_file():
                 items = await asyncio.to_thread(
                     lambda: ExplorationPool(target_dir, read_only=True).list()
                 )
-            settled_ids = collect_settled_empirical_node_ids(items)
-            if (
-                items
-                and not settled_ids
-                and not target_live
-                and self.checkpoint.curation_turn_number == 0
-                and not self.checkpoint.processed_node_ids
-            ):
-                settled_ids = collect_settled_empirical_node_ids(items, include_reused=True)
-            unprocessed = [
-                nid for nid in settled_ids if nid not in set(self.checkpoint.processed_node_ids)
-            ]
-            cadence = resolve_exploration_cadence_policy(
-                target_dir if target_dir.is_dir() else self.session_directory
+            settled_count = count_settled_nodes(items)
+            has_message = self.has_pending_lead_wakeup() or bool(self.checkpoint.pending_focuses)
+            opening_due = not self.checkpoint.opening_pioneer_done and (
+                has_settled_baseline(items) or not target_live
             )
-            interval = cadence.knowledge_curation_interval
-            has_steering = bool(
-                steering_feedback or "team_message_received" in wake_reasons_key
-            )
-            has_pending_draft = (
-                self.pending_draft_directory() / PENDING_REVIEW_MANIFEST_FILENAME
-            ).is_file()
-            net_state = await asyncio.to_thread(probe_network_reachability)
-            scout_plan = await asyncio.to_thread(
-                evaluate_proactive_scout_plan,
-                target_session_dir=target_dir,
-                items=items,
-                interval=interval,
-                impasse_streak=cadence.impasse_restudy_streak,
-                network_reachability=net_state,
-                scouted_signatures=self.checkpoint.scouted_trigger_signatures,
-                pending_focuses=self.checkpoint.pending_scout_focuses,
-                curation_turn_number=self.checkpoint.curation_turn_number,
-                processed_node_ids=self.checkpoint.processed_node_ids,
-                allow_automatic_triggers=target_live,
-            )
-            unprocessed_key = tuple(unprocessed)
-            items_by_id = {
-                eid: item for item in items if (eid := (item.exploration_id or "").strip())
-            }
-            has_disproved_knowledge_ref = any(
-                is_disproved
-                for nid in unprocessed
-                if (item := items_by_id.get(nid)) is not None
-                for _, is_disproved in resolve_item_knowledge_refs(item)
-            )
-            batch_due = (
-                bool(unprocessed)
-                and unprocessed_key != last_unapproved_batch
+            periodic_due = (
+                self.checkpoint.opening_pioneer_done
+                and settled_count > self.checkpoint.last_seen_settled_count
                 and (
-                    has_disproved_knowledge_ref
-                    or (interval > 0 and (len(unprocessed) >= interval or not target_live))
+                    not target_live
+                    or (time.time() - self.checkpoint.last_turn_epoch)
+                    >= DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS
                 )
             )
-            has_primary_trigger = batch_due or scout_plan.should_scout or has_steering
-            trigger_key: tuple[object, ...] = (
-                (
-                    unprocessed_key if batch_due else (),
-                    scout_plan.trigger_signatures,
-                    steering_feedback,
-                    wake_reasons_key,
+            resumed_draft_due = self.has_unfinished_draft()
+            if has_message or resumed_draft_due or opening_due or periodic_due:
+                wake_reason = (
+                    "teammate_or_watchdog_message"
+                    if has_message
+                    else (
+                        "resumed_unfinished_draft"
+                        if resumed_draft_due
+                        else (
+                            "opening_pioneer_after_baseline"
+                            if opening_due
+                            else "periodic_curation"
+                        )
+                    )
                 )
-                if has_primary_trigger
-                else ("pending_draft",)
-            )
-            work_due = has_primary_trigger or has_pending_draft
-            if work_due and trigger_key not in exhausted_fault_keys:
-                saw_target_stopped = False
-                try:
-                    outcome = await self.curate_live_turn(
-                        workspace_id,
-                        batch_node_ids=(
-                            unprocessed
-                            if (
-                                batch_due
-                                or (bool(unprocessed) and unprocessed_key != last_unapproved_batch)
-                            )
-                            else ()
-                        ),
-                        scout_plan=scout_plan,
-                        network_reachability=net_state,
-                    )
-                except (TimeoutError, AgentTurnError) as err:
-                    consecutive_faults += 1
-                    attempts = max(fault_counts.get(trigger_key, 0) + 1, consecutive_faults)
-                    fault_counts[trigger_key] = attempts
-                    if not target_live:
-                        logger.warning(
-                            "Standalone sidecar-knowledge-live stopping after curation fault while "
-                            "target session is not live: {}",
-                            err,
-                        )
-                        return
-                    if attempts >= _MAX_CONSECUTIVE_TURN_FAULTS:
-                        exhausted_fault_keys.add(trigger_key)
-                        logger.warning(
-                            "Standalone sidecar-knowledge-live tripping circuit breaker after {} "
-                            "consecutive curation faults on the same trigger; waiting for new "
-                            "settled nodes or operator steering: {}",
-                            attempts,
-                            err,
-                        )
-                        continue
-                    backoff_s = min(
-                        _FAULT_BACKOFF_MAX_SECONDS,
-                        _FAULT_BACKOFF_BASE_SECONDS * (2 ** (consecutive_faults - 1)),
-                    )
-                    logger.warning(
-                        "Standalone sidecar-knowledge-live isolated transient curation/review "
-                        "fault (attempt {}/{}); preserving draft/review state and backing off "
-                        "{:.0f}s before retry: {}",
-                        attempts,
-                        _MAX_CONSECUTIVE_TURN_FAULTS,
-                        backoff_s,
-                        err,
-                    )
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            self.wait_for_first_signal(
-                                self.operator_interrupt.wait(),
-                                self.stop_requested.wait(),
-                                self.task.wait_for_stop(),
-                            ),
-                            timeout=backoff_s,
-                        )
-                    continue
-                consecutive_faults = 0
-                fault_counts.clear()
-                exhausted_fault_keys.clear()
-                last_unapproved_batch = () if outcome.approved else unprocessed_key
-                if outcome.approved or scout_plan.should_scout or not target_live:
-                    continue
-            if not target_live:
-                if saw_target_stopped:
+                await self.curate_live_turn(
+                    workspace_id,
+                    wake_reason=wake_reason,
+                    focuses=tuple(self.checkpoint.pending_focuses),
+                    settled_count=settled_count,
+                )
+                if not target_live:
+                    ran_after_stop = True
                     return
-                saw_target_stopped = True
                 continue
-            saw_target_stopped = False
+            if not target_live:
+                if ran_after_stop or self.checkpoint.curation_turn_number > 0:
+                    return
+                await self.curate_live_turn(
+                    workspace_id,
+                    wake_reason="standalone_reference_pass",
+                    focuses=tuple(self.checkpoint.pending_focuses),
+                    settled_count=settled_count,
+                )
+                return
             with suppress(TimeoutError):
                 await asyncio.wait_for(
                     self.wait_for_first_signal(
@@ -488,333 +223,90 @@ class SidecarKnowledgeLiveWorkflow(
                         self.stop_requested.wait(),
                         self.task.wait_for_stop(),
                     ),
-                    timeout=2.0,
+                    timeout=min(30.0, DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS),
                 )
 
     async def curate_live_turn(
         self,
         workspace_id: str,
         *,
-        batch_node_ids: Sequence[str] = (),
-        scout_plan: ProactiveScoutPlan | None = None,
+        wake_reason: str = "periodic_curation",
+        focuses: Sequence[str] = (),
+        settled_count: int = 0,
         network_reachability: str | None = None,
-        pacing: ProportionalPacingSnapshot | None = None,
     ) -> KnowledgeTurnOutcome:
-        """Execute one unified `knowledge-1` + `sidecar-checker` turn for batch curation and/or scouting.
-
-        Called by `AttachedKnowledgeLiveSidecar.maybe_curate` and standalone `run_lead_subflow`.
-        Combines due empirical settlements (`batch_node_ids`) and bounded blind-spot scouting
-        (`scout_plan`) into a single non-blocking turn, advancing `processed_node_ids` strictly on
-        approval while always latching `scouted_trigger_signatures` so rejected or no-op scouts
-        never loop.
-        """
-        clean_batch = [nid.strip() for nid in batch_node_ids if nid.strip()]
-        active_scout = scout_plan or ProactiveScoutPlan()
+        """Execute one live `knowledge-1` turn inside the private draft workspace and publish atomically."""
         target_session = self.resolve_target_session_dir()
-        target_kb_dir = self.resolve_target_knowledge_dir()
         clean_net = (network_reachability or "").strip()
         net_state = clean_net or await asyncio.to_thread(probe_network_reachability)
-        target_profile_exists = (target_session / "shared" / "target_profile.md").is_file()
-        dossier_file = (
-            self.workflow_runtime_directory
-            / "dossiers"
-            / f"live-turn-{self.checkpoint.curation_turn_number + 1:03d}.md"
-        )
-        dossier_path, evidence_paths = await asyncio.to_thread(
-            write_empirical_dossier,
-            dossier_file,
-            target_sessions=(target_session,),
-            target_knowledge_dir=target_kb_dir,
-            focus_node_ids=clean_batch,
-            processed_node_ids=tuple(self.checkpoint.processed_node_ids),
-            scout_triggers=active_scout.trigger_descriptions,
-            scout_focuses=active_scout.explicit_focuses,
-            mode_label="live",
-        )
         lit_dir, repos_dir = resolve_cache_subdirs(target_session)
-        merged_evidence = list(evidence_paths)
-        for cache_dir in (
-            self.shared_cache.literature_dir,
-            self.shared_cache.repos_dir,
-            lit_dir,
-            repos_dir,
-        ):
-            resolved_cache = cache_dir.resolve()
-            if resolved_cache not in merged_evidence:
-                merged_evidence.append(resolved_cache)
-
-        register_lines: list[str] = []
-        if clean_batch:
-            register_lines.append(
-                f"- Newly settled empirical batch: {', '.join(f'`#{n}`' for n in clean_batch)}"
-            )
-        if active_scout.should_scout:
-            register_lines.append(
-                "- Active proactive scouting triggers: "
-                + "; ".join(active_scout.trigger_descriptions)
-            )
-        if active_scout.explicit_focuses:
-            register_lines.append(
-                "- Requested blind-spot focus: " + " | ".join(active_scout.explicit_focuses)
-            )
-        if not register_lines:
-            register_lines.append(
-                "- Newly settled empirical batch: none (operator-steered curation pass)"
-            )
-        register_lines.extend(
-            (
-                f"- Previously processed empirical nodes: `{len(self.checkpoint.processed_node_ids)}`",
-                f"- Dossier on disk: `{dossier_path}`",
-            )
+        primary_lines, record_lines = await asyncio.to_thread(
+            collect_primary_node_coordinates,
+            target_session,
         )
+        teammates = self.active_teammate_names()
+        clean_focuses = [foc for raw in focuses if (foc := normalize_focus_note(raw))]
 
         agent = await self.ensure_lead_member(workspace_id)
         if await self.rotate_lead_if_needed(agent):
             agent = await self.ensure_lead_member(workspace_id)
-        effective_pacing = (
-            pacing
-            if pacing is not None
-            else await asyncio.to_thread(resolve_session_proportional_pacing, target_session)
-        )
-        outcome = await self.execute_knowledge_turn_with_review(
+        consumed_wake_reasons = set(self.checkpoint.pending_wake_reasons)
+
+        register_lines = [
+            f"- Wake reason: `{wake_reason}`",
+            f"- Settled empirical nodes seen: `{settled_count}` (previous turn: `{self.checkpoint.last_seen_settled_count}`)",
+            f"- Raw transcripts directory: `{(target_session / 'runtime' / 'harnesses').resolve()}`",
+        ]
+        if clean_focuses:
+            register_lines.append("- Focus notes: " + " | ".join(clean_focuses))
+
+        outcome = await self.execute_knowledge_turn(
             agent,
             template_name="knowledge/curate_batch.j2",
             prompt_context={
-                "batch_node_ids": clean_batch,
-                "processed_node_ids": list(self.checkpoint.processed_node_ids),
-                "proactive_scouting_active": active_scout.should_scout,
-                "scout_trigger_descriptions": list(active_scout.trigger_descriptions),
-                "scout_focuses": list(active_scout.explicit_focuses),
-                "target_profile_exists": target_profile_exists,
+                "wake_reason": wake_reason,
+                "is_opening_pioneer": wake_reason == "opening_pioneer_after_baseline",
+                "focus_notes": clean_focuses,
                 "network_reachability": net_state,
                 "literature_cache_dir": lit_dir.resolve(),
                 "repos_cache_dir": repos_dir.resolve(),
-                "dossier_path": dossier_path,
-                "knowledge_scope_max_cards": effective_pacing.knowledge_scope_max_cards,
+                "transcripts_dir": (target_session / "runtime" / "harnesses").resolve(),
+                "primary_node_lines": primary_lines,
+                "record_claim_lines": record_lines,
+                "active_teammates": teammates,
+                "target_profile_exists": resolve_session_brief_path(
+                    target_session, TARGET_PROFILE_FILENAME
+                ).is_file(),
             },
-            dossier_path=dossier_path,
-            evidence_paths=tuple(merged_evidence),
             register_lines=tuple(register_lines),
-            batch_node_ids=clean_batch,
-            scout_trigger_signatures=active_scout.trigger_signatures,
-            scout_explicit_focuses=active_scout.explicit_focuses,
         )
-        await self._settle_live_turn_checkpoint(
-            batch_node_ids=clean_batch,
-            scout_trigger_signatures=active_scout.trigger_signatures,
-            scout_explicit_focuses=active_scout.explicit_focuses,
-            approved=outcome.approved,
-        )
+
+        async with self._steering_lock:
+            self.checkpoint.pending_wake_reasons = [
+                r for r in self.checkpoint.pending_wake_reasons if r not in consumed_wake_reasons
+            ]
+            # Keep wakeup armed if a teammate/Watchdog message arrived in inbox mid-turn.
+            if (
+                self.has_pending_lead_wakeup(agent)
+                and "team_message_received" not in self.checkpoint.pending_wake_reasons
+            ):
+                lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+                if agent.inbox or (lead_group is not None and lead_group.saved_inboxes):
+                    self.checkpoint.pending_wake_reasons.append("team_message_received")
+            self.checkpoint.opening_pioneer_done = True
+            self.checkpoint.last_seen_settled_count = max(
+                self.checkpoint.last_seen_settled_count,
+                settled_count,
+            )
+            self.checkpoint.last_turn_epoch = time.time()
+            if clean_focuses:
+                consumed = set(clean_focuses)
+                self.checkpoint.pending_focuses = [
+                    foc
+                    for foc in self.checkpoint.pending_focuses
+                    if normalize_focus_note(foc) not in consumed
+                ]
+            self.save_checkpoint()
+
         await self.rotate_lead_if_needed(agent)
         return outcome
-
-
-# ------------------------------------------------------------------
-# Pure proactive scouting trigger & signature deduplication helpers
-# ------------------------------------------------------------------
-
-
-def normalize_scout_focus(raw_focus: str | None) -> str:
-    """Collapse whitespace on an explicit blind-spot scouting focus string."""
-    if not raw_focus:
-        return ""
-    return " ".join(str(raw_focus).strip().split())
-
-
-def scout_focus_signature(focus: str) -> str:
-    """Compute a deterministic deduplication signature for an explicit `knowledge_scout_focus`."""
-    cleaned = normalize_scout_focus(focus).lower()
-    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:12]
-    return f"focus:{digest}"
-
-
-def evaluate_proactive_scout_plan(
-    *,
-    target_session_dir: Path,
-    items: Sequence[ExplorationItem],
-    interval: int,
-    impasse_streak: int,
-    network_reachability: str,
-    scouted_signatures: Sequence[str],
-    pending_focuses: Sequence[str] = (),
-    curation_turn_number: int = 0,
-    processed_node_ids: Sequence[str] = (),
-    has_configured_references: bool | None = None,
-    reference_adoption_resolved: bool | None = None,
-    primary_study_in_progress: bool = False,
-    workflow_name: str = "",
-    allow_automatic_triggers: bool = True,
-    pacing: ProportionalPacingSnapshot | None = None,
-) -> ProactiveScoutPlan:
-    """Evaluate bounded, signature-deduplicated proactive scouting triggers without disk mutation.
-
-    Enforces Iron Guardrail 1 (zero unbounded token burn, zero blocking on `Explorer`/`Experimenter`):
-        1. Explicit `pending_focuses` (`Watchdog` or `Coordinator` `knowledge_scout_focus`) fire
-           at most once per unique normalized focus signature (`focus:<sha1>`). On live Task-layer
-           sessions (`allow_automatic_triggers=True` and not `forersi-maintain` / `rsi-default`),
-           they wait for `#0` baseline settlement (`has_settled_baseline`) so early streaming
-           slices never trigger premature card authoring before `#0` lands.
-        2. Automatic external triggers fire strictly when `allow_automatic_triggers` is `True`,
-           `interval > 0` (`constraints.knowledge_curation_interval` is the single state owner;
-           setting it to `0` skips automatic opening and stagnation scouting cleanly),
-           `network_reachability == "open"`, `not read_no_external_benchmarks_confirmed(...)`, and
-           continuous budget proportionality (`pacing.proactive_knowledge_scout_allowed`) confirms
-           sufficient remaining exploration cycles and overhead headroom:
-           - Trigger S1 (`opening_profile`): fires at most once per Task-layer session AFTER `#0`
-             baseline settles (`has_settled_baseline`) and upstream foundation profiling settles
-             (`shared/target_profile.md` exists, `STUDY_PRIMARY` is not mid-round, cold-start
-             `shared/reference_landmarks.json` has settled, and any `--reference` adoption commit
-             has finished) while this session has zero prior curation turns, zero processed nodes,
-             and zero own non-baseline `mature` nodes (local `retired` probe nodes never suppress
-             opening blind-spot scouting).
-           - Trigger S2 (`impasse:...` / `closed_door:...`): fires at most once per layer-aligned
-             stagnation or closed-door streak bucket relative to the active mature anchor count.
-    """
-    seen_sigs = set(scouted_signatures)
-    signatures: list[str] = []
-    descriptions: list[str] = []
-    explicit_focuses: list[str] = []
-    resolved_session = target_session_dir.expanduser().resolve()
-    resolved_wf, session_ext_refs = resolve_session_workflow_and_external_refs(
-        resolved_session,
-        workflow_name=workflow_name,
-    )
-    has_settled_baseline = any(
-        (it.exploration_id or "").strip() == BASELINE_ID and it.status in ("mature", "retired")
-        for it in items
-    )
-    require_settled_baseline_for_focuses = (
-        allow_automatic_triggers and resolved_wf not in ("forersi-maintain", "rsi-default")
-    )
-
-    if not require_settled_baseline_for_focuses or has_settled_baseline:
-        for raw_focus in pending_focuses:
-            cleaned = normalize_scout_focus(raw_focus)
-            if not cleaned:
-                continue
-            sig = scout_focus_signature(cleaned)
-            if sig in seen_sigs or sig in signatures:
-                continue
-            signatures.append(sig)
-            explicit_focuses.append(cleaned)
-            descriptions.append(f"explicit blind-spot focus (`{sig}`): {cleaned}")
-
-    if not allow_automatic_triggers or interval <= 0 or network_reachability != "open":
-        return ProactiveScoutPlan(
-            trigger_signatures=tuple(signatures),
-            trigger_descriptions=tuple(descriptions),
-            explicit_focuses=tuple(explicit_focuses),
-        )
-
-    if read_no_external_benchmarks_confirmed(resolved_session):
-        return ProactiveScoutPlan(
-            trigger_signatures=tuple(signatures),
-            trigger_descriptions=tuple(descriptions),
-            explicit_focuses=tuple(explicit_focuses),
-        )
-
-    effective_pacing = pacing
-    if effective_pacing is None:
-        full_node_p50, _ = summarize_full_evaluation_durations(items)
-        eval_durs = sorted(
-            float(it.total_experiment_seconds())
-            for it in items
-            if it.reused_from is None and it.total_experiment_seconds() > 0
-        )
-        eval_p50 = eval_durs[len(eval_durs) // 2] if eval_durs else None
-        effective_pacing = resolve_session_proportional_pacing(
-            resolved_session,
-            eval_duration_p50_seconds=eval_p50,
-            node_duration_p50_seconds=full_node_p50,
-        )
-    if not effective_pacing.proactive_knowledge_scout_allowed:
-        return ProactiveScoutPlan(
-            trigger_signatures=tuple(signatures),
-            trigger_descriptions=tuple(descriptions),
-            explicit_focuses=tuple(explicit_focuses),
-        )
-
-    profile_ready = (resolved_session / "shared" / "target_profile.md").is_file()
-    has_baseline_node = any((it.exploration_id or "").strip() == BASELINE_ID for it in items)
-    has_mature_non_baseline = any(
-        (it.exploration_id or "").strip() not in ("", BASELINE_ID)
-        and it.reused_from is None
-        and it.status == "mature"
-        for it in items
-    )
-    has_prior_progress = (
-        int(curation_turn_number) > 0
-        or any(str(nid).strip() for nid in processed_node_ids)
-        or has_mature_non_baseline
-    )
-    configured_refs = (
-        bool(read_persisted_session_references(resolved_session))
-        if has_configured_references is None
-        else bool(has_configured_references)
-    )
-    landmarks_ready = (
-        configured_refs or (resolved_session / "shared" / "reference_landmarks.json").is_file()
-    )
-    if not configured_refs:
-        pending_reference_adoption = False
-    elif reference_adoption_resolved is not None:
-        pending_reference_adoption = not reference_adoption_resolved
-    else:
-        pending_reference_adoption = not (profile_ready and has_baseline_node)
-    if (
-        resolved_wf not in ("forersi-maintain", "rsi-default")
-        and OPENING_PROFILE_SCOUT_SIGNATURE not in seen_sigs
-        and OPENING_PROFILE_SCOUT_SIGNATURE not in signatures
-        and has_settled_baseline
-        and not has_prior_progress
-        and not pending_reference_adoption
-        and not primary_study_in_progress
-        and profile_ready
-        and landmarks_ready
-    ):
-        signatures.append(OPENING_PROFILE_SCOUT_SIGNATURE)
-        descriptions.append(
-            "opening knowledge blind-spot scout (target_profile=ready, baseline=#0_settled)"
-        )
-
-    if items:
-        eff_impasse = max(1, int(impasse_streak))
-        stagnation_step = max(eff_impasse, int(interval))
-        mature_count = sum(
-            1 for it in items if it.exploration_id != BASELINE_ID and it.status == "mature"
-        )
-        closed_streak = count_trailing_closed_door_candidates(
-            items,
-            session_external_refs=session_ext_refs,
-            no_external_benchmarks=False,
-            workflow_name=resolved_wf,
-        )
-        if closed_streak >= eff_impasse:
-            closed_bucket = closed_streak // eff_impasse
-            closed_sig = f"closed_door:m{mature_count}:b{closed_bucket}"
-            if closed_sig not in seen_sigs and closed_sig not in signatures:
-                signatures.append(closed_sig)
-                descriptions.append(
-                    f"closed-door zero-external-source streak (`{closed_streak}` trailing candidates, `{closed_sig}`)"
-                )
-
-        landmarks = read_reference_landmarks(resolved_session)
-        stagnant_streak = compute_settled_since_primary_advance(
-            items,
-            landmarks=landmarks,
-            workflow_name=resolved_wf,
-        )
-        if stagnant_streak >= stagnation_step:
-            stagnant_bucket = stagnant_streak // stagnation_step
-            stagnant_sig = f"impasse:m{mature_count}:b{stagnant_bucket}"
-            if stagnant_sig not in seen_sigs and stagnant_sig not in signatures:
-                signatures.append(stagnant_sig)
-                descriptions.append(
-                    f"frontier stagnation streak (`{stagnant_streak}` settled candidates without primary advance, `{stagnant_sig}`)"
-                )
-
-    return ProactiveScoutPlan(
-        trigger_signatures=tuple(signatures),
-        trigger_descriptions=tuple(descriptions),
-        explicit_focuses=tuple(explicit_focuses),
-    )

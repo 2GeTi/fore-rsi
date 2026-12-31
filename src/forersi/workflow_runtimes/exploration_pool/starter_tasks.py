@@ -17,6 +17,8 @@ from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
+from forersi.utils.paths import safe_expanduser
+
 __all__ = [
     "available_builtin_task_names",
     "builtin_task_data_dir",
@@ -102,7 +104,7 @@ def resolve_task_path(task: Path | str) -> Path | None:
     raw_text = str(task).strip()
     if not raw_text:
         return None
-    expanded = Path(raw_text).expanduser()
+    expanded = safe_expanduser(raw_text)
     if expanded.is_file():
         return expanded.resolve()
     return discover_builtin_tasks().get(raw_text)
@@ -124,7 +126,7 @@ def builtin_task_name_for_path(path_or_raw: Path | str) -> str | None:
         return raw_text
 
     builtin_tasks = discover_builtin_tasks()
-    local_candidate = Path(raw_text).expanduser()
+    local_candidate = safe_expanduser(raw_text)
     exists_locally = False
     with suppress(OSError):
         exists_locally = local_candidate.is_file()

@@ -30,7 +30,6 @@ from forersi.agent_runtimes.account_profiles.session_keys import (
     parse_member_seat_and_generation,
     split_member_reference,
 )
-from forersi.agent_runtimes.lifecycle.cache_lifecycle import CacheGapSample
 from forersi.agent_runtimes.usage.pricing import (
     ModelPricing,
     estimate_call_cost,
@@ -46,13 +45,10 @@ type LedgerRecordApplier = Callable[["IncrementalFileLedger", dict[str, object]]
 
 __all__ = [
     "AGENT_NUMBER_SUFFIX_RE",
-    "COMPACTION_DROP_RATIO",
-    "COMPACTION_PEAK_FLOOR_TOKENS",
     "JSONL_CACHE_LOCK",
     "MEMBER_USAGE_CACHE",
     "ROLE_LABELS_ZH",
     "ROLE_NOUNS_ZH",
-    "CacheGapSample",
     "FileUsageSnapshot",
     "IncrementalFileLedger",
     "MemberAccumulator",
@@ -85,8 +81,6 @@ __all__ = [
 
 MEMBER_ENTRY_RE = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\.(.+))?$")
 AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)(?:-(\d+))?$")
-COMPACTION_PEAK_FLOOR_TOKENS = 60_000
-COMPACTION_DROP_RATIO = 0.65
 MIRROR_PREFIX_CHECK_BYTES = 4096
 MIRROR_CHUNK_BYTES = 262_144
 BUILTIN_ROLE_NAMES: dict[str, str] = {
@@ -142,9 +136,6 @@ INCREMENTAL_FILE_STATE_CACHE: OrderedDict[
 MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
 
 
-MAX_CACHE_GAP_SAMPLES = 64
-
-
 def parse_usage_timestamp_seconds(raw: object) -> float | None:
     """Parse an ISO-8601 string or epoch-s/ms numeric JSONL timestamp into Unix epoch seconds."""
     if isinstance(raw, int | float) and not isinstance(raw, bool):
@@ -161,7 +152,7 @@ def parse_usage_timestamp_seconds(raw: object) -> float | None:
 
 @dataclass(frozen=True, slots=True)
 class PromptTokenTrace:
-    """Single-call prompt-token progression, compaction count, and empirical cache-hit trace."""
+    """Single-call prompt-token progression and explicit native compaction count."""
 
     call_count: int = 0
     latest_prompt_tokens: int = 0
@@ -169,7 +160,6 @@ class PromptTokenTrace:
     compaction_events: int = 0
     conversation_key: str = ""
     root_model: str | None = None
-    cache_gap_samples: tuple[CacheGapSample, ...] = ()
     latest_call_timestamp: float | None = None
     latest_cache_read_ratio: float | None = None
 
@@ -402,8 +392,8 @@ class MemberAccumulator:
         self.root_prompt_traces: list[PromptTokenTrace] = []
 
     def record_root_prompt_trace(self, trace: PromptTokenTrace) -> None:
-        """Record a root/parent conversation's `PromptTokenTrace` for session-wide cache calibration."""
-        if trace.cache_gap_samples:
+        """Record a root/parent conversation's `PromptTokenTrace`."""
+        if trace.call_count > 0 or trace.compaction_events > 0:
             self.root_prompt_traces.append(trace)
 
     def merge_model_usage(
@@ -637,8 +627,7 @@ class PromptTracker:
         self.active_timestamp_seconds: float | None = None
         self.last_committed_timestamp_seconds: float | None = None
         self.last_committed_total_input_tokens: int = 0
-        self.next_cache_sample_seq: int = 1
-        self.committed_cache_samples: list[CacheGapSample] = []
+        self.last_committed_cache_read_ratio: float | None = None
         self.seen_call_ids: set[object] = set()
         self.explicit_compaction_pending: bool = False
 
@@ -697,46 +686,26 @@ class PromptTracker:
         self.active_timestamp_seconds = None
         self.explicit_compaction_pending = True
 
-    def _build_active_gap_sample(self, *, sample_seq: int = 0) -> CacheGapSample | None:
-        """Build a `CacheGapSample` measuring prefix hit ratio against `last_committed_total_input_tokens`."""
-        prev_ts = self.last_committed_timestamp_seconds
-        cur_ts = self.active_timestamp_seconds
-        prev_in = self.last_committed_total_input_tokens
-        total_in = self.active_total_input_tokens
-        if (
-            prev_ts is None
-            or cur_ts is None
-            or cur_ts < prev_ts
-            or prev_in < 2048
-            or total_in < 2048
-            or total_in < int(prev_in * COMPACTION_DROP_RATIO)
-        ):
-            return None
-        gap = cur_ts - prev_ts
-        if gap < 1.0:
-            return None
-        cacheable_prefix = min(prev_in, total_in)
-        ratio = min(1.0, max(0.0, self.active_cache_read_tokens / cacheable_prefix))
-        return CacheGapSample(
-            idle_gap_seconds=round(gap, 2),
-            cache_read_ratio=round(ratio, 4),
-            prompt_tokens=cacheable_prefix,
-            sample_seq=sample_seq,
-            observed_at_epoch=round(cur_ts, 3),
-        )
-
     def commit_active(self) -> None:
-        """Fold `active_prompt_tokens` and timestamp gap into committed peak, compactions, and cache trace."""
+        """Fold `active_prompt_tokens` and timestamp into committed peak and latest cache ratio.
+
+        Compaction counts advance strictly on explicit native compaction markers (`record_compaction`);
+        never infer fake compactions from heuristic prompt-size drops.
+        """
         prompt = self.active_prompt_tokens
         if prompt <= 0:
             return
-        if (
-            sample := self._build_active_gap_sample(sample_seq=self.next_cache_sample_seq)
-        ) is not None:
-            self.next_cache_sample_seq += 1
-            self.committed_cache_samples.append(sample)
-            if len(self.committed_cache_samples) > MAX_CACHE_GAP_SAMPLES:
-                del self.committed_cache_samples[:-MAX_CACHE_GAP_SAMPLES]
+        if self.active_total_input_tokens > 0:
+            prev_in = self.last_committed_total_input_tokens
+            denom = (
+                min(prev_in, self.active_total_input_tokens)
+                if (prev_in >= 2048 and not self.explicit_compaction_pending)
+                else self.active_total_input_tokens
+            )
+            self.last_committed_cache_read_ratio = round(
+                min(1.0, max(0.0, self.active_cache_read_tokens / denom)),
+                4,
+            )
         if self.active_timestamp_seconds is not None:
             self.last_committed_timestamp_seconds = (
                 max(self.last_committed_timestamp_seconds, self.active_timestamp_seconds)
@@ -745,12 +714,7 @@ class PromptTracker:
             )
         if self.active_total_input_tokens > 0:
             self.last_committed_total_input_tokens = self.active_total_input_tokens
-        if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
-            self.committed_peak * COMPACTION_DROP_RATIO
-        ):
-            self.committed_compactions += 1
-            self.committed_peak = prompt
-        elif prompt > self.committed_peak:
+        if prompt > self.committed_peak:
             self.committed_peak = prompt
 
     def snapshot(
@@ -760,25 +724,11 @@ class PromptTracker:
         peak = self.committed_peak
         compactions = self.committed_compactions
         active_prompt = self.active_prompt_tokens
-        samples = list(self.committed_cache_samples)
         latest_ts = self.last_committed_timestamp_seconds
-        latest_ratio: float | None = None
+        latest_ratio: float | None = self.last_committed_cache_read_ratio
         if active_prompt > 0:
-            if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
-                peak * COMPACTION_DROP_RATIO
-            ):
-                compactions += 1
+            if active_prompt > peak:
                 peak = active_prompt
-            elif active_prompt > peak:
-                peak = active_prompt
-            if (
-                active_sample := self._build_active_gap_sample(
-                    sample_seq=self.next_cache_sample_seq
-                )
-            ) is not None:
-                samples.append(active_sample)
-                if len(samples) > MAX_CACHE_GAP_SAMPLES:
-                    samples = samples[-MAX_CACHE_GAP_SAMPLES:]
             if self.active_timestamp_seconds is not None:
                 latest_ts = (
                     max(latest_ts, self.active_timestamp_seconds)
@@ -789,10 +739,7 @@ class PromptTracker:
                 prev_in = self.last_committed_total_input_tokens
                 denom = (
                     min(prev_in, self.active_total_input_tokens)
-                    if (
-                        prev_in >= 2048
-                        and self.active_total_input_tokens >= int(prev_in * COMPACTION_DROP_RATIO)
-                    )
+                    if (prev_in >= 2048 and not self.explicit_compaction_pending)
                     else self.active_total_input_tokens
                 )
                 latest_ratio = round(
@@ -802,8 +749,6 @@ class PromptTracker:
                     ),
                     4,
                 )
-        elif samples:
-            latest_ratio = samples[-1].cache_read_ratio
         return PromptTokenTrace(
             call_count=self.call_count,
             latest_prompt_tokens=max(0, active_prompt),
@@ -811,7 +756,6 @@ class PromptTracker:
             compaction_events=compactions,
             conversation_key=conversation_key,
             root_model=root_model,
-            cache_gap_samples=tuple(samples),
             latest_call_timestamp=latest_ts,
             latest_cache_read_ratio=latest_ratio,
         )
@@ -829,8 +773,7 @@ class PromptTracker:
         copied.active_timestamp_seconds = self.active_timestamp_seconds
         copied.last_committed_timestamp_seconds = self.last_committed_timestamp_seconds
         copied.last_committed_total_input_tokens = self.last_committed_total_input_tokens
-        copied.next_cache_sample_seq = self.next_cache_sample_seq
-        copied.committed_cache_samples = list(self.committed_cache_samples)
+        copied.last_committed_cache_read_ratio = self.last_committed_cache_read_ratio
         copied.seen_call_ids = set(self.seen_call_ids)
         copied.explicit_compaction_pending = self.explicit_compaction_pending
         return copied
@@ -1389,7 +1332,14 @@ def merge_codex_rollout_files(
         with suppress(OSError):
             if candidate.stat().st_size > existing.stat().st_size:
                 by_logical_name[logical_name] = candidate
-    return list(by_logical_name.values())
+
+    def _rollout_mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    return sorted(by_logical_name.values(), key=lambda p: (_rollout_mtime(p), p.name))
 
 
 def read_checkpoint_retired_records(session_directory: Path) -> dict[str, tuple[str, ...]]:

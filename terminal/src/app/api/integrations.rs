@@ -19,7 +19,6 @@ impl App {
                     crate::integration::IntegrationStatusKind::NotInstalled => {
                         IntegrationState::NotInstalled
                     }
-                    crate::integration::IntegrationStatusKind::Current => IntegrationState::Current,
                     crate::integration::IntegrationStatusKind::Outdated => {
                         IntegrationState::Outdated
                     }

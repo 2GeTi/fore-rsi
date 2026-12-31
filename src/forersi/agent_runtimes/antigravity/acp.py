@@ -12,7 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import cast
 
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 
 __all__ = [
     "check_auth_method",
@@ -78,9 +78,7 @@ async def check_auth_method(
         return False
 
     if process.stdin is None or process.stdout is None:
-        with suppress(OSError, ProcessLookupError):
-            process.kill()
-        await process.wait()
+        await terminate_process_tree(process, timeout=0.0)
         return False
 
     connection = connect_to_agent(
@@ -105,14 +103,7 @@ async def check_auth_method(
             process.stdin.close()
             await asyncio.wait_for(process.stdin.wait_closed(), timeout=2.0)
         if process.returncode is None:
-            with suppress(OSError, ProcessLookupError):
-                process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=2.0)
-            except TimeoutError:
-                with suppress(OSError, ProcessLookupError):
-                    process.kill()
-                await process.wait()
+            await terminate_process_tree(process, timeout=2.0)
 
 
 def extract_user_request(content: str) -> str:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Contract tests for `reporting/` outputs, charts, and headless `WorkProgressApp` TUI."""
+"""Contract tests for `reporting/` outputs, charts, headless `WorkProgressApp` TUI, and `ui/web`."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from forersi.reporting.frontier_brief import write_frontier_brief
+from forersi.reporting.exploration_map import write_exploration_map
 from forersi.reporting.task_report import write_task_report
 from forersi.ui.tui.work_progress.app import WorkProgressApp
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal
@@ -26,22 +26,22 @@ from .test_stores_and_git_lineage import build_sample_submission
 
 __all__ = [
     "test_headless_work_progress_app_graphs_and_live_light_theme",
-    "test_reporting_markdown_frontier_brief_and_progress_charts",
+    "test_reporting_markdown_exploration_map_and_progress_charts",
     "test_width_80_budget_harness_modal_layout_and_preset_stacking",
 ]
 
 
-def test_reporting_markdown_frontier_brief_and_progress_charts(
+def test_reporting_markdown_exploration_map_and_progress_charts(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Render `report.md`, `frontier_brief.md`, and paired PNG/SVG milestone/search charts."""
+    """Render `report.md`, `exploration_map.md`, and paired PNG/SVG milestone/search charts."""
     pool = seed_measured_pool(isolated_forersi_sandbox)
     submission = build_sample_submission("Maximize C=16 output token throughput.")
     report_path = write_task_report(
         pool,
         submission.goal,
     )
-    brief_path = write_frontier_brief(
+    brief_path = write_exploration_map(
         pool,
         submission.goal,
     )
@@ -182,7 +182,6 @@ def seed_measured_pool(
             name="BaselineKernel",
             description="Unmodified baseline",
             status="mature",
-            adopted_conditions=["c16"],
             measured_at_seconds=10.0,
             evaluation_step=1,
             measurements=[
@@ -205,7 +204,6 @@ def seed_measured_pool(
             description="Streaming split-K GEMV fastpath",
             parent_exploration_ids=["0"],
             status="mature",
-            adopted_conditions=["c16"],
             measured_at_seconds=120.0,
             evaluation_step=2,
             explorer_name="explorer-1",
@@ -220,6 +218,19 @@ def seed_measured_pool(
                     evidence="artifacts/splitk.json",
                 )
             ],
+        ),
+        task_revision_number=1,
+    )
+    pool.add(
+        ExplorationItem(
+            name="FastVerifierTool",
+            description="Parity-verified fast local verifier preserved as reference node",
+            parent_exploration_ids=["0"],
+            status="reference",
+            measured_at_seconds=140.0,
+            explorer_name="explorer-1",
+            checker_name="checkers/checker-1",
+            checker_conclusion="Verified reusable fast verifier preserved as reference anchor.",
         ),
         task_revision_number=1,
     )

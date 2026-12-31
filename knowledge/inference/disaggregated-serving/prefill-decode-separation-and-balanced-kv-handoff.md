@@ -123,7 +123,7 @@ Specializing phase parallelism, striping across PCIe-affine RDMA rails, and pipe
 | --- | --- | --- | --- |
 | Colocated continuous batching [1] | Coupled to prefill chunks | 0 ms (in-place HBM) | $1.0\times$ baseline |
 | Disaggregated PD + layer-streamed 4-NIC RDMA [2, 4] | 0.0 ms prefill interference | $<1.5$ ms exposed (1 layer) | $1.9\times\text{ to }2.8\times$ dual-SLO goodput |
-| 24-GPU 1P2D identical kernel trunk: 1-NIC vs 4-NIC RDMA | 0.0 ms interference | 1x 200Gb vs 4x 200Gb dual-root | c=128: `5,490.49` (1-NIC) -> `5,770.30 tok/s` (+5.10% NICs; +51.1% kernels vs `3,633.46` base) |
+| Disaggregated identical kernel trunk: 1-NIC vs 4-NIC RDMA | 0.0 ms interference | 1x 200Gb vs 4x 200Gb dual-root | c=128: `1.51×` (1-NIC) -> `1.59×` vs `#0` (+5.10% NICs; +51.1% kernels vs `#0` base) |
 | Disaggregated PD over 10 Gbps TCP + raw MHA KV | 0.0 ms interference | $>12\,000$ ms stall | $<0.1\times$ (falsified; stay colocated) |
 
 ### Three-Tier Boundary Summary

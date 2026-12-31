@@ -5,11 +5,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `task-default`
 
-`TaskDefaultWorkflow` (`--workflow task-default`) is ForeRSI's general-purpose Task-layer workflow for software engineering, tabular modeling, algorithm competitions, systems optimization, and open-ended research. It runs parallel `Explorer` branches in isolated Git worktrees, schedules shared evaluation units through `Experimenter`, verifies promotions in fresh zero-context `Checker` sessions, and breaks drifted turns early with `Watchdog`.
+`TaskDefaultWorkflow` (`--workflow task-default`) is ForeRSI's general-purpose Task-layer workflow for software engineering, tabular modeling, algorithm design, and open-ended research. Use it directly for a single-layer run, or omit `--workflow` so `rsi-default` manages it automatically as an inner workflow.
 
-Choose `--workflow task-default` for a direct single-layer run without an outer `rsi-default` supervisor, or omit `--workflow` to let `rsi-default` launch and supervise `task-default` automatically.
-
-## Launch and customization
+## Quick start
 
 Launch a direct single-layer task run:
 
@@ -19,35 +17,54 @@ forersi --session house-prices \
   --task house-prices-cpu
 ```
 
-Verify contracts and rendered prompts before starting:
+Verify workflow contracts and rendered prompts before running:
 
 ```bash
 forersi check --workflow task-default --task house-prices-cpu
 ```
 
-To specialize the loop for a new domain without rebuilding worker pools, subclass `TaskDefaultWorkflow` and override prompt templates (`{% extends "task-default/..." %}`), mounted `knowledge` packages, `extra_prompt_context()`, `extra_role_tools()`, or submission hooks. You can also mount extra packages via `--knowledge` or `Coordinator` `submit_task` and shard `<pkg>` or `<pkg>/<category>` slices per `Explorer` seat via `AgentAllocation.knowledge`. See [Custom Workflows](../../../../../docs/workflows.md) for the full Python SDK guide.
+## How the team works
 
-## Inputs and outputs
-
-| Area | Location and contents |
+| Role | Responsibility |
 | --- | --- |
-| Task and references | `--task` file or Coordinator chat goal (metrics, constraints, budgets, roles), plus optional read-only `--reference` sessions for `#0` adoption, branching, or importing probes and knowledge cards |
-| Workspaces and pool | Isolated CoW checkouts under `workspaces/<id>-<slug>/` (reclaimed after retirement exports `workspace.patch`), structured `record.md` under 8 KB alongside raw `artifacts/` in `explorations/<id>-<slug>/`, `explorations/lineage.sqlite3`, and `explorations/frontier_brief.md` |
-| Shared artifacts | `shared/operator_intent.md`, `shared/codebase_hotspots.md` (`< 4 KB` cross-language symbol map), `shared/target_profile.md`, `shared/reference_landmarks.json`, `shared/experiment_runbook.md`, optional `shared/on_mature_promoted.py`, and reusable `shared/` probes |
-| Knowledge and reports | Read-only `knowledge/general/` snapshots under `runtime/knowledge/`, session-curated nine-section articles under `knowledge/` maintained by `sidecar-knowledge-live`, global deliverables from `on_mature_promoted`, `report.md`, and SVG/PNG charts in `report_assets/` |
+| `Explorer` | Develops candidates in isolated Git checkouts and moves freely across study, direction selection, coding, and waiting for results |
+| `Experimenter` | Owns `runtime/eval/workers/<seat>/`, runs evaluations and ablations with plain scripts, coordinates shared hardware with peers, and reports objective facts |
+| `Checker` | Reviews every promotion and retirement request blindly from raw code, logs, and artifacts before writing the official conclusion |
+| `Watchdog` | Monitors all seats for stalled, drifted, or invalid work and intervenes early when real defects appear |
+| `Knowledge` | Runs asynchronously as `sidecar-knowledge-live` (`knowledge-1`) after `#0` finishes to curate session articles under `knowledge/` |
 
-## Operating boundaries
+## Session layout
 
-### Cold-start overlap and optional evaluation ladders
+| Area | Paths and contents |
+| --- | --- |
+| Task inputs | `--task` file or Coordinator chat goal, plus optional read-only `--reference` sessions |
+| Session briefs | `operator_intent.md`, `target_profile.md`, `reference_landmarks.json`, `report.md`, and `report_assets/` at the session root |
+| Exploration store | Isolated checkouts in `workspaces/<id>/` (legacy `<id>-<slug>/` compatible), summaries and `artifacts/` in `explorations/<id>-<slug>/`, `explorations/exploration_map.md`, and `explorations/lineage.sqlite3` |
+| Evaluation and holdouts | Per-seat scripts and optional `cleanup.sh` in `runtime/eval/workers/<seat>/`; hidden holdout data stays isolated outside the session under `<output-dir>/.private_eval/<session>/` |
+| Knowledge | Mounted package snapshots in `runtime/knowledge/` and session-curated nine-section articles with recursive `index.md` files under `knowledge/` |
 
-On multi-slot cold starts without `--reference` (or with an uncalibrated shell `target_profile.md`), explorers calibrate bottlenecks in parallel with `#0` bring-up. `sidecar-knowledge-live` runs one bounded post-`#0` opening scout and horizon-scaled batch curation (`2` to `max(6, explorer_slots)` when `knowledge_curation_interval` is omitted).
+## Operating rules
 
-Standard benchmark commands pass straight to the 0-token `DeterministicEvalScheduler` with an optional multi-tier `EvaluationLadder`: fast benchmarks run single-rung canonical evaluation directly so `#0` never runs twice, while expensive benchmarks pair micro-probes and scoped proxy screens (such as `invsqrt`, `dqi`, `prefill`, or `fold-0`) with top-level canonical runs. The scheduler seals `shared/` scripts and reference splits with OS read-only bits and SHA-256 digests, bounces broken builds off-lease in under 0.1 seconds, orders co-leased waves by resident topology affinity, and settles `experiment_report.json` in under 5 seconds.
+- Baseline bootstrap: When code already exists, `Experimenter` evaluates `#0` while explorers profile bottlenecks in parallel. When the repository starts empty, `Explorer-1` builds a minimal runnable `#0` first before sibling seats fan out.
+- Objective evaluation facts: `Experimenter` batches runs, tiers fast screens ahead of full sweeps, and submits `ExperimentResultRecord` facts via `submit_result(...)` without deciding promotion. New evaluation criteria add a fresh label paired with a `#0` baseline run.
+- Idle sleep and pause safety: `Experimenter` sleeps at zero token cost when idle and wakes on its own timers during long jobs to catch hangs early. Pausing pauses LLM seats without killing running experiments; only explicit `stop` runs `cleanup.sh` and reaps local process groups.
+- Immutability and nonlinear branching: Baseline `#0`, published checkouts, `--reference` sessions, and `SharedCache` stay read-only. Each eligible Explorer receives its `#N` (`status="selecting"`) and writable `workspaces/<N>/` at cycle start, pulls or merges code directly from any settled parent checkout, records parent metadata with `set_parents` before locking it via `submit_exploration_item`, and may run pre-commit profiling or disproof checks before committing.
+- Blind settlement and direct feedback: Explorers message `knowledge/knowledge-1` directly when primary evidence disproves a card. Both promotions and retirements pass through blind `Checker` review, which routes the explorer to `SELECT_DIRECTION`, `WORK`, or `STUDY`.
+- Context rotation and live hot-switch: Long-lived seats rotate cleanly to successor seats after two compactions rebound to 55% context usage. Under `rsi-default`, updated prompts, hooks, and quotas swap live while in-flight nodes finish on their starting workflow.
 
-### Probe-first branches, stepping stones, and seat rotation
+## Customization
 
-Baseline `#0`, published `mature` checkouts, `--reference` sessions, and `shared_cache` assets stay read-only in place; follow-up edits branch a new child node via `parent_exploration_ids`.
+Subclass `TaskDefaultWorkflow` in your own Python package to layer domain prompts, knowledge packages, tools, or submission checks without rebuilding worker orchestration:
 
-- Fast scoping and Step-1 falsification: `SELECT_DIRECTION` bounds theoretical headroom quickly and claims a pre-provisioned CoW checkout. Inside `IMPLEMENT_AND_PROBE`, each non-merge branch runs an under-15-second lower-bound or bottleneck probe as Step 1 before heavy coding and retires immediately on physical disproof. When `reference_landmarks.json` or lower-bound probes expose a local asymptote, explorers replace the dominant representation instead of micro-tuning exhausted stages.
-- Local disproof accounting and stepping stones: Substantive local-probe falsifications count toward `impasse_restudy_streak`, Watchdog stall checks, and `sidecar-knowledge-live` batches, while unprobed draft cancellations are ignored; any settled node disproving a cited knowledge card triggers an immediate asynchronous `sidecar-knowledge-live` repair pass. Condition-adopting global `mature` promotions require aligned canonical measurements and blind review, while orthogonal sub-module wins, verified bug repairs, reusable tooling, subtractive decoupling, and clean higher-ceiling foundations bank directly as `adopted_conditions=[]` stepping stones.
-- Compaction and live hot-switch: Conversations stay warm across uncompacted turns and after the first compaction (re-anchoring in-window via `_live_heritage.md`), rotating onto `-2`/`-3` successor seats via `< 12 KB` briefings only after two auto-compactions rebound to 55% context at a clean boundary. Pausing keeps healthy background benchmark PIDs alive, and `<session>/runtime/.workflow-switch` swaps delegated hooks, `prompts/`, `knowledge/`, and quotas live with under-1 ms rollback on faults while pinning in-flight nodes to their starting workflow.
+```python
+class DomainTaskWorkflow(TaskDefaultWorkflow):
+    workflow_name = "task-domain"
+    knowledge = ("general", "domain-kb")
+    prompts_dirs = (PACKAGE_DIR / "prompts", *TaskDefaultWorkflow.prompts_dirs)
+    knowledge_dirs = (
+        PACKAGE_DIR / "knowledge",
+        *TaskDefaultWorkflow.knowledge_dirs,
+    )
+```
+
+Mount extra packages from `knowledge/` or `local/knowledge/` with `--knowledge`, or narrow each explorer to specific topic slices via `AgentAllocation.knowledge`. See [Custom Workflows](../../../../../docs/workflows.md) for the full SDK guide.

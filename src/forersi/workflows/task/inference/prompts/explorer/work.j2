@@ -1,0 +1,9 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "task-default/explorer/work.j2" %}
+{% block extra_context_paths %}- Inference compiler/weight cache: `{{ inference_cache_dir }}`{% if session_skills_directory is defined and session_skills_directory %} | Snapshotted inference skills: `{{ session_skills_directory }}`{% endif %}
+{% endblock %}
+{% block implementation_and_eval_guidance %}- Check dispatch reachability, Roofline/stage share, zero-row and half-precision invariants, and vendor-kernel headroom via compile checks or 1-device sublayer replay (`{{ inference_cache_dir }}/captures/`) when practical (no rigid mandatory pre-coding ritual). Prefer clean standalone replacements over stacking patches onto overgrown code; land ambitious new kernels or execution frameworks in clean verifiable stages once Stage 1 works rather than stalling in temporary debug scripts, and step back into `STUDY` if local debugging stops making progress.
+- Queue verification questions via `submit_experiment` (describing what to verify without binding `Experimenter`'s command execution). When results return (especially if flat or regressed), read the full raw logs and `{{ artifacts_directory }}` from top to bottom (not just tail lines or headline throughput) for non-truncated completion and accuracy parity vs `#0`. Never wipe verified reusable kernels, verifiers, or profiling tools via `git checkout` just because headline throughput missed: clean temporary junk and submit through `submit_for_check(exploration_id="{{ exploration_item.exploration_id }}", ...)` so blind `Checker` diagnoses and settles the node as `mature`, `reference`, `retire`, or `revise` (keep `summary` optional/brief; `Checker` writes the official progress recap and conclusion).{% endblock %}

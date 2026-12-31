@@ -19,11 +19,10 @@ import psutil
 __all__ = [
     "BACKGROUND_PROCESS_FLAGS",
     "CloseableProcessJob",
-    "is_pid_alive",
     "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
-    "terminate_local_pid_tree",
+    "terminate_local_pid_tree_sync",
     "terminate_process_tree",
 ]
 
@@ -67,15 +66,63 @@ async def _run_windows_taskkill_tree(pid: int, *, timeout: float = 2.5) -> None:
                 await killer.wait()
 
 
-async def terminate_local_pid_tree(
+def _reap_direct_posix_child(pid: int) -> None:
+    """Non-blockingly reap a direct POSIX child `pid` so zero `<defunct>` zombies linger."""
+    if sys.platform == "win32" or pid <= 0:
+        return
+    with suppress(ChildProcessError, OSError):
+        os.waitpid(pid, os.WNOHANG)
+
+
+def _signal_posix_groups(
+    pids: list[int],
+    sig: signal.Signals,
+    *,
+    host_pgid: int | None,
+) -> None:
+    """Send `sig` to each safe non-host process group containing `pids`."""
+    if sys.platform == "win32":
+        return
+    signalled_pgids: set[int] = set()
+    for target_pid in pids:
+        if target_pid <= 0:
+            continue
+        pgid: int | None = None
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            pgid = os.getpgid(target_pid)
+        if pgid is not None and pgid > 0 and pgid != host_pgid and pgid not in signalled_pgids:
+            signalled_pgids.add(pgid)
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, sig)
+
+
+def _run_windows_taskkill_tree_sync(pid: int, *, timeout: float = 2.5) -> None:
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+
+
+def terminate_local_pid_tree_sync(
     pid: int | None,
     *,
     grace_seconds: float = 1.5,
 ) -> bool:
-    """Terminate a detached local `pid` and its recursive children across macOS, Linux, and Windows."""
+    """Synchronously terminate a detached local `pid` and its recursive children with zero zombies."""
     host_pid = os.getpid()
     if pid is None or pid <= 0 or pid == host_pid or not is_pid_alive(pid):
         return True
+
+    host_pgid: int | None = None
+    if sys.platform != "win32":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            host_pgid = os.getpgid(host_pid)
 
     seen_children: dict[int, psutil.Process] = {}
     root_proc: psutil.Process | None = None
@@ -88,12 +135,13 @@ async def terminate_local_pid_tree(
     is_safe_pgrp_leader = False
     if sys.platform != "win32":
         with suppress(ProcessLookupError, PermissionError, OSError):
-            is_safe_pgrp_leader = os.getpgid(pid) == pid and os.getpgid(pid) != os.getpgid(host_pid)
+            is_safe_pgrp_leader = os.getpgid(pid) == pid and os.getpgid(pid) != host_pgid
 
     if grace_seconds > 0:
         if sys.platform != "win32":
             with suppress(ProcessLookupError, PermissionError, OSError):
                 (os.killpg if is_safe_pgrp_leader else os.kill)(pid, signal.SIGTERM)
+            _signal_posix_groups(list(seen_children), signal.SIGTERM, host_pgid=host_pgid)
         elif root_proc is not None:
             with suppress(psutil.Error, OSError):
                 root_proc.terminate()
@@ -105,28 +153,40 @@ async def terminate_local_pid_tree(
             *([root_proc] if root_proc is not None else []),
         ]:
             with suppress(psutil.Error, OSError):
-                await asyncio.to_thread(psutil.wait_procs, wait_targets, timeout=grace_seconds)
+                psutil.wait_procs(wait_targets, timeout=grace_seconds)
 
     if is_pid_alive(pid) or any(is_pid_alive(cid) for cid in seen_children):
-        if root_proc is not None:
-            with suppress(psutil.Error, OSError):
-                for child in root_proc.children(recursive=True):
-                    if child.pid != host_pid:
-                        seen_children.setdefault(child.pid, child)
-        if sys.platform == "win32":
-            await _run_windows_taskkill_tree(pid, timeout=2.5)
-        else:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                (os.killpg if is_safe_pgrp_leader else os.kill)(pid, signal.SIGKILL)
-        for child in seen_children.values():
-            with suppress(psutil.Error, OSError):
-                child.kill()
-        if wait_targets := [
-            *seen_children.values(),
-            *([root_proc] if root_proc is not None else []),
-        ]:
-            with suppress(psutil.Error, OSError):
-                await asyncio.to_thread(psutil.wait_procs, wait_targets, timeout=1.0)
+        for _ in range(2):
+            if root_proc is not None:
+                with suppress(psutil.Error, OSError):
+                    for child in root_proc.children(recursive=True):
+                        if child.pid != host_pid:
+                            seen_children.setdefault(child.pid, child)
+            for existing_child in list(seen_children.values()):
+                with suppress(psutil.Error, OSError):
+                    for grandchild in existing_child.children(recursive=True):
+                        if grandchild.pid != host_pid:
+                            seen_children.setdefault(grandchild.pid, grandchild)
+            if sys.platform == "win32":
+                _run_windows_taskkill_tree_sync(pid, timeout=2.5)
+            else:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    (os.killpg if is_safe_pgrp_leader else os.kill)(pid, signal.SIGKILL)
+                _signal_posix_groups(list(seen_children), signal.SIGKILL, host_pgid=host_pgid)
+            for child in seen_children.values():
+                with suppress(psutil.Error, OSError):
+                    child.kill()
+            if wait_targets := [
+                *seen_children.values(),
+                *([root_proc] if root_proc is not None else []),
+            ]:
+                with suppress(psutil.Error, OSError):
+                    psutil.wait_procs(wait_targets, timeout=1.0)
+            if not is_pid_alive(pid) and not any(is_pid_alive(cid) for cid in seen_children):
+                break
+    _reap_direct_posix_child(pid)
+    for cid in seen_children:
+        _reap_direct_posix_child(cid)
     return not is_pid_alive(pid)
 
 
@@ -135,20 +195,27 @@ async def terminate_process_tree(
     *,
     timeout: float = 0.8,
     job: CloseableProcessJob | None = None,
-    assume_pgrp_leader: bool = False,
 ) -> None:
-    """Terminate `process` and all descendant tool/subagent processes across macOS, Linux, and Windows.
+    """Terminate `process` and all descendant tool/subagent processes with zero `<defunct>` zombies.
 
     Called by `CodexAppServer.close`, `terminate_ephemeral_tree`, and `AgentRuntime` mid-turn
-    preemption / kick handlers. Captures recursive descendants before signalling `process` so child
-    tools re-parented on leader exit are still reaped.
+    preemption / kick handlers. Captures recursive descendants (including children that started
+    their own session/process group) before signalling `process`, kills every group and leaf, and
+    always reaps the leader via a shielded bounded `process.wait()`.
 
     Termination flow:
-        snapshot `psutil` descendants --> `timeout > 0`? graceful `SIGTERM` (process group if leader)
+        snapshot `psutil` descendants --> `timeout > 0`? graceful `SIGTERM` (pgrp + sub-pgrps)
             --> await `process.wait()` up to `timeout`
-            --> `finally`: close Win32 `job` / `taskkill /T /F` on Windows or `SIGKILL` pgrp on POSIX
-            --> kill all captured & newly spawned `psutil` descendants --> reap leader & children
+            --> `finally`: close Win32 `job` / `taskkill /T /F` on Windows or `SIGKILL` pgrps on POSIX
+            --> kill all captured & newly spawned descendants --> shielded bounded `process.wait()`
     """
+    pid = process.pid
+    host_pid = os.getpid()
+    host_pgid: int | None = None
+    if sys.platform != "win32":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            host_pgid = os.getpgid(host_pid)
+
     if job is not None and timeout <= 0:
         with suppress(OSError):
             job.close()
@@ -156,38 +223,36 @@ async def terminate_process_tree(
             with suppress(ProcessLookupError, OSError):
                 process.kill()
         with suppress(BaseException):
-            await process.wait()
+            await asyncio.shield(asyncio.wait_for(process.wait(), timeout=5.0))
         return
 
-    pid = process.pid
     seen_children: dict[int, psutil.Process] = {}
 
     def snapshot_descendants() -> None:
         with suppress(psutil.Error, OSError):
             for child in psutil.Process(pid).children(recursive=True):
-                seen_children.setdefault(child.pid, child)
+                if child.pid != host_pid:
+                    seen_children.setdefault(child.pid, child)
+        for existing_child in list(seen_children.values()):
+            with suppress(psutil.Error, OSError):
+                for grandchild in existing_child.children(recursive=True):
+                    if grandchild.pid != host_pid:
+                        seen_children.setdefault(grandchild.pid, grandchild)
 
     snapshot_descendants()
     is_pgrp_leader = False
     if sys.platform != "win32":
-        host_pgid = -1
         with suppress(ProcessLookupError, PermissionError, OSError):
-            host_pgid = os.getpgid(os.getpid())
-        try:
-            is_pgrp_leader = os.getpgid(pid) == pid and pid != host_pgid
-        except ProcessLookupError:
-            # POSIX retains a process group ID until its last surviving member exits, so a
-            # leader launched with `start_new_session=True` can safely reap orphaned descendants
-            # via `os.killpg(pid, SIGKILL)` even after the leader itself was already reaped.
-            is_pgrp_leader = assume_pgrp_leader and pid > 0 and pid != host_pgid
-        except (PermissionError, OSError):
-            is_pgrp_leader = False
+            leader_pgid = os.getpgid(pid)
+            is_pgrp_leader = leader_pgid == pid and leader_pgid != host_pgid
 
     try:
         if process.returncode is None and timeout > 0:
-            if sys.platform != "win32" and is_pgrp_leader:
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(pid, signal.SIGTERM)
+            if sys.platform != "win32":
+                if is_pgrp_leader:
+                    with suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(pid, signal.SIGTERM)
+                _signal_posix_groups(list(seen_children), signal.SIGTERM, host_pgid=host_pgid)
             with suppress(ProcessLookupError, OSError):
                 process.terminate()
             with suppress(TimeoutError, ProcessLookupError, OSError):
@@ -201,9 +266,11 @@ async def terminate_process_tree(
         if sys.platform == "win32":
             if process.returncode is None or seen_children:
                 await _run_windows_taskkill_tree(pid, timeout=2.0)
-        elif is_pgrp_leader:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pid, signal.SIGKILL)
+        else:
+            if is_pgrp_leader:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(pid, signal.SIGKILL)
+            _signal_posix_groups([pid, *seen_children], signal.SIGKILL, host_pgid=host_pgid)
 
         for child in seen_children.values():
             with suppress(psutil.Error, OSError):
@@ -212,7 +279,7 @@ async def terminate_process_tree(
             with suppress(ProcessLookupError, OSError):
                 process.kill()
         with suppress(BaseException):
-            await process.wait()
+            await asyncio.shield(asyncio.wait_for(process.wait(), timeout=5.0))
         if seen_children:
             with suppress(psutil.Error, OSError):
                 await asyncio.to_thread(
@@ -220,6 +287,8 @@ async def terminate_process_tree(
                     list(seen_children.values()),
                     timeout=1.0,
                 )
+            for cid in seen_children:
+                _reap_direct_posix_child(cid)
 
 
 def process_create_time(process: psutil.Process) -> float:

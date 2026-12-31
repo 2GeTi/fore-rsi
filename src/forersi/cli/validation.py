@@ -9,12 +9,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from forersi.config import Config
+from forersi.utils.paths import safe_expanduser
 
 NEW_SESSION_ONLY_OPTIONS = frozenset(
     {
         "--task",
         "--harness",
         "--reference",
+        "--attach-inner",
     }
 )
 
@@ -32,6 +34,8 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--no-elastic-slots",
         "--auto-resume-on-quota-reset",
         "--no-auto-resume-on-quota-reset",
+        "--timeout",
+        "--budget",
         "--pause-after-cost",
     }
 )
@@ -40,6 +44,7 @@ CHECK_REJECTED_OPTIONS = frozenset(
     {
         "--session",
         "--ssh",
+        "--attach-inner",
         "--account-profile",
         "--max-attempts",
         "--elastic-slots",
@@ -79,24 +84,22 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     ) and config.session_action != "check":
         print("forersi: --allow-risk is only valid with 'forersi check'.", file=sys.stderr)
         raise SystemExit(2)
-    if (
-        "--timeout" in supplied_options or config.timeout is not None
-    ) and config.session_action != "check":
-        print("forersi: --timeout is only valid with 'forersi check'.", file=sys.stderr)
-        raise SystemExit(2)
     if config.timeout is not None and (not math.isfinite(config.timeout) or config.timeout <= 0):
         print("forersi: --timeout must be a positive number of seconds.", file=sys.stderr)
-        raise SystemExit(2)
-    if (
-        "--budget" in supplied_options or config.budget is not None
-    ) and config.session_action != "check":
-        print("forersi: --budget is only valid with 'forersi check'.", file=sys.stderr)
         raise SystemExit(2)
     if config.budget is not None and (not math.isfinite(config.budget) or config.budget <= 0):
         print("forersi: --budget must be a positive USD amount.", file=sys.stderr)
         raise SystemExit(2)
-    if config.workflow.pause_after_cost is not None and (
-        not math.isfinite(config.workflow.pause_after_cost) or config.workflow.pause_after_cost <= 0
+    if (
+        "--pause-after-cost" in supplied_options or config.pause_after_cost is not None
+    ) and config.session_action not in (None, "run", "resume"):
+        print(
+            "forersi: --pause-after-cost is only valid with 'forersi run' or 'forersi resume'.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    if config.pause_after_cost is not None and (
+        not math.isfinite(config.pause_after_cost) or config.pause_after_cost <= 0
     ):
         print("forersi: --pause-after-cost must be a positive USD amount.", file=sys.stderr)
         raise SystemExit(2)
@@ -180,7 +183,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         if not cleaned_session:
             print("forersi: --session cannot be empty.", file=sys.stderr)
             raise SystemExit(2)
-        expanded_session = Path(cleaned_session).expanduser()
+        expanded_session = safe_expanduser(cleaned_session)
         leaf_session_name = expanded_session.resolve().name
         if not leaf_session_name:
             print(
@@ -239,7 +242,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 raise SystemExit(2) from None
         for reference_name in config.workflow.references:
             cleaned_reference = reference_name.strip()
-            if not cleaned_reference or not Path(cleaned_reference).expanduser().resolve().name:
+            if not cleaned_reference or not safe_expanduser(cleaned_reference).resolve().name:
                 print(
                     f"forersi: Invalid --reference session target {reference_name!r}.",
                     file=sys.stderr,
@@ -291,7 +294,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     if "--workflow" in supplied_options:
         # Lazy import to avoid scanning workflow plugins during fast CLI parsing.
-        from forersi.workflow_runtimes.runtime.loader import (
+        from forersi.workflow_runtimes.loader import (
             canonicalize_workflow_spec,
             validate_workflow_spec,
         )
@@ -304,6 +307,114 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         except ValueError as error:
             print(f"forersi: {error}", file=sys.stderr)
             raise SystemExit(2) from None
+
+    if config.workflow.attach_inner is not None:
+        from forersi.sessions.manager import read_session_bindings
+        from forersi.sessions.portability import inspect_cli_session_target
+        from forersi.utils.paths import resolve_project_path
+        from forersi.workflow_runtimes.loader import load_workflow_class
+        from forersi.workflow_runtimes.monitoring.budget_pacing import (
+            ensure_inner_session_attachable,
+        )
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+        from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+
+        try:
+            outer_cls = load_workflow_class(config.workflow.workflow_name)
+        except ValueError as error:
+            print(f"forersi: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
+        if not issubclass(outer_cls, RsiDefaultWorkflow):
+            print(
+                f"forersi: --attach-inner requires 'rsi-default' (or a subclass), "
+                f"not {config.workflow.workflow_name!r}.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
+        bindings = read_session_bindings()
+        explicit_output_dir = "--output-dir" in supplied_options
+        resolved_output_dir = resolve_project_path(config.output_dir)
+        try:
+            target_inspected = inspect_cli_session_target(
+                config.session,
+                resolved_output_dir,
+                bindings=bindings,
+                explicit_output_dir=explicit_output_dir,
+                allow_new_directory=True,
+            )
+            inspected_inner = inspect_cli_session_target(
+                config.workflow.attach_inner,
+                resolved_output_dir,
+                bindings=bindings,
+                explicit_output_dir=explicit_output_dir,
+                allow_new_directory=False,
+                bind_storage=False,
+                allow_bound_fallback=True,
+            )
+        except (OSError, ValueError) as error:
+            print(f"forersi: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
+        inner_dir = inspected_inner.session_directory.resolve()
+        if inner_dir == target_inspected.session_directory.resolve():
+            print(
+                f"forersi: --attach-inner cannot point to the current session "
+                f"{config.workflow.attach_inner!r}.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if not inspected_inner.saved_record_exists:
+            print(
+                f"forersi: --attach-inner target {config.workflow.attach_inner!r} has no "
+                "saved session record (runtime/workflow.json).",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        for ref_name in config.workflow.references:
+            try:
+                ref_inspected = inspect_cli_session_target(
+                    ref_name.strip(),
+                    resolved_output_dir,
+                    bindings=bindings,
+                    explicit_output_dir=explicit_output_dir,
+                    allow_new_directory=False,
+                    bind_storage=False,
+                    allow_bound_fallback=True,
+                )
+            except (OSError, ValueError):
+                continue
+            if ref_inspected.session_directory.resolve() == inner_dir:
+                print(
+                    f"forersi: --attach-inner target {config.workflow.attach_inner!r} cannot "
+                    "also be passed as a read-only --reference.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+        inner_rec = WorkflowRunner.read_workflow_session(inner_dir)
+        inner_wf_name = (
+            WorkflowRunner.infer_saved_workflow_name(inner_dir, inner_rec) if inner_rec else ""
+        )
+        if (
+            inner_wf_name == outer_cls.workflow_name
+            or inner_wf_name.startswith("sidecar-")
+            or str((inner_rec or {}).get("workflow_spec") or "").strip() == outer_cls.workflow_name
+        ):
+            print(
+                f"forersi: --attach-inner target {inner_dir.name!r} uses workflow "
+                f"{inner_wf_name or 'rsi-default'!r}; attach a Task-layer session instead.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        try:
+            ensure_inner_session_attachable(inner_dir, target_inspected.session_directory.resolve())
+        except ValueError as error:
+            print(f"forersi: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
+        config.workflow.attach_inner = str(inner_dir)
+        if config.workflow.task is None and config.detach:
+            inherited_task = inner_dir / "runtime" / "task" / "source_task.md"
+            if inherited_task.is_file():
+                config.workflow.task = inherited_task.resolve()
 
     if config.workflow.skills:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--skill` is omitted.
@@ -374,7 +485,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 config.workflow.account_profiles,
                 default_harness=config.workflow.harness_or_default,
             )
-            if config.session_action == "run" or config.workflow.harness is not None:
+            if config.workflow.harness is not None:
                 validate_cli_account_profile_specs(
                     config.workflow.account_profiles,
                     default_harness=config.workflow.harness_or_default,

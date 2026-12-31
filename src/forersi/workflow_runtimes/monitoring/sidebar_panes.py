@@ -11,7 +11,7 @@ from contextlib import suppress
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
-from forersi.agent_runtimes.pane_state import (
+from forersi.agent_runtimes.base_runtime import (
     AGENT_STATE_METADATA_KEY,
     AGENT_WAIT_TARGET_METADATA_KEY,
     member_pane_key,
@@ -27,11 +27,11 @@ from forersi.utils.terminal import (
     remove_terminal_pane,
     report_terminal_metadata,
 )
-from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 from forersi.workflow_runtimes.monitoring.member_snapshot import (
     read_preserved_pause_member_states,
     resolve_effective_member_state,
 )
+from forersi.workflow_runtimes.monitoring.session_snapshot import count_member_tool_calls
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow

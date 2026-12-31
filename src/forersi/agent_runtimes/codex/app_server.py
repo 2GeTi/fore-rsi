@@ -19,11 +19,9 @@ from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
-from forersi.agent_runtimes.account_profiles import (
-    default_harness_config_dir,
-    resolve_profile_config_dir,
-)
+from forersi.agent_runtimes.account_profiles import resolve_profile_config_dir
 from forersi.agent_runtimes.codex.threads import CodexThread
+from forersi.agent_runtimes.isolation import build_isolated_harness_env
 from forersi.agent_runtimes.lifecycle.context_window import infer_model_context_capacity
 from forersi.config import AgentConfig
 from forersi.utils.process import (
@@ -150,11 +148,12 @@ class CodexAppServer:
         cwd: Path | None = None,
         skill_roots: Sequence[Path] = (),
         env_overrides: Mapping[str, str | None] | None = None,
+        isolation_mode: Literal["default", "oauth", "quota_probe", "api_key"] | None = None,
     ) -> None:
         """Spawn `codex app-server` on an ephemeral loopback port and complete `initialize`.
 
-        Called by `CodexAgentRuntime.start_app_server()`, `is_authenticated()`, and
-        `remove_workflow_storage()`.
+        Called by `CodexAgentRuntime.start_app_server()`, `is_authenticated()`,
+        `quota_monitor.query_account_windows()`, and `remove_workflow_storage()`.
 
         Handshake flow:
             spawn `codex app-server --listen ws://127.0.0.1:0 --ws-auth capability-token`
@@ -164,13 +163,43 @@ class CodexAppServer:
         effective_dir = (
             Path(codex_home).expanduser() if codex_home else resolve_profile_config_dir("codex")
         )
-        child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
-        child_env.pop("OPENAI_API_KEYS", None)
-        with suppress(OSError):
-            if effective_dir.resolve() != default_harness_config_dir("codex").resolve():
-                child_env.pop("OPENAI_API_KEY", None)
+        explicit_api_key = (
+            (env_overrides.get("OPENAI_API_KEY") or "").strip() if env_overrides else ""
+        )
+        explicit_base_url = (
+            (env_overrides.get("OPENAI_BASE_URL") or "").strip() if env_overrides else ""
+        )
+        if isolation_mode in ("oauth", "quota_probe"):
+            child_env = build_isolated_harness_env(
+                "codex",
+                mode=isolation_mode,
+                base_env=os.environ,
+            )
+        elif explicit_api_key or isolation_mode == "api_key":
+            child_env = build_isolated_harness_env(
+                "codex",
+                mode="api_key",
+                base_env=os.environ,
+                api_key=explicit_api_key or None,
+                api_key_env="OPENAI_API_KEY",
+                base_url=explicit_base_url or None,
+            )
+        else:
+            strip_openai_key = bool(
+                env_overrides
+                and "OPENAI_API_KEY" in env_overrides
+                and env_overrides["OPENAI_API_KEY"] is None
+            )
+            child_env = build_isolated_harness_env(
+                "codex",
+                mode="oauth" if strip_openai_key else "default",
+                base_env=os.environ,
+            )
+        child_env["CODEX_HOME"] = str(effective_dir)
         if env_overrides:
             for key, value in env_overrides.items():
+                if explicit_api_key and key in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
+                    continue
                 if value is None:
                     child_env.pop(key, None)
                 else:

@@ -11,11 +11,13 @@ review roles (`outer Supervisor`, `outer Watchdog`, `outer Checker`, `inner Watc
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,9 +27,10 @@ from forersi.agent_runtimes.usage.summary import (
     collect_session_usage,
     format_token_count,
     format_usd,
+    normalize_harness_usage_map,
     read_saved_session_usage,
 )
-from forersi.config import WorkflowConfig
+from forersi.config import WorkflowConfig, user_state_dir
 from forersi.sessions.location import (
     is_foreign_os_path,
     read_session_workflow_record,
@@ -38,7 +41,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TaskBudgets,
-    count_active_or_configured_explorer_slots,
+    normalize_budget_harness_key,
     read_task_budgets,
 )
 
@@ -52,6 +55,7 @@ SIDECAR_KNOWLEDGE_ROLE_NAMES: frozenset[str] = frozenset({"knowledge"})
 NON_EXECUTION_ROLE_NAMES: frozenset[str] = OVERSIGHT_ROLE_NAMES | SIDECAR_KNOWLEDGE_ROLE_NAMES
 DEFAULT_COMBINED_COST_BUDGET_USD = 80.0
 PARENT_OUTER_SESSION_FILENAME = "parent_outer_session.json"
+OPERATOR_PAUSE_STATE_DIR_NAME = "operator_pause"
 MAX_SIBLING_OUTER_SESSION_SCAN = 128
 REFERENCE_HORIZON_SECONDS = 3600.0
 _SPEND_CONFIDENCE_TOKENS = 200_000.0
@@ -61,37 +65,207 @@ _LLM_ORCHESTRATION_OVERHEAD_SECONDS = 35.0
 
 __all__ = [
     "DEFAULT_COMBINED_COST_BUDGET_USD",
-    "NON_EXECUTION_ROLE_NAMES",
-    "OVERSIGHT_ROLE_NAMES",
     "PARENT_OUTER_SESSION_FILENAME",
-    "REFERENCE_HORIZON_SECONDS",
-    "SIDECAR_KNOWLEDGE_ROLE_NAMES",
     "EffectiveSessionBudgetSnapshot",
+    "OperatorPauseState",
     "OversightSpendBreakdown",
     "ProportionalPacingSnapshot",
-    "accumulate_role_spend_buckets",
-    "canonicalize_oversight_role_label",
+    "arm_operator_pause_after_cost",
+    "check_and_latch_operator_pause_state",
+    "clear_triggered_operator_pause_state",
     "collect_richer_session_usage",
     "compute_oversight_spend_breakdown",
     "compute_proportional_pacing",
+    "ensure_inner_session_attachable",
+    "exhausted_budget_axes",
     "find_managed_inner_directories",
-    "find_managed_inner_usage",
-    "find_outer_supervisor_directory",
-    "find_outer_supervisor_usage",
     "format_oversight_split_clause",
-    "horizon_depth_scale",
     "is_outer_supervising_session",
+    "is_owned_by_outer_session",
+    "operator_pause_state_path",
     "parent_outer_session_path",
-    "read_checkpoint_json",
+    "read_operator_pause_state",
     "read_parent_outer_session_dir",
-    "read_persisted_elapsed_seconds",
     "resolve_effective_session_budget_and_usage",
-    "resolve_session_proportional_pacing",
     "resolve_session_reference_directory",
-    "resolve_session_workflow_and_external_refs",
-    "select_richer_session_usage",
     "write_parent_outer_session_pointer",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorPauseState:
+    """Operator-only segmented spend pause threshold stored strictly under `<user_state_dir>`."""
+
+    pause_after_cost_usd: float
+    baseline_cost_usd: float
+    target_cost_usd: float
+    triggered: bool = False
+    triggered_at_cost_usd: float | None = None
+    triggered_at_utc: str | None = None
+
+    @property
+    def active_target_cost_usd(self) -> float | None:
+        """Return the armed cumulative USD target while untriggered, or `None` once triggered."""
+        return None if self.triggered else self.target_cost_usd
+
+    @property
+    def triggered_pause(self) -> tuple[float, float] | None:
+        """Return `(triggered_at_cost_usd, target_cost_usd)` when latched, else `None`."""
+        if self.triggered and self.triggered_at_cost_usd is not None:
+            return (self.triggered_at_cost_usd, self.target_cost_usd)
+        return None
+
+
+def exhausted_budget_axes(
+    budgets: TaskBudgets,
+    usage: SessionUsageSummary,
+) -> tuple[bool, bool]:
+    """Return `(cost_exhausted, token_exhausted)` across overall and per-harness caps."""
+    cost_exhausted = budgets.cost_budget is not None and usage.total.cost_usd >= budgets.cost_budget
+    token_exhausted = (
+        budgets.token_budget is not None and usage.total.total_tokens >= budgets.token_budget
+    )
+    normalized_usage = normalize_harness_usage_map(usage.by_harness)
+    for raw_key, cap in budgets.harness_budgets.items():
+        harness_usage = normalized_usage.get(normalize_budget_harness_key(raw_key))
+        cost_exhausted = cost_exhausted or (
+            cap.cost_budget is not None
+            and (harness_usage.cost_usd if harness_usage else 0.0) >= cap.cost_budget
+        )
+        token_exhausted = token_exhausted or (
+            cap.token_budget is not None
+            and (harness_usage.total_tokens if harness_usage else 0) >= cap.token_budget
+        )
+    if not cost_exhausted and not token_exhausted:
+        return (
+            (False, True)
+            if (budgets.token_budget is not None and budgets.cost_budget is None)
+            else (True, False)
+        )
+    return (cost_exhausted, token_exhausted)
+
+
+def operator_pause_state_path(session_dir: Path) -> Path:
+    """Return `<user_state_dir>/operator_pause/<sha256>.json`, physically invisible to session agents."""
+    digest = hashlib.sha256(str(session_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[
+        :24
+    ]
+    return user_state_dir() / OPERATOR_PAUSE_STATE_DIR_NAME / f"{digest}.json"
+
+
+def _read_num(raw: Mapping[str, object], key: str) -> float | None:
+    val = raw.get(key)
+    return float(val) if isinstance(val, int | float) and not isinstance(val, bool) else None
+
+
+def read_operator_pause_state(session_dir: Path) -> OperatorPauseState | None:
+    """Read the operator-only segmented pause state for `session_dir`, or `None` when absent."""
+    state_path = operator_pause_state_path(session_dir)
+    if not state_path.is_file():
+        return None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            return None
+        pause_after = _finite_positive(_read_num(raw, "pause_after_cost_usd"))
+        target_cost = _finite_positive(_read_num(raw, "target_cost_usd"))
+        if pause_after is None or target_cost is None:
+            return None
+        trig_cost = _read_num(raw, "triggered_at_cost_usd")
+        raw_utc = raw.get("triggered_at_utc")
+        return OperatorPauseState(
+            pause_after_cost_usd=pause_after,
+            baseline_cost_usd=_finite_non_negative(_read_num(raw, "baseline_cost_usd")),
+            target_cost_usd=target_cost,
+            triggered=bool(raw.get("triggered", False)),
+            triggered_at_cost_usd=_finite_non_negative(trig_cost)
+            if trig_cost is not None
+            else None,
+            triggered_at_utc=raw_utc.strip()
+            if isinstance(raw_utc, str) and raw_utc.strip()
+            else None,
+        )
+    return None
+
+
+def _write_operator_pause_state(session_dir: Path, state: OperatorPauseState) -> Path:
+    """Persist `state` privately (`0o600`) under `<user_state_dir>/operator_pause/`."""
+    state_path = operator_pause_state_path(session_dir)
+    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {
+        "pause_after_cost_usd": round(state.pause_after_cost_usd, 6),
+        "baseline_cost_usd": round(state.baseline_cost_usd, 6),
+        "target_cost_usd": round(state.target_cost_usd, 6),
+        "triggered": state.triggered,
+        "triggered_at_cost_usd": (
+            round(state.triggered_at_cost_usd, 6)
+            if state.triggered_at_cost_usd is not None
+            else None
+        ),
+        "triggered_at_utc": state.triggered_at_utc,
+    }
+    write_private_text(state_path, json.dumps(payload, indent=2) + "\n")
+    return state_path
+
+
+def arm_operator_pause_after_cost(
+    session_dir: Path,
+    pause_after_cost_usd: float,
+    *,
+    current_cost_usd: float | None = None,
+) -> OperatorPauseState:
+    """Arm an operator-only pause segment of `pause_after_cost_usd` above current spend."""
+    delta = _finite_positive(pause_after_cost_usd)
+    if delta is None:
+        raise ValueError("--pause-after-cost must be a positive USD amount.")
+    resolved = session_dir.resolve()
+    baseline = (
+        _finite_non_negative(current_cost_usd)
+        if current_cost_usd is not None
+        else (
+            resolve_effective_session_budget_and_usage(resolved).combined_usage.total.cost_usd
+            if resolved.is_dir()
+            else 0.0
+        )
+    )
+    state = OperatorPauseState(
+        pause_after_cost_usd=delta,
+        baseline_cost_usd=baseline,
+        target_cost_usd=baseline + delta,
+    )
+    _write_operator_pause_state(session_dir, state)
+    return state
+
+
+def clear_triggered_operator_pause_state(session_dir: Path) -> None:
+    """Unlink the operator pause state file on resume once its prior segment triggered."""
+    if (existing := read_operator_pause_state(session_dir)) is not None and existing.triggered:
+        with suppress(OSError):
+            operator_pause_state_path(session_dir).unlink(missing_ok=True)
+
+
+def check_and_latch_operator_pause_state(
+    session_dir: Path,
+    *,
+    current_cost_usd: float,
+) -> OperatorPauseState | None:
+    """Latch `triggered=True` and return the state once `current_cost_usd >= target_cost_usd`."""
+    state = read_operator_pause_state(session_dir)
+    if state is None or state.triggered:
+        return None
+    observed = _finite_non_negative(current_cost_usd)
+    if observed < state.target_cost_usd:
+        return None
+    latched = OperatorPauseState(
+        pause_after_cost_usd=state.pause_after_cost_usd,
+        baseline_cost_usd=state.baseline_cost_usd,
+        target_cost_usd=state.target_cost_usd,
+        triggered=True,
+        triggered_at_cost_usd=observed,
+        triggered_at_utc=datetime.now(UTC).isoformat(),
+    )
+    _write_operator_pause_state(session_dir, latched)
+    return latched
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,56 +551,6 @@ def compute_proportional_pacing(
     )
 
 
-def resolve_session_proportional_pacing(
-    session_dir: Path,
-    *,
-    usage: SessionUsageSummary | None = None,
-    active_seconds: float | None = None,
-    eval_duration_p50_seconds: float | None = None,
-    node_duration_p50_seconds: float | None = None,
-    companion_session_directory: Path | None = None,
-    configured_watchdog_default: int = 1800,
-) -> ProportionalPacingSnapshot:
-    """Resolve `ProportionalPacingSnapshot` for `session_dir` from single-owner coupled budgets & spend."""
-    resolved = session_dir.expanduser().resolve()
-    eff = resolve_effective_session_budget_and_usage(
-        resolved,
-        own_usage=usage,
-        active_seconds=active_seconds,
-    )
-    split = compute_oversight_spend_breakdown(
-        resolved,
-        eff.own_usage,
-        companion_session_directory=companion_session_directory,
-    )
-    combined_total = eff.combined_usage.total
-    outer_total = eff.own_usage.total if eff.is_outer_session else split.outer_total_usage
-    if eff.is_coupled:
-        if combined_total.cost_usd > 0.0:
-            outer_share = outer_total.cost_usd / combined_total.cost_usd
-        elif combined_total.total_tokens > 0:
-            outer_share = outer_total.total_tokens / combined_total.total_tokens
-        else:
-            outer_share = 0.0
-    else:
-        outer_share = 0.0
-
-    return compute_proportional_pacing(
-        time_budget_seconds=eff.budgets.time_budget,
-        elapsed_seconds=eff.effective_elapsed_seconds,
-        total_tokens=combined_total.total_tokens,
-        worker_share=split.worker_share_pct / 100.0,
-        oversight_share=split.oversight_share_pct / 100.0,
-        knowledge_share=split.knowledge_share_pct / 100.0,
-        outer_spend_share=outer_share,
-        is_coupled_rsi=eff.is_coupled,
-        eval_duration_p50_seconds=eval_duration_p50_seconds,
-        node_duration_p50_seconds=node_duration_p50_seconds,
-        explorer_slots=max(1, count_active_or_configured_explorer_slots(resolved)),
-        configured_watchdog_default=configured_watchdog_default,
-    )
-
-
 def compute_oversight_spend_breakdown(
     session_dir: Path,
     usage: SessionUsageSummary,
@@ -589,22 +713,6 @@ def format_oversight_split_clause(spend_split: OversightSpendBreakdown) -> str:
     )
 
 
-def select_richer_session_usage(
-    first: SessionUsageSummary,
-    second: SessionUsageSummary | None,
-) -> SessionUsageSummary:
-    """Return whichever summary reports higher total tokens (breaking ties by higher USD cost)."""
-    if second is not None and (
-        second.total.total_tokens > first.total.total_tokens
-        or (
-            second.total.total_tokens == first.total.total_tokens
-            and second.total.cost_usd > first.total.cost_usd
-        )
-    ):
-        return second
-    return first
-
-
 def collect_richer_session_usage(
     session_dir: Path,
     *,
@@ -613,7 +721,15 @@ def collect_richer_session_usage(
     """Collect live transcript usage for `session_dir`, preferring saved `usage.json` only if richer."""
     live = collect_session_usage(session_dir, items=items)
     saved = read_saved_session_usage(session_dir)
-    return select_richer_session_usage(live, saved)
+    if saved is not None and (
+        saved.total.total_tokens > live.total.total_tokens
+        or (
+            saved.total.total_tokens == live.total.total_tokens
+            and saved.total.cost_usd > live.total.cost_usd
+        )
+    ):
+        return saved
+    return live
 
 
 def is_outer_supervising_session(session_dir: Path, usage: SessionUsageSummary) -> bool:
@@ -766,12 +882,46 @@ def read_parent_outer_session_dir(
     return None
 
 
+def is_owned_by_outer_session(
+    inner_session_dir: Path,
+    outer_session_dir: Path,
+) -> bool:
+    """Return `True` when `inner_session_dir` is unowned or points to `outer_session_dir`."""
+    resolved_outer = outer_session_dir.resolve()
+    owner = read_parent_outer_session_dir(inner_session_dir)
+    return owner is None or owner == resolved_outer
+
+
+def ensure_inner_session_attachable(
+    inner_session_dir: Path,
+    requesting_outer_dir: Path,
+) -> None:
+    """Reject attaching `inner_session_dir` while a different live outer session owns it."""
+    from forersi.workflow_runtimes.types import WorkflowState
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    resolved_inner = inner_session_dir.resolve()
+    resolved_outer = requesting_outer_dir.resolve()
+    prev_outer = read_parent_outer_session_dir(resolved_inner)
+    if prev_outer is None or prev_outer == resolved_outer:
+        return
+    rec = WorkflowRunner.read_workflow_session(prev_outer)
+    if (
+        isinstance(rec, Mapping)
+        and str(rec.get("state") or "").strip().lower() == WorkflowState.RUNNING.value
+    ):
+        raise ValueError(
+            f"Inner session {resolved_inner.name!r} is currently managed by running outer "
+            f"session {prev_outer.name!r}; stop or pause {prev_outer.name!r} first."
+        )
+
+
 def find_managed_inner_directories(
     outer_session_dir: Path,
     *,
     companion_inner_directory: Path | None = None,
 ) -> tuple[Path, ...]:
-    """Return deduplicated on-disk managed inner session directories recorded on `outer_session_dir`."""
+    """Return deduplicated on-disk managed inner session directories currently owned by `outer_session_dir`."""
     raw_refs: list[str] = []
     if companion_inner_directory is not None and companion_inner_directory.is_dir():
         raw_refs.append(str(companion_inner_directory))
@@ -785,13 +935,18 @@ def find_managed_inner_directories(
     if not raw_refs:
         return ()
 
+    parent_dir = outer_session_dir.parent
     outer_resolved = outer_session_dir.resolve()
-    parent_dir = outer_resolved.parent
     resolved_dirs: list[Path] = []
     seen_resolved: set[Path] = set()
     for ref in raw_refs:
         candidate = resolve_session_reference_directory(parent_dir, ref)
-        if candidate is None or candidate in seen_resolved or candidate == outer_resolved:
+        if (
+            candidate is None
+            or candidate in seen_resolved
+            or candidate == outer_resolved
+            or not is_owned_by_outer_session(candidate, outer_resolved)
+        ):
             continue
         seen_resolved.add(candidate)
         resolved_dirs.append(candidate)
@@ -922,13 +1077,8 @@ def find_outer_supervisor_usage(
     return outer_dir.name, collect_richer_session_usage(outer_dir)
 
 
-def read_persisted_elapsed_seconds(session_dir: Path) -> float:
-    """Read `<session>/runtime/task/elapsed.json` without instantiating a mutable `Task` clock.
-
-    Called by coupled budget resolvers, team-queueing collectors, and read-only telemetry
-    snapshot loaders. Returns elapsed active seconds (`>= 0.0`) with zero disk mutations;
-    falls back to `0.0` when the persisted file is missing, unreadable, or malformed.
-    """
+def _read_persisted_elapsed_seconds(session_dir: Path) -> float:
+    """Read `<session>/runtime/task/elapsed.json` without instantiating a mutable `Task` clock."""
     elapsed_path = (
         session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_ELAPSED_FILENAME
     )
@@ -958,9 +1108,7 @@ def resolve_effective_session_budget_and_usage(
     """
     resolved_session = session_dir.resolve()
     local_usage = (
-        select_richer_session_usage(own_usage, read_saved_session_usage(resolved_session))
-        if own_usage is not None
-        else collect_richer_session_usage(resolved_session)
+        own_usage if own_usage is not None else collect_richer_session_usage(resolved_session)
     )
     is_outer = is_outer_supervising_session(resolved_session, local_usage)
     outer_dir = resolved_session if is_outer else find_outer_supervisor_directory(resolved_session)
@@ -970,7 +1118,7 @@ def resolve_effective_session_budget_and_usage(
             float(active_seconds)
             if active_seconds is not None
             else float(
-                local_usage.active_seconds or read_persisted_elapsed_seconds(resolved_session)
+                local_usage.active_seconds or _read_persisted_elapsed_seconds(resolved_session)
             )
         )
         return EffectiveSessionBudgetSnapshot(
@@ -1014,11 +1162,11 @@ def resolve_effective_session_budget_and_usage(
     ):
         outer_budgets = read_task_budgets(resolved_session)
 
-    outer_elapsed = float(outer_usage.active_seconds or read_persisted_elapsed_seconds(outer_dir))
+    outer_elapsed = float(outer_usage.active_seconds or _read_persisted_elapsed_seconds(outer_dir))
     local_elapsed = (
         float(active_seconds)
         if active_seconds is not None
-        else float(local_usage.active_seconds or read_persisted_elapsed_seconds(resolved_session))
+        else float(local_usage.active_seconds or _read_persisted_elapsed_seconds(resolved_session))
     )
     effective_elapsed = max(outer_elapsed, local_elapsed)
 
@@ -1077,40 +1225,3 @@ def read_checkpoint_json(session_dir: Path) -> dict[str, object]:
         if isinstance(raw, dict):
             return {str(k): v for k, v in raw.items()}
     return {}
-
-
-def resolve_session_workflow_and_external_refs(
-    session_dir: Path,
-    *,
-    checkpoint_data: Mapping[str, object] | None = None,
-    workflow_name: str = "",
-) -> tuple[str, tuple[str, ...]]:
-    """Resolve `(canonical_workflow_name, session_external_primary_references)` from `session_dir`."""
-    ckpt = checkpoint_data if checkpoint_data is not None else read_checkpoint_json(session_dir)
-    raw_refs = ckpt.get("external_primary_references")
-    ext_refs = (
-        tuple(r.strip() for r in raw_refs if isinstance(r, str) and r.strip())
-        if isinstance(raw_refs, list)
-        else ()
-    )
-    clean_wf = workflow_name.strip().lower()
-    if not clean_wf:
-        rec = read_session_workflow_record(session_dir)
-        if isinstance(rec, Mapping):
-            clean_wf = (
-                str(rec.get("workflow_name") or rec.get("workflow_spec") or "").strip().lower()
-            )
-    if not clean_wf:
-        if (
-            "external_primary_references" in ckpt
-            or "planned_slices" in ckpt
-            or "maintainer_name" in ckpt
-        ):
-            clean_wf = "forersi-maintain"
-        elif (
-            "managed_inner_sessions" in ckpt
-            or "supervisor_review_number" in ckpt
-            or "active_inner_session" in ckpt
-        ):
-            clean_wf = "rsi-default"
-    return clean_wf, ext_refs

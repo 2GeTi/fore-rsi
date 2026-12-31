@@ -637,8 +637,8 @@ def terminal_command(arguments: list[str], session: str | None = None) -> list[s
 def terminal_executable() -> Path:
     """Locate the bundled `libexec/forersi/<terminal>` binary inside the installed distribution.
 
-    Also used by `AgentRuntime.tool_stdio_server()` and `PiAgentRuntime.build_launch_command()` to
-    locate companion scripts (`tool_stdio.py`, `herdr-agent-state.ts`) installed in `libexec/forersi/`.
+    Also used as the `libexec/forersi/` fallback root by `stage_runtime_asset()` and
+    `AgentRuntime.tool_stdio_server()` for packaged companion scripts.
     """
     package = distribution("forersi")
     for record in package.files or ():

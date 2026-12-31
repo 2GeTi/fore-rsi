@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Shared baseline comparison re-exports, catalog models, and Markdown cell formatting for reports and UI views."""
+"""Shared baseline comparison re-exports, catalog models, and Markdown cell formatting."""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class CatalogMetricEntry:
-    """Typed comparison-catalog entry shared by `report.md` and `frontier_brief.md`."""
+    """Typed comparison-catalog entry shared by `report.md` and `exploration_map.md`."""
 
     condition: str
     metric: str
@@ -101,12 +101,7 @@ class CatalogMetricEntry:
 
 
 def compact_report_cell(text: str, *, max_chars: int = 220) -> str:
-    """Collapse whitespace and cap overview cells or brief lines cleanly at `max_chars`.
-
-    Called across `reporting/` and `ui/tui/` to produce single-line summaries without mid-clause
-    truncation when natural punctuation appears in the final third of the budget. Pure string
-    helper with no side effects.
-    """
+    """Collapse whitespace and cap overview cells or brief lines cleanly at `max_chars`."""
     collapsed = " ".join(text.split())
     if len(collapsed) <= max_chars:
         return collapsed
@@ -122,84 +117,67 @@ def compact_report_cell(text: str, *, max_chars: int = 220) -> str:
 def parse_catalog_entries(
     catalog: Sequence[Mapping[str, object]],
 ) -> tuple[CatalogMetricEntry, ...]:
-    """Normalize `ExplorationPool.comparison_catalog()` dicts into typed `CatalogMetricEntry` records.
+    """Normalize `ExplorationPool.comparison_catalog()` dicts into typed `CatalogMetricEntry` records."""
 
-    Called by `write_task_report` and `write_frontier_brief` once per snapshot so downstream
-    formatters never repeat raw dictionary parsing or integer coercions.
-    """
-    entries: list[CatalogMetricEntry] = []
-    for raw in catalog:
-        raw_settled = raw.get("settled_since_best")
-        settled_since = (
-            int(raw_settled)
-            if isinstance(raw_settled, int | float | str) and raw_settled != ""
-            else 0
+    def _as_int(v: object) -> int:
+        return int(v) if isinstance(v, int | float | str) and v != "" else 0
+
+    def _as_opt_str(v: object) -> str | None:
+        return str(v) if v is not None else None
+
+    def _as_map(v: object) -> Mapping[str, object] | None:
+        return v if isinstance(v, Mapping) else None
+
+    return tuple(
+        CatalogMetricEntry(
+            condition=str(raw.get("condition") or ""),
+            metric=str(raw.get("metric") or ""),
+            unit=str(raw.get("unit") or ""),
+            direction=str(raw.get("direction") or "higher"),
+            baseline_value=raw.get("baseline_value"),
+            baseline_source=_as_opt_str(raw.get("baseline_source")),
+            best_value=raw.get("best_value"),
+            best_source=_as_opt_str(raw.get("best_source")),
+            best_vs_baseline=str(raw["best_vs_baseline"]) if raw.get("best_vs_baseline") else None,
+            settled_since_best=_as_int(raw.get("settled_since_best")),
+            mature_since_best=_as_int(raw.get("mature_since_best")),
+            best_reference_value=raw.get("best_reference_value"),
+            best_reference_source=_as_opt_str(raw.get("best_reference_source")),
+            best_reference_vs_baseline=(
+                str(raw["best_reference_vs_baseline"])
+                if raw.get("best_reference_vs_baseline")
+                else None
+            ),
+            baseline_settled=bool(raw.get("baseline_settled")),
+            is_canonical_series=bool(raw.get("is_canonical_series", True)),
+            scope=str(raw.get("scope") or "").strip(),
+            strongest_floor=_as_map(raw.get("strongest_floor")),
+            strongest_target=_as_map(raw.get("strongest_target")),
+            best_vs_floor=_as_map(raw.get("best_vs_floor")),
+            best_vs_target=_as_map(raw.get("best_vs_target")),
         )
-        raw_mature = raw.get("mature_since_best")
-        mature_since = (
-            int(raw_mature) if isinstance(raw_mature, int | float | str) and raw_mature != "" else 0
-        )
-        bsrc = raw.get("baseline_source")
-        best_src = raw.get("best_source")
-        best_delta = raw.get("best_vs_baseline")
-        ref_src = raw.get("best_reference_source")
-        ref_delta = raw.get("best_reference_vs_baseline")
-        raw_floor = raw.get("strongest_floor")
-        raw_target = raw.get("strongest_target")
-        raw_vs_floor = raw.get("best_vs_floor")
-        raw_vs_target = raw.get("best_vs_target")
-        entries.append(
-            CatalogMetricEntry(
-                condition=str(raw.get("condition") or ""),
-                metric=str(raw.get("metric") or ""),
-                unit=str(raw.get("unit") or ""),
-                direction=str(raw.get("direction") or "higher"),
-                baseline_value=raw.get("baseline_value"),
-                baseline_source=str(bsrc) if bsrc is not None else None,
-                best_value=raw.get("best_value"),
-                best_source=str(best_src) if best_src is not None else None,
-                best_vs_baseline=str(best_delta) if best_delta else None,
-                settled_since_best=settled_since,
-                mature_since_best=mature_since,
-                best_reference_value=raw.get("best_reference_value"),
-                best_reference_source=str(ref_src) if ref_src is not None else None,
-                best_reference_vs_baseline=str(ref_delta) if ref_delta else None,
-                baseline_settled=bool(raw.get("baseline_settled")),
-                is_canonical_series=bool(raw.get("is_canonical_series", True)),
-                scope=str(raw.get("scope") or "").strip(),
-                strongest_floor=raw_floor if isinstance(raw_floor, Mapping) else None,
-                strongest_target=raw_target if isinstance(raw_target, Mapping) else None,
-                best_vs_floor=raw_vs_floor if isinstance(raw_vs_floor, Mapping) else None,
-                best_vs_target=raw_vs_target if isinstance(raw_vs_target, Mapping) else None,
-            )
-        )
-    return tuple(entries)
+        for raw in catalog
+    )
 
 
 def resolve_catalog_leader_ids(
     entries: Sequence[CatalogMetricEntry],
 ) -> tuple[frozenset[str], frozenset[str]]:
-    """Return `(valid_leader_ids, reference_leader_ids)` excluding `#0` from `entries`.
-
-    Called by `write_task_report` and `write_frontier_brief` to pin metric-leading branches in
-    bounded tables, lineage graphs, and synthesis summaries.
-    """
+    """Return `(valid_leader_ids, reference_leader_ids)` excluding `#0` from `entries`."""
     valid_leaders = {
         norm
-        for entry in entries
-        if entry.best_source
-        and (norm := entry.best_source.strip().lstrip("#"))
-        and norm != BASELINE_ID
+        for e in entries
+        if e.best_source and (norm := e.best_source.strip().lstrip("#")) and norm != BASELINE_ID
     }
-    reference_leaders = {
+    ref_leaders = {
         norm
-        for entry in entries
-        if entry.best_reference_source
-        and (norm := entry.best_reference_source.strip().lstrip("#"))
+        for e in entries
+        if e.best_reference_source
+        and (norm := e.best_reference_source.strip().lstrip("#"))
         and norm != BASELINE_ID
         and norm not in valid_leaders
     }
-    return frozenset(valid_leaders), frozenset(reference_leaders)
+    return frozenset(valid_leaders), frozenset(ref_leaders)
 
 
 def format_catalog_unbeaten_streak(
@@ -219,8 +197,8 @@ def format_catalog_unbeaten_streak(
             else f"此后 {settled_since_best} 个结项节点未刷新"
         )
     if style == "brief":
-        mature_clause = f", {mature_since_best} mature" if mature_since_best > 0 else ""
-        return f"unbeaten across {settled_since_best} subsequent settled nodes{mature_clause}"
+        mature_part = f", {mature_since_best} mature" if mature_since_best > 0 else ""
+        return f"unbeaten across {settled_since_best} subsequent settled nodes{mature_part}"
     return (
         f"unbeaten for {settled_since_best} settled / {mature_since_best} mature nodes"
         if mature_since_best > 0
@@ -235,65 +213,13 @@ def format_catalog_metric_value(value: object) -> str:
     return str(value)
 
 
-def _format_compact_anchor_delta(
-    delta_payload: Mapping[str, object],
-    *,
-    role_prefix: str,
-    is_zh: bool,
-) -> str:
-    """Format one concise floor or target comparison without repeating units or role words."""
-    label = str(delta_payload.get("label") or "").strip()
-    anchor_val = delta_payload.get("anchor_value")
-    signed_delta = delta_payload.get("signed_delta")
-    rel_pct = delta_payload.get("relative_vs_anchor_pct")
-    verdict = str(delta_payload.get("verdict") or "").strip().upper()
-
-    if not label or anchor_val is None or not isinstance(signed_delta, int | float):
-        summary_key = "summary_zh" if is_zh else "summary"
-        fallback = str(delta_payload.get(summary_key) or "").strip()
-        return f"{role_prefix} {fallback}".strip() if fallback else ""
-
-    anchor_txt = format_catalog_metric_value(anchor_val)
-    delta_txt = format_landmark_number(abs(float(signed_delta)), signed=False)
-    pct_txt = ""
-    if isinstance(rel_pct, int | float):
-        pct_txt = "0%" if abs(float(rel_pct)) < 0.005 else f"{float(rel_pct):+.2f}%"
-
-    if is_zh:
-        if verdict == "BEAT":
-            status = f"领先 {delta_txt}（{pct_txt}）" if pct_txt else f"领先 {delta_txt}"
-        elif verdict == "MATCHED":
-            status = "持平"
-        elif verdict == "BEHIND":
-            status = f"落后 {delta_txt}（{pct_txt}）" if pct_txt else f"落后 {delta_txt}"
-        else:
-            status = f"尚差 {delta_txt}（{pct_txt}）" if pct_txt else f"尚差 {delta_txt}"
-        return f"{role_prefix} {label}（{anchor_txt}）：{status}"
-
-    if verdict == "BEAT":
-        status = f"ahead by {delta_txt} ({pct_txt})" if pct_txt else f"ahead by {delta_txt}"
-    elif verdict == "MATCHED":
-        status = "matched"
-    elif verdict == "BEHIND":
-        status = f"{delta_txt} behind ({pct_txt})" if pct_txt else f"{delta_txt} behind"
-    else:
-        status = f"{delta_txt} away ({pct_txt})" if pct_txt else f"{delta_txt} away"
-    return f"{role_prefix} {label} ({anchor_txt}): {status}"
-
-
 def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
-    """Clean and localize runtime pause/stop messages for `report.md` and `frontier_brief.md`."""
-    if outcome is None:
-        return None
-    cleaned = " ".join(outcome.split())
-    if not cleaned:
+    """Clean and localize runtime pause/stop messages for `report.md` and `exploration_map.md`."""
+    if outcome is None or not (cleaned := " ".join(outcome.split())):
         return None
     if not is_zh:
         deduped = re.sub(
-            r"^Paused by user request:\s*(Paused\b.*)$",
-            r"\1",
-            cleaned,
-            flags=re.IGNORECASE,
+            r"^Paused by user request:\s*(Paused\b.*)$", r"\1", cleaned, flags=re.IGNORECASE
         )
         return deduped if deduped != cleaned else outcome.strip()
     if contains_cjk(cleaned):
@@ -307,61 +233,73 @@ def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
         return "已按用户请求暂停，检查点已保存。"
     if lower.startswith("workflow paused before completion"):
         return "会话在完成前已暂停，检查点已保存，可运行 `forersi resume` 继续。"
-    if "per-harness budget reached" in lower or any(
-        keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
-    ):
+    if "per-harness budget reached" in lower or any(k in lower for k in ROLLING_QUOTA_KEYWORDS):
         _, model_name = parse_quota_stop_actor_and_model(cleaned)
-        eta_match = QUOTA_RESET_ETA_RE.search(cleaned)
-        eta_text = compact_reset_eta(eta_match.group(1)) if eta_match else ""
-        eta_note = f"（预计 {eta_text} 后重置）" if eta_text else ""
+        eta_m = QUOTA_RESET_ETA_RE.search(cleaned)
+        eta_note = f"（预计 {compact_reset_eta(eta_m.group(1))} 后重置）" if eta_m else ""
         prefix = f"{model_name} 模型额度已用尽" if model_name else "当前模型额度已用尽"
         return (
             f"{prefix}{eta_note}，检查点已保存，额度恢复或切换模型后可运行 `forersi resume` 继续。"
         )
-    if any(keyword in lower for keyword in AUTH_STOP_KEYWORDS):
+    if any(k in lower for k in AUTH_STOP_KEYWORDS):
         return "当前运行后端需要完成登录授权，登录后可运行 `forersi resume` 从断点恢复。"
-    if "time budget" in lower or "time limit" in lower or "deadline" in lower:
+    if any(k in lower for k in ("time budget", "time limit", "deadline")):
         return "已达到设定的运行时长上限，会话已保存并暂停。"
-    if "cost budget" in lower or "token budget" in lower or "budget reached" in lower:
+    if any(k in lower for k in ("cost budget", "token budget", "budget reached")):
         return "已达到设定的费用或 Token 预算上限，会话已保存并暂停。"
     return f"运行暂停：{cleaned}"
 
 
-def format_catalog_external_anchor_clauses(
-    entry: CatalogMetricEntry,
-    *,
-    is_zh: bool,
-) -> list[str]:
-    """Format concise floor and target gap clauses for `entry` (`[]` when no external anchors exist)."""
+def format_catalog_external_anchor_clauses(entry: CatalogMetricEntry, *, is_zh: bool) -> list[str]:
+    """Format concise floor and target gap clauses for `entry`."""
     clauses: list[str] = []
-
-    if entry.best_vs_floor is not None:
-        clause = _format_compact_anchor_delta(
-            entry.best_vs_floor,
-            role_prefix="外部基线" if is_zh else "Floor",
-            is_zh=is_zh,
-        )
-        if clause:
-            clauses.append(clause)
-    elif entry.strongest_floor is not None:
-        floor_lbl = str(entry.strongest_floor.get("label") or "").strip()
-        val_txt = format_catalog_metric_value(entry.strongest_floor.get("value"))
-        clauses.append(
-            f"外部基线 {floor_lbl}（{val_txt}）" if is_zh else f"Floor {floor_lbl} ({val_txt})"
-        )
-
-    if entry.best_vs_target is not None:
-        clause = _format_compact_anchor_delta(
-            entry.best_vs_target,
-            role_prefix="目标参考" if is_zh else "Target",
-            is_zh=is_zh,
-        )
-        if clause:
-            clauses.append(clause)
-    elif entry.strongest_target is not None:
-        target_lbl = str(entry.strongest_target.get("label") or "").strip()
-        val_txt = format_catalog_metric_value(entry.strongest_target.get("value"))
-        clauses.append(
-            f"目标参考 {target_lbl}（{val_txt}）" if is_zh else f"Target {target_lbl} ({val_txt})"
-        )
+    for delta_map, raw_anchor, zh_role, en_role in (
+        (entry.best_vs_floor, entry.strongest_floor, "外部基线", "Floor"),
+        (entry.best_vs_target, entry.strongest_target, "目标参考", "Target"),
+    ):
+        role = zh_role if is_zh else en_role
+        if delta_map is not None:
+            if clause := _format_compact_anchor_delta(delta_map, role_prefix=role, is_zh=is_zh):
+                clauses.append(clause)
+        elif raw_anchor is not None:
+            lbl = str(raw_anchor.get("label") or "").strip()
+            val = format_catalog_metric_value(raw_anchor.get("value"))
+            clauses.append(f"{role} {lbl}（{val}）" if is_zh else f"{role} {lbl} ({val})")
     return clauses
+
+
+def _format_compact_anchor_delta(
+    delta_payload: Mapping[str, object], *, role_prefix: str, is_zh: bool
+) -> str:
+    label = str(delta_payload.get("label") or "").strip()
+    anchor_val = delta_payload.get("anchor_value")
+    signed_delta = delta_payload.get("signed_delta")
+    rel_pct = delta_payload.get("relative_vs_anchor_pct")
+    verdict = str(delta_payload.get("verdict") or "").strip().upper()
+    if not label or anchor_val is None or not isinstance(signed_delta, int | float):
+        fb = str(delta_payload.get("summary_zh" if is_zh else "summary") or "").strip()
+        return f"{role_prefix} {fb}".strip() if fb else ""
+
+    anchor_txt = format_catalog_metric_value(anchor_val)
+    delta_txt = format_landmark_number(abs(float(signed_delta)), signed=False)
+    pct_txt = (
+        ("0%" if abs(float(rel_pct)) < 0.005 else f"{float(rel_pct):+.2f}%")
+        if isinstance(rel_pct, int | float)
+        else ""
+    )
+    if is_zh:
+        verb = {"BEAT": "领先", "MATCHED": "持平", "BEHIND": "落后"}.get(verdict, "尚差")
+        status = (
+            "持平"
+            if verdict == "MATCHED"
+            else (f"{verb} {delta_txt}（{pct_txt}）" if pct_txt else f"{verb} {delta_txt}")
+        )
+        return f"{role_prefix} {label}（{anchor_txt}）：{status}"
+    if verdict == "MATCHED":
+        status = "matched"
+    else:
+        tail = {"BEAT": f"ahead by {delta_txt}", "BEHIND": f"{delta_txt} behind"}.get(
+            verdict, f"{delta_txt} away"
+        )
+        status = f"{tail} ({pct_txt})" if pct_txt else tail
+    return f"{role_prefix} {label} ({anchor_txt}): {status}"

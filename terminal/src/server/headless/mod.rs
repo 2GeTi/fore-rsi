@@ -92,8 +92,6 @@ const SOCKET_OWNERSHIP_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 pub use bootstrap::run_server;
 use lifecycle::wait_for_live_handoff_response_write;
-#[cfg(unix)]
-use lifecycle::wait_for_old_public_sockets_to_close;
 
 use crate::protocol::MAX_GRAPHICS_FRAME_SIZE;
 
@@ -192,8 +190,6 @@ enum AltScreenReadConflict {
 /// The headless server — runs the herdr event loop without a real terminal.
 pub struct HeadlessServer {
     app: app::App,
-    #[cfg(unix)]
-    api_tx: Option<api::ApiRequestSender>,
     // Kept on every platform so dropping HeadlessServer owns API server shutdown.
     #[cfg_attr(windows, allow(dead_code))]
     api_server: Option<api::ServerHandle>,
@@ -246,9 +242,6 @@ pub struct HeadlessServer {
     shutting_down: bool,
     /// Flag set while exporting live PTYs to a replacement server.
     handoff_in_progress: bool,
-    /// Imported panes get one app-safe resize nudge after the first client attaches.
-    #[cfg(unix)]
-    pending_handoff_repaint_nudge: bool,
     /// Flag set by a stop signal or `server stop`; shares `server_stop`'s flag.
     should_quit: Arc<AtomicBool>,
     server_stop: ServerStop,
@@ -321,7 +314,6 @@ impl HeadlessServer {
     pub fn new(
         app: app::App,
         config_diagnostics: &[String],
-        api_tx: Option<api::ApiRequestSender>,
         api_server: Option<api::ServerHandle>,
         server_stop: ServerStop,
     ) -> io::Result<Self> {
@@ -347,12 +339,8 @@ impl HeadlessServer {
         let headless_size = app.state.headless_size;
         let (server_config_diagnostic, server_config_diagnostic_without_keybindings) =
             server_config_diagnostic_summaries(config_diagnostics);
-        #[cfg(not(unix))]
-        let _ = api_tx;
         Ok(Self {
             app,
-            #[cfg(unix)]
-            api_tx,
             api_server,
             #[cfg(unix)]
             client_listener: listener,
@@ -392,8 +380,6 @@ impl HeadlessServer {
             #[cfg(test)]
             host_shutdown_probe: crate::platform::host_shutdown_in_progress,
             handoff_in_progress: false,
-            #[cfg(unix)]
-            pending_handoff_repaint_nudge: false,
             should_quit,
             server_stop,
             server_event_rx,
@@ -752,11 +738,6 @@ impl HeadlessServer {
         let stamp = self.next_activity_stamp;
         self.next_activity_stamp = self.next_activity_stamp.saturating_add(1);
         stamp
-    }
-
-    #[cfg(unix)]
-    fn resize_shared_runtime_to_effective_size(&mut self) {
-        self.resize_shared_runtime_to_effective_size_with_pending_agent_resumes(true);
     }
 
     fn resize_shared_runtime_to_effective_size_before_input(&mut self) {
@@ -1505,7 +1486,7 @@ impl HeadlessServer {
             .unwrap_or_else(|| Rect::new(0, 0, 80, 24));
         let mut mutated = false;
         for event in events {
-            let Some(raw) = terminal.effective_dormant_text().map(str::to_owned) else {
+            let Some(raw) = terminal.effective_dormant_text() else {
                 break;
             };
             let (active_inner_rect, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
@@ -1549,7 +1530,7 @@ impl HeadlessServer {
                                     if let Some(new_raw) = terminal.effective_dormant_text() {
                                         let (_, _, new_metrics) =
                                             crate::ui::dormant_pane_layout_and_metrics(
-                                                new_raw,
+                                                &new_raw,
                                                 pane_area,
                                                 pane_scrollbars,
                                                 0,
@@ -1604,7 +1585,7 @@ impl HeadlessServer {
                                     if let Some(full_raw) = terminal.effective_dormant_text() {
                                         let (_, _, full_metrics) =
                                             crate::ui::dormant_pane_layout_and_metrics(
-                                                full_raw,
+                                                &full_raw,
                                                 pane_area,
                                                 pane_scrollbars,
                                                 terminal.dormant_scroll_offset,
@@ -1640,7 +1621,7 @@ impl HeadlessServer {
                                             if let Some(new_raw) = terminal.effective_dormant_text()
                                             {
                                                 next = crate::ui::dormant_scroll_offset_for_line(
-                                                    new_raw,
+                                                    &new_raw,
                                                     pane_area,
                                                     pane_scrollbars,
                                                     target_line,
@@ -1658,7 +1639,7 @@ impl HeadlessServer {
                                         if let Some(new_raw) = terminal.effective_dormant_text() {
                                             let (_, _, new_metrics) =
                                                 crate::ui::dormant_pane_layout_and_metrics(
-                                                    new_raw,
+                                                    &new_raw,
                                                     pane_area,
                                                     pane_scrollbars,
                                                     0,
@@ -1698,7 +1679,7 @@ impl HeadlessServer {
                                             {
                                                 let (_, _, new_metrics) =
                                                     crate::ui::dormant_pane_layout_and_metrics(
-                                                        new_raw,
+                                                        &new_raw,
                                                         pane_area,
                                                         pane_scrollbars,
                                                         0,
@@ -2030,28 +2011,6 @@ impl HeadlessServer {
                 },
             );
         }
-    }
-
-    #[cfg(unix)]
-    fn disconnect_all_clients_for_handoff(&mut self) {
-        let client_ids = self.clients.keys().copied().collect::<Vec<_>>();
-        for client_id in client_ids {
-            self.send_to_client(
-                client_id,
-                ServerMessage::ServerShutdown {
-                    reason: Some(
-                        "live update in progress; reconnect after handoff completes".to_owned(),
-                    ),
-                },
-            );
-            if let Some(client) = self.clients.get_mut(&client_id) {
-                client.writer = None;
-            }
-            let _ = self.remove_client(client_id);
-        }
-        self.foreground_client_id = None;
-        self.sync_foreground_client_state();
-        self.resize_shared_runtime_to_effective_size();
     }
 
     fn attach_terminal_client(

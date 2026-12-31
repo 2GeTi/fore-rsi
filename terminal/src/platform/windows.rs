@@ -14,7 +14,6 @@ use std::{
 };
 
 mod clipboard_image;
-mod config_backup;
 mod notifications;
 mod power;
 pub(crate) use notifications::{
@@ -334,18 +333,6 @@ pub(crate) fn replace_file(
     }
 }
 
-pub(crate) fn config_file_link_count(path: &std::path::Path) -> std::io::Result<u64> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-    let file = std::fs::File::open(path)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(u64::from(info.nNumberOfLinks))
-}
-
 pub(crate) fn create_config_temporary(
     path: &std::path::Path,
     private: bool,
@@ -388,98 +375,6 @@ pub(crate) fn create_config_temporary(
     }
     // CreateFileW returned an owned handle; File closes it exactly once.
     Ok(unsafe { std::fs::File::from_raw_handle(handle) })
-}
-
-pub(crate) fn write_config_temporary(
-    source: Option<&std::path::Path>,
-    temporary: &std::path::Path,
-    contents: &[u8],
-) -> std::io::Result<()> {
-    use std::io::Write;
-    if source.is_some() {
-        // If preparation finds an existing file, leave it to the recovery-backed
-        // path instead of applying replacement-file permissions.
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "config appeared while preparing a new file; retry the update",
-        ));
-    }
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(temporary)?;
-    output.write_all(contents)?;
-    output.sync_all()
-}
-
-pub(crate) fn check_config_write_target(target: &std::path::Path) -> std::io::Result<()> {
-    config_backup::check_recovery(target)
-}
-
-pub(crate) fn write_existing_config(
-    target: &std::path::Path,
-    contents: &[u8],
-) -> std::io::Result<bool> {
-    config_backup::write_existing(target, contents)
-}
-
-#[cfg(test)]
-fn config_security_descriptor(
-    path: &std::path::Path,
-    information: windows_sys::Win32::Security::OBJECT_SECURITY_INFORMATION,
-) -> std::io::Result<Vec<u8>> {
-    use windows_sys::Win32::Security::GetFileSecurityW;
-    let path = extended_length_path(path)?;
-    let mut needed = 0;
-    unsafe { GetFileSecurityW(path.as_ptr(), information, null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut descriptor = vec![0_u8; needed as usize];
-    if unsafe {
-        GetFileSecurityW(
-            path.as_ptr(),
-            information,
-            descriptor.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(descriptor)
-}
-
-#[cfg(test)]
-fn config_security_sddl(
-    descriptor: &mut [u8],
-    information: windows_sys::Win32::Security::OBJECT_SECURITY_INFORMATION,
-) -> std::io::Result<Vec<u16>> {
-    use windows_sys::Win32::Security::{
-        Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1},
-        SACL_SECURITY_INFORMATION,
-    };
-    let mut text = null_mut();
-    if unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor.as_mut_ptr().cast(),
-            SDDL_REVISION_1,
-            // Only labels were queried from the SACL. Serialize that returned
-            // SACL too; this does not request audit access to either file.
-            information | SACL_SECURITY_INFORMATION,
-            &mut text,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    let result = unsafe { widestring::U16CStr::from_ptr_str(text) }
-        .as_slice()
-        .to_vec();
-    unsafe { LocalFree(text.cast()) };
-    Ok(result)
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -527,10 +422,11 @@ use windows_sys::{
             Threading::{
                 CreateProcessW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
                 IsWow64Process2, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
-                TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-                DETACHED_PROCESS, PROCESS_BASIC_INFORMATION, PROCESS_INFORMATION,
-                PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-                STARTUPINFOW, THREAD_SUSPEND_RESUME,
+                TerminateProcess, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+                CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, PROCESS_BASIC_INFORMATION,
+                PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SET_QUOTA, PROCESS_TERMINATE, PROCESS_VM_READ, STARTUPINFOW,
+                THREAD_SUSPEND_RESUME,
             },
         },
         UI::{
@@ -701,13 +597,6 @@ static PROCESS_RUNTIME_MARKER_CACHE: LazyLock<Mutex<HashMap<u32, CachedProcessRu
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static GIT_BASH_PROCESS_CACHE: LazyLock<Mutex<HashMap<u32, CachedGitBashProcess>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub(crate) fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-}
 
 pub(super) fn extended_length_path(path: &std::path::Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -1284,10 +1173,14 @@ pub(crate) fn configure_background_command_platform(command: &mut std::process::
 
 pub fn launch_server_daemon_command(command: &mut std::process::Command) -> std::io::Result<u32> {
     if current_job_kills_processes_on_close()? {
-        launch_server_daemon_with_wmi(command)
-    } else {
-        launch_server_daemon_without_inherited_handles(command)
+        if let Ok(pid) = launch_server_daemon_without_inherited_handles_with_flags(
+            command,
+            DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB,
+        ) {
+            return Ok(pid);
+        }
     }
+    launch_server_daemon_without_inherited_handles(command)
 }
 
 /// Spawn the detached server daemon with `bInheritHandles = FALSE` (`0`).
@@ -1299,6 +1192,16 @@ pub fn launch_server_daemon_command(command: &mut std::process::Command) -> std:
 /// block caller pipe EOF until the daemon exits.
 fn launch_server_daemon_without_inherited_handles(
     command: &std::process::Command,
+) -> std::io::Result<u32> {
+    launch_server_daemon_without_inherited_handles_with_flags(
+        command,
+        DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+    )
+}
+
+fn launch_server_daemon_without_inherited_handles_with_flags(
+    command: &std::process::Command,
+    creation_flags: u32,
 ) -> std::io::Result<u32> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -1347,7 +1250,7 @@ fn launch_server_daemon_without_inherited_handles(
             std::ptr::null(),
             std::ptr::null(),
             0,
-            DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+            creation_flags,
             environment_block.as_ptr().cast(),
             current_dir_wide.as_ptr(),
             &startup_info,
@@ -1362,73 +1265,6 @@ fn launch_server_daemon_without_inherited_handles(
         CloseHandle(process_info.hProcess);
     }
     Ok(process_info.dwProcessId)
-}
-
-fn launch_server_daemon_with_wmi(command: &std::process::Command) -> std::io::Result<u32> {
-    // WMI resolves the class from this Rust type name, including CIM casing.
-    #[allow(non_camel_case_types)]
-    #[derive(serde::Deserialize)]
-    struct Win32_Process;
-
-    // WMI serializes this embedded object using the matching CIM class name.
-    #[allow(non_camel_case_types)]
-    #[derive(serde::Serialize)]
-    struct Win32_ProcessStartup {
-        #[serde(rename = "CreateFlags")]
-        create_flags: u32,
-        #[serde(rename = "EnvironmentVariables")]
-        environment_variables: Vec<String>,
-    }
-
-    #[derive(serde::Serialize)]
-    struct CreateInput {
-        #[serde(rename = "CommandLine")]
-        command_line: String,
-        #[serde(rename = "CurrentDirectory")]
-        current_directory: String,
-        #[serde(rename = "ProcessStartupInformation")]
-        process_startup_information: Win32_ProcessStartup,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct CreateOutput {
-        #[serde(rename = "ProcessId")]
-        process_id: Option<u32>,
-        #[serde(rename = "ReturnValue")]
-        return_value: u32,
-    }
-
-    let current_directory = command
-        .get_current_dir()
-        .map(std::path::Path::to_path_buf)
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)?;
-    let input = CreateInput {
-        command_line: windows_command_line(command)?,
-        current_directory: unicode_windows_value(
-            &current_directory.into_os_string(),
-            "working directory",
-        )?,
-        process_startup_information: Win32_ProcessStartup {
-            create_flags: DETACHED_PROCESS,
-            environment_variables: effective_command_environment(command)?,
-        },
-    };
-
-    let connection = wmi::WMIConnection::new()
-        .map_err(|err| std::io::Error::other(format!("failed to connect to WMI: {err}")))?;
-    let output: CreateOutput = connection
-        .exec_class_method::<Win32_Process, _>("Create", &input)
-        .map_err(|err| std::io::Error::other(format!("WMI Win32_Process.Create failed: {err}")))?;
-    if output.return_value != 0 {
-        return Err(std::io::Error::other(format!(
-            "WMI Win32_Process.Create returned error {}",
-            output.return_value
-        )));
-    }
-    output.process_id.ok_or_else(|| {
-        std::io::Error::other("WMI Win32_Process.Create succeeded without a process id")
-    })
 }
 
 fn windows_command_line(command: &std::process::Command) -> std::io::Result<String> {
@@ -2635,13 +2471,57 @@ fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -
     pids
 }
 
+/// Kill-on-close Windows Job Object owning a ConPTY pane process tree.
+///
+/// Dropping this guard closes the job handle, atomically terminating the ConPTY
+/// child and all descendant processes even if the parent terminal server exits
+/// unexpectedly.
+pub(crate) struct PaneJobGuard {
+    _job: OwnedHandle,
+}
+
+impl PaneJobGuard {
+    pub(crate) fn assign_pid(pid: u32) -> std::io::Result<Self> {
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let limits_size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            .map_err(|_| std::io::Error::other("job limits size exceeds u32"))?;
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                limits_size,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let process = ProcessHandle::open(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)
+            .ok_or_else(std::io::Error::last_os_error)?;
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { _job: job })
+    }
+}
+
 pub fn signal_processes(pids: &[u32], signal: Signal) {
     if signal == Signal::Hangup {
         return;
     }
 
     for &pid in pids {
-        let Some(process) = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        let Some(process) =
+            ProcessHandle::open(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)
+        else {
             continue;
         };
         unsafe {
@@ -3793,7 +3673,6 @@ mod tests {
 
     const CONSOLE_TEST_CHILD_ENV: &str = "HERDR_TEST_CONSOLE_CHILD_MODE";
     const CONSOLE_TEST_PARENT_PID_ENV: &str = "HERDR_TEST_CONSOLE_PARENT_PID";
-    const WMI_DAEMON_TEST_CHILD_ENV: &str = "HERDR_TEST_WMI_DAEMON_CHILD";
     const DIRECT_DAEMON_LAUNCHER_ENV: &str = "HERDR_TEST_DIRECT_DAEMON_LAUNCHER";
     const DIRECT_DAEMON_CHILD_ENV: &str = "HERDR_TEST_DIRECT_DAEMON_CHILD";
 
@@ -3864,62 +3743,6 @@ mod tests {
             super::windows_environment_key_cmp("hérdr", "HÉRDR"),
             std::cmp::Ordering::Equal
         );
-    }
-
-    #[test]
-    fn windows_wmi_daemon_preserves_environment_and_working_directory() {
-        if let Some(capture) = std::env::var_os(WMI_DAEMON_TEST_CHILD_ENV) {
-            let cwd = std::env::current_dir().expect("WMI daemon test working directory");
-            fs::write(
-                capture,
-                format!(
-                    "{}\n{}\n{}",
-                    cwd.display(),
-                    unsafe { GetConsoleWindow() }.is_null(),
-                    super::current_process_is_detached_server_daemon()
-                ),
-            )
-            .expect("write WMI daemon test capture");
-            return;
-        }
-
-        let base = std::env::temp_dir().join(format!(
-            "herdr-wmi-daemon-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        ));
-        fs::create_dir_all(&base).unwrap();
-        let capture = base.join("capture.txt");
-        let test_exe = std::env::current_exe().expect("resolve test executable");
-        let mut child = Command::new(test_exe);
-        child
-            .arg("windows_wmi_daemon_preserves_environment_and_working_directory")
-            .current_dir(&base)
-            .env(WMI_DAEMON_TEST_CHILD_ENV, &capture)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let pid = super::launch_server_daemon_with_wmi(&child)
-            .expect("launch detached process through WMI");
-        assert_ne!(pid, 0, "WMI returned an invalid process id");
-
-        let expected = format!("{}\ntrue\ntrue", base.display());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if fs::read_to_string(&capture).is_ok_and(|captured| captured == expected) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "WMI daemon child did not write the expected capture"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

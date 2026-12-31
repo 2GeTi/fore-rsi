@@ -27,7 +27,8 @@ from jinja2.loaders import split_template_path
 from loguru import logger
 from pydantic import BaseModel
 
-from forersi.workflow_runtimes.runtime.loader import (
+from forersi.utils.paths import expand_user_path
+from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     scan_workflow_file_name,
 )
@@ -50,7 +51,6 @@ __all__ = [
     "register_human_prompt_filters",
     "render_prompt",
     "render_prompt_from_dirs",
-    "summarize_wake_reasons_compact",
 ]
 
 _MAX_SNAPSHOT_TEMPLATE_BYTES = 2 * 1024 * 1024
@@ -86,7 +86,7 @@ class _TemplateSnapshotStore:
 
     def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
         """Return the cached snapshot for `directory`, capturing it from disk on first access."""
-        resolved = directory.expanduser().resolve()
+        resolved = expand_user_path(directory).resolve()
         with self._lock:
             cached = self._snapshots.get(resolved)
             if cached is not None:
@@ -129,7 +129,7 @@ class _TemplateSnapshotStore:
 
     def has_snapshot(self, directory: Path) -> bool:
         """Return `True` when `directory` already has an active in-memory template snapshot."""
-        resolved = directory.expanduser().resolve()
+        resolved = expand_user_path(directory).resolve()
         with self._lock:
             return resolved in self._snapshots
 
@@ -148,16 +148,14 @@ class _TemplateSnapshotStore:
                 if evicted > 0:
                     self._generation += 1
                 return evicted
-            targets = [Path(p).expanduser().resolve() for p in paths]
+            targets = [expand_user_path(p).resolve() for p in paths]
             if not targets:
                 return 0
             to_drop = [
                 root
                 for root in self._snapshots
                 if any(
-                    root == target
-                    or root.is_relative_to(target)
-                    or target.is_relative_to(root)
+                    root == target or root.is_relative_to(target) or target.is_relative_to(root)
                     for target in targets
                 )
             ]
@@ -174,6 +172,7 @@ _TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
 def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
     """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
     return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
+
 
 WAKE_REASON_LABELS: Mapping[str, str] = {
     "cold_start_bootstrap": "initial session startup",
@@ -225,7 +224,7 @@ class _SnapshotFileSystemLoader(BaseLoader):
     """Jinja2 loader serving all templates exclusively from `_TEMPLATE_SNAPSHOT_STORE`."""
 
     def __init__(self, search_paths: Sequence[Path]) -> None:
-        self.searchpath = tuple(path.expanduser().resolve() for path in search_paths)
+        self.searchpath = tuple(expand_user_path(path).resolve() for path in search_paths)
 
     def get_source(self, environment: Environment, template: str):
         _ = environment
@@ -254,9 +253,10 @@ class _SnapshotFileSystemLoader(BaseLoader):
 def build_prompt_environment(search_dirs: Sequence[str | Path]) -> Environment:
     """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
     paths = [
-        Path(directory).expanduser().resolve()
+        expand_user_path(directory).resolve()
         for directory in search_dirs
-        if Path(directory).is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(Path(directory))
+        if expand_user_path(directory).is_dir()
+        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(expand_user_path(directory))
     ]
     prefixed: dict[str, BaseLoader] = {}
     for path in paths:
@@ -462,8 +462,6 @@ def format_single_wake_reason(raw_reason: str) -> str:
                 "an in-flight worker is holding idle leased evaluation units while running repeated "
                 f"read or slice-read calls in one turn ({detail})"
             )
-        if head == "explorer_reported_no_viable_direction":
-            return f"an Explorer slot parked via report_no_viable_direction ({detail})"
         if head == "zero_hardware_local_self_retire_streak":
             return (
                 "Explorers retired consecutive candidates locally without running a single "
@@ -514,9 +512,7 @@ def format_single_wake_reason(raw_reason: str) -> str:
         if head == "low_host_disk_space":
             return f"host free disk space dropped below the safe waterline ({detail})"
         if head == "checker_turn_timeout":
-            return (
-                f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
-            )
+            return f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
     if cleaned.startswith("<") and cleaned.endswith(">"):
@@ -524,179 +520,17 @@ def format_single_wake_reason(raw_reason: str) -> str:
     return cleaned.replace("_", " ")
 
 
-def _split_top_level_wake_reasons(raw_text: str) -> list[str]:
-    """Split a comma-joined wake-reason string on top-level commas outside parentheses."""
-    parts: list[str] = []
-    depth = 0
-    start = 0
-    for idx, ch in enumerate(raw_text):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        elif ch == "," and depth == 0:
-            if chunk := raw_text[start:idx].strip():
-                parts.append(chunk)
-            start = idx + 1
-    if tail := raw_text[start:].strip():
-        parts.append(tail)
-    return parts
-
-
-def _parse_wake_reason_token(raw_reason: str) -> tuple[str, str, str]:
-    """Parse one wake token into `(inner_session_name, category_head, detail)`."""
-    cleaned = raw_reason.strip()
-    if not cleaned:
-        return "", "", ""
-    inner_name = ""
-    body = cleaned
-    if body.startswith("inner_session(") and "): " in body:
-        prefix, rest = body.split("): ", 1)
-        inner_name = prefix[len("inner_session(") :].strip()
-        body = rest.strip()
-    match = PARENTHETICAL_WAKE_RE.match(body)
-    if match:
-        return inner_name, match.group(1).lower(), match.group(2).strip()
-    return inner_name, body, ""
-
-
-def _extract_wake_detail_identity(detail: str) -> str:
-    """Return a per-member dedup key from a parenthetical wake detail, or empty string if none."""
-    if not detail:
-        return ""
-    first_tok = detail.split(",", 1)[0].strip()
-    if first_tok.startswith("member="):
-        return first_tok.removeprefix("member=").strip()
-    if "=" not in first_tok and "/" in first_tok:
-        return first_tok
-    for segment in detail.split(","):
-        cleaned = segment.strip()
-        if cleaned.startswith("member="):
-            return cleaned.removeprefix("member=").strip()
-    return ""
-
-
-def _deduplicate_wake_reason_groups(
-    raw_reasons: Sequence[str],
-) -> list[tuple[str, str, list[str]]]:
-    """Group wake reasons by `(inner_name, category_head)` while deduplicating repeated members."""
-    groups: dict[tuple[str, str], list[str]] = {}
-    group_member_pos: dict[tuple[str, str], dict[str, int]] = {}
-    order: list[tuple[str, str]] = []
-
-    for raw in raw_reasons:
-        inner_name, head, detail = _parse_wake_reason_token(raw)
-        if not head:
-            continue
-        key = (inner_name, head)
-        if key not in groups:
-            groups[key] = []
-            group_member_pos[key] = {}
-            order.append(key)
-        if not detail:
-            continue
-        entries = groups[key]
-        member_key = _extract_wake_detail_identity(detail)
-        if member_key:
-            pos_map = group_member_pos[key]
-            if member_key in pos_map:
-                entries[pos_map[member_key]] = detail
-            else:
-                pos_map[member_key] = len(entries)
-                entries.append(detail)
-        elif detail not in entries:
-            entries.append(detail)
-    return [(inner_name, head, groups[(inner_name, head)]) for inner_name, head in order]
-
-
-def _normalize_wake_reason_inputs(value: object) -> list[str]:
-    """Normalize a string or sequence of wake reason tokens into individual trimmed strings."""
+def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
+    """Format a list of wake trigger strings into natural conversational English."""
     val = normalize_prompt_value(value)
     if isinstance(val, str):
-        return _split_top_level_wake_reasons(val)
+        translated = format_single_wake_reason(val)
+        return translated or empty
     if isinstance(val, Sequence):
-        tokens: list[str] = []
-        for item in val:
-            raw = str(item).strip()
-            if not raw:
-                continue
-            tokens.extend(_split_top_level_wake_reasons(raw))
-        return tokens
-    return []
-
-
-def summarize_wake_reasons_compact(value: object, empty: str = "routine check-in") -> str:
-    """Return a compact category-aggregated tag summary for registers and prior check-in deltas."""
-    tokens = _normalize_wake_reason_inputs(value)
-    if not tokens:
-        return empty
-    grouped = _deduplicate_wake_reason_groups(tokens)
-    parts: list[str] = []
-    for inner_name, head, details in grouped:
-        prefix = f"inner `{inner_name}`: " if inner_name else ""
-        if head in WAKE_REASON_LABELS:
-            parts.append(f"{prefix}{WAKE_REASON_LABELS[head]}")
-            continue
-        readable = head.replace("_", " ")
-        if not details:
-            parts.append(f"{prefix}{readable}")
-        elif len(details) == 1:
-            member_id = _extract_wake_detail_identity(details[0])
-            suffix = f" ({member_id})" if member_id else f" ({details[0][:64]})"
-            parts.append(f"{prefix}{readable}{suffix}")
-        else:
-            members = [m for d in details if (m := _extract_wake_detail_identity(d))]
-            if members:
-                shown = ", ".join(members[:3])
-                more = f" +{len(members) - 3}" if len(members) > 3 else ""
-                parts.append(f"{prefix}{readable} ({len(details)} seats: {shown}{more})")
-            else:
-                parts.append(f"{prefix}{readable} (x{len(details)})")
-    return "; ".join(parts) if parts else empty
-
-
-def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
-    """Format wake trigger strings into category-deduplicated natural conversational English."""
-    tokens = _normalize_wake_reason_inputs(value)
-    if not tokens:
-        return empty
-    grouped = _deduplicate_wake_reason_groups(tokens)
-    rendered: list[str] = []
-    for inner_name, head, details in grouped:
-        if not details:
-            raw_token = f"inner_session({inner_name}): {head}" if inner_name else head
-            item = format_single_wake_reason(raw_token)
-            if item:
-                rendered.append(item)
-            continue
-        if len(details) == 1:
-            raw_token = (
-                f"inner_session({inner_name}): {head}({details[0]})"
-                if inner_name
-                else f"{head}({details[0]})"
-            )
-            item = format_single_wake_reason(raw_token)
-            if item:
-                rendered.append(item)
-            continue
-        if head == "candidate_nodes_settled":
-            merged_nodes = list(
-                dict.fromkeys(
-                    node.strip() for detail in details for node in detail.split(",") if node.strip()
-                )
-            )
-            merged_detail = ",".join(merged_nodes)
-        else:
-            merged_detail = f"{len(details)}x: " + "; ".join(details)
-        raw_token = (
-            f"inner_session({inner_name}): {head}({merged_detail})"
-            if inner_name
-            else f"{head}({merged_detail})"
-        )
-        item = format_single_wake_reason(raw_token)
-        if item:
-            rendered.append(item)
-    return format_human_list(rendered, empty=empty)
+        items = [format_single_wake_reason(str(item)) for item in val if str(item).strip()]
+        items = [it for it in items if it]
+        return format_human_list(items, empty=empty)
+    return empty
 
 
 def format_human_pace_summary(value: object) -> str:
@@ -831,7 +665,7 @@ def format_human_catalog_summary(value: object) -> str:
             continue
         if isinstance(omitted_n := entry.get("omitted_diagnostic_series"), int) and omitted_n > 0:
             brief_path = str(
-                entry.get("frontier_brief_path") or "explorations/frontier_brief.md"
+                entry.get("exploration_map_path") or "explorations/exploration_map.md"
             ).strip()
             summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
             continue
@@ -1009,15 +843,12 @@ def format_human_inner_context(value: object) -> str:
     lines: list[str] = []
     s_dir = val.get("session_directory")
     db_path = val.get("database_path")
-    sh_dir = val.get("shared_directory")
     disk_gib = val.get("disk_free_gib")
     loc_bits: list[str] = []
     if s_dir:
         loc_bits.append(f"session root `{s_dir}`")
     if db_path:
         loc_bits.append(f"lineage DB `{db_path}`")
-    if sh_dir:
-        loc_bits.append(f"shared docs `{sh_dir}`")
     if disk_gib is not None:
         loc_bits.append(f"{disk_gib} GiB free disk")
     if loc_bits:

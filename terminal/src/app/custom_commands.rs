@@ -298,7 +298,7 @@ impl App {
         {
             runtime.recent_unwrapped_text_snapshot(usize::MAX).text
         } else if let Some((_, raw, _, _)) = self.dormant_pane_snapshot(ws_idx, pane_id) {
-            crate::app::api::panes::strip_ansi_codes(raw)
+            crate::app::api::panes::strip_ansi_codes(&raw)
         } else {
             return Err(std::io::Error::other(
                 "focused pane has no scrollback runtime",

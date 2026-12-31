@@ -1,16 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Upper `Progress charts` view for terminals supporting inline Kitty PNG graphics, plus PNG opener.
-
-Only activates as an inline upper tab when `forersi-terminal` reports an attached Kitty-graphics
-host terminal (`.client-kitty == "1"`), compositing real high-DPI Matplotlib PNGs
-(`<session>/report_assets/*.png` or `.chart_cache/*.png`) directly inside a full-width card with
-`Milestones` / `Search trajectory`, X-axis, and Y-axis (`Raw` / `Gain %` / `Multiple ×`) toggles
-plus a synchronized clickable milestone progression strip. On character-only terminals without
-inline PNG support (such as macOS `Terminal.app`), the upper tab is omitted completely and users
-open the real PNG files via 1-click hyperlinks in `Overview`.
-"""
+"""Upper `Progress charts` view for Kitty PNG terminals with zero UI-thread disk I/O."""
 
 from __future__ import annotations
 
@@ -19,11 +10,11 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rich.cells import cell_len
 from rich.style import Style
@@ -66,10 +57,8 @@ from forersi.reporting.progress_charts import (
     are_cached_progress_charts_fresh,
     render_progress_charts,
 )
-from forersi.reporting.task_report import (
-    REPORT_ASSETS_DIRECTORY,
-    comparison_asset_stems,
-)
+from forersi.reporting.task_report import REPORT_ASSETS_DIRECTORY, comparison_asset_stems
+from forersi.ui.tui.work_progress.graphs.canvas_view import wrap_framed_box
 from forersi.ui.tui.work_progress.graphs.dag_layout import (
     abbreviate_metric_name,
     compact_condition_label,
@@ -84,8 +73,6 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     format_action_button,
     format_overview_number,
 )
-from forersi.ui.tui.work_progress.session.resource_status import read_inner_experiment_pulse
-from forersi.ui.tui.work_progress.session.subworkflows import file_stat_signature
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -98,31 +85,28 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CHART_Y_MODE_OPTIONS",
-    "VALID_CHART_Y_MODES",
     "ProgressChartsView",
-    "client_ssh_active",
     "hide_charts_overlay",
 ]
 
 ChartKind = Literal["milestones", "search"]
+type _RenderJob = tuple[
+    Path, ComparisonKey, ResolvedXAxis, ChartYMode, ChartKind, bool, float | None
+]
+type _PairKey = tuple[Path, ComparisonKey, ResolvedXAxis, ChartYMode, bool, float | None]
 
-CLIENT_KITTY_FILENAME = ".client-kitty"
-CLIENT_SSH_FILENAME = ".client-ssh"
-CLIENT_CELL_SIZE_FILENAME = ".client-cell-size"
 CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
-LOCAL_INLINE_CHART_DPI = 200
-SSH_INLINE_CHART_DPI = 144
-PUBLICATION_EXPORT_DPI = 240
+LOCAL_INLINE_CHART_DPI, SSH_INLINE_CHART_DPI, PUBLICATION_EXPORT_DPI = 200, 144, 240
 MAX_CACHED_CHART_FILES = 72
 _DEFAULT_CELL_ASPECT = 0.48
+_HIDE_JSON = '{"visible": false, "charts": []}'
 
 CHART_KIND_OPTIONS: tuple[tuple[ChartKind, str], ...] = (
     ("milestones", "Milestones"),
     ("search", "Search trajectory"),
 )
-VALID_CHART_KINDS: frozenset[str] = frozenset(opt[0] for opt in CHART_KIND_OPTIONS)
-
+VALID_CHART_KINDS = frozenset(o[0] for o in CHART_KIND_OPTIONS)
 CHART_AXIS_OPTIONS: tuple[tuple[ResolvedXAxis, str, str], ...] = (
     ("time", "Time", "时间"),
     ("step", "Step", "步次"),
@@ -131,92 +115,112 @@ CHART_AXIS_OPTIONS: tuple[tuple[ResolvedXAxis, str, str], ...] = (
     ("tokens", "Tokens", "Token"),
     ("compute", "Compute", "算力"),
 )
-VALID_CHART_AXES: frozenset[str] = frozenset(opt[0] for opt in CHART_AXIS_OPTIONS)
-
+VALID_CHART_AXES = frozenset(o[0] for o in CHART_AXIS_OPTIONS)
 CHART_Y_MODE_OPTIONS: tuple[tuple[ChartYMode, str, str], ...] = (
     ("raw", "Raw", "原始值"),
     ("gain_pct", "Gain %", "提升 %"),
     ("multiple", "Multiple ×", "倍数 ×"),
 )
-VALID_CHART_Y_MODES: frozenset[str] = frozenset(opt[0] for opt in CHART_Y_MODE_OPTIONS)
+VALID_CHART_Y_MODES = frozenset(o[0] for o in CHART_Y_MODE_OPTIONS)
 
 
 @dataclass(frozen=True, slots=True)
-class _SessionChartContext:
-    """Metric-independent session telemetry cached in memory across Y-mode and metric switches."""
-
-    total_explorations: int
-    total_turns: int
-    total_cost_usd: float
-    total_tokens: int
-    experiment_unit_seconds: int
-    active_seconds: float | None
-    baseline_name: str
+class _ChartCtx:
+    total_exp: int
+    turns: int
+    cost: float
+    tokens: int
+    exp_units: int
+    active_s: float | None
+    base_name: str
     landmarks: tuple[ReferenceLandmark, ...]
-    resource_ledger: tuple[NodeResourceEntry, ...]
-    activity_timeline: SessionActivityTimeline | None
+    ledger: tuple[NodeResourceEntry, ...]
+    timeline: SessionActivityTimeline | None
+
+
+def _bar(
+    items: Sequence[tuple[str, str, str]],
+    active: str,
+    *,
+    pre: str = "",
+    sep: str = " ",
+    sup: Sequence[str] | None = None,
+    dot: bool = False,
+) -> Text:
+    out = Text(pre, style="dim", no_wrap=True) if pre else Text(no_wrap=True)
+    for i, (val, lbl, act) in enumerate(items):
+        if i:
+            out.append(sep)
+        on, ok = val == active, (sup is None or val in sup)
+        st = (
+            Style(color=COLOR_BLUE, bold=True, meta={"@click": act})
+            if on
+            else Style(color=None if ok else "#64748b", dim=True, meta={"@click": act})
+        )
+        out.append(f"[{'● ' if on else '○ '}{lbl}]" if dot else f"[{lbl}]", style=st)
+    return out
 
 
 class ProgressChartsView(Static):
-    """Full-width native Kitty PNG chart viewer with X-axis, Y-axis, and milestone synchronization."""
+    """Full-width native Kitty PNG chart viewer with zero UI-thread disk I/O."""
 
-    DEFAULT_CSS = """
-    ProgressChartsView {
-        height: 1fr;
-        width: 1fr;
-        overflow: hidden;
-    }
-    """
+    DEFAULT_CSS = "ProgressChartsView { height: 1fr; width: 1fr; overflow: hidden; }"
 
     def __init__(self) -> None:
-        """Initialize active chart kind, selected metric key, X/Y axis preferences, and caches."""
         super().__init__(id="progress-charts", markup=False)
-        self.auto_links = False
+        self.auto_links = self.user_selected_axis = False
         self.chart_kind: ChartKind = "milestones"
         self.selected_key: ComparisonKey | None = None
         self.x_axis: ResolvedXAxis = "time"
-        self.user_selected_axis: bool = False
         self.y_mode: ChartYMode = "raw"
         self.ordered_keys: list[ComparisonKey] = []
-        self.rendering_keys: set[
-            tuple[Path, ComparisonKey, ResolvedXAxis, ChartYMode, ChartKind, bool, float | None]
-        ] = set()
-        self._render_tasks: set[asyncio.Task[None]] = set()
-        self._session_context_cache: dict[tuple[object, ...], _SessionChartContext] = {}
-        self._meta_cache: dict[tuple[object, ...], ChartSessionMeta] = {}
-        self._png_pair_cache: dict[
-            tuple[Path, ComparisonKey, ResolvedXAxis, ChartYMode, bool, float | None],
-            tuple[int, Path | None, Path | None],
-        ] = {}
-        self.last_overlay_payload: str = ""
-        self.last_overlay_stat: tuple[int, int] | None = None
+        self.rendering_keys: set[_RenderJob] = set()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._ctx_cache: dict[tuple[object, ...], _ChartCtx] = {}
+        self._png_cache: dict[_PairKey, tuple[int, Path | None, Path | None]] = {}
+        self.last_overlay_payload = ""
 
     @property
     def progress_app(self) -> WorkProgressApp:
-        """Return the owning `WorkProgressApp` instance."""
         return cast("WorkProgressApp", self.app)
 
     def reset_for_session(self) -> None:
-        """Clear session-specific metric and axis selection when switching outer/inner sessions."""
-        self.selected_key = None
-        self.user_selected_axis = False
-        self.ordered_keys = []
-        self._session_context_cache.clear()
-        self._meta_cache.clear()
-        self._png_pair_cache.clear()
+        self.selected_key, self.user_selected_axis, self.ordered_keys = None, False, []
+        self._ctx_cache.clear()
+        self._png_cache.clear()
         self.hide_overlay()
 
-    def has_chart_data(self) -> bool:
-        """Return `True` when at least one comparable series has numeric measurements."""
-        return bool(self.sorted_numeric_keys())
+    def _sig(self) -> object | None:
+        return getattr(self.app, "client_signals", None)
+
+    def client_kitty_active(self) -> bool:
+        return bool(getattr(self._sig(), "client_kitty", False))
+
+    def is_dark_theme(self) -> bool:
+        cl = getattr(self._sig(), "client_light", None)
+        return (not cl) if cl is not None else bool(self.progress_app.current_theme.dark)
+
+    def inline_chart_dpi(self) -> int:
+        return (
+            SSH_INLINE_CHART_DPI
+            if getattr(self._sig(), "client_ssh", False)
+            else LOCAL_INLINE_CHART_DPI
+        )
 
     def charts_tab_available(self) -> bool:
-        """Return `True` when `#charts-graph-tab` is supported by the workflow and Kitty terminal."""
         return self.client_kitty_active() and self.progress_app.supports_progress_charts
 
     def inline_charts_available(self) -> bool:
-        """Return `True` only when the attached terminal supports inline Kitty PNGs and data exists."""
-        return self.client_kitty_active() and self.has_chart_data()
+        return self.client_kitty_active() and bool(self.sorted_numeric_keys())
+
+    @staticmethod
+    def _has_num(
+        b: dict[ComparisonKey, MeasuredBaseline], c: dict[ComparisonKey, list[Observation]]
+    ) -> bool:
+        return any(
+            b.get(k) is not None or any(o.measurement.value is not None for o in obs)
+            for k, obs in c.items()
+        )
 
     def chart_data_source(
         self,
@@ -227,606 +231,389 @@ class ProgressChartsView(Static):
         dict[ComparisonKey, list[Observation]],
         str | None,
     ]:
-        """Return `(session_dir, items, baselines, comparable_groups, delegated_inner_name)`."""
         app = self.progress_app
-        has_own_numeric = any(
-            app.baselines.get(key) is not None
-            or any(obs.measurement.value is not None for obs in observations)
-            for key, observations in app.comparable_groups.items()
+        if self._has_num(app.baselines, app.comparable_groups):
+            return app.session_directory, app.items, app.baselines, app.comparable_groups, None
+        p = (
+            getattr(app, "inner_experiment_pulse", None)
+            if getattr(app, "is_root_view", True)
+            else None
         )
-        if has_own_numeric:
-            return (
-                app.session_directory,
-                app.items,
-                app.baselines,
-                app.comparable_groups,
-                None,
-            )
-        if getattr(app, "is_root_view", True):
-            pulse = (
-                app.inner_experiment_pulse
-                if getattr(app, "inner_experiment_pulse_polled", False)
-                else read_inner_experiment_pulse(app.session_directory)
-            )
-            if pulse is not None and any(
-                pulse.baselines.get(key) is not None
-                or any(obs.measurement.value is not None for obs in observations)
-                for key, observations in pulse.comparable_groups.items()
-            ):
-                return (
-                    pulse.directory,
-                    pulse.items,
-                    pulse.baselines,
-                    pulse.comparable_groups,
-                    pulse.session_name,
-                )
-        return (
-            app.session_directory,
-            app.items,
-            app.baselines,
-            app.comparable_groups,
-            None,
-        )
+        if p is not None and self._has_num(p.baselines, p.comparable_groups):
+            return p.directory, p.items, p.baselines, p.comparable_groups, p.session_name
+        return app.session_directory, app.items, app.baselines, app.comparable_groups, None
 
     def sorted_numeric_keys(self) -> list[ComparisonKey]:
-        """Return comparable numeric metric keys in canonical `#0` / `comparable_groups` order."""
-        _, _, baselines, comparable, _ = self.chart_data_source()
+        _, _, b, c, _ = self.chart_data_source()
         return [
-            key
-            for key, observations in comparable.items()
-            if baselines.get(key) is not None
-            or any(obs.measurement.value is not None for obs in observations)
+            k
+            for k, obs in c.items()
+            if b.get(k) is not None or any(o.measurement.value is not None for o in obs)
         ]
 
     def sync_selection(self) -> ComparisonKey | None:
-        """Ensure `self.selected_key` points to a valid numeric series, returning it or `None`."""
         self.ordered_keys = self.sorted_numeric_keys()
         if not self.ordered_keys:
             self.selected_key = None
-            return None
-        if self.selected_key not in self.ordered_keys:
+        elif self.selected_key not in self.ordered_keys:
             self.selected_key = self.ordered_keys[0]
         return self.selected_key
 
     def select_metric_index(self, index: int) -> None:
-        """Switch to metric pill `index` and refresh the chart canvas."""
-        keys = self.sorted_numeric_keys()
-        if 0 <= index < len(keys):
-            self.selected_key = keys[index]
+        if 0 <= index < len(ks := self.sorted_numeric_keys()):
+            self.selected_key = ks[index]
             self.refresh()
 
     def cycle_metric(self, delta: int) -> None:
-        """Step backward or forward across available metric pills."""
-        keys = self.sorted_numeric_keys()
-        if not keys:
-            return
-        current_index = keys.index(self.selected_key) if self.selected_key in keys else 0
-        self.selected_key = keys[(current_index + delta) % len(keys)]
-        self.refresh()
+        if ks := self.sorted_numeric_keys():
+            i = ks.index(self.selected_key) if self.selected_key in ks else 0
+            self.selected_key = ks[(i + delta) % len(ks)]
+            self.refresh()
 
     def set_chart_kind(self, kind: str) -> None:
-        """Switch between `'milestones'` and `'search'` views in place."""
         if kind in VALID_CHART_KINDS and kind != self.chart_kind:
-            self.chart_kind = cast("ChartKind", kind)
+            self.chart_kind = kind
             self.refresh()
 
     def set_axis_mode(self, mode: str) -> None:
-        """Switch X-axis across `'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`."""
         if mode in VALID_CHART_AXES:
-            changed = (not self.user_selected_axis) or (mode != self.x_axis)
-            self.x_axis = cast("ResolvedXAxis", mode)
-            self.user_selected_axis = True
+            changed = (not self.user_selected_axis) or mode != self.x_axis
+            self.x_axis, self.user_selected_axis = mode, True
             if changed:
                 self.refresh()
 
     def cycle_axis_mode(self, delta: int = 1) -> None:
-        """Cycle X-axis forward or backward across `CHART_AXIS_OPTIONS`."""
-        key = self.sync_selection()
-        if key is None:
+        if (k := self.sync_selection()) is None:
             return
-        _, _, baselines, comparable, _ = self.chart_data_source()
-        observations = list(comparable.get(key, ()))
-        baseline = baselines.get(key)
-        meta = self.build_meta(key)
-        current = self.effective_axis(observations, baseline, meta)
-        axis_ids = [opt[0] for opt in CHART_AXIS_OPTIONS]
-        idx = axis_ids.index(current) if current in axis_ids else 0
-        self.set_axis_mode(axis_ids[(idx + delta) % len(axis_ids)])
+        _, _, b, c, _ = self.chart_data_source()
+        cur = self.effective_axis(list(c.get(k, ())), b.get(k), self.build_meta_cached(k))
+        axes = [o[0] for o in CHART_AXIS_OPTIONS]
+        self.set_axis_mode(axes[(axes.index(cur) + delta) % len(axes)])
 
     def effective_y_mode(
-        self,
-        direction: str,
-        baseline: MeasuredBaseline | None,
-        observations: Sequence[Observation],
+        self, direction: str, base: MeasuredBaseline | None, obs: Sequence[Observation]
     ) -> ChartYMode:
-        """Resolve `self.y_mode` against mathematical validity on `(direction, baseline, observations)`."""
-        return resolve_effective_y_mode(self.y_mode, direction, baseline, observations)
+        return resolve_effective_y_mode(self.y_mode, direction, base, obs)
+
+    def _warn_y(
+        self, direction: str, base: MeasuredBaseline | None, obs: Sequence[Observation]
+    ) -> None:
+        if msg := explain_unsupported_y_mode(
+            direction, base, obs, is_zh=self.progress_app.language == "zh"
+        ):
+            self.progress_app.notify(msg, severity="warning", timeout=3.5)
 
     def set_y_mode(self, mode: str) -> bool:
-        """Switch Y-axis mode (`'raw'`, `'gain_pct'`, `'multiple'`), guarding unsupported baselines."""
-        if mode not in VALID_CHART_Y_MODES:
+        if mode not in VALID_CHART_Y_MODES or mode == self.y_mode:
             return False
-        target = cast("ChartYMode", mode)
-        _, _, baselines, comparable, _ = self.chart_data_source()
-        key = self.sync_selection()
-        if key is not None:
-            observations = list(comparable.get(key, ()))
-            baseline = baselines.get(key)
-            supported = supported_chart_y_modes(key[3], baseline, observations)
-            if target not in supported:
-                reason = explain_unsupported_y_mode(
-                    key[3],
-                    baseline,
-                    observations,
-                    is_zh=self.progress_app.language == "zh",
-                )
-                if reason:
-                    self.progress_app.notify(reason, severity="warning", timeout=3.5)
+        _, _, b, c, _ = self.chart_data_source()
+        if (k := self.sync_selection()) is not None:
+            if mode not in supported_chart_y_modes(k[3], b.get(k), obs := list(c.get(k, ()))):
+                self._warn_y(k[3], b.get(k), obs)
                 return False
         elif not any(
-            target in supported_chart_y_modes(cand_key[3], baselines.get(cand_key), obs)
-            for cand_key, obs in comparable.items()
+            mode in supported_chart_y_modes(ck[3], b.get(ck), obs) for ck, obs in c.items()
         ):
             return False
-        if target == self.y_mode:
-            return False
-        self.y_mode = target
+        self.y_mode = mode
         self.refresh()
         return True
 
     def cycle_y_mode(self, delta: int = 1) -> bool:
-        """Step forward or backward across supported Y-axis modes in memory."""
-        _, _, baselines, comparable, _ = self.chart_data_source()
-        key = self.sync_selection()
-        if key is not None:
-            observations = list(comparable.get(key, ()))
-            baseline = baselines.get(key)
-            supported = supported_chart_y_modes(key[3], baseline, observations)
-            if len(supported) <= 1:
-                reason = explain_unsupported_y_mode(
-                    key[3],
-                    baseline,
-                    observations,
-                    is_zh=self.progress_app.language == "zh",
-                )
-                if reason:
-                    self.progress_app.notify(reason, severity="warning", timeout=3.5)
+        _, _, b, c, _ = self.chart_data_source()
+        if (k := self.sync_selection()) is not None:
+            obs, base = list(c.get(k, ())), b.get(k)
+            sup = supported_chart_y_modes(k[3], base, obs)
+            if len(sup) <= 1:
+                self._warn_y(k[3], base, obs)
                 return False
-            current = resolve_effective_y_mode(self.y_mode, key[3], baseline, observations)
-            idx = supported.index(current) if current in supported else 0
-            next_mode = supported[(idx + delta) % len(supported)]
+            cur = resolve_effective_y_mode(self.y_mode, k[3], base, obs)
+            self.y_mode = sup[(sup.index(cur) + delta) % len(sup)]
         else:
-            available = [
-                candidate
-                for candidate in CHART_Y_MODES
-                if candidate == "raw"
-                or any(
-                    candidate in supported_chart_y_modes(cand_key[3], baselines.get(cand_key), obs)
-                    for cand_key, obs in comparable.items()
-                )
+            avail = [
+                m
+                for m in CHART_Y_MODES
+                if m == "raw"
+                or any(m in supported_chart_y_modes(ck[3], b.get(ck), o) for ck, o in c.items())
             ]
-            if len(available) <= 1:
+            if len(avail) <= 1:
                 return False
-            idx = available.index(self.y_mode) if self.y_mode in available else 0
-            next_mode = available[(idx + delta) % len(available)]
-        self.y_mode = next_mode
+            self.y_mode = avail[
+                ((avail.index(self.y_mode) if self.y_mode in avail else 0) + delta) % len(avail)
+            ]
         self.refresh()
         return True
 
-    def is_dark_theme(self) -> bool:
-        """Resolve dark vs light TUI chart theme from `WorkProgressApp`'s active Textual theme."""
-        return bool(self.progress_app.current_theme.dark)
-
-    def _build_session_context(
-        self,
-        source_dir: Path,
-        items_list: list[ExplorationItem],
-        *,
-        delegated_inner: str | None,
-        is_zh: bool,
-    ) -> _SessionChartContext:
-        """Cache session-wide landmarks, ledger, and activity lanes independent of metric or Y-mode."""
+    def _build_meta(
+        self, key: ComparisonKey, *, allow_disk: bool, dark_theme: bool | None = None
+    ) -> tuple[int, ChartSessionMeta]:
         app = self.progress_app
-        usage = None if delegated_inner else app.usage_summary
-        clock_bucket = int((usage.active_seconds or 0.0) // 15.0) if usage is not None else -1
-        ctx_sig = (
-            source_dir,
-            is_zh,
-            len(items_list),
+        src, raw_items, _, _, dlg = self.chart_data_source()
+        items = [it for it in raw_items if isinstance(it, ExplorationItem)]
+        zh, dark = app.language == "zh", self.is_dark_theme() if dark_theme is None else dark_theme
+        u = None if dlg else app.usage_summary
+        sig: tuple[object, ...] = (
+            src,
+            zh,
+            len(items),
             tuple(
-                (it.exploration_id, it.status, it.measured_at_seconds, it.completed_at_seconds)
-                for it in items_list
+                (i.exploration_id, i.status, i.measured_at_seconds, i.completed_at_seconds)
+                for i in items
             ),
-            clock_bucket,
-            round(usage.total.cost_usd, 2) if usage is not None else 0.0,
-            usage.total.turns if usage is not None else 0,
+            int((u.active_seconds or 0.0) // 15.0) if u else -1,
+            round(u.total.cost_usd, 2) if u else 0.0,
+            u.total.turns if u else 0,
         )
-        cached = self._session_context_cache.get(ctx_sig)
-        if cached is not None:
-            return cached
-
-        base_item = next((item for item in items_list if item.exploration_id == BASELINE_ID), None)
-        landmarks = tuple(read_reference_landmarks(source_dir))
-        exp_units = (
-            (usage.experiment_unit_seconds or usage.experiment_seconds)
-            if usage is not None
-            else sum(
-                it.total_experiment_unit_seconds()
-                for it in items_list
-                if it.total_experiment_seconds() > 0
+        if (ctx := self._ctx_cache.get(sig)) is None:
+            base = next((i for i in items if i.exploration_id == BASELINE_ID), None)
+            exp_u = (
+                (u.experiment_unit_seconds or u.experiment_seconds)
+                if u
+                else sum(
+                    i.total_experiment_unit_seconds()
+                    for i in items
+                    if i.total_experiment_unit_seconds() > 0
+                )
             )
+            act_s = u.active_seconds if u else None
+            lm = tuple(read_reference_landmarks(src)) if allow_disk else ()
+            tl = (
+                extract_session_activity_timeline(
+                    src,
+                    items=items,
+                    usage=u,
+                    active_seconds=act_s,
+                    outer_session_directory=app.session_directory if dlg else None,
+                    is_zh=zh,
+                )
+                if allow_disk
+                else None
+            )
+            res_a = max(act_s or 0.0, tl.end_seconds) if (tl and tl.end_seconds > 0.0) else act_s
+            ctx = _ChartCtx(
+                len(items),
+                u.total.turns if u else 0,
+                u.total.cost_usd if u else 0.0,
+                u.total.total_tokens if u else 0,
+                exp_u,
+                res_a,
+                base.name if base else "",
+                lm,
+                build_resource_ledger(items, u, include_stage_history=False),
+                tl if (tl and tl.has_lanes) else None,
+            )
+            if allow_disk:
+                if len(self._ctx_cache) >= 6:
+                    self._ctx_cache.clear()
+                self._ctx_cache[sig] = ctx
+        refs = tuple((m.label, m.value) for m in match_active_landmarks_for_key(key, ctx.landmarks))
+        return id(ctx), ChartSessionMeta(
+            key[0],
+            key[1],
+            key[2],
+            zh,
+            dark,
+            ctx.total_exp,
+            ctx.turns,
+            ctx.cost,
+            ctx.tokens,
+            ctx.exp_units,
+            ctx.active_s,
+            ctx.base_name,
+            refs,
+            ctx.ledger,
+            ctx.timeline,
         )
-        active_sec = usage.active_seconds if usage is not None else None
-        timeline = extract_session_activity_timeline(
-            source_dir,
-            items=items_list,
-            usage=usage,
-            active_seconds=active_sec,
-            outer_session_directory=app.session_directory if delegated_inner else None,
-            is_zh=is_zh,
-        )
-        resolved_active = (
-            max(active_sec or 0.0, timeline.end_seconds)
-            if (timeline is not None and timeline.end_seconds > 0.0)
-            else active_sec
-        )
-        ctx = _SessionChartContext(
-            total_explorations=len(items_list),
-            total_turns=usage.total.turns if usage is not None else 0,
-            total_cost_usd=usage.total.cost_usd if usage is not None else 0.0,
-            total_tokens=usage.total.total_tokens if usage is not None else 0,
-            experiment_unit_seconds=exp_units,
-            active_seconds=resolved_active,
-            baseline_name=base_item.name if base_item is not None else "",
-            landmarks=landmarks,
-            resource_ledger=build_resource_ledger(
-                items_list,
-                usage,
-                include_stage_history=False,
-            ),
-            activity_timeline=timeline if (timeline is not None and timeline.has_lanes) else None,
-        )
-        if len(self._session_context_cache) >= 6:
-            self._session_context_cache.clear()
-        self._session_context_cache[ctx_sig] = ctx
-        return ctx
+
+    def build_meta_cached(
+        self, key: ComparisonKey, *, dark_theme: bool | None = None
+    ) -> ChartSessionMeta:
+        return self._build_meta(key, allow_disk=False, dark_theme=dark_theme)[1]
 
     def build_meta(self, key: ComparisonKey, *, dark_theme: bool | None = None) -> ChartSessionMeta:
-        """Build `ChartSessionMeta` for `key` in O(1) over cached session telemetry."""
-        app = self.progress_app
-        source_dir, raw_items, _, _, delegated_inner = self.chart_data_source()
-        items_list = [item for item in raw_items if isinstance(item, ExplorationItem)]
-        is_zh = app.language == "zh"
-        resolved_dark = self.is_dark_theme() if dark_theme is None else dark_theme
-        ctx = self._build_session_context(
-            source_dir,
-            items_list,
-            delegated_inner=delegated_inner,
-            is_zh=is_zh,
-        )
-        meta_sig = (id(ctx), key, resolved_dark)
-        cached = self._meta_cache.get(meta_sig)
-        if cached is not None:
-            return cached
-        condition, metric, unit, _ = key
-        matched_refs = tuple(
-            (lm.label, lm.value) for lm in match_active_landmarks_for_key(key, ctx.landmarks)
-        )
-        built = ChartSessionMeta(
-            condition=condition,
-            metric=metric,
-            unit=unit,
-            is_zh=is_zh,
-            dark_theme=resolved_dark,
-            total_explorations=ctx.total_explorations,
-            total_turns=ctx.total_turns,
-            total_cost_usd=ctx.total_cost_usd,
-            total_tokens=ctx.total_tokens,
-            experiment_unit_seconds=ctx.experiment_unit_seconds,
-            active_seconds=ctx.active_seconds,
-            baseline_name=ctx.baseline_name,
-            reference_lines=matched_refs,
-            resource_ledger=ctx.resource_ledger,
-            activity_timeline=ctx.activity_timeline,
-        )
-        if len(self._meta_cache) >= 48:
-            self._meta_cache.clear()
-        self._meta_cache[meta_sig] = built
-        return built
+        return self._build_meta(key, allow_disk=True, dark_theme=dark_theme)[1]
 
     def effective_axis(
-        self,
-        observations: Sequence[Observation],
-        baseline: MeasuredBaseline | None,
-        meta: ChartSessionMeta,
+        self, obs: Sequence[Observation], base: MeasuredBaseline | None, meta: ChartSessionMeta
     ) -> ResolvedXAxis:
-        """Resolve active `ResolvedXAxis`, defaulting to `'time'` when timed else `'step'`."""
-        if self.user_selected_axis:
-            return self.x_axis
-        return "time" if has_meaningful_time_axis(observations, baseline, meta) else "step"
+        return (
+            self.x_axis
+            if self.user_selected_axis
+            else ("time" if has_meaningful_time_axis(obs, base, meta) else "step")
+        )
 
-    def on_resize(self, _event: events.Resize) -> None:
-        """Repaint chart frame and sync Kitty overlay coordinates when the upper pane resizes."""
+    def on_resize(self, _e: events.Resize) -> None:
         if self.display:
             self.refresh()
 
     def on_hide(self) -> None:
-        """Clear any active Kitty PNG overlay as soon as the charts tab is hidden."""
         self.hide_overlay()
 
-    def hide_overlay(self, *, force: bool = False) -> None:
-        """Mark `.charts-overlay.json` hidden so `forersi-terminal` removes Kitty placements."""
-        root_dir = getattr(self.app, "root_session_directory", None)
-        if isinstance(root_dir, Path):
-            overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
-            payload = hide_charts_overlay(
-                root_dir,
-                previous=self.last_overlay_payload,
-                force=force,
+    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        t = asyncio.create_task(coro)
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
+
+    def _write_overlay(self, payload: str, *, force: bool = False) -> None:
+        rdir = getattr(self.app, "root_session_directory", None)
+        if not isinstance(rdir, Path) or (not force and payload == self.last_overlay_payload):
+            return
+        self.last_overlay_payload = payload
+        path = rdir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
+        with suppress(RuntimeError):
+            self.app.call_later(
+                lambda: self._spawn(asyncio.to_thread(_write_overlay_sync, path, payload))
             )
-            self.last_overlay_payload = payload
-            self.last_overlay_stat = file_stat_signature(overlay_path) if payload else None
+
+    def hide_overlay(self, *, force: bool = False) -> None:
+        if force or (self.last_overlay_payload and self.last_overlay_payload != _HIDE_JSON):
+            self._write_overlay(_HIDE_JSON, force=force)
 
     async def open_chart_png(self, kind: str, key: ComparisonKey | None = None) -> None:
-        """Ensure the requested `milestones` or `search` PNG in the active Y-mode exists and open it."""
         app = self.progress_app
-        source_dir, _, baselines, comparable, delegated_inner = self.chart_data_source()
-        resolved_key = key if key in comparable else self.sync_selection()
-        if resolved_key is None:
+        src, _, b, c, dlg = self.chart_data_source()
+        if (rk := key if key in c else self.sync_selection()) is None:
             return
-        resolved_kind = cast(
-            "ChartKind",
-            kind if kind in VALID_CHART_KINDS else self.chart_kind,
+        rkind: ChartKind = kind if kind in VALID_CHART_KINDS else self.chart_kind
+        obs, base = list(c.get(rk, ())), b.get(rk)
+        ym = self.effective_y_mode(rk[3], base, obs)
+        meta = await asyncio.to_thread(self.build_meta, rk, dark_theme=False)
+        axis, has_t = (
+            self.effective_axis(obs, base, meta),
+            has_meaningful_time_axis(obs, base, meta),
         )
-        observations = list(comparable.get(resolved_key, ()))
-        baseline = baselines.get(resolved_key)
-        active_y_mode = self.effective_y_mode(resolved_key[3], baseline, observations)
-        meta = self.build_meta(resolved_key, dark_theme=False)
-        has_time = has_meaningful_time_axis(observations, baseline, meta)
-        axis = self.effective_axis(observations, baseline, meta)
 
-        target: Path | None = None
-        stem = comparison_asset_stems(list(comparable)).get(resolved_key)
-        if (
-            active_y_mode == "raw"
-            and stem
-            and (not delegated_inner)
-            and app.has_task_report
-            and not app.show_live_progress
-        ):
-            assets_dir = source_dir / REPORT_ASSETS_DIRECTORY
-            if axis == "time":
-                cand = assets_dir / (
-                    f"{stem}-time-milestones.png"
-                    if resolved_kind == "milestones"
-                    else (f"{stem}-search.png" if has_time else "")
-                )
-            elif axis == "step":
-                cand = assets_dir / (
-                    f"{stem}-milestones.png"
-                    if resolved_kind == "milestones"
-                    else (f"{stem}-step-search.png" if has_time else f"{stem}-search.png")
-                )
-            else:
-                cand = Path()
-            if cand.name and cand.is_file() and cand.stat().st_size > 0:
-                target = cand
+        def _resolve() -> Path | None:
+            stem = comparison_asset_stems(list(c)).get(rk)
+            if (
+                ym == "raw"
+                and stem
+                and not dlg
+                and app.has_task_report
+                and not app.show_live_progress
+            ):
+                assets = src / REPORT_ASSETS_DIRECTORY
+                rel = {
+                    ("time", "milestones"): f"{stem}-time-milestones.png",
+                    ("time", "search"): f"{stem}-search.png" if has_t else None,
+                    ("step", "milestones"): f"{stem}-milestones.png",
+                    ("step", "search"): f"{stem}-step-search.png"
+                    if has_t
+                    else f"{stem}-search.png",
+                }.get((axis, rkind))
+                if rel and (cand := assets / rel).is_file() and cand.stat().st_size > 0:
+                    return cand
+            mp, sp = self._ensure_png_sync(
+                rk, axis, obs, base, meta, y_mode=ym, only_kind=rkind, dpi=PUBLICATION_EXPORT_DPI
+            )
+            tgt = mp if rkind == "milestones" else sp
+            return tgt if (tgt and tgt.is_file()) else None
 
-        if target is None:
-            m_png, s_png, needs_render = self.resolve_inline_png_pair(
-                resolved_key,
-                axis,
-                observations,
-                baseline,
-                meta,
-                y_mode=active_y_mode,
-                only_kind=resolved_kind,
-                dpi=PUBLICATION_EXPORT_DPI,
-            )
-            if not needs_render:
-                target = m_png if resolved_kind == "milestones" else s_png
-        if target is None or not target.is_file():
-            m_png, s_png = await asyncio.to_thread(
-                self.render_cached_png_pair,
-                resolved_key,
-                axis,
-                y_mode=active_y_mode,
-                only_kind=resolved_kind,
-                dark_theme=False,
-                dpi=PUBLICATION_EXPORT_DPI,
-            )
-            target = m_png if resolved_kind == "milestones" else s_png
-        if target is None or not target.is_file():
+        if (tgt := await asyncio.to_thread(_resolve)) is None:
             return
         try:
-            await asyncio.to_thread(open_file_in_system_viewer, target)
+            await asyncio.to_thread(open_file_in_system_viewer, tgt)
         except OSError as exc:
             app.notify(str(exc), severity="error")
 
-    def client_kitty_active(self) -> bool:
-        """Return `True` when `forersi-terminal` reports an attached Kitty-graphics client."""
-        root_dir = self.progress_app.root_session_directory
-        marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_KITTY_FILENAME
-        try:
-            return marker.is_file() and marker.read_text(encoding="utf-8").strip() == "1"
-        except OSError:
-            return False
-
-    def _is_charts_tab_active(self) -> bool:
-        """Return `True` strictly when `ProgressChartsView` is displayed on `#charts-graph-tab`."""
-        if not self.display:
-            return False
-        app = self.progress_app
-        if getattr(app, "active_graph_mode", "charts") != "charts":
+    def _tab_active(self) -> bool:
+        if (
+            not self.display
+            or getattr(self.progress_app, "active_graph_mode", "charts") != "charts"
+        ):
             return False
         with suppress(NoMatches, WrongType):
-            graph_tabs = app.query_one("#graph-tabs", Tabs)
-            if graph_tabs.active and graph_tabs.active != "charts-graph-tab":
+            if (
+                tabs := self.progress_app.query_one("#graph-tabs", Tabs)
+            ).active and tabs.active != "charts-graph-tab":
                 return False
         return True
 
-    def _has_milestone_footer_row(self, available_height: int) -> bool:
-        """Reserve 1 bottom card row for the synchronized milestone progression bar when height >= 7."""
-        return available_height >= 7
-
-    def _target_viewport_aspect(self) -> float | None:
-        """Estimate fine-grained pixel `width / height` aspect of the inline Kitty PNG interior."""
-        region = self.effective_viewport_region()
-        total_rows = self.content_size.height or region.height
-        available_height = max(0, total_rows - 1)
-        footer_rows = 1 if self._has_milestone_footer_row(available_height) else 0
-        inner_cols = max(0, (self.content_size.width or region.width) - 2)
-        inner_rows = max(0, available_height - 2 - footer_rows)
-        if inner_cols < 20 or inner_rows < 4:
+    def _viewport_aspect(self) -> float | None:
+        reg = self.effective_viewport_region()
+        ah = max(0, (self.content_size.height or reg.height) - 1)
+        ic, ir = max(0, (self.content_size.width or reg.width) - 2), max(0, ah - 2 - int(ah >= 7))
+        if ic < 20 or ir < 4:
             return None
-        cell_aspect = _read_client_cell_aspect(self.progress_app.root_session_directory)
-        raw_aspect = (inner_cols * cell_aspect) / max(1, inner_rows)
-        quantized = round(raw_aspect * 20.0) / 20.0
-        return min(4.80, max(1.60, quantized))
-
-    def inline_chart_dpi(self) -> int:
-        """Choose compact DPI when streaming inline Base64 over an SSH PTY, full DPI locally."""
-        return (
-            SSH_INLINE_CHART_DPI
-            if client_ssh_active(self.progress_app.root_session_directory)
-            else LOCAL_INLINE_CHART_DPI
+        ca = float(
+            getattr(self._sig(), "cell_aspect", _DEFAULT_CELL_ASPECT) or _DEFAULT_CELL_ASPECT
         )
+        return min(4.8, max(1.6, round(((ic * ca) / max(1, ir)) * 20.0) / 20.0))
 
-    def _chart_cache_spec(
+    def _ensure_png_sync(
         self,
         key: ComparisonKey,
         axis: ResolvedXAxis,
-        *,
-        y_mode: ChartYMode = "raw",
-        dark_theme: bool,
-        export_tag: str = "",
-    ) -> tuple[Path, str, str, str, int | None] | None:
-        """Resolve `(cache_dir, cache_stem, title, direction, baseline_idx)` for `(key, axis, y_mode)`."""
-        source_dir, raw_items, _, comparable, _ = self.chart_data_source()
-        stem = comparison_asset_stems(list(comparable)).get(key)
-        if not stem:
-            return None
-        cache_dir = source_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
-        condition, metric, unit, direction = key
-        objective = "Higher is better" if direction == "higher" else "Lower is better"
-        title = f"{condition}  {metric} ({unit})  {objective}"
-        has_base = any(
-            isinstance(item, ExplorationItem) and item.exploration_id == BASELINE_ID
-            for item in raw_items
-        )
-        mode_part = "" if y_mode == "raw" else f"-{y_mode}"
-        theme_part = "-dark" if dark_theme else ""
-        cache_stem = f"{stem}-{axis}{mode_part}{theme_part}{export_tag}"
-        return (cache_dir, cache_stem, title, direction, (0 if has_base else None))
-
-    def resolve_inline_png_pair(
-        self,
-        key: ComparisonKey,
-        axis: ResolvedXAxis,
-        observations: Sequence[Observation],
-        baseline: MeasuredBaseline | None,
+        obs: list[Observation],
+        base: MeasuredBaseline | None,
         meta: ChartSessionMeta,
         *,
         y_mode: ChartYMode = "raw",
         only_kind: ChartKind | None = None,
-        viewport_aspect: float | None = None,
-        dpi: int | None = None,
-    ) -> tuple[Path | None, Path | None, bool]:
-        """Return `(milestones_png, search_png, needs_render)` from `.chart_cache/` static PNGs."""
-        effective_mode = resolve_effective_y_mode(y_mode, key[3], baseline, observations)
-        resolved_dpi = self.inline_chart_dpi() if dpi is None else dpi
-        export_tag = f"-dpi{resolved_dpi}" if dpi is not None else ""
-        spec = self._chart_cache_spec(
-            key,
-            axis,
-            y_mode=effective_mode,
-            dark_theme=meta.dark_theme,
-            export_tag=export_tag,
-        )
-        if spec is None:
-            return (None, None, False)
-        cache_dir, cache_stem, title, direction, baseline_idx = spec
-        effective_aspect = (
-            self._target_viewport_aspect() if viewport_aspect is None else viewport_aspect
-        )
-        return are_cached_progress_charts_fresh(
-            cache_dir,
-            cache_stem,
-            title,
-            direction,
-            observations,
-            baseline_idx,
-            baseline,
-            meta=meta,
-            x_axis=axis,
-            y_mode=effective_mode,
-            only_kind=only_kind,
-            dpi=resolved_dpi,
-            wide_layout=True,
-            viewport_aspect=effective_aspect,
-        )
-
-    def render_cached_png_pair(
-        self,
-        key: ComparisonKey,
-        axis: ResolvedXAxis,
-        *,
-        y_mode: ChartYMode = "raw",
-        only_kind: ChartKind | None = None,
-        dark_theme: bool | None = None,
-        viewport_aspect: float | None = None,
+        aspect: float | None = None,
         dpi: int | None = None,
     ) -> tuple[Path | None, Path | None]:
-        """Render `(milestones_png, search_png)` for `(key, axis, y_mode)` into `.chart_cache/`."""
-        _, _, baselines, comparable, _ = self.chart_data_source()
-        observations = comparable.get(key)
-        baseline = baselines.get(key)
-        if not observations and baseline is None:
-            return (None, None)
-        obs_list = list(observations or ())
-        effective_mode = resolve_effective_y_mode(y_mode, key[3], baseline, obs_list)
-        meta = self.build_meta(key, dark_theme=dark_theme)
-        resolved_dpi = self.inline_chart_dpi() if dpi is None else dpi
-        export_tag = f"-dpi{resolved_dpi}" if dpi is not None else ""
-        spec = self._chart_cache_spec(
-            key,
-            axis,
-            y_mode=effective_mode,
-            dark_theme=meta.dark_theme,
-            export_tag=export_tag,
+        src, raw_items, _, comp, _ = self.chart_data_source()
+        if (not obs and base is None) or not (stem := comparison_asset_stems(list(comp)).get(key)):
+            return None, None
+        eff, rdpi = (
+            resolve_effective_y_mode(y_mode, key[3], base, obs),
+            self.inline_chart_dpi() if dpi is None else dpi,
         )
-        if spec is None:
-            return (None, None)
-        cache_dir, cache_stem, title, direction, baseline_idx = spec
-        effective_aspect = (
-            self._target_viewport_aspect() if viewport_aspect is None else viewport_aspect
+        asp = self._viewport_aspect() if aspect is None else aspect
+        cdir = src / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
+        cstem = f"{stem}-{axis}{'' if eff == 'raw' else f'-{eff}'}{'-dark' if meta.dark_theme else ''}{f'-dpi{rdpi}' if dpi is not None else ''}"
+        title = f"{key[0]}  {key[1]} ({key[2]})  {'Higher is better' if key[3] == 'higher' else 'Lower is better'}"
+        bidx = (
+            0
+            if any(
+                isinstance(i, ExplorationItem) and i.exploration_id == BASELINE_ID
+                for i in raw_items
+            )
+            else None
         )
-        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        m_name, s_name = render_progress_charts(
-            cache_dir,
-            cache_stem,
+        mp, sp, stale = are_cached_progress_charts_fresh(
+            cdir,
+            cstem,
             title,
-            direction,
-            obs_list,
-            baseline_idx,
-            baseline,
+            key[3],
+            obs,
+            bidx,
+            base,
             meta=meta,
             x_axis=axis,
-            y_mode=effective_mode,
+            y_mode=eff,
+            only_kind=only_kind,
+            dpi=rdpi,
+            wide_layout=True,
+            viewport_aspect=asp,
+        )
+        if not stale:
+            return mp, sp
+        cdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mn, sn = render_progress_charts(
+            cdir,
+            cstem,
+            title,
+            key[3],
+            obs,
+            bidx,
+            base,
+            meta=meta,
+            x_axis=axis,
+            y_mode=eff,
             only_kind=only_kind,
             write_svg=False,
             animate=False,
-            dpi=resolved_dpi,
+            dpi=rdpi,
             wide_layout=True,
-            viewport_aspect=effective_aspect,
+            viewport_aspect=asp,
         )
         with suppress(OSError):
-            prune_chart_cache_directory(cache_dir)
-        m_path = cache_dir / m_name
-        s_path = cache_dir / s_name
+            prune_chart_cache_directory(cdir)
         return (
-            m_path if m_path.is_file() else None,
-            s_path if s_path.is_file() else None,
+            cdir / mn if (cdir / mn).is_file() else None,
+            cdir / sn if (cdir / sn).is_file() else None,
         )
 
     def schedule_background_png_render(
@@ -839,1046 +626,527 @@ class ProgressChartsView(Static):
         dark_theme: bool,
         viewport_aspect: float | None = None,
     ) -> None:
-        """Render the visible `(y_mode, chart_kind)` PNG first, then prewarm sibling Y-modes off-thread."""
         app = self.progress_app
-        source_dir, _, baselines, comparable, _ = self.chart_data_source()
-        effective_aspect = (
-            self._target_viewport_aspect() if viewport_aspect is None else viewport_aspect
-        )
-        job_key = (source_dir, key, axis, y_mode, chart_kind, dark_theme, effective_aspect)
-        if job_key in self.rendering_keys:
+        src, _, b, c, _ = self.chart_data_source()
+        asp = self._viewport_aspect() if viewport_aspect is None else viewport_aspect
+        job: _RenderJob = (src, key, axis, y_mode, chart_kind, dark_theme, asp)
+        if job in self.rendering_keys:
             return
-        self.rendering_keys.add(job_key)
+        self.rendering_keys.add(job)
 
-        async def worker() -> None:
-            try:
-                active_meta = self.build_meta(key, dark_theme=dark_theme)
-                m_out, s_out = await asyncio.to_thread(
-                    self.render_cached_png_pair,
-                    key,
-                    axis,
-                    y_mode=y_mode,
-                    only_kind=chart_kind,
-                    dark_theme=dark_theme,
-                    viewport_aspect=effective_aspect,
-                )
-                pair_key = (source_dir, key, axis, y_mode, dark_theme, effective_aspect)
-                _, prev_m, prev_s = self._png_pair_cache.get(pair_key, (0, None, None))
-                merged_m = m_out if m_out is not None else prev_m
-                merged_s = s_out if s_out is not None else prev_s
-                if merged_m is not None or merged_s is not None:
-                    self._png_pair_cache[pair_key] = (id(active_meta), merged_m, merged_s)
-            finally:
-                self.rendering_keys.discard(job_key)
-                if self.is_mounted and self._is_charts_tab_active():
-                    self.refresh()
-
-            # Stage: once the active chart frame is on screen, prewarm sibling Y-modes for the
-            # active metric off-thread so clicking `[提升 %]` or `[倍数 ×]` switches in < 5ms.
-            if not (
-                self.is_mounted
-                and self._is_charts_tab_active()
-                and getattr(app, "viewer_active", True)
-                and self.selected_key == key
-            ):
-                return
-            obs = list(comparable.get(key, ()))
-            base = baselines.get(key)
-            meta = self.build_meta(key, dark_theme=dark_theme)
-            for alt_mode in supported_chart_y_modes(key[3], base, obs):
-                if not (self.is_mounted and self.selected_key == key):
-                    break
-                alt_job = (
-                    source_dir,
-                    key,
-                    axis,
-                    alt_mode,
-                    self.chart_kind,
-                    dark_theme,
-                    effective_aspect,
-                )
-                if alt_job in self.rendering_keys:
-                    continue
-                _, _, alt_stale = self.resolve_inline_png_pair(
-                    key,
-                    axis,
-                    obs,
-                    base,
-                    meta,
-                    y_mode=alt_mode,
-                    only_kind=self.chart_kind,
-                    viewport_aspect=effective_aspect,
-                )
-                if not alt_stale:
-                    continue
-                self.rendering_keys.add(alt_job)
+        async def _worker() -> None:
+            obs, base = list(c.get(key, ())), b.get(key)
+            ctx_id, meta = await asyncio.to_thread(
+                self._build_meta, key, allow_disk=True, dark_theme=dark_theme
+            )
+            modes = [
+                y_mode,
+                *(m for m in supported_chart_y_modes(key[3], base, obs) if m != y_mode),
+            ]
+            for idx, ym in enumerate(modes):
+                knd = chart_kind if idx == 0 else self.chart_kind
+                j: _RenderJob = (src, key, axis, ym, knd, dark_theme, asp)
+                if idx > 0:
+                    if not (
+                        self.is_mounted
+                        and self._tab_active()
+                        and getattr(app, "viewer_active", True)
+                        and self.selected_key == key
+                    ):
+                        break
+                    if j in self.rendering_keys:
+                        continue
+                    self.rendering_keys.add(j)
                 try:
-                    alt_m, alt_s = await asyncio.to_thread(
-                        self.render_cached_png_pair,
+                    mp, sp = await asyncio.to_thread(
+                        self._ensure_png_sync,
                         key,
                         axis,
-                        y_mode=alt_mode,
-                        only_kind=self.chart_kind,
-                        dark_theme=dark_theme,
-                        viewport_aspect=effective_aspect,
+                        obs,
+                        base,
+                        meta,
+                        y_mode=ym,
+                        only_kind=knd,
+                        aspect=asp,
                     )
-                    alt_pair_key = (source_dir, key, axis, alt_mode, dark_theme, effective_aspect)
-                    _, pm, ps = self._png_pair_cache.get(alt_pair_key, (0, None, None))
-                    self._png_pair_cache[alt_pair_key] = (id(meta), alt_m or pm, alt_s or ps)
+                    pk: _PairKey = (src, key, axis, ym, dark_theme, asp)
+                    _, pm, ps = self._png_cache.get(pk, (0, None, None))
+                    if mp or pm or sp or ps:
+                        self._png_cache[pk] = (ctx_id, mp or pm, sp or ps)
                 finally:
-                    self.rendering_keys.discard(alt_job)
-                    if (
-                        self.is_mounted
-                        and self._is_charts_tab_active()
-                        and self.selected_key == key
-                        and resolve_effective_y_mode(self.y_mode, key[3], base, obs) == alt_mode
-                    ):
-                        self.refresh()
+                    self.rendering_keys.discard(j)
+                if (
+                    self.is_mounted
+                    and self._tab_active()
+                    and (
+                        idx == 0
+                        or (
+                            self.selected_key == key
+                            and resolve_effective_y_mode(self.y_mode, key[3], base, obs) == ym
+                        )
+                    )
+                ):
+                    self.refresh()
 
-        def _start_worker() -> None:
-            task = asyncio.create_task(worker())
-            self._render_tasks.add(task)
-            task.add_done_callback(self._render_tasks.discard)
-
-        app.call_later(_start_worker)
+        with suppress(RuntimeError):
+            app.call_later(lambda: self._spawn(_worker()))
 
     def prewarm_selected_chart(self) -> None:
-        """Pre-render the active metric's inline PNG off-thread so tab switch is instant."""
-        if not self.client_kitty_active():
+        if not self.client_kitty_active() or (key := self.sync_selection()) is None:
             return
-        key = self.sync_selection()
-        if key is None:
-            return
-        _, _, baselines, comparable, _ = self.chart_data_source()
-        observations = list(comparable.get(key, ()))
-        baseline = baselines.get(key)
-        if not observations and baseline is None:
-            return
-        dark = self.is_dark_theme()
-        meta = self.build_meta(key, dark_theme=dark)
-        active_axis = self.effective_axis(observations, baseline, meta)
-        active_y_mode = self.effective_y_mode(key[3], baseline, observations)
-        viewport_aspect = self._target_viewport_aspect()
-        _, _, needs_render = self.resolve_inline_png_pair(
-            key,
-            active_axis,
-            observations,
-            baseline,
-            meta,
-            y_mode=active_y_mode,
-            only_kind=self.chart_kind,
-            viewport_aspect=viewport_aspect,
-        )
-        if needs_render:
+        _, _, b, c, _ = self.chart_data_source()
+        obs, base = list(c.get(key, ())), b.get(key)
+        if obs or base is not None:
+            dark = self.is_dark_theme()
+            meta = self.build_meta_cached(key, dark_theme=dark)
             self.schedule_background_png_render(
                 key,
-                active_axis,
-                y_mode=active_y_mode,
+                self.effective_axis(obs, base, meta),
+                y_mode=self.effective_y_mode(key[3], base, obs),
                 chart_kind=self.chart_kind,
                 dark_theme=dark,
-                viewport_aspect=viewport_aspect,
             )
 
     def effective_viewport_region(self) -> Region:
-        """Return `self.region`, falling back to `#graphs.content_region` before first layout pass."""
-        current_region = self.region
-        if current_region.width > 0 and current_region.height > 0:
-            return current_region
+        if self.region.width > 0 and self.region.height > 0:
+            return self.region
         with suppress(NoMatches, WrongType):
-            graphs_content = self.progress_app.query_one("#graphs").content_region
-            if graphs_content.width > 0 and graphs_content.height > 0:
-                return graphs_content
-        return current_region
+            if (
+                gc := self.progress_app.query_one("#graphs").content_region
+            ).width > 0 and gc.height > 0:
+                return gc
+        return self.region
 
-    def publish_overlay(
-        self,
-        placements: list[tuple[Path, int, int, int, int]],
-    ) -> None:
-        """Write pane-relative PNG placement coordinates clamped strictly inside `#graphs`."""
+    def publish_overlay(self, placements: list[tuple[Path, int, int, int, int]]) -> None:
         app = self.progress_app
-        if (
-            getattr(app, "resizing_split", False)
-            or not self._is_charts_tab_active()
-            or not placements
-        ):
+        if getattr(app, "resizing_split", False) or not self._tab_active() or not placements:
             self.hide_overlay()
             return
-        root_dir = app.root_session_directory
-        overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
-        clip_rect = self.effective_viewport_region()
-        origin_x = clip_rect.x
-        origin_y = clip_rect.y
-        clip_left, clip_top = clip_rect.x, clip_rect.y
-        clip_right, clip_bottom = clip_rect.right, clip_rect.bottom
+        clip = self.effective_viewport_region()
+        cl, ct, cr, cb = clip.x, clip.y, clip.right, clip.bottom
         with suppress(NoMatches, WrongType):
-            graphs_rect = app.query_one("#graphs").region
-            if graphs_rect.width > 0 and graphs_rect.height > 0:
-                clip_left = max(clip_left, graphs_rect.x)
-                clip_top = max(clip_top, graphs_rect.y)
-                clip_right = min(clip_right, graphs_rect.right)
-                clip_bottom = min(clip_bottom, graphs_rect.bottom)
+            if (gr := app.query_one("#graphs").region).width > 0 and gr.height > 0:
+                cl, ct, cr, cb = max(cl, gr.x), max(ct, gr.y), min(cr, gr.right), min(cb, gr.bottom)
+        charts = [
+            {"path": str(png), "x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}
+            for png, rx, ry, rw, rh in placements
+            if (x1 := min(cr, clip.x + rx + max(1, rw))) - (x0 := max(0, cl, clip.x + rx)) >= 8
+            and (y1 := min(cb, clip.y + ry + max(1, rh))) - (y0 := max(0, ct, clip.y + ry)) >= 4
+        ]
+        self._write_overlay(
+            json.dumps({"visible": True, "charts": charts}, ensure_ascii=False)
+        ) if charts else self.hide_overlay()
 
-        clamped_charts: list[dict[str, object]] = []
-        for png_path, relative_x, relative_y, relative_width, relative_height in placements:
-            x0 = max(0, clip_left, origin_x + relative_x)
-            y0 = max(0, clip_top, origin_y + relative_y)
-            x1 = min(clip_right, origin_x + relative_x + max(1, relative_width))
-            y1 = min(clip_bottom, origin_y + relative_y + max(1, relative_height))
-            clamped_width = x1 - x0
-            clamped_height = y1 - y0
-            if clamped_width >= 8 and clamped_height >= 4:
-                clamped_charts.append(
-                    {
-                        "path": str(png_path.resolve()),
-                        "x": x0,
-                        "y": y0,
-                        "width": clamped_width,
-                        "height": clamped_height,
-                    }
-                )
-        if not clamped_charts:
-            self.hide_overlay()
-            return
-        data = {
-            "visible": True,
-            "charts": clamped_charts,
-        }
-        serialized = json.dumps(data, ensure_ascii=False)
-        current_stat = file_stat_signature(overlay_path)
-        if (
-            serialized == self.last_overlay_payload
-            and current_stat is not None
-            and current_stat == self.last_overlay_stat
-        ):
-            return
-        try:
-            write_private_text(overlay_path, serialized + "\n")
-            self.last_overlay_payload = serialized
-            self.last_overlay_stat = file_stat_signature(overlay_path)
-        except OSError:
-            pass
-
-    def build_y_mode_toggle(
-        self,
-        *,
-        active_y_mode: ChartYMode,
-        supported_modes: Sequence[ChartYMode],
-        max_width: int,
+    def _kind_and_y(
+        self, dlg: str | None, act_y: ChartYMode, sup_y: Sequence[ChartYMode], max_w: int
     ) -> Text:
-        """Build responsive transparent bracketed `[原始值] [提升 %] [倍数 ×]` Y-axis switcher."""
-        app = self.progress_app
-        is_zh = app.language == "zh"
-
-        def make_bar(*, with_prefix: bool) -> Text:
-            bar = Text(no_wrap=True)
-            if with_prefix:
-                bar.append(f"{app.tr('Y-axis')} ", style="dim")
-            for idx, (mode_val, en_lbl, zh_lbl) in enumerate(CHART_Y_MODE_OPTIONS):
-                if idx > 0:
-                    bar.append(" ")
-                lbl = zh_lbl if is_zh else en_lbl
-                is_active = mode_val == active_y_mode
-                is_supported = mode_val in supported_modes
-                if is_active:
-                    style = Style(
-                        color=COLOR_BLUE,
-                        bold=True,
-                        meta={"@click": f"app.set_chart_y_mode({mode_val!r})"},
-                    )
-                elif is_supported:
-                    style = Style(
-                        dim=True,
-                        meta={"@click": f"app.set_chart_y_mode({mode_val!r})"},
-                    )
-                else:
-                    style = Style(
-                        color="#64748b",
-                        dim=True,
-                        meta={"@click": f"app.set_chart_y_mode({mode_val!r})"},
-                    )
-                bar.append(f"[{lbl}]", style=style)
-            return bar
-
-        for cand in (make_bar(with_prefix=True), make_bar(with_prefix=False)):
-            if cand.cell_len <= max_width:
-                return cand
-
-        active_lbl = next(
-            (zh_lbl if is_zh else en_lbl)
-            for mv, en_lbl, zh_lbl in CHART_Y_MODE_OPTIONS
-            if mv == active_y_mode
-        )
-        tiny_labels: dict[ChartYMode, str] = (
-            {"raw": "原始", "gain_pct": "+%", "multiple": "×"}
-            if is_zh
-            else {"raw": "Raw", "gain_pct": "+%", "multiple": "×"}
-        )
-        can_cycle = len(supported_modes) > 1
-        compact_style = Style(
-            color=COLOR_BLUE if can_cycle else None,
-            bold=can_cycle,
-            dim=not can_cycle,
-            meta={"@click": "app.cycle_chart_y_mode(1)"},
-        )
-        for text_cand in (
-            f"[{active_lbl}{' ▾' if can_cycle else ''}]",
-            f"[{tiny_labels[active_y_mode]}{'▾' if can_cycle else ''}]",
-        ):
-            compact = Text(text_cand, style=compact_style, no_wrap=True)
-            if compact.cell_len <= max_width:
-                return compact
-        return Text("", no_wrap=True)
-
-    def build_kind_toggle(
-        self,
-        delegated_inner: str | None = None,
-        *,
-        active_y_mode: ChartYMode = "raw",
-        supported_y_modes: Sequence[ChartYMode] = ("raw",),
-        max_width: int = 120,
-    ) -> Text:
-        """Build responsive card header pairing `[● Milestones] [○ Search]` with Y-axis modes."""
-        app = self.progress_app
-        is_zh = app.language == "zh"
-
-        def make_pair(
-            labels: tuple[tuple[ChartKind, str], ...], *, prefix: str = "", sep: str = "  "
-        ) -> Text:
-            out = Text(no_wrap=True)
-            if prefix:
-                out.append(prefix, style="dim")
-            for idx, (kind_val, lbl) in enumerate(labels):
-                if idx > 0:
-                    out.append(sep)
-                active = self.chart_kind == kind_val
-                dot = "● " if active else "○ "
-                out.append(
-                    f"[{dot}{lbl}]",
-                    style=Style(
-                        color=COLOR_BLUE if active else None,
-                        bold=active,
-                        dim=not active,
-                        meta={"@click": f"app.set_chart_kind({kind_val!r})"},
-                    ),
-                )
-            return out
-
-        full_labels = tuple((kv, app.tr(lk)) for kv, lk in CHART_KIND_OPTIONS)
-        short_labels: tuple[tuple[ChartKind, str], ...] = (
+        app, zh = self.progress_app, self.progress_app.language == "zh"
+        k_opts = [(k, app.tr(lbl), f"app.set_chart_kind({k!r})") for k, lbl in CHART_KIND_OPTIONS]
+        y_opts = [
+            (m, z if zh else e, f"app.set_chart_y_mode({m!r})") for m, e, z in CHART_Y_MODE_OPTIONS
+        ]
+        other = "search" if self.chart_kind == "milestones" else "milestones"
+        short_k = dict(
             (("milestones", "里程碑"), ("search", "轨迹"))
-            if is_zh
+            if zh
             else (("milestones", "Milestones"), ("search", "Search"))
-        )
-        other_kind: ChartKind = "search" if self.chart_kind == "milestones" else "milestones"
-        active_short = dict(short_labels)[self.chart_kind]
-        compact_kind = Text(no_wrap=True)
-        compact_kind.append(
-            f"[● {active_short} ⇄]",
+        )[self.chart_kind]
+        cmp_k = Text(
+            f"[● {short_k} ⇄]",
             style=Style(
-                color=COLOR_BLUE,
-                bold=True,
-                meta={"@click": f"app.set_chart_kind({other_kind!r})"},
+                color=COLOR_BLUE, bold=True, meta={"@click": f"app.set_chart_kind({other!r})"}
             ),
+            no_wrap=True,
         )
-
-        kind_candidates: list[Text] = []
-        if delegated_inner:
-            kind_candidates.append(
-                make_pair(
-                    full_labels,
-                    prefix=app.tr("Inner experiments ({name})").format(name=delegated_inner)
-                    + "   ",
-                )
-            )
-        kind_candidates.append(make_pair(full_labels))
-        kind_candidates.append(make_pair(short_labels, sep=" "))
-        kind_candidates.append(compact_kind)
-
-        for kind_part in kind_candidates:
-            sep = "   " if kind_part is not compact_kind else " "
-            rem = max_width - kind_part.cell_len - len(sep)
-            if rem >= 5:
-                y_bar = self.build_y_mode_toggle(
-                    active_y_mode=active_y_mode,
-                    supported_modes=supported_y_modes,
-                    max_width=rem,
-                )
-                if (
-                    y_bar.cell_len > 0
-                    and (kind_part.cell_len + len(sep) + y_bar.cell_len) <= max_width
-                ):
-                    return Text.assemble(kind_part, sep, y_bar, no_wrap=True)
-        for kind_part in kind_candidates:
-            if kind_part.cell_len <= max_width:
-                return kind_part
-        return compact_kind
+        cyc = len(sup_y) > 1
+        y_tiny = {"raw": "原始" if zh else "Raw", "gain_pct": "+%", "multiple": "×"}[act_y]
+        cmp_y = Text(
+            f"[{y_tiny}{'▾' if cyc else ''}]",
+            style=Style(
+                color=COLOR_BLUE if cyc else None,
+                bold=cyc,
+                dim=not cyc,
+                meta={"@click": "app.cycle_chart_y_mode(1)"},
+            ),
+            no_wrap=True,
+        )
+        pre = (app.tr("Inner experiments ({name})").format(name=dlg) + "   ") if dlg else ""
+        k_bars = [
+            *([_bar(k_opts, self.chart_kind, pre=pre, sep="  ", dot=True)] if pre else []),
+            _bar(k_opts, self.chart_kind, sep="  ", dot=True),
+            cmp_k,
+        ]
+        y_bars = [
+            _bar(y_opts, act_y, pre=f"{app.tr('Y-axis')} ", sup=sup_y),
+            _bar(y_opts, act_y, sup=sup_y),
+            cmp_y,
+        ]
+        for kb in k_bars:
+            sep = " " if kb is cmp_k else "   "
+            for yb in y_bars:
+                if kb.cell_len + len(sep) + yb.cell_len <= max_w:
+                    return Text.assemble(kb, sep, yb, no_wrap=True)
+        return next((kb for kb in k_bars if kb.cell_len <= max_w), cmp_k)
 
     def render(self) -> Text:
-        """Render the metric/X-axis bar, card header with Y-axis modes, Kitty PNG, and milestone bar."""
-        app = self.progress_app
-        effective_region = self.effective_viewport_region()
-        width = max(
-            24,
-            self.content_size.width or effective_region.width or (app.size.width - 4),
+        """Pure in-memory render of toolbar, card frame, cached Kitty PNG overlay, and footer."""
+        app, reg = self.progress_app, self.effective_viewport_region()
+        w, h = (
+            max(24, self.content_size.width or reg.width or (app.size.width - 4)),
+            self.content_size.height or reg.height or 14,
         )
-        raw_height = (
-            self.content_size.height
-            if self.content_size.height > 0
-            else (effective_region.height if effective_region.height > 0 else 14)
-        )
-        key = self.sync_selection()
-        if key is None or not self.client_kitty_active():
+        if (key := self.sync_selection()) is None or not self.client_kitty_active():
             self.hide_overlay()
             return Text("", style="dim")
 
-        source_dir, raw_items, baselines, comparable, delegated_inner = self.chart_data_source()
-        observations = list(comparable.get(key, ()))
-        baseline = baselines.get(key)
-        supported_y_modes = supported_chart_y_modes(key[3], baseline, observations)
-        active_y_mode = resolve_effective_y_mode(self.y_mode, key[3], baseline, observations)
-        meta = self.build_meta(key)
-        active_axis = self.effective_axis(observations, baseline, meta)
-        toolbar = self.build_toolbar_line(width, active_axis)
-        if raw_height < 5:
+        src, raw_items, bases, comp, dlg = self.chart_data_source()
+        obs, base = list(comp.get(key, ())), bases.get(key)
+        sup_y, act_y = (
+            supported_chart_y_modes(key[3], base, obs),
+            resolve_effective_y_mode(self.y_mode, key[3], base, obs),
+        )
+        ctx_id, meta = self._build_meta(key, allow_disk=False)
+        axis = self.effective_axis(obs, base, meta)
+        tb = self._toolbar(w, axis)
+        if h < 5:
             self.hide_overlay()
-            return toolbar
+            return tb
 
-        available_height = raw_height - 1
-        has_footer = self._has_milestone_footer_row(available_height)
-        resizing_split = bool(getattr(app, "resizing_split", False))
-        viewport_aspect = self._target_viewport_aspect()
-        if resizing_split:
-            milestones_png, search_png, needs_render = (None, None, False)
-        else:
-            pair_key = (
-                source_dir,
-                key,
-                active_axis,
-                active_y_mode,
-                meta.dark_theme,
-                viewport_aspect,
-            )
-            cached_pair = self._png_pair_cache.get(pair_key)
-            cached_active = (
-                (cached_pair[1] if self.chart_kind == "milestones" else cached_pair[2])
-                if cached_pair is not None
-                else None
-            )
-            if (
-                cached_pair is not None
-                and cached_pair[0] == id(meta)
-                and cached_active is not None
-                and cached_active.is_file()
-            ):
-                milestones_png, search_png, needs_render = (cached_pair[1], cached_pair[2], False)
-            else:
-                milestones_png, search_png, needs_render = self.resolve_inline_png_pair(
+        ah, has_f, resizing = h - 1, h >= 8, bool(getattr(app, "resizing_split", False))
+        asp, png = self._viewport_aspect(), None
+        if not resizing:
+            hit = self._png_cache.get((src, key, axis, act_y, meta.dark_theme, asp))
+            png = (hit[1] if self.chart_kind == "milestones" else hit[2]) if hit else None
+            if hit is None or hit[0] != ctx_id or png is None:
+                self.schedule_background_png_render(
                     key,
-                    active_axis,
-                    observations,
-                    baseline,
-                    meta,
-                    y_mode=active_y_mode,
-                    only_kind=self.chart_kind,
-                    viewport_aspect=viewport_aspect,
+                    axis,
+                    y_mode=act_y,
+                    chart_kind=self.chart_kind,
+                    dark_theme=meta.dark_theme,
+                    viewport_aspect=asp,
                 )
-                if not needs_render:
-                    _, prev_m, prev_s = cached_pair if cached_pair is not None else (0, None, None)
-                    self._png_pair_cache[pair_key] = (
-                        id(meta),
-                        milestones_png or prev_m,
-                        search_png or prev_s,
-                    )
-                elif cached_pair is not None:
-                    milestones_png, search_png = cached_pair[1], cached_pair[2]
-        active_png = milestones_png if self.chart_kind == "milestones" else search_png
-        if (needs_render or active_png is None) and not resizing_split:
-            self.schedule_background_png_render(
-                key,
-                active_axis,
-                y_mode=active_y_mode,
-                chart_kind=self.chart_kind,
-                dark_theme=meta.dark_theme,
-                viewport_aspect=viewport_aspect,
+
+        scale = build_chart_scale(key[3], base, meta, y_mode=act_y, observations=obs)
+        bidx = (
+            0
+            if any(
+                isinstance(i, ExplorationItem) and i.exploration_id == BASELINE_ID
+                for i in raw_items
             )
-
-        scale = build_chart_scale(
-            key[3],
-            baseline,
-            meta,
-            y_mode=active_y_mode,
-            observations=observations,
+            else None
         )
-        base_item = next(
-            (
-                item
-                for item in raw_items
-                if isinstance(item, ExplorationItem) and item.exploration_id == BASELINE_ID
-            ),
-            None,
-        )
-        stops = select_milestone_chain(
-            observations,
-            baseline,
-            0 if base_item is not None else None,
-            scale,
-            meta,
-        )
-
-        layout_settled = (
-            self.content_size.height <= 0 or effective_region.height == self.content_size.height
-        )
-        widget_layout_pending = self.region.width <= 0 or (
-            self.content_size.height > 0 and self.region.height != self.content_size.height
-        )
-        tab_active = self._is_charts_tab_active()
-        inner_width = max(1, width - 2)
-        inner_height = max(1, available_height - 2)
-        png_height = max(1, inner_height - (1 if has_footer else 0))
-        kitty_ready = (
-            not resizing_split
-            and layout_settled
-            and tab_active
-            and effective_region.width > 0
-            and active_png is not None
-            and png_height >= 4
-        )
-        if not resizing_split and widget_layout_pending and tab_active:
+        stops = select_milestone_chain(obs, base, bidx, scale, meta)
+        settled = self.content_size.height <= 0 or reg.height == self.content_size.height
+        tab_ok = self._tab_active()
+        iw, ph = max(1, w - 2), max(1, ah - 2 - int(has_f))
+        ok = not resizing and settled and tab_ok and reg.width > 0 and png is not None and ph >= 4
+        if (
+            not resizing
+            and tab_ok
+            and (
+                self.region.width <= 0
+                or (self.content_size.height > 0 and self.region.height != self.content_size.height)
+            )
+        ):
             app.call_after_refresh(self.refresh)
 
-        right_reserve = 13 if inner_width < 48 else 15
-        title_toggle = self.build_kind_toggle(
-            delegated_inner,
-            active_y_mode=active_y_mode,
-            supported_y_modes=supported_y_modes,
-            max_width=max(14, inner_width - right_reserve),
-        )
-        max_right_rail = max(7, inner_width - (2 + title_toggle.cell_len + 1) - 3)
-        right_rail = self.build_right_rail(
-            key,
-            observations,
-            baseline,
-            scale=scale,
-            stops=stops,
-            max_width=max_right_rail,
-        )
-        inner_rows = [Text(" " * inner_width, no_wrap=True) for _ in range(png_height)]
-        if not kitty_ready and png_height >= 1:
-            hint = (
-                app.tr("Release divider to fit chart")
-                if resizing_split
-                else (
-                    app.tr("Expand upper pane to view chart")
-                    if png_height < 4
-                    else app.tr("Rendering chart PNG…")
-                )
+        title = self._kind_and_y(dlg, act_y, sup_y, max(14, iw - (13 if iw < 48 else 15)))
+        rail = self._right_rail(key, obs, base, scale, stops, max(7, iw - title.cell_len - 6))
+        rows_in = [Text(" " * iw, no_wrap=True) for _ in range(ph)]
+        if not ok and ph >= 1:
+            hint = app.tr(
+                "Release divider to fit chart"
+                if resizing
+                else ("Expand upper pane to view chart" if ph < 4 else "Rendering chart PNG…")
             )
-            pad_left = max(0, (inner_width - cell_len(hint)) // 2)
-            inner_rows[png_height // 2] = Text(" " * pad_left + hint, style="dim", no_wrap=True)
-
-        if has_footer:
-            inner_rows.append(
-                self.build_milestone_footer_line(
-                    key=key,
-                    observations=observations,
-                    baseline=baseline,
-                    scale=scale,
-                    stops=stops,
-                    inner_width=inner_width,
-                )
+            rows_in[ph // 2] = Text(
+                " " * max(0, (iw - cell_len(hint)) // 2) + hint, style="dim", no_wrap=True
             )
-
-        rows: list[Text] = [
-            toolbar,
-            *wrap_chart_card(
-                title=title_toggle,
-                right_rail=right_rail,
-                interior=inner_rows,
-                width=width,
-            ),
+        if has_f:
+            rows_in.append(self._footer(key, obs, base, scale, stops, iw))
+        out = [
+            tb,
+            *wrap_framed_box(rows_in, width=w, title=title, right_rail=rail, border_style="dim"),
         ]
-        if kitty_ready and active_png is not None:
-            self.publish_overlay([(active_png, 1, 2, inner_width, png_height)])
-        else:
-            self.hide_overlay()
-        return Text("\n", no_wrap=True).join(rows[:raw_height])
+        self.publish_overlay([(png, 1, 2, iw, ph)]) if (
+            ok and png is not None
+        ) else self.hide_overlay()
+        return Text("\n", no_wrap=True).join(out[:h])
 
-    def build_milestone_footer_line(
+    def _footer(
         self,
-        *,
         key: ComparisonKey,
-        observations: Sequence[Observation],
-        baseline: MeasuredBaseline | None,
+        obs: Sequence[Observation],
+        base: MeasuredBaseline | None,
         scale: ChartScale,
         stops: Sequence[MilestoneStop],
-        inner_width: int,
+        iw: int,
     ) -> Text:
-        """Build 1-line clickable milestone progression strip synchronized to `scale.y_mode`."""
-        app = self.progress_app
-        is_zh = app.language == "zh"
-        _, _, unit, direction = key
-        short_unit = compact_metric_unit(unit)
-        unit_suffix = f" {short_unit}" if (scale.y_mode == "raw" and short_unit) else ""
-        unsupported_note = explain_unsupported_y_mode(
-            direction,
-            baseline,
-            observations,
-            is_zh=is_zh,
+        app, zh = self.progress_app, self.progress_app.language == "zh"
+        us = f" {u}" if (scale.y_mode == "raw" and (u := compact_metric_unit(key[2]))) else ""
+        note = explain_unsupported_y_mode(key[3], base, obs, is_zh=zh)
+        pre = f"{app.tr('Milestones:')}  "
+        cbud = max(
+            10,
+            max(8, iw - 2)
+            - cell_len(pre)
+            - (min(cell_len(note) + 3, max(0, (iw - 2) // 2)) if note else 0),
         )
 
-        budget = max(8, inner_width - 2)
-        prefix_txt = f"{app.tr('Milestones:')}  "
-        note_budget = (
-            min(cell_len(unsupported_note) + 3, max(0, budget // 2)) if unsupported_note else 0
-        )
-        chain_budget = max(10, budget - cell_len(prefix_txt) - note_budget)
-
-        strict_stops: list[MilestoneStop] = []
-        best_raw_so_far: float | None = None
-        for stop in stops:
-            if best_raw_so_far is None or (
-                stop.raw_value > best_raw_so_far + 1e-9
-                if direction == "higher"
-                else stop.raw_value < best_raw_so_far - 1e-9
+        strict, best = [], None
+        for s in stops:
+            if best is None or (
+                s.raw_value > best + 1e-9 if key[3] == "higher" else s.raw_value < best - 1e-9
             ):
-                strict_stops.append(stop)
-                best_raw_so_far = stop.raw_value
-
-        tokens: list[tuple[str, str, bool, bool]] = []
-        for idx, stop in enumerate(strict_stops):
-            is_peak = idx == len(strict_stops) - 1 and not stop.is_baseline
-            badge = scale.badge_text(stop.raw_value, mathtext=False)
-            if idx == len(strict_stops) - 1 and unit_suffix:
-                badge = f"{badge}{unit_suffix}"
-            tokens.append((stop.exploration_id, badge, stop.is_baseline, is_peak))
-
-        def token_cells(tok: tuple[str, str, bool, bool]) -> int:
-            eid, badge, _, _ = tok
-            return cell_len(f"#{eid} {badge}")
-
-        chosen_head: list[tuple[str, str, bool, bool]] = []
-        chosen_tail: list[tuple[str, str, bool, bool]] = []
-        elided = False
-        if tokens:
-            total_w = sum(token_cells(t) for t in tokens) + 3 * max(0, len(tokens) - 1)
-            if total_w <= chain_budget or len(tokens) == 1:
-                chosen_head = tokens
+                strict.append(s)
+                best = s.raw_value
+        toks = [
+            (
+                s.exploration_id,
+                f"{scale.badge_text(s.raw_value, mathtext=False)}{us if i == len(strict) - 1 else ''}",
+                s.is_baseline,
+                i == len(strict) - 1 and not s.is_baseline,
+            )
+            for i, s in enumerate(strict)
+        ]
+        tw = [cell_len(f"#{t[0]} {t[1]}") for t in toks]
+        seq: list[tuple[str, str, bool, bool] | None] = []
+        if toks:
+            if len(toks) == 1 or sum(tw) + 3 * (len(toks) - 1) <= cbud:
+                seq = list(toks)
+            elif tw[0] + 7 + tw[-1] <= cbud:
+                seq = (
+                    [toks[0], None, *toks[-2:]]
+                    if (len(toks) > 2 and tw[0] + 10 + tw[-2] + tw[-1] <= cbud)
+                    else [toks[0], None, toks[-1]]
+                )
             else:
-                head = tokens[0]
-                tail = [tokens[-1]]
-                used = token_cells(head) + 7 + token_cells(tokens[-1])
-                if used <= chain_budget:
-                    elided = True
-                    chosen_head = [head]
-                    for cand in reversed(tokens[1:-1]):
-                        add_w = token_cells(cand) + 3
-                        if used + add_w <= chain_budget:
-                            tail.append(cand)
-                            used += add_w
-                        else:
-                            break
-                    tail.reverse()
-                    chosen_tail = tail
-                else:
-                    chosen_tail = [tokens[-1]]
+                seq = [toks[-1]]
 
         line = Text(" ", no_wrap=True)
-        if chosen_head or chosen_tail:
-            line.append(prefix_txt, style="dim")
-
-            def append_stop_token(tok: tuple[str, str, bool, bool]) -> None:
-                eid, badge, is_base, is_peak = tok
-                click = {"@click": f"app.jump_to_node({eid!r}, 'experiment')"}
-                id_color = None if is_base else (COLOR_GREEN if is_peak else COLOR_BLUE)
-                val_color = None if is_base else (COLOR_GREEN if is_peak else None)
-                line.append(
-                    f"#{eid}",
-                    style=Style(color=id_color, bold=not is_base, dim=is_base, meta=click),
-                )
-                line.append(
-                    f" {badge}",
-                    style=Style(color=val_color, bold=is_peak, dim=is_base, meta=click),
-                )
-
-            for idx, tok in enumerate(chosen_head):
-                if idx > 0:
+        if seq:
+            line.append(pre, style="dim")
+            for i, it in enumerate(seq):
+                if i:
                     line.append(" → ", style="dim")
-                append_stop_token(tok)
-            if elided:
-                line.append(" → …", style="dim")
-            for idx, tok in enumerate(chosen_tail):
-                if chosen_head or idx > 0:
-                    line.append(" → ", style="dim")
-                append_stop_token(tok)
-        elif not unsupported_note:
+                if it is None:
+                    line.append("…", style="dim")
+                else:
+                    eid, bdg, is_b, is_p = it
+                    ck = {"@click": f"app.jump_to_node({eid!r}, 'experiment')"}
+                    line.append(
+                        f"#{eid}",
+                        style=Style(
+                            color=None if is_b else (COLOR_GREEN if is_p else COLOR_BLUE),
+                            bold=not is_b,
+                            dim=is_b,
+                            meta=ck,
+                        ),
+                    )
+                    line.append(
+                        f" {bdg}",
+                        style=Style(
+                            color=COLOR_GREEN if is_p else None, bold=is_p, dim=is_b, meta=ck
+                        ),
+                    )
+        elif not note:
+            line.append("暂无正式里程碑点" if zh else "No official milestones yet", style="dim")
+        if note and iw - 1 - line.cell_len >= (3 if line.cell_len > 1 else 0) + 10:
             line.append(
-                "暂无正式里程碑点" if is_zh else "No official milestones yet",
-                style="dim",
+                ("   " if line.cell_len > 1 else "") + note,
+                style=Style(color=COLOR_AMBER, dim=True),
             )
-
-        if unsupported_note:
-            rem = inner_width - 1 - line.cell_len
-            sep = "   " if line.cell_len > 1 else ""
-            if rem >= cell_len(sep) + 10:
-                line.append(sep, style="dim")
-                line.append(unsupported_note, style=Style(color=COLOR_AMBER, dim=True))
-        if line.cell_len < inner_width:
-            line.append(" " * (inner_width - line.cell_len))
-        elif line.cell_len > inner_width:
-            line.truncate(inner_width, overflow="ellipsis")
+        line.truncate(iw, overflow="ellipsis", pad=True)
         return line
 
-    def build_right_rail(
+    def _right_rail(
         self,
         key: ComparisonKey,
-        observations: list[Observation],
-        baseline: MeasuredBaseline | None,
-        *,
+        obs: list[Observation],
+        base: MeasuredBaseline | None,
         scale: ChartScale,
         stops: Sequence[MilestoneStop],
-        max_width: int = 80,
+        max_w: int,
     ) -> Text:
-        """Build mode-aligned top-right KPI summary and `PNG ↗` button."""
         app = self.progress_app
-        _, _, unit, direction = key
-        short_unit = compact_metric_unit(unit)
-        png_btn = format_action_button(
-            app.tr("PNG ↗"),
-            action=f"app.open_chart_png({self.chart_kind!r})",
+        ut = f" {u}" if (u := compact_metric_unit(key[2])) else ""
+        btn = format_action_button(
+            app.tr("PNG ↗"), action=f"app.open_chart_png({self.chart_kind!r})"
         )
-
-        full_kpi = Text(no_wrap=True)
-        short_kpi = Text(no_wrap=True)
-        if self.chart_kind == "milestones":
-            if stops:
-                lead_stop = stops[-1]
-                raw_txt = format_overview_number(lead_stop.raw_value)
-                unit_txt = f" {short_unit}" if short_unit else ""
-                gain = (
+        kpi = Text(no_wrap=True)
+        if self.chart_kind == "milestones" and stops:
+            ls, rt = stops[-1], format_overview_number(stops[-1].raw_value)
+            g = (
+                (
                     (
-                        (
-                            (lead_stop.raw_value - baseline.value)
-                            if direction == "higher"
-                            else (baseline.value - lead_stop.raw_value)
-                        )
-                        / abs(baseline.value)
-                        * 100.0
+                        (ls.raw_value - base.value)
+                        if key[3] == "higher"
+                        else (base.value - ls.raw_value)
                     )
-                    if (not lead_stop.is_baseline and baseline is not None and baseline.value != 0)
-                    else None
+                    / abs(base.value)
+                    * 100.0
                 )
-                improved = gain is not None and gain > 0.05
-                kpi_style = f"bold {COLOR_GREEN}" if improved else "dim"
-                if scale.y_mode in ("gain_pct", "multiple"):
-                    primary = scale.badge_text(lead_stop.raw_value, mathtext=False)
-                    full_kpi.append(f"{primary} ({raw_txt}{unit_txt})", style=kpi_style)
-                    short_kpi.append(primary, style=kpi_style)
-                elif improved and gain is not None:
-                    pct_txt = format_improvement_percent(gain)
-                    full_kpi.append(f"{raw_txt}{unit_txt} ({pct_txt})", style=kpi_style)
-                    short_kpi.append(pct_txt, style=kpi_style)
-                else:
-                    full_kpi.append(f"{raw_txt}{unit_txt}", style="dim")
-                    short_kpi.append(raw_txt, style="dim")
-        else:
-            n_valid = sum(
-                1
-                for obs in observations
-                if obs.measurement.status == "valid" and obs.measurement.value is not None
+                if (not ls.is_baseline and base and base.value != 0)
+                else None
             )
-            n_ref = sum(
+            ks = f"bold {COLOR_GREEN}" if (imp := g is not None and g > 0.05) else "dim"
+            if scale.y_mode in ("gain_pct", "multiple"):
+                kpi.append(f"{scale.badge_text(ls.raw_value, mathtext=False)} ({rt}{ut})", style=ks)
+            elif imp and g is not None:
+                kpi.append(f"{rt}{ut} ({format_improvement_percent(g)})", style=ks)
+            else:
+                kpi.append(f"{rt}{ut}", style="dim")
+        elif self.chart_kind == "search":
+            nv = sum(
                 1
-                for obs in observations
-                if obs.measurement.status == "reference" and obs.measurement.value is not None
+                for o in obs
+                if o.measurement.status == "valid" and o.measurement.value is not None
             )
-            n_fail = sum(
+            nr = sum(
                 1
-                for obs in observations
-                if obs.measurement.status == "failed" and obs.stage is None
+                for o in obs
+                if o.measurement.status == "reference" and o.measurement.value is not None
             )
-            valid_lbl = app.tr("{valid} valid").format(valid=n_valid)
-            stat_bits = [valid_lbl]
-            if n_ref:
-                stat_bits.append(app.tr("{screen} screen").format(screen=n_ref))
-            if n_fail:
-                stat_bits.append(app.tr("{failed} failed").format(failed=n_fail))
-            if stops and scale.y_mode in ("gain_pct", "multiple"):
-                lead_badge = scale.badge_text(stops[-1].raw_value, mathtext=False)
-                if not stops[-1].is_baseline:
-                    full_kpi.append(f"{lead_badge}  ", style=f"bold {COLOR_GREEN}")
-            full_kpi.append("  ".join(stat_bits), style="dim")
-            short_kpi.append(valid_lbl, style="dim")
-
-        for kpi in (full_kpi, short_kpi):
-            if kpi.cell_len > 0 and (kpi.cell_len + 2 + png_btn.cell_len) <= max_width:
-                return Text.assemble(kpi, "  ", png_btn, no_wrap=True)
-        return png_btn
-
-    def build_toolbar_line(self, width: int, active_axis: ResolvedXAxis) -> Text:
-        """Build strictly single-line row 0 pairing metric selector pills with X-axis switchers."""
-        app = self.progress_app
-        lang = app.language
-        is_zh = lang == "zh"
-        multi_cond = len({k[0] for k in self.ordered_keys}) > 1
-        min_left = min(18, max(8, width // 3))
-        right_budget = max(8, width - min_left - 2)
-
-        def make_full_axis_bar(*, with_prefix: bool) -> Text:
-            bar = Text(no_wrap=True)
-            if with_prefix:
-                bar.append(f"{app.tr('X-axis')} ", style="dim")
-            for idx, (axis_val, english_label, chinese_label) in enumerate(CHART_AXIS_OPTIONS):
-                if idx > 0:
-                    bar.append(" ")
-                active = active_axis == axis_val
-                axis_label = chinese_label if is_zh else english_label
-                bar.append(
-                    f"[{axis_label}]",
-                    style=Style(
-                        color=COLOR_BLUE if active else None,
-                        bold=active,
-                        dim=not active,
-                        meta={"@click": f"app.set_chart_axis({axis_val!r})"},
-                    ),
+            nf = sum(1 for o in obs if o.measurement.status == "failed" and o.stage is None)
+            bits = [
+                app.tr("{valid} valid").format(valid=nv),
+                *([app.tr("{screen} screen").format(screen=nr)] if nr else []),
+                *([app.tr("{failed} failed").format(failed=nf)] if nf else []),
+            ]
+            if stops and scale.y_mode in ("gain_pct", "multiple") and not stops[-1].is_baseline:
+                kpi.append(
+                    f"{scale.badge_text(stops[-1].raw_value, mathtext=False)}  ",
+                    style=f"bold {COLOR_GREEN}",
                 )
-            return bar
-
-        axis_ids = [opt[0] for opt in CHART_AXIS_OPTIONS]
-        active_axis_idx = axis_ids.index(active_axis) if active_axis in axis_ids else 0
-        next_axis = axis_ids[(active_axis_idx + 1) % len(axis_ids)]
-        _, active_en, active_zh = CHART_AXIS_OPTIONS[active_axis_idx]
-        active_lbl = active_zh if is_zh else active_en
-        partner_axis: ResolvedXAxis = "step" if active_axis == "time" else "time"
-        partner_lbl = (
-            ("步次" if partner_axis == "step" else "时间")
-            if is_zh
-            else ("Step" if partner_axis == "step" else "Time")
+            kpi.append("  ".join(bits), style="dim")
+        return (
+            Text.assemble(kpi, "  ", btn, no_wrap=True)
+            if (kpi.cell_len > 0 and kpi.cell_len + 2 + btn.cell_len <= max_w)
+            else btn
         )
 
-        cycle_style = Style(
-            color=COLOR_BLUE,
-            bold=True,
-            meta={"@click": f"app.set_chart_axis({next_axis!r})"},
-        )
-        partner_style = Style(dim=True, meta={"@click": f"app.set_chart_axis({partner_axis!r})"})
-        collapsed_pair = Text.assemble(
-            (f"[● {active_lbl} ▾]", cycle_style),
-            " ",
-            (f"[{partner_lbl}]", partner_style),
+    def _toolbar(self, width: int, axis: ResolvedXAxis) -> Text:
+        app, lang = self.progress_app, self.progress_app.language
+        zh, mc = lang == "zh", len({k[0] for k in self.ordered_keys}) > 1
+        rb = max(8, width - min(18, max(8, width // 3)) - 2)
+        opts = [(a, z if zh else e, f"app.set_chart_axis({a!r})") for a, e, z in CHART_AXIS_OPTIONS]
+        ids = [o[0] for o in CHART_AXIS_OPTIONS]
+        ai = ids.index(axis) if axis in ids else 0
+        c_one = Text(
+            f"[{CHART_AXIS_OPTIONS[ai][2 if zh else 1]} ▾]",
+            style=Style(
+                color=COLOR_BLUE,
+                bold=True,
+                meta={"@click": f"app.set_chart_axis({ids[(ai + 1) % len(ids)]!r})"},
+            ),
             no_wrap=True,
         )
-        collapsed_single = Text(f"[{active_lbl} ▾]", style=cycle_style, no_wrap=True)
+        right = next(
+            (
+                c
+                for c in (_bar(opts, axis, pre=f"{app.tr('X-axis')} "), _bar(opts, axis), c_one)
+                if c.cell_len <= rb
+            ),
+            c_one,
+        )
 
-        right = collapsed_single
-        for cand in (
-            make_full_axis_bar(with_prefix=True),
-            make_full_axis_bar(with_prefix=False),
-            collapsed_pair,
-            collapsed_single,
-        ):
-            if cand.cell_len <= right_budget:
-                right = cand
-                break
-
-        left_budget = max(6, width - right.cell_len - 2)
-        selected_idx = (
+        lb = max(6, width - right.cell_len - 2)
+        sel = (
             self.ordered_keys.index(self.selected_key)
             if self.selected_key in self.ordered_keys
             else 0
         )
-
-        pill_labels: list[str] = []
-        for metric_key in self.ordered_keys:
-            cond_short = compact_condition_label(metric_key[0]) if multi_cond else ""
-            metric_short = abbreviate_metric_name(metric_key[1], lang)
-            arrow = "↑" if metric_key[3] == "higher" else "↓"
-            pill_label = f"{cond_short} {metric_short} {arrow}".strip()
-            pill_labels.append(pill_label)
-
-        pill_widths = [
-            cell_len(f"[{'●' if idx == selected_idx else '○'} {label}]")
-            for idx, label in enumerate(pill_labels)
+        lbls = [
+            f"{compact_condition_label(k[0]) if mc else ''} {abbreviate_metric_name(k[1], lang)} {'↑' if k[3] == 'higher' else '↓'}".strip()
+            for k in self.ordered_keys
         ]
-
-        def window_width(win_start: int, win_end: int) -> int:
-            pills_total = sum(pill_widths[win_start:win_end]) + max(0, win_end - win_start - 1)
-            arrows_total = (4 if win_start > 0 else 0) + (4 if win_end < len(pill_labels) else 0)
-            return pills_total + arrows_total
-
-        start = selected_idx
-        end = selected_idx + 1
+        ws = [cell_len(f"[{'●' if i == sel else '○'} {lbl}]") for i, lbl in enumerate(lbls)]
+        s, e = sel, sel + 1
         while True:
             grew = False
-            if end < len(pill_labels) and window_width(start, end + 1) <= left_budget:
-                end += 1
-                grew = True
-            if start > 0 and window_width(start - 1, end) <= left_budget:
-                start -= 1
-                grew = True
+            for ns, ne in ((s, e + 1), (s - 1, e)):
+                if (
+                    ns >= 0
+                    and ne <= len(lbls)
+                    and sum(ws[ns:ne])
+                    + max(0, ne - ns - 1)
+                    + (4 if ns else 0)
+                    + (4 if ne < len(lbls) else 0)
+                    <= lb
+                ):
+                    s, e, grew = ns, ne, True
+                    break
             if not grew:
                 break
-
         left = Text(no_wrap=True)
-        if start > 0:
+        if s > 0:
             left.append_text(format_action_button("‹", action="app.cycle_chart_metric(-1)"))
             left.append(" ")
-        for idx in range(start, end):
-            if idx > start:
-                left.append(" ")
-            is_selected = idx == selected_idx
-            dot = "● " if is_selected else "○ "
-            left.append(
-                f"[{dot}{pill_labels[idx]}]",
-                style=Style(
-                    color=COLOR_BLUE if is_selected else None,
-                    bold=is_selected,
-                    dim=not is_selected,
-                    meta={"@click": f"app.select_chart_metric({idx})"},
-                ),
+        left.append_text(
+            _bar(
+                [(str(i), lbls[i], f"app.select_chart_metric({i})") for i in range(s, e)],
+                str(sel),
+                dot=True,
             )
-        if end < len(pill_labels):
+        )
+        if e < len(lbls):
             left.append(" ")
             left.append_text(format_action_button("›", action="app.cycle_chart_metric(1)"))
-
-        if left.cell_len > left_budget:
-            left.truncate(left_budget, overflow="ellipsis")
-        gap = max(1, width - left.cell_len - right.cell_len)
-        line = Text.assemble(left, " " * gap, right, no_wrap=True)
+        if left.cell_len > lb:
+            left.truncate(lb, overflow="ellipsis")
+        line = Text.assemble(
+            left, " " * max(1, width - left.cell_len - right.cell_len), right, no_wrap=True
+        )
         if line.cell_len > width:
             line.truncate(width, overflow="ellipsis")
         return line
 
 
-def client_ssh_active(root_session_directory: Path) -> bool:
-    """Return `True` when the attached terminal client runs directly inside an SSH PTY."""
-    marker = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_SSH_FILENAME
-    try:
-        if marker.is_file():
-            raw = marker.read_text(encoding="utf-8").strip()
-            if raw in ("0", "1"):
-                return raw == "1"
-    except OSError:
-        pass
-    return bool(
-        os.environ.get("SSH_CONNECTION")
-        or os.environ.get("SSH_TTY")
-        or os.environ.get("SSH_CLIENT")
-    )
-
-
-def _read_client_cell_aspect(root_session_directory: Path) -> float:
-    """Read terminal cell `width_px / height_px` from `.client-cell-size` (default `0.48`)."""
-    marker = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_CELL_SIZE_FILENAME
-    with suppress(OSError, ValueError):
-        if marker.is_file():
-            raw = marker.read_text(encoding="utf-8").strip().lower()
-            if "x" in raw:
-                w_str, h_str = raw.split("x", 1)
-                w_px, h_px = int(w_str), int(h_str)
-                if w_px > 0 and h_px > 0:
-                    return min(0.85, max(0.30, w_px / h_px))
-    return _DEFAULT_CELL_ASPECT
+def _write_overlay_sync(path: Path, payload: str) -> None:
+    with suppress(OSError):
+        write_private_text(path, payload + "\n")
 
 
 def hide_charts_overlay(
-    root_session_directory: Path,
-    *,
-    previous: str = "",
-    force: bool = False,
+    root_session_directory: Path, *, previous: str = "", force: bool = False
 ) -> str:
-    """Write `{"visible": false}` to `.charts-overlay.json` whenever an overlay is active on disk."""
-    overlay_path = (
-        root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
-    )
-    payload = '{"visible": false, "charts": []}'
-    disk_has_active_overlay = False
-    if overlay_path.is_file():
+    path = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
+    has_disk = False
+    if path.is_file():
         with suppress(OSError):
-            raw_disk = overlay_path.read_text(encoding="utf-8").strip()
-            if raw_disk == payload:
-                return payload
-            disk_has_active_overlay = bool(raw_disk)
-    if disk_has_active_overlay or previous or (force and overlay_path.is_file()):
+            if (raw := path.read_text(encoding="utf-8").strip()) == _HIDE_JSON:
+                return _HIDE_JSON
+            has_disk = bool(raw)
+    if has_disk or previous or (force and path.is_file()):
         with suppress(OSError):
-            write_private_text(overlay_path, payload + "\n")
-            return payload
+            write_private_text(path, _HIDE_JSON + "\n")
+            return _HIDE_JSON
     return ""
-
-
-def wrap_chart_card(
-    *,
-    title: str | Text,
-    right_rail: Text,
-    interior: Sequence[Text],
-    width: int,
-) -> list[Text]:
-    """Wrap `interior` rows inside a rounded `╭─ title ─── right_rail ─╮` card of `width` cells."""
-    inner_width = max(2, width - 2)
-    title_text = title.copy() if isinstance(title, Text) else Text(title, style="bold")
-    title_text.no_wrap = True
-    left_width = 2 + title_text.cell_len + 1
-
-    right_copy = right_rail.copy()
-    max_right = max(0, inner_width - left_width - 3)
-    if right_copy.cell_len > max_right:
-        right_copy.truncate(max_right, overflow="ellipsis")
-    right_total = (right_copy.cell_len + 3) if right_copy.cell_len > 0 else 0
-    fill = max(0, inner_width - left_width - right_total)
-
-    top = Text(no_wrap=True)
-    top.append("╭─ ", style="dim")
-    top.append_text(title_text)
-    top.append(" " + ("─" * fill), style="dim")
-    if right_total > 0:
-        top.append(" ")
-        top.append_text(right_copy)
-        top.append(" ─", style="dim")
-    top.append("╮", style="dim")
-
-    lines: list[Text] = [top]
-    for row in interior:
-        fitted = row.copy()
-        fitted.no_wrap = True
-        if fitted.cell_len != inner_width:
-            fitted.truncate(inner_width, overflow="ellipsis", pad=True)
-        lines.append(Text.assemble(("│", "dim"), fitted, ("│", "dim"), no_wrap=True))
-    lines.append(Text("╰" + ("─" * inner_width) + "╯", style="dim", no_wrap=True))
-    return lines
 
 
 def prune_chart_cache_directory(
     cache_directory: Path, *, max_files: int = MAX_CACHED_CHART_FILES
 ) -> None:
-    """Keep at most `max_files` recent `.png` entries inside `cache_directory`."""
     if not cache_directory.is_dir():
         return
-    entries: list[tuple[int, Path]] = []
-    for candidate in cache_directory.iterdir():
-        if candidate.is_file() and candidate.suffix == ".png":
+    entries = []
+    for c in cache_directory.iterdir():
+        if c.is_file() and c.suffix == ".png":
             with suppress(OSError):
-                entries.append((candidate.stat().st_mtime_ns, candidate))
-    if len(entries) <= max_files:
-        return
-    entries.sort(key=lambda pair: pair[0], reverse=True)
-    for _, stale_file in entries[max_files:]:
+                entries.append((c.stat().st_mtime_ns, c))
+    for _, stale in sorted(entries, key=lambda p: p[0], reverse=True)[max_files:]:
         with suppress(OSError):
-            stale_file.unlink(missing_ok=True)
+            stale.unlink(missing_ok=True)
 
 
 def open_file_in_system_viewer(path: Path) -> None:
-    """Open `path` non-blockingly in the platform's default desktop viewer."""
     resolved = str(path.resolve())
     if sys.platform == "darwin":
-        subprocess.Popen(
-            ["open", resolved],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        subprocess.Popen(["open", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif os.name == "nt":
         os.startfile(resolved)  # type: ignore[attr-defined]
     else:
         subprocess.Popen(
-            ["xdg-open", resolved],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            ["xdg-open", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )

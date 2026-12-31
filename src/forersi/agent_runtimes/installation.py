@@ -9,16 +9,18 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import psutil
 from loguru import logger
+
+from forersi.utils.process import terminate_process_tree
 
 __all__ = ["find_installed_cli", "get_or_install_cli", "resolve_cli_executable"]
 
 WINDOWS_LAUNCHABLE_SUFFIXES = (".com", ".exe", ".bat", ".cmd")
+INSTALLER_CONNECT_TIMEOUT_SECONDS = 30
+INSTALLER_MAX_DOWNLOAD_SECONDS = 180
 
 
 async def get_or_install_cli(
@@ -54,25 +56,37 @@ async def get_or_install_cli(
     # never feed truncated script text into the shell interpreter.
     with TemporaryDirectory(prefix=f"forersi-{command_name}-install-") as directory:
         installer = Path(directory) / ("install.ps1" if os.name == "nt" else "install.sh")
-        await run_installation_command(
+        await _run_installation_command(
             [
                 "curl.exe" if os.name == "nt" else "curl",
                 "--fail",
                 "--silent",
                 "--show-error",
                 "--location",
+                "--connect-timeout",
+                str(INSTALLER_CONNECT_TIMEOUT_SECONDS),
+                "--max-time",
+                str(INSTALLER_MAX_DOWNLOAD_SECONDS),
                 "--output",
                 str(installer),
                 installer_url,
             ],
             installer_environment,
         )
-        interpreter = (
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        command = (
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(installer),
+            ]
             if os.name == "nt"
-            else [shell]
+            else [shell, str(installer)]
         )
-        await run_installation_command([*interpreter, str(installer)], installer_environment)
+        await _run_installation_command(command, installer_environment)
 
     executable = find_installed_cli(command_name, installed_path)
     if executable is None:
@@ -145,7 +159,7 @@ def resolve_cli_executable(target: str) -> Path | None:
     return None
 
 
-async def run_installation_command(command: Sequence[str], environment: Mapping[str, str]) -> None:
+async def _run_installation_command(command: Sequence[str], environment: Mapping[str, str]) -> None:
     """Run an installer command, mirror its output to `stderr`, and reap its tree if cancelled.
 
     Called by `get_or_install_cli`. Capturing `stdout` over a pipe (`stdout=PIPE`) makes official
@@ -165,22 +179,7 @@ async def run_installation_command(command: Sequence[str], environment: Mapping[
             sys.stderr.buffer.flush()
         returncode = await process.wait()
     except BaseException:
-        # Shell/PowerShell installers spawn child downloaders and unpackers; terminate the
-        # entire descendant tree before reaping the parent process.
-        children: list[psutil.Process] = []
-        try:
-            if process.returncode is None:
-                with suppress(psutil.NoSuchProcess):
-                    children = psutil.Process(process.pid).children(recursive=True)
-            for child in children:
-                with suppress(psutil.NoSuchProcess):
-                    child.terminate()
-        finally:
-            if process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.terminate()
-            await process.wait()
-            await asyncio.to_thread(psutil.wait_procs, children)
+        await terminate_process_tree(process, timeout=1.5)
         raise
 
     if returncode != 0:

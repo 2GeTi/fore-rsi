@@ -133,6 +133,9 @@ fn spawn_client_process_with_args_and_env(
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", api_socket_path);
     cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
+    cmd.env_remove("SSH_CLIENT");
+    cmd.env_remove("SSH_CONNECTION");
+    cmd.env_remove("SSH_TTY");
     cmd.env("SHELL", "/bin/sh");
     cmd.env_remove("HERDR_ENV");
     for (key, value) in extra_env {
@@ -192,6 +195,9 @@ fn spawn_server_with_config(
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", api_socket_path);
     cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
+    cmd.env_remove("SSH_CLIENT");
+    cmd.env_remove("SSH_CONNECTION");
+    cmd.env_remove("SSH_TTY");
     cmd.env("SHELL", "/bin/sh");
     cmd.env_remove("HERDR_ENV");
 
@@ -568,6 +574,7 @@ fn server_crash_after_attach_causes_lost_connection_error() {
                     let out = String::from_utf8_lossy(&buf[..n]);
                     output.push_str(&out);
                     if out.contains("\u{2500}")
+                        || out.contains("\u{2502}")
                         || out.contains("workspace")
                         || out.contains("pane")
                         || out.contains("terminal")
@@ -836,6 +843,7 @@ fn attach_thin_client_with_config(
     while Instant::now() < deadline {
         let out = read_output(&output);
         if out.contains('\u{2500}')
+            || out.contains('\u{2502}')
             || out.contains("workspace")
             || out.contains("pane")
             || out.contains("terminal")

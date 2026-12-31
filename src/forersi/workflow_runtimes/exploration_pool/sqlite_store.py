@@ -32,7 +32,6 @@ from forersi.workflow_runtimes.evaluation.report import (
 from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
-    PROGRESS_FILENAME,
     ExplorationItem,
     exploration_item_directory,
 )
@@ -40,7 +39,6 @@ from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     MAX_STRUCTURED_RECORD_BYTES,
     clip_record_lines_bytes,
     parse_exploration_record,
-    progress_markdown,
     record_markdown,
 )
 
@@ -61,7 +59,6 @@ __all__ = [
     "read_items",
     "read_only_sqlite_uri",
     "row_values",
-    "sync_progress_file",
     "sync_rebased_exploration_files",
     "sync_record_file",
     "sync_report_json_measurements",
@@ -76,7 +73,9 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("task_revision_number", "INTEGER NOT NULL"),
     ("name", "TEXT NOT NULL"),
     ("description", "TEXT NOT NULL"),
+    ("expected_outcome", "TEXT NOT NULL DEFAULT ''"),
     ("status", "TEXT NOT NULL"),
+    ("direction_committed", "INTEGER NOT NULL DEFAULT 1"),
     ("parent_exploration_ids", "TEXT NOT NULL"),
     ("required_parent_exploration_id", "TEXT"),
     ("provisioned_from_parent_id", "TEXT"),
@@ -109,9 +108,10 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("required_units", "INTEGER NOT NULL DEFAULT 1"),
     ("target_metrics", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_summary", "TEXT"),
+    ("experiment_results", "TEXT NOT NULL DEFAULT '[]'"),
     ("measurements", "TEXT NOT NULL DEFAULT '[]'"),
     ("analysis_summary", "TEXT"),
-    ("adopted_conditions", "TEXT NOT NULL DEFAULT '[]'"),
+    ("checker_conclusion", "TEXT"),
     ("workgroup_name", "TEXT"),
     ("explorer_name", "TEXT"),
     ("explorer_model", "TEXT"),
@@ -155,10 +155,15 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "reusable_contributions": "TEXT NOT NULL DEFAULT '[]'",
     "prior_retry_evaluations": "TEXT NOT NULL DEFAULT '[]'",
     "expected_duration_seconds": "INTEGER",
+    "experiment_results": "TEXT NOT NULL DEFAULT '[]'",
+    "expected_outcome": "TEXT NOT NULL DEFAULT ''",
+    "direction_committed": "INTEGER NOT NULL DEFAULT 1",
+    "checker_conclusion": "TEXT",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
     {
+        "adopted_conditions",
         "prior_stage_durations",
         "prior_stage_unit_durations",
     }
@@ -194,8 +199,8 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "prior_stage_evaluations",
     "prior_retry_evaluations",
     "target_metrics",
+    "experiment_results",
     "measurements",
-    "adopted_conditions",
     "external_refs",
     "knowledge_refs",
     "reusable_contributions",
@@ -389,7 +394,9 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "task_revision_number": item.task_revision_number,
         "name": item.name,
         "description": item.description,
+        "expected_outcome": item.expected_outcome,
         "status": item.status,
+        "direction_committed": int(bool(item.direction_committed)),
         "branch_stop_reason": item.branch_stop_reason,
         "cleanup_pending": item.cleanup_pending,
         "reused_from": item.reused_from,
@@ -431,12 +438,16 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         ),
         "experiment_result": item.experiment_result,
         "experiment_summary": item.experiment_summary,
+        "experiment_results": json.dumps(
+            [record.model_dump(mode="json") for record in item.experiment_results],
+            ensure_ascii=False,
+        ),
         "measurements": json.dumps(
             [measurement.model_dump(mode="json") for measurement in item.measurements],
             ensure_ascii=False,
         ),
         "analysis_summary": item.analysis_summary,
-        "adopted_conditions": json.dumps(item.adopted_conditions, ensure_ascii=False),
+        "checker_conclusion": item.checker_conclusion,
         "workgroup_name": item.workgroup_name,
         "explorer_name": item.explorer_name,
         "explorer_model": item.explorer_model,
@@ -467,6 +478,8 @@ def item_from_row(
     for key in JSON_SERIALIZED_COLUMNS:
         if fields.get(key) is not None:
             fields[key] = json.loads(fields[key])
+    if fields.get("expected_outcome") is None:
+        fields["expected_outcome"] = ""
     if fields.get("mechanism_family") is None:
         fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
@@ -485,8 +498,14 @@ def item_from_row(
         fields["reusable_contributions"] = []
     if fields.get("prior_retry_evaluations") is None:
         fields["prior_retry_evaluations"] = []
+    if fields.get("experiment_results") is None:
+        fields["experiment_results"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
+    if fields.get("direction_committed") is None:
+        fields["direction_committed"] = fields.get("status") != "selecting"
+    else:
+        fields["direction_committed"] = bool(fields["direction_committed"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
     if (
@@ -751,12 +770,12 @@ def sync_rebased_exploration_files(
     database: sqlite3.Connection,
     exploration_ids: Sequence[str],
 ) -> None:
-    """Refresh on-disk `progress.md` and structured `record.md` files after SQLite path rebasing.
+    """Refresh on-disk structured `record.md` files after SQLite path rebasing.
 
     Called by `session_portability.rebase_lineage_workspaces` after committing relocated
     `code_workspace_path` or `workflow_source` updates in `lineage.sqlite3`. Re-renders structured
-    `record.md` headers (preserving any `---` supplement notes) and `progress.md` summaries so disk
-    artifacts match SQLite immediately, while leaving legacy hand-written `record.md` prose intact.
+    `record.md` headers (preserving any `---` supplement notes) so disk artifacts match SQLite
+    immediately, while leaving legacy hand-written `record.md` prose intact.
     """
     unique_ids = tuple(dict.fromkeys(eid for eid in exploration_ids if eid))
     if not unique_ids:
@@ -788,11 +807,6 @@ def sync_rebased_exploration_files(
             )
             if not item_dir.is_dir():
                 continue
-            progress_path = item_dir / PROGRESS_FILENAME
-            if progress_path.is_file():
-                rendered_progress = progress_markdown(rebased_item)
-                if progress_path.read_text(encoding="utf-8", errors="replace") != rendered_progress:
-                    write_private_text(progress_path, rendered_progress)
             with ExitStack() as undo:
                 sync_record_file(
                     item_dir,
@@ -802,25 +816,6 @@ def sync_rebased_exploration_files(
                     only_if_exists=True,
                 )
                 undo.pop_all()
-
-
-def sync_progress_file(
-    directory: Path,
-    before_item: ExplorationItem,
-    after_item: ExplorationItem,
-    undo: ExitStack,
-    *,
-    only_if_exists: bool = False,
-) -> None:
-    """Rewrite `<directory>/progress.md` when `after_item` changes its rendered Markdown summary."""
-    progress_path = directory / PROGRESS_FILENAME
-    if only_if_exists and not progress_path.is_file():
-        return
-    before_text = progress_markdown(before_item)
-    after_text = progress_markdown(after_item)
-    if before_text != after_text:
-        write_private_text(progress_path, after_text)
-        undo.callback(write_private_text, progress_path, before_text)
 
 
 def downgrade_measurements_to_failed(

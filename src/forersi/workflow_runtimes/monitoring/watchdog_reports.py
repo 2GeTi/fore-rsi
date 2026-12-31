@@ -31,7 +31,7 @@ class WatchdogReports:
     def __init__(self, session_directory: Path) -> None:
         """Bind `<session_directory>/watchdog` without touching disk on construction.
 
-        Instantiated by `sidecar-watchdog` `AuditorAgent` for writing and by `WorkProgressApp` for read-only
+        Instantiated by `sidecar-watchdog` `WatchdogAgent` for writing and by `WorkProgressApp` for read-only
         inspection so opening a session viewer never creates directories in saved sessions.
         """
         self.directory = session_directory.resolve() / WATCHDOG_DIR_NAME

@@ -11,13 +11,15 @@ This guide covers English documentation and website copy across ForeRSI, includi
 
 Read this page before editing English documentation. When syncing a Chinese counterpart, check [docs/doc-style_zh.md](doc-style_zh.md) for Chinese rhythm and typography. For Python, Rust, and `.j2` prompt rules, see [docs/code-style.md](code-style.md).
 
-## Design macro-to-micro from reader tasks and code truth, not from diffs
+## Design from reader tasks and code truth, not from diffs
 
-Check the owning Python or Rust module under `src/forersi/` or `terminal/` before writing so flags, defaults, keybindings, timeouts, and paths match the code on disk. Design and review every page strictly from macro to micro: first ask whether the page or section needs to exist at all and whether its overall structure fits the reader's real task; second read the whole page aloud for natural human prose tone; third inspect full-viewport `1440px` and `375px` visual composition and spacing; only after those three macro pillars hold, polish local punctuation or line spacing.
+Check the owning Python or Rust module under `src/forersi/` or `terminal/` before writing so flags, defaults, keybindings, timeouts, and paths match the code on disk.
 
-If an existing page is organized around an old feature inventory, an outdated default, or a source-file tour table (such as component READMEs listing internal `.py` filenames), redesign it from a blank sheet rather than clearing bold markers or patching one paragraph in place. Never treat a passing lint or site-build check as proof that the prose reads well: self-authored checks pass trivially while leaving stiff, uninformative copy intact. Handle lint, hygiene, and site-build checks silently as zero-score prerequisites and never boast pass counts or green check badges in PRs or reports.
+Before editing an existing doc, judge its structure from a blank sheet. If a page is organized around an old feature inventory, an outdated default, or an internal `.py` file tour, redesign it around what the reader needs to decide and run rather than patching one paragraph in place.
 
-When an existing sentence has accumulated parenthetical caveats or no longer matches current behavior, delete the old sentence and write two or three plain sentences from scratch, then trace every linked sibling page (`README*.md`, `docs/guide*.md`, `docs/cli*.md`, `docs/workflows*.md`, component READMEs, and `tasks/`) so examples and defaults never contradict each other across pages.
+Rewrite subtractively when updating docs: never append long parenthetical clauses or PR changelog details onto existing bullets. When a sentence has accumulated caveats or no longer matches current behavior, delete it and write two or three plain sentences from scratch.
+
+After changing a default or command, walk every linked sibling page (`README*.md`, `docs/guide*.md`, `docs/cli*.md`, `docs/workflows*.md`, component READMEs, and `tasks/`) so examples and defaults stay consistent across the site.
 
 ## Give each page one job
 
@@ -61,9 +63,9 @@ Avoid turning whole pages into walls of long `- Lead: four-line paragraph` bulle
 
 Good technical prose sounds like an experienced engineer explaining how the system works to a colleague: clear, direct, and unhurried.
 
-Put the real actor ("you", "ForeRSI", `Explorer`, `forersi resume`) in the subject position paired with an ordinary verb ("runs", "checks", "keeps", "deletes", "rolls back"). Start sentences with familiar context from the previous sentence and place new information at the end. When ideas connect by cause and effect, you rarely need mechanical transitions like "Furthermore", "Additionally", or "It is worth noting that".
+Put the real actor ("you", "ForeRSI", `Explorer`, `forersi resume`) in the subject position paired with an ordinary verb ("runs", "checks", "keeps", "deletes", "rolls back"). Start sentences with familiar context from the previous sentence and place new information at the end.
 
-Read edited paragraphs out loud. If a sentence makes you run out of breath or uses stiff brochure phrasing you would never say to a teammate, rewrite it in plain words:
+When ideas connect by cause and effect, skip mechanical transitions like "Furthermore", "Additionally", or "It is worth noting that". Read edited paragraphs out loud; if a sentence makes you run out of breath or sounds like brochure copy, rewrite it in plain words:
 
 - Use ordinary verbs: prefer "is", "has", "uses", "starts", and "writes" over "serves as", "functions as", "boasts", "leverages", "orchestrates", or "encapsulates".
 - Stop when the fact lands: cut trailing "-ing" commentary (", ensuring seamless collaboration"), fake contrasts ("not X, but Y"; "not only ... but also ..."), empty intensifiers ("seamless", "robust", "crucial", "pivotal"), insider buzzwords ("yardstick", "lever", "flywheel", "empower"), and pressure or politeness filler ("simply", "just", "easily", "obviously", "please").
@@ -141,7 +143,16 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 - Column-zero `<details>` folds: place collapsible tags and `<summary>` headers at column 0 outside code fences, with blank lines around inner Markdown blocks.
 - Numbers and units: use ASCII digits with one space before unit symbols (such as "64 MB" or "5 minutes") except `%`, and write decreases as percentages ("latency drops by 35%").
 - Headers and bilingual pairs: start `docs/*.md` files with the 4-line Apache-2.0 SPDX HTML comment header. Keep paired `*.md` and `*_zh.md` files synchronized across root guides, `docs/`, and task templates with top language links.
-- Knowledge card references and inline citations: in 9-section `knowledge/` articles, format Section 9 (`## References`) as hyphenated numbered list bullets `- [1] ...`, `- [2] ...` rather than line-start `[1]: https://...` definitions (which CommonMark hides from rendered output). Attach full provenance and a clickable `https://...` Markdown link to every public paper (`[arXiv:XXXX.XXXXX](https://arxiv.org/abs/XXXX.XXXXX)` or `[DOI](https://doi.org/...)`), open-source file (`[org/repo@commit (path/to/file.py)](https://github.com/org/repo/blob/commit/path/to/file.py)`), or official manual (citing exact repo name, commit, relative path, and symbol without a URL only for non-public internal repositories, and never leaving bare unlinked `arXiv:...` code spans or local `cache/` paths), and cite `[1]` or `[1, 2]` naturally in body prose wherever a specific formula, baseline figure, upstream code mechanism, or failure case from `References` is used.
+
+### Knowledge card references and citations
+
+In nine-section `knowledge/` articles, format Section 9 (`## References`) as hyphenated numbered bullets `- [1] ...` and `- [2] ...`. Avoid line-start `[1]: https://...` definitions, which CommonMark hides from rendered output.
+
+Attach full provenance and a clickable `https://...` Markdown link to every public source:
+
+- Papers: include `[arXiv:XXXX.XXXXX](https://arxiv.org/abs/XXXX.XXXXX)` or `[DOI](https://doi.org/...)` with exact section, equation, or figure numbers.
+- Open-source code and manuals: link exact commits and paths, such as `[org/repo@commit (path/to/file.py)](https://github.com/org/repo/blob/commit/path/to/file.py)`.
+- Internal repositories and body citations: omit URLs only for non-public repos (still naming repo, commit, path, and symbol), never leave bare unlinked `arXiv:...` spans or local `cache/` paths, and cite `[1]` or `[1, 2]` naturally in body prose where each formula, figure, or mechanism is used.
 
 ## Verify before committing
 

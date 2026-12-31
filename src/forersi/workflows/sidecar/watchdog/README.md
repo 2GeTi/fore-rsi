@@ -5,13 +5,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-watchdog`
 
-`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is ForeRSI's anomaly-triggered technical architect and return-on-compute circuit breaker for live or saved sessions across algorithms, model training, systems engineering, and interactive products. During healthy runs, `Watchdog` sleeps at zero idle tokens, skips writing routine `observe` status essays, and programs its own wakeup policy via `WatchdogWakePolicy` above a non-bypassable host safety floor.
+`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is ForeRSI's resident technical architect supervising every role in a session, including explorers, experimenters, checkers, coordinators, knowledge writers, and outer supervisors on two-layer runs.
 
-Parent workflows (`task-default`, `task-inference`, `rsi-default`, and `forersi-maintain`) initialize `<session>/subworkflows/sidecar-watchdog/` at zero tokens once a task publishes with active `Watchdog` quota. `watchdog-1` stays asleep in the left sidebar without starting an LLM CLI process until an anomaly or scheduled check-in wakes it; setting `Watchdog` quota to 0 stops the sidecar and reclaims unused subworkflow state. Run `--workflow sidecar-watchdog` standalone with `--reference` to inspect any session externally in read-only forensic mode.
+## Quick start
 
-## Launch and embedding
-
-Inspect a live or saved session externally:
+Inspect a live or saved session standalone with `--reference`:
 
 ```bash
 forersi --session watchdog-forensics \
@@ -19,27 +17,22 @@ forersi --session watchdog-forensics \
   --reference my-session
 ```
 
-When attached in-process, `sidecar-watchdog` inherits the parent's `Watchdog` quota, prompt overlays, read-only `extra_role_tools`, and exhaustion state, and participates in cross-subworkflow `send_team_message` (`watchdogs/watchdog-*`). `Watchdog` keeps one continuous KV-cached conversation across wakeups, maintaining a working register under `runtime/registers/` and persisting heritage files under `runtime/workflow/heritage/` (uncapped per-shift `<workgroup>--<seat_base>/shift_<NN>_<gen>.md` logs, a compact `<= 8 KB` `..._lineage_heritage.md` cross-generation TOC, and first-compaction `..._live_heritage.md` re-anchors). It rotates only after two auto-compactions rebound to 55% context, and resets cleanly on causal missed-interception accountability or outer replacement.
+## Patrol lifecycle
 
-## Two-gear rhythm, visibility, and actions
+- Opening check after `#0`: When attached in-process, `Watchdog` sleeps at zero token cost until `#0` finishes its first run. It then checks baseline authenticity, `runtime/eval/workers/`, and `.private_eval/<session>/` holdout isolation.
+- Quiet routine patrols: Afterward, it wakes on self-scheduled intervals (`next_check_after_seconds`) and skips writing routine reports while work stays healthy. Every N-th check-in runs a strategic reflection and self-audit.
+- Continuous context: `Watchdog` keeps one continuous KV-cached conversation across wakeups and hands off concise shift transcript pointers across post-2-compaction 55% context rotations and model-quota failovers.
 
-`Watchdog` separates routine incremental circuit-breaker checks from periodic full-owner strategic reflection controlled by `watchdog_reflection_interval` (default 5 check-ins; 0 disables periodic reflection). `Coordinator` can set or adjust this interval on any task revision, and `Watchdog` can tune it live until a newer revision supersedes it. Routine check-ins (`1..N-1`) inspect newly changed files, queue and idle-unit breakers, and prior intervention follow-through, returning healthy turns to `normal` quiet posture without writing redundant files. Every N-th check-in runs a strategic reflection backed by Screen-1 node velocity, cost ROI, and a Watchdog self-utilization ledger (Watchdog spend share, average wakeup interval, `tight` posture ratio, and intervention landing rate).
+## Oversight actions
 
-`Watchdog` separates routine incremental circuit-breaker checks from periodic full-owner strategic reflection controlled by `watchdog_reflection_interval` (default 5 check-ins; 0 disables periodic reflection). `Coordinator` can set or adjust this interval on any task revision, and `Watchdog` can tune it live until a newer revision supersedes it. Routine check-ins (`1..N-1`) inspect newly changed files, queue and idle-unit breakers, and prior intervention follow-through, returning healthy turns to `normal` quiet posture without writing redundant files. Every N-th check-in runs a strategic reflection backed by Screen-1 node velocity, cost ROI, and a Watchdog self-utilization ledger (Watchdog spend share, average wakeup interval, `tight` posture ratio, and intervention landing rate).
+`Watchdog` submits interventions through `submit_watchdog_audit`:
 
-`Watchdog` reads `shared/operator_intent.md`, seat working registers, candidate workspaces, `explorations/lineage.sqlite3`, raw `artifacts/`, and live transcripts. Its Screen-1 physical telemetry opens with a zero-prose Global Input-Output Structural Ledger (in-node including `#0` versus off-node spend share, zero-diff retired spend, evaluation-hardware busy rate and queue backlog, primary-source reading share, and planned versus abnormal rotations) plus a one-line Runtime Health Pulse (KV-cache cold-read cliffs, account-pool quota lag, and long-running `Experimenter` study turns), alongside mounted skills and knowledge slices, actual transcript reads, category-deduplicated wake triggers, 1-line folded previously reviewed settled nodes, idle-hardware step duration and micro-slice alerts, turnaround ratios, expected net gains over the strongest parent, and unabsorbed stepping stones.
-
-| Action or policy surface | Mechanism on `submit_watchdog_audit` | Effect on the target session |
-| --- | --- | --- |
-| Healthy check-in | `observe` with empty `summary` | Updates heartbeat watermarks, step snoozes, and `normal` quiet `wake_policy` without writing files to `watchdog/` |
-| Course correction | `queue_steer` or `preempt_steer` | Queues step-boundary guidance into a live or waiting seat's inbox (resolving rotated generations automatically), or interrupts an active turn in under 1.5 seconds when immediate waste is imminent |
-| Clean context reset | `kick_respawn` | Terminates a drifted turn, archives spend, and relaunches a clean Turn-1 briefing (`preserve_node` or `reset_and_retire`) |
-| Pool and cadence repair | `repair_pool` and cadence fields | Invalidates flawed measurements, demotes bug-inflated `mature` nodes, adjusts role quotas, tunes synthesis, restudy, knowledge, and `watchdog_reflection_interval` cadences, flushes `sidecar-knowledge-live` (`flush_knowledge_curation`), or requests blind-spot scouting (`knowledge_scout_focus`) |
-| Upstream escalation | `intent_ambiguity_notice` or `upstream_graduation_note` | Alerts `Coordinator` on charter ambiguities or records recurring workflow bottlenecks to `shared/upstream_graduation.md` |
-
-On each check-in, `Watchdog` programs `wake_policy` (defaulting to `normal` posture, a 180-second quiet window, 64-call turn churn stride doubled to 128 on clean zero-micro-slice turns and halved when evaluation units sit 100% idle on an empty queue during unprobed or micro-sliced Explorer turns, a 3-node frontier stall threshold, and a 90,000-token zero-probe threshold). The host zero-token monitor enforces non-bypassable wakes on hard tool-error loops, idle hardware units with queued runs, sustained queue backlogs, held leases without active processes, and pool blockers.
-
-## Operating boundaries
-
-- Oversight without ghostwriting: `Watchdog` never edits workflow `.py` or `.j2` files, never ghostwrites `shared/` runbooks or `knowledge/` articles, and never prescribes line-by-line code patch recipes inside steer or kick briefings.
-- Causal accountability: If `Watchdog` passes a flawed node via `observe` that `Checker` subsequently rejects on `premise_or_bloat`, the host triggers a causal accountability reset so a fresh `Watchdog` takes over.
+| Action | Behavior |
+| --- | --- |
+| `messages` | Sends direct notes to any seat (`urgent=false` queues at the next step boundary; `urgent=true` interrupts mid-turn for emergencies only) |
+| `invalidate_nodes` / `restore_node_ids` | Invalidates cheating, fake-artifact, or bug-inflated nodes reversibly with firsthand evidence, or restores proven false positives |
+| `restart_seats` | Resets stuck or looping seats cleanly |
+| `role_quotas` | Sets `quota=0` to halt low-ROI sidecars or repair broken capacity without shrinking `Explorer` concurrency to micromanage frontline seats |
+| `max_concurrent_direction_selections` | Adjusts concurrent `SELECT_DIRECTION` claims dynamically (default `2`) when branches collide or run cleanly in parallel |
+| `upstream_graduation_note` | Logs verified ForeRSI platform bugs or gaps to `upstream_issues.md` |
+| `pause_session_reason` | Pauses the session cleanly without killing running background experiments and alerts the human operator on severe anomalies |

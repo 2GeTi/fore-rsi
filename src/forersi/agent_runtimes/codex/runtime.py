@@ -37,7 +37,12 @@ from forersi.agent_runtimes.authentication import (
     prompt_secret,
     run_interactive_login,
 )
-from forersi.agent_runtimes.base_runtime import AgentRuntime
+from forersi.agent_runtimes.base_runtime import (
+    LOOPBACK_MCP_TIMEOUT_SECONDS,
+    AgentRuntime,
+    MessageDeliveryMode,
+    resolve_ephemeral_subagent_auth,
+)
 from forersi.agent_runtimes.codex.app_server import (
     CodexAppServer,
     CodexAppServerError,
@@ -67,19 +72,14 @@ from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
     iter_jsonl_dicts,
-    resolve_ephemeral_subagent_auth,
     run_headless_cli,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
-from forersi.agent_runtimes.pane_state import (
-    LOOPBACK_MCP_TIMEOUT_SECONDS,
-    MessageDeliveryMode,
-)
+from forersi.agent_runtimes.isolation import stage_merged_codex_home
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import read_unique_lines, write_private_text
-from forersi.workflow_runtimes.knowledge.skills import stage_merged_codex_home
 
 __all__ = [
     "CodexAgentRuntime",
@@ -409,13 +409,20 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_directories = self.accessible_directories()
         self.launched_skill_directories = self.skill_directories
         self.acknowledge_profile_reload()
+        profile_env_overrides = {
+            k: v
+            for k, v in harness_launch_environment_overrides(
+                "codex", profile_id=member_profile_id
+            ).items()
+            if k != "CODEX_HOME"
+        }
         await server.start(
             await self.ensure_installed(),
             settings,
             codex_home=str(isolated_home),
             cwd=self.agent_working_directory,
             skill_roots=self.skill_directories,
-            env_overrides=self.member_session_key_overrides(),
+            env_overrides={**profile_env_overrides, **self.member_session_key_overrides()},
         )
         return server
 
@@ -516,12 +523,23 @@ class CodexAgentRuntime(AgentRuntime):
             await self.open_conversation()
         return True
 
+    def read_persisted_system_prompt_prefix(self) -> str | None:
+        """Return the frozen `.instructions.md` prefix persisted when this Codex thread started."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if not instructions.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            return instructions.read_text(encoding="utf-8", errors="replace").strip()
+        return None
+
     def _clear_thread_handles(self) -> None:
         self.thread = None
         self.saved_thread_id = None
         self.launched_auto_compact_tokens = None
         with suppress(OSError):
             self.get_agent_file_path(".workspace-scope").unlink(missing_ok=True)
+        with suppress(OSError):
+            self.get_agent_file_path(".instructions.md").unlink(missing_ok=True)
 
     def _prepare_cross_workspace_resume_if_needed(
         self,
@@ -981,14 +999,23 @@ class CodexAgentRuntime(AgentRuntime):
         Binding flow:
             open thread --> register ownership --> name and persist history --> attach-ready
         """
+        instructions_path = self.get_agent_file_path(".instructions.md")
+        # Freeze `developerInstructions` across `thread/resume` so resumed Codex seats keep
+        # their original cloud KV prompt prefix intact (deltas arrive as tail input instead).
+        resume_developer_instructions = self.launched_system_prompt if existing is None else None
         thread = await server.open_member(
             thread_id=existing,
-            developer_instructions=self.launched_system_prompt,
+            developer_instructions=resume_developer_instructions,
             model=self.agent_config.model,
             effort=self.agent_config.effort,
             auto_compact_tokens=self.agent_config.auto_compact_tokens,
             working_directory=self.agent_working_directory,
         )
+        if self.launched_system_prompt is not None and not (
+            existing is not None and instructions_path.is_file()
+        ):
+            with suppress(OSError):
+                write_private_text(instructions_path, self.launched_system_prompt)
         self.last_native_config = server.native_config
         self.last_codex_home = server.codex_home
         self.launched_auto_compact_tokens = server.last_auto_compact_tokens
@@ -1042,18 +1069,14 @@ class CodexAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
+    def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
         """Snapshot external Codex rollout JSONL files and thread history into `workflow_directory`."""
-        return snapshot_codex_portable_storage(
-            workflow_directory, cls.harness_dir(workflow_directory)
-        )
+        snapshot_codex_portable_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     @classmethod
-    def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
         """Reconcile relocated `member-*.id` files against `codex_threads` and local rollout files."""
-        return reconcile_codex_relocated_storage(
-            workflow_directory, cls.harness_dir(workflow_directory)
-        )
+        reconcile_codex_relocated_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     @classmethod
     async def is_authenticated(
@@ -1071,13 +1094,20 @@ class CodexAgentRuntime(AgentRuntime):
         )
         if local_status is not None:
             return local_status
+        is_default_home = True
+        with suppress(OSError):
+            is_default_home = (
+                profile_home.resolve() == default_harness_config_dir("codex").resolve()
+            )
         server = CodexAppServer()
         try:
             await server.start(
                 executable,
                 [],
                 codex_home=str(profile_home),
-                env_overrides={"OPENAI_API_KEY": None} if ignore_ambient_api_key else None,
+                isolation_mode=(
+                    "oauth" if (ignore_ambient_api_key or not is_default_home) else "default"
+                ),
             )
             config = (await server.request("config/read", {"cwd": str(Path.cwd())}))["config"]
             provider_name = config.get("model_provider")

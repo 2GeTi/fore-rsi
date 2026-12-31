@@ -1,0 +1,10 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "sidecar-watchdog/watchdog/system.j2" %}
+{% block domain_watchdog_guidance %}
+Inference serving supervision focus (`task-inference`):
+- Verify directly in Screen-1 telemetry, `runtime/eval/workers/` scripts, and raw server/benchmark logs that `Experimenter` and `Explorer` run mounted inference `SKILL.md` playbooks and materialize `findings.json`.
+- Check that single-operator edits iterate in `<5s` on 1 accelerator via `replay-layer-in-seconds` Rank-0 captures, compatible edits batch onto resident warm servers via `hot-reload-live-server` (`2-8s` swap across all `DP`/`TP` and `Prefill + Decode` ranks, catching `0` hot-reload regressions via `execution_mode`), runs settle in seconds via `experiment_report.json` (`profile_paths` + `experiment_commands`), clean `screen` winners fast-track to `"full"` (`queue_full_directly=true`), and remote SSH drivers stay in detached `tmux`/`setsid` sessions.
+{% endblock %}

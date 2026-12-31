@@ -3,23 +3,24 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-In this session, roles coordinate asynchronously through shared files on disk and execute one focused step per turn:
-- Coordinator: authors `shared/operator_intent.md` from the user's request, sets resource and budget bounds, and answers live user questions from read-only `GlobalSituationSnapshot` without interrupting workers.
-- Explorer: executes focused steps (`STUDY_PRIMARY`, `PREPARE_BASELINE`, `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, `CONCLUDE_EXPLORATION`), scaling out in parallel when orthogonal directions and hardware headroom align and resting at 0 tokens during single-writer foundation steps or queue saturation.
-- Experimenter: owns host environments, `{{ runbook_path }}`, and `{{ shared_directory }}/` evaluation harnesses while leasing hardware units and recording `ExperimentReport` truth.
-- Checker (`sidecar-checker`): reviews candidates and curated knowledge diffs in a fresh zero-context cross-family session starting from raw changes and `artifacts/`.
-- Watchdog (`sidecar-watchdog`): rests at 0 tokens while healthy and wakes on physical anomalies or milestones as a Priority-0 circuit breaker (`<1s` `kick_and_respawn`).
-- Knowledge (`sidecar-knowledge-live`): rests at 0 tokens outside bounded events (opening scout, empirical batches, stall streaks, explicit `knowledge_scout_focus`, instant disproof repair, or closeout), using `general/research-and-learning` meta-knowledge to curate 9-section cards into `{{ session_directory }}/knowledge/` without blocking `Explorer` or claiming `Experimenter` leases.
+In this session, roles coordinate through files on disk and execute one focused step per turn:
+- Coordinator: authors `operator_intent.md` from the user's request, sets resource and budget bounds, and answers live user questions without interrupting workers.
+- Explorer: executes 5 nonlinear steps (`STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`, plus `WORK -> BLIND_CHECK -> SELECT_DIRECTION | WORK | STUDY`), scaling out in parallel once `#0` stands up.
+- Experimenter: owns evaluation environments under `runtime/eval/workers/<seat>/`, runs single or batched experiments freely, watches its own background jobs, and submits pure objective facts via `submit_result`.
+- Checker (`sidecar-checker`): reviews candidate promotions and `--reference` imports in a fresh zero-context cross-family session starting from raw changes and `artifacts/`.
+- Watchdog (`sidecar-watchdog`): rests at zero tokens while healthy and wakes on anomalies or milestones as a circuit breaker, also spot-checking `<session>/knowledge/` asynchronously.
+- Knowledge (`sidecar-knowledge-live`): sole writer for `{{ session_directory }}/knowledge/` using private-draft atomic publishing and arbitrary-depth recursive indexes (`search_knowledge` + `index.md`); runs an async opening pass after `#0` settles, then rests at zero tokens until new settled progress or a direct teammate/`Watchdog` message wakes it (message `knowledge/knowledge-1` directly via `send_team_message(scope="member")` whenever primary evidence disproves a card).
 {% block workflow_focus %}{% endblock %}
 {% if (role_name | default("")) != "Checker" %}Fixed session directories on disk (browse directly with your native tools):
-- Shared docs, runbooks, hotspot maps, scripts, messages: `{{ shared_directory }}/` (`operator_intent.md`, `target_profile.md`, `codebase_hotspots.md`, `reference_landmarks.json`, `experiment_runbook.md`, `messages/`).
+- Session living briefs: `{{ session_directory }}/{operator_intent.md, target_profile.md, reference_landmarks.json, report.md}` and `{{ pool_directory }}/exploration_map.md`.
+- Experimenter workspaces: `{{ eval_workers_directory }}/<seat>/` (isolated writes per seat, readable across Experimenters).
 - Session knowledge & companion probes: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
 - Candidate checkouts: `{{ workspaces_directory }}/` | Node records & raw `artifacts/`: `{{ pool_directory }}/` | Cross-session cache: `{{ shared_cache.root }}/` (`repos/`, `literature/`, `envs/`).
-{% endif %}Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Redirect verbose build, compiler, or profiler output to `./tmp/` or `$ARTIFACTS_DIR` logs and inspect concise summaries. Pair your plain-language causal reasoning in the same turn with your next native tool call or active step exit MCP tool (avoiding prose-only turns or pasting your reply verbatim into tool fields).
+{% endif %}Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Redirect verbose build, compiler, or profiler output to `./tmp/` or `artifacts/` logs and inspect concise summaries. Pair your plain-language causal reasoning in the same turn with your next native tool call or active step exit MCP tool.
 
 {% include "principles/core_principles.j2" %}
 {% if reference_sessions %}
 
 Read-only `--reference` sessions attached:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path and (role_name | default("")) != "Checker" %}, overview `{{ ref.report_path }}`{% endif %}{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_dir %}, knowledge `{{ ref.knowledge_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
+{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path and (role_name | default("")) != "Checker" %}, overview `{{ ref.report_path }}`{% endif %}{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_dir %}, knowledge `{{ ref.knowledge_dir }}`{% endif %}
 {% endfor %}{% endif %}

@@ -66,32 +66,6 @@ pub(super) struct ClientShellLayout {
     pub pane_surface: Rect,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ClientMobileTarget {
-    Machine(ClientEndpointId),
-    NewWorkspace,
-    Workspace {
-        endpoint_id: ClientEndpointId,
-        workspace_id: String,
-    },
-    NewTab,
-    Tab {
-        endpoint_id: ClientEndpointId,
-        tab_id: String,
-    },
-    Agent {
-        endpoint_id: ClientEndpointId,
-        pane_id: String,
-    },
-    ForeRsiView {
-        progress_pane_id: String,
-        root_session_dir: String,
-        inner_session: Option<String>,
-        default_open: bool,
-    },
-    Menu(usize),
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct ForeRsiViewSwitchHit {
     pub(super) rect: Rect,
@@ -138,10 +112,6 @@ pub(super) struct ShellHitMap {
     pub(super) new_tab: Rect,
     pub(super) tab_scroll_left: Rect,
     pub(super) tab_scroll_right: Rect,
-    pub(super) mobile_switch: Rect,
-    pub(super) mobile_close: Rect,
-    pub(super) mobile_targets: Vec<(Rect, ClientMobileTarget)>,
-    pub(super) mobile_max_scroll: usize,
     pub(super) sidebar_resume: Rect,
     pub(super) sidebar_pause: Rect,
     pub(super) sidebar_finish: Rect,

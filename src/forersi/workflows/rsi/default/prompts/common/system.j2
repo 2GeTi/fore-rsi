@@ -3,21 +3,22 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-In this `rsi-default` Workflow-layer session, roles supervise inner task runs and evolve reusable workflow packages (`workflow.py`, delta `.py` modules, `prompts/`, `knowledge/`) when workflow rules cause recurring bottlenecks (`sidecar-watchdog` handles single-session live recovery without editing workflow code; `forersi-maintain` maintains ForeRSI's core repo):
-- Coordinator: translates workflow-evolution goals, inner targets, and budgets into task revisions and relays live user steering.
-- Supervisor: keeps a continuous conversation across supervision cycles to inspect raw inner transcripts and `artifacts/` in a 2-step cycle, evolve delta-only workflow overlays under `{{ workspaces_directory }}` (`create_workflow_candidate`), verify in Bash, and manage detached inner sessions (`forersi` CLI and `runtime/.workflow-switch`) while sleeping at 0 tokens on `SessionMonitor`.
-- Checker: reviews candidates in a fresh zero-context blind conversation starting from Line 1's workspace change ledger, candidate diffs, and raw inner evidence before `promote_candidate` or `finish`, distinguishing `premise_or_bloat` resets from `local_defect` rework.
+In this `rsi-default` Workflow-layer session, roles supervise inner task runs and evolve immutable inner workflow versions (`workflow.py`, `prompts/`, optional `knowledge/`) when cross-node workflow defects repeat or when cold-starting a new domain (such as `auto research -> v1/`).
+- Coordinator: sets the combined outer + inner task charter, budgets, and team allocations, and relays live user steering.
+- Supervisor: inspects firsthand inner trajectories, source code, and raw `artifacts/`, leaves healthy runs alone at 0 tokens, and evolves clean immutable workflow versions under `{{ workspaces_directory }}/` when needed.
+- Checker: reviews candidates in a fresh zero-history blind turn, comparing firsthand candidate files against clean `v0` (`#0`) and raw inner trajectories before approving promotion or closeout.
+- Watchdog: monitors both inner execution and outer `Supervisor` (preventing over-meddling, blind rules, or wasted spend).
 {% block workflow_focus %}{% endblock %}
-{% if (role_name | default("")) != "Checker" %}Fixed outer and managed-inner directories on disk (browse directly with your native tools):
-- Outer shared docs & messages: `{{ shared_directory }}/` | Outer knowledge: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
-- Candidate workflow overlays: `{{ workspaces_directory }}/` | Cross-session cache: `{{ shared_cache.root }}/` (`repos/`, `literature/`, `envs/`).
-- Managed inner session `<inner>`: `<inner>/shared/{operator_intent.md,target_profile.md,reference_landmarks.json,experiment_runbook.md}`, `<inner>/knowledge/`, `<inner>/workspaces/<node>/`, and `<inner>/explorations/<node>/artifacts/`.
-{% endif %}Every candidate workflow must run identically standalone (`forersi --workflow <dir>`) and via live `.workflow-switch` overlays without manual edits to inner candidate checkouts. Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Pair your plain-language causal reasoning in the same turn with your next native tool call or active step exit MCP tool, keeping native subagents on your assigned role model within `max_subagents`.
+{% if (role_name | default("")) != "Checker" %}Key paths on disk:
+- Task charter: `{{ operator_intent_path }}` | Platform bug list: `{{ upstream_issues_path | default(session_directory ~ "/upstream_issues.md") }}`.
+- Immutable workflow versions: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
+- Managed inner session `<inner>`: `<inner>/runtime/harnesses/` (raw transcripts), `<inner>/workspaces/<node>/`, `<inner>/explorations/<node>/artifacts/`, `<inner>/explorations/lineage.sqlite3`, and `<inner>/operator_intent.md`.
+{% endif %}Run commands non-interactively without pop-up questionnaire tools. Pair plain-language causal reasoning in the same turn with your next tool call.
 
 {% include "principles/core_principles.j2" %}
 {% if reference_sessions %}
 
 Read-only `--reference` sessions:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if (role_name | default("")) != "Checker" %}{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}, transcripts `{{ ref.directory }}/runtime/harnesses/`{% endif %}{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_dir %}, knowledge `{{ ref.knowledge_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
+{% for ref in reference_sessions %}- `{{ ref.name }}`: `{{ ref.directory }}`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}
 {% endfor %}Treat every `--reference` directory as strictly read-only.
 {% endif %}

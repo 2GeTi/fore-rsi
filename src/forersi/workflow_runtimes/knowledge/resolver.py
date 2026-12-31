@@ -3,13 +3,16 @@
 
 """Single-track knowledge-package discovery, five-tier resolution, subtopic slicing, and snapshotting.
 
-Supports public and private flat 9-section knowledge packages across five priority tiers alongside
-each session's writable `<session>/knowledge/` directory:
-- Any directory containing a flat root `index.md` + `<category>/<slug>.md` articles is treated
-  as a leaf knowledge package and verified via `validate_knowledge_tree(..., source="builtin")`.
-- Passing `<pkg>/<category>` mounts the `<pkg>` package snapshot once (preserving cross-category
-  `../<other>/<slug>.md` links on disk) while recording `subtopic="<category>"` so specific seats
-  focus directly on their assigned subtopic slice.
+Supports public and private arbitrary-depth recursive (plus classic two-level and legacy flat)
+9-section knowledge packages across five priority tiers alongside each session's writable
+`<session>/knowledge/` directory (session `<session>/knowledge/` is never auto-mounted into
+future tasks by default):
+- Any package root containing `index.md` + `<dir/...>/<slug>.md` articles (with per-directory
+  recursive `index.md` or legacy flat `index.md`) is treated as a leaf knowledge package and
+  verified via `validate_knowledge_tree(..., source="builtin")`.
+- Passing `<pkg>/<subtopic>` (or `<pkg>/<domain>/<topic>`) mounts the `<pkg>` package snapshot
+  once (preserving intra-package relative links on disk) while recording `subtopic` so specific
+  seats focus directly on their assigned subtopic slice.
 - Specs resolve in strict five-tier priority order:
     1. Explicit filesystem path (`./my-kb`, `../my-kb`, `/abs/path/to/kb`)
     2. Workspace / repository private `local/knowledge/<pkg>` (Git-ignored)
@@ -48,6 +51,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeEntry,
     copy_knowledge_tree,
     is_companion_overlay_only_dir,
+    is_multi_package_collection_dir,
     locate_public_knowledge_anchor,
     read_snapshot_package_provenance,
     resolve_sibling_local_overlay_dir,
@@ -324,15 +328,31 @@ def candidate_knowledge_roots(
     return ordered
 
 
+def _is_nested_package_subdir(directory: Path) -> bool:
+    """Return `True` when `directory` sits inside an enclosing knowledge package that owns `index.md`."""
+    parent = directory.parent
+    if parent == directory:
+        return False
+    parent_index = parent / INDEX_FILENAME
+    if not parent_index.is_file() or parent_index.is_symlink():
+        return False
+    return not is_multi_package_collection_dir(parent)
+
+
 def is_knowledge_package_dir(directory: Path) -> bool:
-    """Return `True` when `directory` is a flat knowledge package root containing `index.md`."""
+    """Return `True` for a leaf knowledge package root (excluding nested topic subdirs and collections)."""
     if not directory.is_dir() or directory.is_symlink() or directory.parent.name == "templates":
         return False
-    return (directory / INDEX_FILENAME).is_file() and not (directory / INDEX_FILENAME).is_symlink()
+    index_file = directory / INDEX_FILENAME
+    if not index_file.is_file() or index_file.is_symlink():
+        return False
+    return not _is_nested_package_subdir(directory) and not is_multi_package_collection_dir(
+        directory
+    )
 
 
 def parse_knowledge_slice_spec(raw_spec: str) -> tuple[str, str | None]:
-    """Split `<pkg>` or `<pkg>/<category>` allocation specs into `(package_token, subtopic)`."""
+    """Split `<pkg>` or `<pkg>/<subtopic[/...]>` allocation specs into `(package_token, subtopic)`."""
     cleaned = raw_spec.strip().replace("\\", "/").strip("/")
     if not cleaned:
         raise ValueError("Knowledge specification cannot be empty.")
@@ -341,9 +361,10 @@ def parse_knowledge_slice_spec(raw_spec: str) -> tuple[str, str | None]:
     pkg, rest = cleaned.split("/", 1)
     pkg = pkg.strip()
     rest = rest.strip("/")
-    if not pkg or not rest or "/" in rest or not _CATEGORY_SEGMENT_RE.match(rest):
+    segments = rest.split("/") if rest else []
+    if not pkg or not segments or not all(_CATEGORY_SEGMENT_RE.match(seg) for seg in segments):
         raise ValueError(
-            f"Invalid knowledge slice {raw_spec!r}; expected `<package>` or `<package>/<category>`."
+            f"Invalid knowledge slice {raw_spec!r}; expected `<package>` or `<package>/<subtopic>`."
         )
     return pkg, rest
 
@@ -672,9 +693,7 @@ def resolve_knowledge_output_target(
     if output_scope == "session":
         if sess_kb is None:
             raise ValueError("Cannot resolve `output_scope='session'` without a session directory.")
-        cand_raw = (
-            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
-        )
+        cand_raw = expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
         if cand_raw == sess_kb:
             return ("session", sess_kb)
         raise ValueError(
@@ -719,9 +738,7 @@ def resolve_knowledge_output_target(
 
     # Auto-detect scope (`output_scope is None`).
     if sess_kb is not None:
-        cand_raw = (
-            expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
-        )
+        cand_raw = expanded.resolve() if expanded.is_absolute() else (base_cwd / expanded).resolve()
         if cand_raw == sess_kb:
             return ("session", sess_kb)
 
@@ -1043,19 +1060,26 @@ def _ensure_writable_knowledge_output(target_dir: Path) -> None:
 
 
 def _validate_subtopic_dir(pkg_dir: Path, subtopic: str, *, raw_spec: str) -> Path:
-    if not _CATEGORY_SEGMENT_RE.match(subtopic):
+    segments = subtopic.strip("/").split("/") if subtopic else []
+    if not segments or not all(_CATEGORY_SEGMENT_RE.match(seg) for seg in segments):
         raise ValueError(
             f"Invalid knowledge subtopic {subtopic!r} in {raw_spec!r}; expected lowercase kebab-case."
         )
-    sub_dir = (pkg_dir / subtopic).resolve()
-    if (
-        not sub_dir.is_relative_to(pkg_dir.resolve())
-        or not sub_dir.is_dir()
-        or sub_dir.is_symlink()
-    ):
+    resolved_pkg = pkg_dir.resolve()
+    sub_dir = (resolved_pkg / Path(*segments)).resolve()
+    if not sub_dir.is_relative_to(resolved_pkg) or not sub_dir.is_dir() or sub_dir.is_symlink():
         raise ValueError(
             f"Knowledge subtopic {subtopic!r} does not exist under package {pkg_dir.name!r} ({pkg_dir})."
         )
+    # Reject slicing directly into a card's companion `<slug>/` directory (or any folder beneath it).
+    cur = sub_dir
+    while cur != resolved_pkg and cur.is_relative_to(resolved_pkg):
+        if (cur.parent / f"{cur.name}.md").is_file():
+            raise ValueError(
+                f"Knowledge subtopic {subtopic!r} in {raw_spec!r} points inside companion directory "
+                f"`{cur.relative_to(resolved_pkg).as_posix()}/`; slice a topic directory instead."
+            )
+        cur = cur.parent
     return sub_dir
 
 
@@ -1063,7 +1087,7 @@ def _split_package_or_subtopic(
     candidate: Path,
     raw_spec: str,
 ) -> list[tuple[Path, str | None]]:
-    """Resolve `candidate` as a leaf package, a `<pkg>/<category>` slice, or a group folder."""
+    """Resolve `candidate` as a leaf package, a `<pkg>/<subtopic/...>` slice, or a group folder."""
     if candidate.is_file():
         if candidate.name == INDEX_FILENAME and is_knowledge_package_dir(candidate.parent):
             leaf = candidate.parent.resolve()
@@ -1080,12 +1104,18 @@ def _split_package_or_subtopic(
         _inspect_validated_knowledge_leaf(resolved)
         return [(resolved, None)]
 
-    # Check if `candidate` is a `<category>` directory directly inside an enclosing knowledge package!
-    parent = resolved.parent
-    if is_knowledge_package_dir(parent):
-        _inspect_validated_knowledge_leaf(parent)
-        _validate_subtopic_dir(parent, resolved.name, raw_spec=raw_spec)
-        return [(parent, resolved.name)]
+    # Walk ancestors to detect an arbitrary-depth subtopic inside an enclosing knowledge package
+    # (covering both recursive per-directory indexes and legacy flat root-only `index.md` packages).
+    for ancestor in resolved.parents:
+        if is_knowledge_package_dir(ancestor):
+            rel_sub = resolved.relative_to(ancestor).as_posix()
+            _inspect_validated_knowledge_leaf(ancestor)
+            _validate_subtopic_dir(ancestor, rel_sub, raw_spec=raw_spec)
+            return [(ancestor, rel_sub)]
+        if ancestor.name in (PUBLIC_KNOWLEDGE_DIR_NAME, ".git") or is_multi_package_collection_dir(
+            ancestor
+        ):
+            break
 
     return [(leaf, None) for leaf in _collect_leaf_knowledge_dirs(resolved, raw_spec=raw_spec)]
 
@@ -1155,11 +1185,11 @@ def _resolve_single_spec(
                 return [(origin, d, d.name if len(items) == 1 else None, sub) for d, sub in items]
             # If `<pkg>` exists in this higher-priority tier (`root / parts[0]`) as a valid package,
             # report a missing subtopic rather than silently falling through to a lower tier.
-            if len(parts) == 2:
+            if len(parts) >= 2:
                 pkg_cand = (root / parts[0]).resolve()
                 if pkg_cand.is_relative_to(root) and is_knowledge_package_dir(pkg_cand):
                     _inspect_validated_knowledge_leaf(pkg_cand)
-                    _validate_subtopic_dir(pkg_cand, parts[1], raw_spec=raw_spec)
+                    _validate_subtopic_dir(pkg_cand, "/".join(parts[1:]), raw_spec=raw_spec)
 
         if cwd_candidate.exists():
             return [

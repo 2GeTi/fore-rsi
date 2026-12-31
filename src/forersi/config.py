@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
+from forersi.utils.paths import safe_expanduser
+
 if TYPE_CHECKING:
     from tyro.conf import Positional, arg
 
@@ -73,9 +75,7 @@ class WorkflowConfig:
     RESUME_REQUEST_NAME: ClassVar[str] = ".resume-request"
     STOP_REQUEST_NAME: ClassVar[str] = ".stop-request"
     WORKING_REGISTER_HEADING: ClassVar[str] = "# Live Working Register"
-    OPERATOR_INTENT_CONTEXT_HEADING: ClassVar[str] = (
-        "## Task Requirements (`shared/operator_intent.md`)"
-    )
+    OPERATOR_INTENT_CONTEXT_HEADING: ClassVar[str] = "## Task Requirements (`operator_intent.md`)"
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
@@ -88,6 +88,11 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="reference", prefix_name=False, help_behavior_hint=""),
     ] = ()
+    # Existing Task-layer session name or directory path to adopt and supervise under rsi-default.
+    attach_inner: Annotated[
+        str | None,
+        arg(name="attach-inner", prefix_name=False, help_behavior_hint=""),
+    ] = None
     # Optional Agent Skill name(s), category folder(s), or directory path(s) mounted into working roles.
     skills: Annotated[
         tuple[str, ...],
@@ -98,15 +103,16 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="knowledge", prefix_name=False, help_behavior_hint=""),
     ] = ()
-    # Optional isolated OAuth account profile subset `[<harness>:]<profile_id>[,...]`, seat pin `<seat>=<profile_id>`, or subscription expiry `<profile_id>@expires=<YYYY-MM-DD|none>`.
+    # Optional isolated OAuth account profile ID(s), `[<harness>:]<profile_id>[,...]` subset, or `[<harness>:]<seat>=<profile_id>` bindings enabled for this session.
     account_profiles: Annotated[
         tuple[str, ...],
         arg(name="account-profile", prefix_name=False, help_behavior_hint=""),
     ] = ()
-    # Agent CLI backend: pi, codex, claude, or agy.
-    harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = (
-        None
-    )
+    # Agent CLI backend: pi, codex, claude, or agy (auto-detected when omitted).
+    harness: Annotated[
+        str | None,
+        arg(prefix_name=False, help_behavior_hint="(auto-detected when omitted)"),
+    ] = None
     # Model name for the entry agent (such as the Coordinator).
     entry_model: Annotated[
         str | None, arg(name="model", prefix_name=False, help_behavior_hint="")
@@ -122,21 +128,18 @@ class WorkflowConfig:
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
     # Automatically resume a quota-paused session on rolling quota reset and recover unexpected host kills.
     auto_resume_on_quota_reset: Annotated[bool, arg(prefix_name=False)] = False
-    # Pause cleanly after spending this many additional USD in the current run or resume segment (one-shot, host runtime only).
-    pause_after_cost: Annotated[
-        float | None,
-        arg(name="pause-after-cost", metavar="USD", prefix_name=False, help_behavior_hint=""),
-    ] = None
 
     def __post_init__(self) -> None:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
+        if self.attach_inner is not None:
+            self.attach_inner = self.attach_inner.strip() or None
         normalized_refs: list[str] = []
         for entry in self.references:
             parts = (
                 (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
+                if "," not in entry or safe_expanduser(entry).exists()
                 else entry.split(",")
             )
             for part in parts:
@@ -148,7 +151,7 @@ class WorkflowConfig:
         for entry in self.skills:
             parts = (
                 (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
+                if "," not in entry or safe_expanduser(entry).exists()
                 else entry.split(",")
             )
             for part in parts:
@@ -160,7 +163,7 @@ class WorkflowConfig:
         for entry in self.knowledge:
             parts = (
                 (entry,)
-                if "," not in entry or Path(entry).expanduser().exists()
+                if "," not in entry or safe_expanduser(entry).exists()
                 else entry.split(",")
             )
             for part in parts:
@@ -227,21 +230,26 @@ class Config:
     output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")
     # Shared reusable cache directory across branches and sessions (repos, builds, environments).
     cache_dir: Annotated[Path, arg(name="cache-dir", prefix_name=False)] = Path("./cache")
-    # Start or resume a session in the background, or run `forersi check` headlessly without opening the TUI.
+    # Start or resume a session in the background (also accepted as a no-op on `forersi check`).
     detach: Annotated[bool, arg(prefix_name=False)] = False
     # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
     static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
     # Exit with status 0 instead of 3 when Layer-2 walkthrough reports RISK without BLOCKED (`forersi check` only).
     allow_risk: Annotated[bool, arg(name="allow-risk", prefix_name=False)] = False
-    # Wall-clock timeout in seconds for the Layer-2 cognitive walkthrough (`forersi check` only).
+    # Active runtime budget in seconds (`run` / `resume`) or Layer-2 cognitive walkthrough timeout (`forersi check`).
     timeout: Annotated[
         float | None,
         arg(name="timeout", metavar="SECONDS", prefix_name=False, help_behavior_hint=""),
     ] = None
-    # Maximum estimated model spend in USD for the Layer-2 cognitive walkthrough (`forersi check` on `pi` only).
+    # Maximum estimated model spend in USD (`run` / `resume` `cost_budget`, or Layer-2 walkthrough cap for `forersi check`).
     budget: Annotated[
         float | None,
         arg(name="budget", metavar="USD", prefix_name=False, help_behavior_hint=""),
+    ] = None
+    # Operator-only spend pause threshold in USD for segmented review (`run` / `resume` only; invisible to agents).
+    pause_after_cost: Annotated[
+        float | None,
+        arg(name="pause-after-cost", metavar="USD", prefix_name=False, help_behavior_hint=""),
     ] = None
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)

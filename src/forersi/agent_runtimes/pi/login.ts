@@ -9,8 +9,6 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 
-const PREFERRED_PROVIDERS = ["radius", "openrouter"];
-
 type ProviderChoice = {
   id: string;
   name: string;
@@ -91,7 +89,6 @@ export default function selectPiLogin(pi: ExtensionAPI): void {
 
 function collectLoginProviders(context: ExtensionContext, requestedProvider?: string): ProviderChoice[] {
   const ids = new Set<string>(context.modelRegistry.getAll().map(model => model.provider));
-  ids.add("radius");
   const options: ProviderChoice[] = [];
   for (const id of ids) {
     if (requestedProvider && id !== requestedProvider) continue;
@@ -113,14 +110,5 @@ function collectLoginProviders(context: ExtensionContext, requestedProvider?: st
       });
     }
   }
-  return options.sort(compareProviders);
-}
-
-function compareProviders(left: ProviderChoice, right: ProviderChoice): number {
-  const leftRank = PREFERRED_PROVIDERS.indexOf(left.id);
-  const rightRank = PREFERRED_PROVIDERS.indexOf(right.id);
-  const normalizedLeft = leftRank === -1 ? PREFERRED_PROVIDERS.length : leftRank;
-  const normalizedRight = rightRank === -1 ? PREFERRED_PROVIDERS.length : rightRank;
-  if (normalizedLeft !== normalizedRight) return normalizedLeft - normalizedRight;
-  return left.name.localeCompare(right.name);
+  return options.sort((left, right) => left.name.localeCompare(right.name));
 }

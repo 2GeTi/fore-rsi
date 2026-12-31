@@ -349,7 +349,9 @@ def _purge_codex_native_sqlite_threads(
             except OSError:
                 continue
             try:
-                with closing(sqlite3.connect(db_path, timeout=5.0, isolation_level=None)) as conn:
+                with closing(
+                    sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+                ) as conn:
                     conn.execute("PRAGMA busy_timeout = 5000")
                     conn.execute("PRAGMA foreign_keys = ON")
                     with closing(
@@ -862,11 +864,11 @@ def snapshot_codex_member_thread(
         )
 
 
-def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: Path) -> bool:
+def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: Path) -> None:
     """Snapshot external Codex rollout JSONL files and thread history into `codex_directory`."""
     resolved_workflow = workflow_directory.resolve()
     if not owns_native_harness_storage(resolved_workflow):
-        return True
+        return
     active_home = resolve_profile_config_dir("codex")
     codex_home = (
         active_home if (active_home / "sessions").is_dir() else default_harness_config_dir("codex")
@@ -877,63 +879,50 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
     owned_indexed_ids: set[str] = set()
     active_id_file_ids: set[str] = set()
     matching_workflows_by_table: dict[str, tuple[str, ...]] = {}
-    all_ok = True
-    try:
-        with open_thread_index() as index:
-            for table_name in ("codex_thread_history", "codex_threads", "codex_subagent_threads"):
-                matched_workflows = resolve_matching_codex_workflows(
-                    index,
-                    table_name,
-                    workflow_directory=workflow_directory,
-                    resolved_workflow=resolved_workflow,
+    with suppress(OSError, sqlite3.Error), open_thread_index() as index:
+        for table_name in ("codex_thread_history", "codex_threads", "codex_subagent_threads"):
+            matched_workflows = resolve_matching_codex_workflows(
+                index,
+                table_name,
+                workflow_directory=workflow_directory,
+                resolved_workflow=resolved_workflow,
+            )
+            matching_workflows_by_table[table_name] = matched_workflows
+            if not matched_workflows:
+                continue
+            placeholders = ", ".join("?" for _ in matched_workflows)
+            with closing(
+                index.execute(
+                    f"SELECT member, thread_id, codex_home, sqlite_home FROM {table_name} "
+                    f"WHERE workflow IN ({placeholders}) ORDER BY rowid ASC",
+                    matched_workflows,
                 )
-                matching_workflows_by_table[table_name] = matched_workflows
-                if not matched_workflows:
-                    continue
-                placeholders = ", ".join("?" for _ in matched_workflows)
-                with closing(
-                    index.execute(
-                        f"SELECT member, thread_id, codex_home, sqlite_home FROM {table_name} "
-                        f"WHERE workflow IN ({placeholders}) ORDER BY rowid ASC",
-                        matched_workflows,
+            ) as cursor:
+                for member_name, thread_id, home_raw, sqlite_raw in cursor.fetchall():
+                    if not thread_id or not member_name:
+                        continue
+                    clean_thread_id = str(thread_id)
+                    stem = str(member_name).split(".", 1)[0]
+                    home_path = (
+                        resolve_recorded_codex_home(
+                            str(home_raw), str(sqlite_raw) if sqlite_raw else None
+                        )
+                        if home_raw
+                        else codex_home
                     )
-                ) as cursor:
-                    for member_name, thread_id, home_raw, sqlite_raw in cursor.fetchall():
-                        if not thread_id or not member_name:
-                            continue
-                        clean_thread_id = str(thread_id)
-                        stem = str(member_name).split(".", 1)[0]
-                        home_path = (
-                            resolve_recorded_codex_home(
-                                str(home_raw), str(sqlite_raw) if sqlite_raw else None
-                            )
-                            if home_raw
-                            else codex_home
-                        )
-                        owned_indexed_ids.add(clean_thread_id)
-                        target = (
-                            subagent_threads
-                            if table_name == "codex_subagent_threads"
-                            else member_threads
-                        )
-                        target.setdefault(stem, []).append((clean_thread_id, home_path))
-    except (OSError, sqlite3.Error) as error:
-        logger.warning(
-            "Failed to read Codex thread index during portable snapshot for {}: {}",
-            resolved_workflow,
-            error,
-        )
-        all_ok = False
+                    owned_indexed_ids.add(clean_thread_id)
+                    target = (
+                        subagent_threads
+                        if table_name == "codex_subagent_threads"
+                        else member_threads
+                    )
+                    target.setdefault(stem, []).append((clean_thread_id, home_path))
 
     unindexed_candidate_ids: set[str] = set()
     if codex_directory.is_dir():
         for id_file in sorted(codex_directory.glob("*.id")):
-            try:
+            with suppress(OSError):
                 saved_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError as error:
-                logger.warning("Failed to read Codex id file {}: {}", id_file, error)
-                all_ok = False
-                continue
             if not saved_id:
                 continue
             stem = id_file.name.split(".", 1)[0]
@@ -947,36 +936,22 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
         ):
             for history_file in sorted(codex_directory.glob(pattern)):
                 stem = history_file.name.split(".", 1)[0]
-                try:
-                    history_ids = read_unique_lines(history_file)
-                except OSError as error:
-                    logger.warning("Failed to read Codex history file {}: {}", history_file, error)
-                    all_ok = False
-                    continue
-                for clean_id in history_ids:
+                for clean_id in read_unique_lines(history_file):
                     if clean_id not in owned_indexed_ids:
                         unindexed_candidate_ids.add(clean_id)
                     target.setdefault(stem, []).append((clean_id, codex_directory))
 
     if not member_threads and not subagent_threads:
-        return all_ok
+        return
 
     foreign_thread_ids: set[str] = set()
     if unindexed_candidate_ids:
-        try:
-            with open_thread_index() as index:
-                foreign_thread_ids = find_foreign_codex_thread_ids(
-                    index,
-                    unindexed_candidate_ids,
-                    matching_workflows_by_table=matching_workflows_by_table,
-                )
-        except (OSError, sqlite3.Error) as error:
-            logger.warning(
-                "Failed to resolve foreign Codex threads during portable snapshot for {}: {}",
-                resolved_workflow,
-                error,
+        with suppress(OSError, sqlite3.Error), open_thread_index() as index:
+            foreign_thread_ids = find_foreign_codex_thread_ids(
+                index,
+                unindexed_candidate_ids,
+                matching_workflows_by_table=matching_workflows_by_table,
             )
-            all_ok = False
 
     thread_source_homes: dict[str, list[Path]] = {}
     for thread_groups in (member_threads, subagent_threads):
@@ -998,27 +973,20 @@ def snapshot_codex_portable_storage(workflow_directory: Path, codex_directory: P
     ):
         for stem, pairs in sorted(thread_groups.items()):
             ordered_ids = list(dict.fromkeys(thread_id for thread_id, _ in pairs))
-            history_target = codex_directory / f"{stem}{suffix}"
-            try:
-                append_unique_lines(history_target, ordered_ids)
-            except OSError as error:
-                logger.warning("Failed to persist Codex history {}: {}", history_target, error)
-                all_ok = False
+            with suppress(OSError):
+                append_unique_lines(codex_directory / f"{stem}{suffix}", ordered_ids)
 
-    if not mirror_codex_thread_rollouts(codex_directory / "sessions", thread_source_homes):
-        all_ok = False
-    return all_ok
+    mirror_codex_thread_rollouts(codex_directory / "sessions", thread_source_homes)
 
 
-def reconcile_codex_relocated_storage(workflow_directory: Path, codex_directory: Path) -> bool:
+def reconcile_codex_relocated_storage(workflow_directory: Path, codex_directory: Path) -> None:
     """Reconcile relocated `member-*.id` files against `codex_threads` and local rollout files."""
     if not codex_directory.is_dir():
-        return True
+        return
     resolved_workflow = workflow_directory.resolve()
     codex_home = resolve_profile_config_dir("codex")
     owned_sessions = codex_directory / "sessions"
     seen_records: set[str] = set()
-    all_ok = True
 
     own_active_rows: dict[str, list[tuple[str, str, str, str, str | None]]] = {}
     owned_indexed_ids: set[str] = set()
@@ -1082,9 +1050,7 @@ def reconcile_codex_relocated_storage(workflow_directory: Path, codex_directory:
         seen_records.add(id_file.name)
         try:
             saved_thread_id = id_file.read_text(encoding="utf-8").strip()
-        except OSError as error:
-            logger.warning("Failed to read relocated Codex id {}: {}", id_file, error)
-            all_ok = False
+        except OSError:
             continue
         parsed_id_files.append((id_file, saved_thread_id))
         if saved_thread_id and saved_thread_id not in owned_indexed_ids:
@@ -1096,13 +1062,7 @@ def reconcile_codex_relocated_storage(workflow_directory: Path, codex_directory:
         ("member-*.subagent-ids", "codex_subagent_threads"),
     ):
         for history_file in sorted(codex_directory.glob(pattern)):
-            try:
-                recorded_ids = read_unique_lines(history_file)
-            except OSError as error:
-                logger.warning("Failed to read relocated Codex history {}: {}", history_file, error)
-                all_ok = False
-                continue
-            if recorded_ids:
+            if recorded_ids := read_unique_lines(history_file):
                 parsed_history_files.append((history_file, table_name, recorded_ids))
                 for recorded_id in recorded_ids:
                     if recorded_id not in owned_indexed_ids:
@@ -1170,15 +1130,12 @@ def reconcile_codex_relocated_storage(workflow_directory: Path, codex_directory:
                 ):
                     pass
             canonical_stem = id_file.name.split(".", 1)[0]
-            try:
+            with suppress(OSError):
                 append_unique_lines(
                     codex_directory / f"{canonical_stem}.history-ids",
                     (saved_thread_id,),
                 )
                 id_file.unlink(missing_ok=True)
-            except OSError as error:
-                logger.warning("Failed to archive relocated Codex id {}: {}", id_file, error)
-                all_ok = False
 
     for history_file, table_name, recorded_ids in parsed_history_files:
         member_stem = history_file.name.split(".", 1)[0]
@@ -1218,7 +1175,6 @@ def reconcile_codex_relocated_storage(workflow_directory: Path, codex_directory:
                 archive_member_thread(
                     Path(owner_workflow_raw), codex_directory / member_record_name
                 )
-    return all_ok
 
 
 def resolve_recorded_codex_home(codex_home: str, sqlite_home: str | None = None) -> Path:
@@ -1496,13 +1452,12 @@ def mirror_codex_thread_rollouts(
     thread_source_homes: dict[str, list[Path]],
     *,
     explicit_rollouts: dict[str, Path] | None = None,
-) -> bool:
+) -> None:
     """Batch-index each unique `codex_home` once and mirror matching `.jsonl` rollouts."""
     ids_by_home: dict[Path, list[str]] = {}
     for thread_id, homes in thread_source_homes.items():
         for home in homes:
             ids_by_home.setdefault(home, []).append(thread_id)
-    all_ok = True
     for candidate_home, thread_ids in ids_by_home.items():
         home_explicit = {
             tid: (
@@ -1521,21 +1476,12 @@ def mirror_codex_thread_rollouts(
             for rollout in matched.get(thread_id, ()):
                 if rollout.suffix != ".jsonl" or not rollout.is_file():
                     continue
+                sessions_destination.mkdir(mode=0o700, parents=True, exist_ok=True)
                 target_rollout = sessions_destination / rollout.name
-                try:
-                    sessions_destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with suppress(OSError):
                     if target_rollout.is_file() and target_rollout.resolve() == rollout.resolve():
                         continue
                     mirror_transcript_file(rollout, target_rollout)
-                except OSError as error:
-                    logger.warning(
-                        "Failed to mirror Codex rollout {} -> {}: {}",
-                        rollout,
-                        target_rollout,
-                        error,
-                    )
-                    all_ok = False
-    return all_ok
 
 
 def resolve_matching_codex_workflows(

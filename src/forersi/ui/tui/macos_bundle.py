@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""macOS `ForeRSI.app` Ghostty bundle wrapper, Dock icon lookup, and `Terminal.app` theme probing."""
+"""macOS `ForeRSI.app` Ghostty bundle wrapper, Dock icon lookup, and `Terminal.app` plist probing."""
 
 from __future__ import annotations
 
@@ -22,6 +22,10 @@ __all__ = [
     "ghostty_configured_keys",
     "resolve_forersi_macos_icon",
 ]
+
+_LIGHT_TERMINAL_PROFILES = frozenset(
+    {"basic", "novel", "ocean", "grass", "man page", "red sands", "clear light"}
+)
 
 
 def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = None) -> Path:
@@ -53,69 +57,60 @@ def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = Non
     try:
         bundle_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.rmtree(tmp_bundle, ignore_errors=True)
-        clone_res = subprocess.run(
-            ["cp", "-cR", str(ghostty_app), str(tmp_bundle)],
-            capture_output=True,
-            check=False,
-        )
-        if clone_res.returncode != 0:
+        if (
+            subprocess.run(
+                ["cp", "-cR", str(ghostty_app), str(tmp_bundle)], capture_output=True, check=False
+            ).returncode
+            != 0
+        ):
             shutil.rmtree(tmp_bundle, ignore_errors=True)
             subprocess.run(
-                ["cp", "-R", str(ghostty_app), str(tmp_bundle)],
-                capture_output=True,
-                check=True,
+                ["cp", "-R", str(ghostty_app), str(tmp_bundle)], capture_output=True, check=True
             )
 
-        tmp_info_path = tmp_bundle / "Contents" / "Info.plist"
-        plist_data = plistlib.loads(tmp_info_path.read_bytes())
+        tmp_info = tmp_bundle / "Contents" / "Info.plist"
+        plist_data = plistlib.loads(tmp_info.read_bytes())
         if not isinstance(plist_data, dict):
             shutil.rmtree(tmp_bundle, ignore_errors=True)
             return ghostty_app
-        plist_data["CFBundleName"] = "ForeRSI"
-        plist_data["CFBundleDisplayName"] = "ForeRSI"
+        plist_data["CFBundleName"] = plist_data["CFBundleDisplayName"] = "ForeRSI"
 
         if resolved_icon is not None:
             with tempfile.TemporaryDirectory() as td:
                 iconset = Path(td) / "ForeRSI.iconset"
                 iconset.mkdir()
                 for sz in (16, 32, 128, 256, 512):
-                    subprocess.run(
-                        [
-                            "sips",
-                            "-z",
-                            str(sz),
-                            str(sz),
-                            str(resolved_icon),
-                            "--out",
-                            str(iconset / f"icon_{sz}x{sz}.png"),
-                        ],
-                        check=True,
-                        capture_output=True,
-                    )
-                    sz2 = sz * 2
-                    subprocess.run(
-                        [
-                            "sips",
-                            "-z",
-                            str(sz2),
-                            str(sz2),
-                            str(resolved_icon),
-                            "--out",
-                            str(iconset / f"icon_{sz}x{sz}@2x.png"),
-                        ],
-                        check=True,
-                        capture_output=True,
-                    )
-                icns_out = tmp_bundle / "Contents" / "Resources" / "ForeRSI.icns"
+                    for mult, suf in ((1, ""), (2, "@2x")):
+                        px = str(sz * mult)
+                        subprocess.run(
+                            [
+                                "sips",
+                                "-z",
+                                px,
+                                px,
+                                str(resolved_icon),
+                                "--out",
+                                str(iconset / f"icon_{sz}x{sz}{suf}.png"),
+                            ],
+                            check=True,
+                            capture_output=True,
+                        )
                 subprocess.run(
-                    ["iconutil", "-c", "icns", str(iconset), "-o", str(icns_out)],
+                    [
+                        "iconutil",
+                        "-c",
+                        "icns",
+                        str(iconset),
+                        "-o",
+                        str(tmp_bundle / "Contents" / "Resources" / "ForeRSI.icns"),
+                    ],
                     check=True,
                     capture_output=True,
                 )
             plist_data["CFBundleIconFile"] = "ForeRSI"
             plist_data.pop("CFBundleIconName", None)
 
-        tmp_info_path.write_bytes(plistlib.dumps(plist_data))
+        tmp_info.write_bytes(plistlib.dumps(plist_data))
         (tmp_bundle / "Contents" / ".forersi-stamp").write_text(stamp, encoding="utf-8")
         subprocess.run(["xattr", "-cr", str(tmp_bundle)], check=False, capture_output=True)
         subprocess.run(
@@ -132,52 +127,57 @@ def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = Non
 
 
 def resolve_forersi_macos_icon() -> Path | None:
-    """Locate the ForeRSI macOS Dock icon PNG from user config or packaged TUI assets."""
-    user_override = user_config_dir() / "forersi-macos-icon.png"
-    if user_override.is_file():
-        return user_override
-    packaged = Path(__file__).resolve().parent / "assets" / "forersi-macos-icon.png"
-    if packaged.is_file():
-        return packaged
+    for cand in (
+        user_config_dir() / "forersi-macos-icon.png",
+        Path(__file__).resolve().parent / "assets" / "forersi-macos-icon.png",
+    ):
+        if cand.is_file():
+            return cand
     return None
 
 
 def ghostty_configured_keys() -> frozenset[str]:
-    """Return the set of explicitly configured keys in the user's Ghostty config files."""
     app_support = Path.home() / "Library" / "Application Support" / "com.mitchellh.ghostty"
     xdg_ghostty = Path.home() / ".config" / "ghostty"
-    candidates = (
+    keys: set[str] = set()
+    for path in (
         app_support / "config.ghostty",
         app_support / "config",
         xdg_ghostty / "config.ghostty",
         xdg_ghostty / "config",
-    )
-    keys: set[str] = set()
-    for path in candidates:
+    ):
         if not path.is_file():
             continue
         try:
-            for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                stripped = raw_line.strip()
-                if not stripped or stripped.startswith("#") or "=" not in stripped:
+            for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
                     continue
-                key, val = stripped.split("=", 1)
-                if key.strip() and val.strip():
-                    keys.add(key.strip())
+                k, v = line.split("=", 1)
+                if k.strip() and v.strip():
+                    keys.add(k.strip())
         except OSError:
             continue
     return frozenset(keys)
 
 
-def apple_terminal_font_size() -> float | None:
-    """Read the default font point size from `com.apple.Terminal.plist` (`Basic` is `11.0`)."""
+def _read_apple_terminal_plist() -> dict[str, object] | None:
     plist_path = Path.home() / "Library" / "Preferences" / "com.apple.Terminal.plist"
     if not plist_path.is_file():
         return None
     try:
         data = plistlib.loads(plist_path.read_bytes())
-        if not isinstance(data, dict):
-            return None
+        return data if isinstance(data, dict) else None
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return None
+
+
+def apple_terminal_font_size() -> float | None:
+    """Read the default font point size from `com.apple.Terminal.plist` (`Basic` is `11.0`)."""
+    data = _read_apple_terminal_plist()
+    if data is None:
+        return None
+    try:
         prof_name = str(data.get("Default Window Settings") or "Basic")
         settings = data.get("Window Settings")
         prof = settings.get(prof_name) if isinstance(settings, dict) else None
@@ -188,42 +188,36 @@ def apple_terminal_font_size() -> float | None:
         objs = archived.get("$objects") if isinstance(archived, dict) else None
         if isinstance(objs, list):
             for obj in objs:
-                if isinstance(obj, dict) and isinstance(obj.get("NSSize"), int | float):
-                    size = float(obj["NSSize"])
-                    if 8.0 <= size <= 28.0:
-                        return size
+                if isinstance(obj, dict):
+                    raw_sz = obj.get("NSSize")
+                    if (
+                        isinstance(raw_sz, (int, float))
+                        and not isinstance(raw_sz, bool)
+                        and 8.0 <= float(raw_sz) <= 28.0
+                    ):
+                        return float(raw_sz)
     except (OSError, plistlib.InvalidFileException, ValueError, TypeError, KeyError):
         return None
     return None
 
 
 def calling_terminal_is_light(
-    term_program: str = "Apple_Terminal",
-    *,
-    environ: Mapping[str, str] | None = None,
+    term_program: str = "Apple_Terminal", *, environ: Mapping[str, str] | None = None
 ) -> bool:
-    """Detect whether the calling terminal uses a light background palette."""
+    """Detect whether the calling terminal uses a light background palette without spawning `defaults`."""
     env = os.environ if environ is None else environ
     colorfgbg = env.get("COLORFGBG", "").strip()
     if ";" in colorfgbg:
-        bg_code = colorfgbg.rsplit(";", 1)[-1].strip()
-        if bg_code in ("7", "15"):
+        bg = colorfgbg.rsplit(";", 1)[-1].strip()
+        if bg in ("7", "15"):
             return True
-        if bg_code in ("0", "8"):
+        if bg in ("0", "8"):
             return False
     if term_program != "Apple_Terminal":
         return False
-    try:
-        proc = subprocess.run(
-            ["defaults", "read", "com.apple.Terminal", "Default Window Settings"],
-            capture_output=True,
-            text=True,
-            timeout=1.0,
-            check=False,
-        )
-        profile = proc.stdout.strip().lower()
-        if profile in ("basic", "novel", "ocean", "grass", "man page", "red sands", "clear light"):
-            return True
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return False
+    data = _read_apple_terminal_plist()
+    if data is None:
+        return False
+    return (
+        str(data.get("Default Window Settings") or "").strip().lower() in _LIGHT_TERMINAL_PROFILES
+    )

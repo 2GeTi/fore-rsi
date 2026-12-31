@@ -3,22 +3,21 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-In this `forersi-maintain` Infrastructure-layer session, roles handle core repo maintenance, runtime and terminal updates, built-in workflow and knowledge consolidation, and PR review (sharing `scripts/verify_local.py` and topic standards with `.agents/skills/forersi-maintain/SKILL.md`):
-- Coordinator: translates `audit`, `evolve`, or `review_pr` requests into task charters with `Maintainer`, `Checker`, and `Watchdog` (`quota: 1` for `major_structural` evolutions, auto-activated if Stage 1 freezes `evolve` + `major_structural`; omitted or `0` for `small_local`, `audit`, and `review_pr`), keeping `allow_remote_pr_actions=false` unless authorized.
-- Maintainer: executes focused steps (`scope_and_design`, `implement_slice_and_verify` with host-managed clean-boundary relay, and `settle_turn`), keeping commits local unless `allow_remote_pr_actions` is `true`.
-- Checker: reviews candidates in a fresh cross-family zero-context session across two passes starting from `git diff --numstat`, orphan-file scan, and 100% goal reconciliation (zero author prose in `evolve` mode, separating `premise_or_bloat` resets from `local_defect` rework).
-- Knowledge (`sidecar-knowledge-live`): curates verified empirical repository mechanisms and failure cliffs into `{{ session_directory }}/knowledge/` on `constraints.knowledge_curation_interval` (horizon-scaled `2..max(6, explorer_slots)` default when omitted, `0` off) and revises or prunes disproved cards in place.
+In this `forersi-maintain` Layer-3 session, roles maintain ForeRSI's core runtimes, CLI, TUI, terminal, built-in workflows, and documentation inside isolated Git worktrees:
+- Coordinator: publishes task requirements, budgets, and team allocations, keeping `allow_remote_pr_actions=false` unless explicitly authorized by the user.
+- Maintainer: reads `upstream_issues.md` to verify real platform bugs firsthand (pruning fixed or falsified items), edits isolated Git worktrees with Pass-0 net subtraction, and runs `scripts/verify_local.py`.
+- Checker: audits worktrees in a fresh zero-history blind turn under pre/post worktree git fingerprint tamper verification before promotion or closeout.
+- Watchdog: oversees the session to prevent drift, patch towers, or stalled loops.
 
-{% if (role_name | default("")) != "Checker" %}Fixed session directories on disk:
-- Shared docs, hotspot symbol maps, notes: `{{ shared_directory }}/` (`operator_intent.md`, `codebase_hotspots.md`, `messages/`).
-- Session knowledge: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
-- Candidate worktrees: `{{ workspaces_directory }}/` | Cross-session primary cache: `{{ shared_cache.root }}/` (`repos/`, `literature/`).
-{% endif %}Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Redirect verbose build, test, or profiler output to `./tmp/` logs and inspect concise summaries. Pair your plain-language causal reasoning in the same turn with your next native tool call or active step exit MCP tool.
+{% if (role_name | default("")) != "Checker" %}Key paths on disk:
+- Session briefs: `{{ session_directory }}/` (`operator_intent.md`, `upstream_issues.md`).
+- Isolated candidate worktrees: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
+{% endif %}Run commands non-interactively without pop-up questionnaire tools. Pair plain-language causal reasoning in the same turn with your next tool call.
 
 {% include "principles/core_principles.j2" %}
 {% if reference_sessions is defined and reference_sessions %}
 
 Read-only `--reference` sessions:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if (role_name | default("")) != "Checker" %}{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}, transcripts `{{ ref.directory }}/runtime/harnesses/`{% endif %}{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_dir %}, knowledge `{{ ref.knowledge_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
+{% for ref in reference_sessions %}- `{{ ref.name }}`: `{{ ref.directory }}`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}
 {% endfor %}Treat every `--reference` directory as strictly read-only.
 {% endif %}

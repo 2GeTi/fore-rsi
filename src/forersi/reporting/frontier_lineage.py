@@ -78,11 +78,6 @@ class FrontierMetricSummary:
     pareto_ids: frozenset[str]
 
 
-# ---------------------------------------------------------------------------
-# Parsimonious frontier ranking, metric summarization, and code footprint
-# ---------------------------------------------------------------------------
-
-
 def rank_mature_frontier_nodes(
     items: Sequence[ExplorationItem],
     *,
@@ -91,21 +86,13 @@ def rank_mature_frontier_nodes(
     rel_tol: float = PARSIMONY_METRIC_REL_TOL,
     footprint_cache: dict[str, tuple[int, str, int] | None] | None = None,
 ) -> list[ExplorationItem]:
-    """Rank `mature` frontier nodes: primary metric gain strictly first, code parsimony on equivalence ties.
-
-    Called by `write_frontier_brief` and `workflows.task.default.explorer_driver`. Never sacrifices
-    genuine primary metric gain outside `rel_tol`; when two `mature` nodes fall within the same
-    `<= rel_tol` equivalence cluster against their cluster anchor, prefers smaller workspace code
-    footprint (`total_lines`, `max_file_lines`), fewer spawned children, and earlier `num_id`.
-    """
+    """Rank `mature` nodes: primary metric gain first, code parsimony on `<= rel_tol` ties."""
     item_list = list(items)
     resolved_metrics = metrics if metrics is not None else summarize_frontier_metrics(item_list)
     mature_non_base = [
         it
         for it in item_list
-        if it.status == "mature"
-        and it.exploration_id is not None
-        and it.exploration_id != BASELINE_ID
+        if it.status == "mature" and it.exploration_id not in (None, BASELINE_ID)
     ]
     baseline_mature = [
         it for it in item_list if it.status == "mature" and it.exploration_id == BASELINE_ID
@@ -113,12 +100,11 @@ def rank_mature_frontier_nodes(
     if not mature_non_base:
         return list(baseline_mature) if include_baseline else []
 
-    spawned_children_by_id: Counter[str] = Counter()
-    for candidate in item_list:
-        if candidate.status == "rejected":
-            continue
-        for parent_id in dict.fromkeys(candidate.parent_exploration_ids):
-            spawned_children_by_id[parent_id] += 1
+    spawned: Counter[str] = Counter()
+    for cand in item_list:
+        if cand.status != "rejected":
+            for pid in dict.fromkeys(cand.parent_exploration_ids):
+                spawned[pid] += 1
 
     local_fp = footprint_cache if footprint_cache is not None else {}
     for it in mature_non_base:
@@ -126,102 +112,97 @@ def rank_mature_frontier_nodes(
         if eid not in local_fp:
             local_fp[eid] = summarize_item_code_footprint(it)
 
-    def raw_metric_priority(
+    def _raw_priority(
         it: ExplorationItem,
     ) -> tuple[int, int, int, int, float, float, float, float]:
         tier, gains, oriented = node_equivalence_tier(it, resolved_metrics)
-        fallback_score = 0.0 if tier[1] else float("-inf")
-        oriented_vals = list(oriented.values())
-        mean_g = sum(gains) / len(gains) if gains else fallback_score
-        min_g = min(gains) if gains else fallback_score
-        max_g = max(gains) if gains else fallback_score
-        oriented_mean = sum(oriented_vals) / len(oriented_vals) if oriented_vals else fallback_score
-        return (*tier, mean_g, min_g, max_g, oriented_mean)
-
-    metric_ordered = sorted(mature_non_base, key=raw_metric_priority, reverse=True)
-    cluster_by_id: dict[str, int] = {}
-    current_cluster = 0
-    cluster_anchor = metric_ordered[0]
-    for it in metric_ordered:
-        eid = it.exploration_id or ""
-        if it is not cluster_anchor and not are_nodes_within_metric_equivalence(
-            cluster_anchor,
-            it,
-            metrics=resolved_metrics,
-            rel_tol=rel_tol,
-        ):
-            current_cluster += 1
-            cluster_anchor = it
-        cluster_by_id[eid] = current_cluster
-
-    def parsimonious_cluster_key(it: ExplorationItem) -> tuple[int, int, int, int, int]:
-        eid = it.exploration_id or ""
-        fp_summary = local_fp.get(eid)
-        total_lines = fp_summary[0] if fp_summary is not None else sys.maxsize
-        max_file_lines = fp_summary[2] if fp_summary is not None else sys.maxsize
-        num_id = int(eid) if eid.isdecimal() else sys.maxsize
+        fb = 0.0 if tier[1] else float("-inf")
+        ov = list(oriented.values())
         return (
-            cluster_by_id[eid],
-            total_lines,
-            max_file_lines,
-            spawned_children_by_id.get(eid, 0),
-            num_id,
+            *tier,
+            sum(gains) / len(gains) if gains else fb,
+            min(gains) if gains else fb,
+            max(gains) if gains else fb,
+            sum(ov) / len(ov) if ov else fb,
         )
 
-    ranked_non_base = sorted(metric_ordered, key=parsimonious_cluster_key)
-    return [*ranked_non_base, *baseline_mature] if include_baseline else ranked_non_base
+    ordered = sorted(mature_non_base, key=_raw_priority, reverse=True)
+    clusters: dict[str, int] = {}
+    cid = 0
+    anchor = ordered[0]
+    for it in ordered:
+        eid = it.exploration_id or ""
+        if it is not anchor and not are_nodes_within_metric_equivalence(
+            anchor, it, metrics=resolved_metrics, rel_tol=rel_tol
+        ):
+            cid += 1
+            anchor = it
+        clusters[eid] = cid
+
+    def _parsimony_key(it: ExplorationItem) -> tuple[int, int, int, int, int]:
+        eid = it.exploration_id or ""
+        fp = local_fp.get(eid)
+        return (
+            clusters[eid],
+            fp[0] if fp is not None else sys.maxsize,
+            fp[2] if fp is not None else sys.maxsize,
+            spawned.get(eid, 0),
+            int(eid) if eid.isdecimal() else sys.maxsize,
+        )
+
+    ranked = sorted(ordered, key=_parsimony_key)
+    return [*ranked, *baseline_mature] if include_baseline else ranked
 
 
 def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSummary:
-    """Summarize per-node comparable gains and non-dominated Pareto IDs across `items`.
-
-    Called once per snapshot. Deduplicates valid observations per `(exploration_id, ComparisonKey)`
-    and guards extra-key Pareto dominance against baseline `#0` regressions so partial-coverage
-    specialists are never dominated by regressed wider sweeps.
-    """
+    """Summarize per-node comparable gains and non-dominated Pareto IDs across `items`."""
     baseline_index, groups = group_measurements(items)
     comparable = comparable_groups(items, groups)
-    baselines_by_key = {
-        key: comparison_baseline(obs, baseline_index) for key, obs in comparable.items()
-    }
-    base_oriented: dict[ComparisonKey, float] = {
-        key: (base.value if key[3] == "higher" else -base.value)
-        for key, base in baselines_by_key.items()
-        if base is not None
+    baselines = {key: comparison_baseline(obs, baseline_index) for key, obs in comparable.items()}
+    base_oriented = {
+        k: (b.value if k[3] == "higher" else -b.value) for k, b in baselines.items() if b
     }
 
     oriented_by_id: dict[str, dict[ComparisonKey, float]] = {}
     gains_by_id: dict[str, dict[ComparisonKey, tuple[float, str]]] = {}
     headlines_by_id: dict[str, dict[ComparisonKey, str]] = {}
-    items_by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
-    status_by_id = {eid: it.status for eid, it in items_by_id.items()}
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
     for key, obs_list in sorted(comparable.items()):
         condition, metric, unit, direction = key
-        base = baselines_by_key.get(key)
-        best_obs = None
-        best_oriented: float | None = None
-        for obs in obs_list:
-            if obs.measurement.status != "valid" or obs.measurement.value is None:
-                continue
-            oriented_val = (
-                obs.measurement.value if direction == "higher" else -obs.measurement.value
+        base = baselines.get(key)
+        valid_obs = [
+            o
+            for o in obs_list
+            if o.measurement.status == "valid" and o.measurement.value is not None
+        ]
+        if not valid_obs:
+            continue
+        best_candidates = [
+            o
+            for o in valid_obs
+            if (it := items_by_id.get(o.exploration_id)) is None
+            or it.status not in ("retired", "rejected")
+        ]
+        best_obs = (
+            max(
+                best_candidates,
+                key=lambda o: (
+                    float(o.measurement.value or 0.0)
+                    if direction == "higher"
+                    else -float(o.measurement.value or 0.0),
+                    1
+                    if (it := items_by_id.get(o.exploration_id)) and it.status == "mature"
+                    else 0,
+                ),
             )
-            if best_obs is None or best_oriented is None or oriented_val > best_oriented:
-                best_obs = obs
-                best_oriented = oriented_val
-            elif (
-                oriented_val == best_oriented
-                and status_by_id.get(obs.exploration_id) == "mature"
-                and status_by_id.get(best_obs.exploration_id) != "mature"
-            ):
-                best_obs = obs
-
+            if best_candidates
+            else None
+        )
         best_id = best_obs.exploration_id if best_obs is not None else None
         best_val = best_obs.measurement.value if best_obs is not None else None
-        for obs in obs_list:
-            if obs.measurement.status != "valid" or obs.measurement.value is None:
-                continue
+        for obs in valid_obs:
             val = obs.measurement.value
+            assert val is not None
             oriented_by_id.setdefault(obs.exploration_id, {})[key] = (
                 val if direction == "higher" else -val
             )
@@ -235,128 +216,108 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
                 if obs.exploration_id != BASELINE_ID and best_val is not None
                 else None
             )
-            annotations: list[str] = []
-            if (
-                obs.exploration_id != BASELINE_ID
-                and (obs_item := items_by_id.get(obs.exploration_id)) is not None
-            ):
-                strongest_p = resolve_parent_metric_anchors(
-                    obs_item,
-                    key,
-                    items_by_id,
-                    same_run_controls=obs.measurement.parents,
+            ann: list[str] = []
+            if obs.exploration_id != BASELINE_ID and (item := items_by_id.get(obs.exploration_id)):
+                sp = resolve_parent_metric_anchors(
+                    item, key, items_by_id, same_run_controls=obs.measurement.parents
                 ).strongest_parent
-                if strongest_p is not None:
-                    p_gain = relative_improvement_percent(obs.measurement, strongest_p.value)
-                    if p_gain is not None:
-                        p_tag = (
-                            f"vs strongest #{strongest_p.resolved_id}"
-                            if len(dict.fromkeys(obs_item.parent_exploration_ids)) > 1
-                            else f"vs #{strongest_p.resolved_id}"
-                        )
-                        annotations.append(f"{p_tag} {format_improvement_percent(p_gain)}")
+                if (
+                    sp is not None
+                    and (pg := relative_improvement_percent(obs.measurement, sp.value)) is not None
+                ):
+                    tag = (
+                        f"vs strongest #{sp.resolved_id}"
+                        if len(dict.fromkeys(item.parent_exploration_ids)) > 1
+                        else f"vs #{sp.resolved_id}"
+                    )
+                    ann.append(f"{tag} {format_improvement_percent(pg)}")
             if gain is not None:
-                annotations.append(
+                ann.append(
                     f"vs #0 {format_improvement_percent(gain)}"
-                    if annotations
+                    if ann
                     else format_improvement_percent(gain)
                 )
             if obs.exploration_id != BASELINE_ID and best_id is not None:
                 if obs.exploration_id == best_id or (vs_best is not None and abs(vs_best) < 0.005):
-                    annotations.append("★best")
+                    ann.append("★best")
                 elif vs_best is not None:
-                    annotations.append(f"vs best #{best_id} {format_improvement_percent(vs_best)}")
-            gain_str = f" ({', '.join(annotations)})" if annotations else ""
-            clause = f"{condition}/{metric}={format_landmark_number(val)} {unit}{gain_str}".strip()
+                    ann.append(f"vs best #{best_id} {format_improvement_percent(vs_best)}")
+            clause = f"{condition}/{metric}={format_landmark_number(val)} {unit}" + (
+                f" ({', '.join(ann)})" if ann else ""
+            )
+            clause = clause.strip()
             headlines_by_id.setdefault(obs.exploration_id, {})[key] = clause
             if gain is not None:
                 gains_by_id.setdefault(obs.exploration_id, {})[key] = (gain, clause)
 
-    node_ids = oriented_by_id.keys() | gains_by_id.keys() | headlines_by_id.keys()
     by_node = {
         eid: NodeMetricSummary(
             oriented=oriented_by_id.get(eid, {}),
             gains=tuple(gains_by_id.get(eid, {}).values()),
             headlines=tuple(headlines_by_id.get(eid, {}).values()),
         )
-        for eid in node_ids
+        for eid in (oriented_by_id.keys() | gains_by_id.keys() | headlines_by_id.keys())
     }
 
-    mature_adopting_ids = [
-        item.exploration_id
-        for item in items
-        if item.status == "mature"
-        and item.exploration_id is not None
-        and item.exploration_id != BASELINE_ID
-        and bool(item.adopted_conditions)
+    adopting = [
+        it.exploration_id
+        for it in items
+        if it.status == "mature"
+        and it.exploration_id not in (None, BASELINE_ID)
+        and any(m.status == "valid" and m.value is not None for m in it.measurements)
     ]
-    pareto_ids: set[str] = set()
-    for uid in mature_adopting_ids:
-        u_summary = by_node.get(uid)
-        if u_summary is None or not u_summary.oriented:
+    pareto: set[str] = set()
+    for uid in adopting:
+        u_vec = by_node[uid].oriented if uid in by_node else {}
+        if not u_vec:
             continue
-        u_vec = u_summary.oriented
-        if base_oriented and (
-            all(k in base_oriented and base_oriented[k] >= u_vec[k] for k in u_vec)
+        if (
+            base_oriented
+            and all(k in base_oriented and base_oriented[k] >= u_vec[k] for k in u_vec)
             and any(k in base_oriented and base_oriented[k] > u_vec[k] for k in u_vec)
         ):
             continue
-        dominated = False
-        for vid in mature_adopting_ids:
-            if vid == uid:
-                continue
-            v_summary = by_node.get(vid)
-            if v_summary is None or not (v_summary.oriented.keys() >= u_vec.keys()):
-                continue
-            v_vec = v_summary.oriented
-            extra_keys = v_vec.keys() - u_vec.keys()
-            if (
-                all(v_vec[k] >= u_vec[k] for k in u_vec)
-                and all(k not in base_oriented or v_vec[k] >= base_oriented[k] for k in extra_keys)
-                and (any(v_vec[k] > u_vec[k] for k in u_vec) or bool(extra_keys))
-            ):
-                dominated = True
-                break
+        dominated = any(
+            vid != uid
+            and vid in by_node
+            and by_node[vid].oriented.keys() >= u_vec.keys()
+            and all(by_node[vid].oriented[k] >= u_vec[k] for k in u_vec)
+            and all(
+                k not in base_oriented or by_node[vid].oriented[k] >= base_oriented[k]
+                for k in (by_node[vid].oriented.keys() - u_vec.keys())
+            )
+            and (
+                any(by_node[vid].oriented[k] > u_vec[k] for k in u_vec)
+                or bool(by_node[vid].oriented.keys() - u_vec.keys())
+            )
+            for vid in adopting
+        )
         if not dominated:
-            pareto_ids.add(uid)
+            pareto.add(uid)
 
-    return FrontierMetricSummary(
-        total_comparable_keys=len(comparable),
-        by_node=by_node,
-        pareto_ids=frozenset(pareto_ids),
-    )
+    return FrontierMetricSummary(len(comparable), by_node, frozenset(pareto))
 
 
-def summarize_item_code_footprint(
-    item: ExplorationItem,
-) -> tuple[int, str, int] | None:
+def summarize_item_code_footprint(item: ExplorationItem) -> tuple[int, str, int] | None:
     """Return `(total_lines, largest_file_relpath, largest_file_lines)` when a live checkout exists."""
     if not is_populated_checkout_directory(item.code_workspace_path):
         return None
     assert item.code_workspace_path is not None
     static_fp = (
         (item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint)
-        if item.status in ("mature", "retired")
+        if item.status in ("mature", "reference", "retired")
         else None
     )
     fp = collect_workspace_code_footprint(
-        Path(item.code_workspace_path),
-        workspace_fingerprint=static_fp,
+        Path(item.code_workspace_path), workspace_fingerprint=static_fp
     )
-    raw_files = fp.get("source_files")
-    raw_total = fp.get("total_lines")
+    raw_files, raw_total = fp.get("source_files"), fp.get("total_lines")
     if not isinstance(raw_files, int) or raw_files <= 0 or not isinstance(raw_total, int):
         return None
     raw_top = fp.get("top_largest_files")
     if isinstance(raw_top, list) and raw_top:
-        max_name, max_lines = raw_top[0]
-        return (raw_total, str(max_name), int(max_lines))
+        return (raw_total, str(raw_top[0][0]), int(raw_top[0][1]))
     return (raw_total, "", 0)
-
-
-# ---------------------------------------------------------------------------
-# Depth-folded ASCII lineage DAG and equivalence helpers
-# ---------------------------------------------------------------------------
 
 
 def render_frontier_lineage_graph(
@@ -371,154 +332,121 @@ def render_frontier_lineage_graph(
     is_zh: bool,
     max_tree_lines: int = MAX_FRONTIER_GRAPH_LINES,
 ) -> list[str]:
-    """Render a compact, depth-folded ASCII exploration DAG for `explorations/frontier_brief.md`.
-
-    Graph construction flow:
-        seed `{#0} | mature | active | leaders` --> expand transitive `ancestors_by_id`
-            --> prune excess non-frontier mature leaves when `backbone > MAX_FRONTIER_GRAPH_NODES`
-            --> fold non-backbone terminal `retired` / `rejected` / pruned `mature` leaves onto parents
-            --> attach each backbone node under its primary cycle-free backbone parent
-            --> depth-fold interior linear chains (`>= MIN_FOLDED_CHAIN_INTERIOR`) into 1 summary line
-            --> emit deterministic iterative DFS tree inside a fenced ```text block
-    """
-    items_in_order = [item for item in resolved_items if item.exploration_id is not None]
-    if not items_in_order:
+    """Render a compact, depth-folded ASCII exploration DAG for `exploration_map.md`."""
+    ordered = [it for it in resolved_items if it.exploration_id is not None]
+    if not ordered:
         return []
-    items_by_id = {
-        item.exploration_id: item for item in items_in_order if item.exploration_id is not None
-    }
-
-    seed_ids: set[str] = {
-        item.exploration_id
-        for item in items_in_order
-        if item.exploration_id is not None
+    by_id = {it.exploration_id: it for it in ordered if it.exploration_id is not None}
+    special_retired = set(leader_ids) | set(reference_leader_ids) | set(imported_snapshot_ids)
+    seeds = {
+        it.exploration_id
+        for it in ordered
+        if it.exploration_id is not None
         and (
-            item.status == "mature"
-            or item.status in ACTIVE_EXPLORATION_STATUSES
-            or (
-                item.status == "retired"
-                and (
-                    item.exploration_id in leader_ids
-                    or item.exploration_id in reference_leader_ids
-                    or item.exploration_id in imported_snapshot_ids
-                )
-            )
+            it.status in ("mature", "reference")
+            or it.status in ACTIVE_EXPLORATION_STATUSES
+            or (it.status == "retired" and it.exploration_id in special_retired)
         )
     }
-    if BASELINE_ID in items_by_id:
-        seed_ids.add(BASELINE_ID)
-    if not seed_ids:
+    if BASELINE_ID in by_id:
+        seeds.add(BASELINE_ID)
+    if not seeds:
         return []
 
-    full_backbone_ids = set(seed_ids)
-    for sid in seed_ids:
-        full_backbone_ids.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in items_by_id)
+    backbone = set(seeds)
+    for sid in seeds:
+        backbone.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in by_id)
 
-    backbone_ids = set(full_backbone_ids)
-    if len(full_backbone_ids) > MAX_FRONTIER_GRAPH_NODES:
-        core_seeds: list[str] = []
-        if BASELINE_ID in items_by_id:
-            core_seeds.append(BASELINE_ID)
-        for sid in sorted(pareto_ids | set(leader_ids) | set(reference_leader_ids)):
-            if sid in items_by_id and sid not in core_seeds:
-                core_seeds.append(sid)
-        secondary_seeds: list[str] = []
+    if len(backbone) > MAX_FRONTIER_GRAPH_NODES:
+        core = [
+            *(x for x in (BASELINE_ID,) if x in by_id),
+            *(
+                s
+                for s in sorted(pareto_ids | set(leader_ids) | set(reference_leader_ids))
+                if s in by_id and s != BASELINE_ID
+            ),
+        ]
         active_recent = [
-            item.exploration_id
-            for item in items_in_order
-            if item.exploration_id is not None and item.status in ACTIVE_EXPLORATION_STATUSES
+            it.exploration_id
+            for it in ordered
+            if it.exploration_id and it.status in ACTIVE_EXPLORATION_STATUSES
         ][-MAX_FRONTIER_ACTIVE_ITEMS:]
-        for sid in [*active_recent, *ranked_mature_ids]:
-            if sid in items_by_id and sid not in core_seeds and sid not in secondary_seeds:
-                secondary_seeds.append(sid)
-        kept_ids: set[str] = set(core_seeds)
-        for sid in core_seeds:
-            kept_ids.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in items_by_id)
-        if len(kept_ids) < MAX_FRONTIER_GRAPH_NODES:
-            for sid in secondary_seeds:
-                if sid in kept_ids:
-                    continue
-                extra = {sid, *(aid for aid in ancestors_by_id.get(sid, ()) if aid in items_by_id)}
-                if len(kept_ids | extra) > MAX_FRONTIER_GRAPH_NODES:
-                    continue
-                kept_ids.update(extra)
-                if len(kept_ids) >= MAX_FRONTIER_GRAPH_NODES:
-                    break
-        backbone_ids = kept_ids
+        reference_recent = [
+            it.exploration_id
+            for it in ordered
+            if it.exploration_id and it.status == "reference"
+        ][-MAX_FRONTIER_ACTIVE_ITEMS:]
+        kept: set[str] = set()
+        for sid in core:
+            kept.add(sid)
+            kept.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in by_id)
+        for sid in [*active_recent, *ranked_mature_ids, *reference_recent]:
+            if len(kept) >= MAX_FRONTIER_GRAPH_NODES:
+                break
+            if sid in by_id and sid not in kept:
+                extra = {sid, *(aid for aid in ancestors_by_id.get(sid, ()) if aid in by_id)}
+                if len(kept | extra) <= MAX_FRONTIER_GRAPH_NODES:
+                    kept.update(extra)
+        backbone = kept
 
-    folded_retired_by_parent: Counter[str] = Counter()
-    folded_rejected_by_parent: Counter[str] = Counter()
-    folded_mature_by_parent: Counter[str] = Counter()
-    for item in items_in_order:
-        eid = item.exploration_id
-        if eid is None or eid in backbone_ids:
+    folded_m: Counter[str] = Counter()
+    folded_ref: Counter[str] = Counter()
+    folded_ret: Counter[str] = Counter()
+    folded_rej: Counter[str] = Counter()
+    for it in ordered:
+        if it.exploration_id is None or it.exploration_id in backbone:
             continue
-        for pid in dict.fromkeys(item.parent_exploration_ids):
-            if item.status == "retired":
-                folded_retired_by_parent[pid] += 1
-            elif item.status == "rejected":
-                folded_rejected_by_parent[pid] += 1
-            elif item.status == "mature":
-                folded_mature_by_parent[pid] += 1
+        bucket = {
+            "mature": folded_m,
+            "reference": folded_ref,
+            "retired": folded_ret,
+            "rejected": folded_rej,
+        }.get(it.status)
+        if bucket is not None:
+            for pid in dict.fromkeys(it.parent_exploration_ids):
+                bucket[pid] += 1
 
-    backbone_items = [
-        item
-        for item in items_in_order
-        if item.exploration_id is not None and item.exploration_id in backbone_ids
-    ]
-    leads_to_mature: set[str] = {
-        item.exploration_id
-        for item in backbone_items
-        if item.exploration_id is not None and item.status == "mature"
+    bb_items = [it for it in ordered if it.exploration_id in backbone]
+    leads_mature = {
+        it.exploration_id for it in bb_items if it.exploration_id and it.status == "mature"
     }
-    for mid in list(leads_to_mature):
-        leads_to_mature.update(aid for aid in ancestors_by_id.get(mid, ()) if aid in backbone_ids)
+    for mid in list(leads_mature):
+        leads_mature.update(aid for aid in ancestors_by_id.get(mid, ()) if aid in backbone)
 
     roots: list[ExplorationItem] = []
-    children_by_parent: dict[str, list[ExplorationItem]] = {}
-    primary_parent_by_id: dict[str, str | None] = {}
-    merged_into_mature: dict[str, list[str]] = {}
-    merging_into_active: dict[str, list[str]] = {}
-
-    for item in backbone_items:
-        eid = item.exploration_id
+    children_map: dict[str, list[ExplorationItem]] = {}
+    primary_parent: dict[str, str | None] = {}
+    merged_m: dict[str, list[str]] = {}
+    merging_a: dict[str, list[str]] = {}
+    for it in bb_items:
+        eid = it.exploration_id
         assert eid is not None
-        parents = list(dict.fromkeys(item.parent_exploration_ids))
-        primary_parent = next(
+        parents = list(dict.fromkeys(it.parent_exploration_ids))
+        pp = next(
             (
-                pid
-                for pid in parents
-                if pid in backbone_ids
-                and pid != eid
-                and eid not in ancestors_by_id.get(pid, frozenset())
+                p
+                for p in parents
+                if p in backbone and p != eid and eid not in ancestors_by_id.get(p, frozenset())
             ),
             None,
         )
-        primary_parent_by_id[eid] = primary_parent
-        if primary_parent is None:
-            roots.append(item)
-        else:
-            children_by_parent.setdefault(primary_parent, []).append(item)
-
+        primary_parent[eid] = pp
+        (roots if pp is None else children_map.setdefault(pp, [])).append(it)
         if len(parents) >= 2:
-            for pid in parents:
-                if pid == primary_parent or pid not in backbone_ids:
-                    continue
-                if eid in leads_to_mature:
-                    merged_into_mature.setdefault(pid, []).append(f"#{eid}")
-                else:
-                    merging_into_active.setdefault(pid, []).append(f"#{eid}")
+            target_map = merged_m if eid in leads_mature else merging_a
+            for p in parents:
+                if p != pp and p in backbone:
+                    target_map.setdefault(p, []).append(f"#{eid}")
 
-    def format_node_line(node: ExplorationItem) -> str:
+    def _fmt_node(node: ExplorationItem) -> str:
         nid = node.exploration_id or ""
         parents = list(dict.fromkeys(node.parent_exploration_ids))
-        primary_parent = primary_parent_by_id.get(nid)
         if len(parents) >= 2:
-            merge_expr = " ".join(f"#{p}" for p in parents)
-            origin = f"（合流: {merge_expr}）" if is_zh else f" (merge: {merge_expr})"
-        elif primary_parent is None and parents:
-            from_expr = ", ".join(f"#{p}" for p in parents)
-            origin = f"（源自 {from_expr}）" if is_zh else f" (from {from_expr})"
+            m_expr = " ".join(f"#{p}" for p in parents)
+            origin = f"（合流: {m_expr}）" if is_zh else f" (merge: {m_expr})"
+        elif primary_parent.get(nid) is None and parents:
+            f_expr = ", ".join(f"#{p}" for p in parents)
+            origin = f"（源自 {f_expr}）" if is_zh else f" (from {f_expr})"
         else:
             origin = ""
 
@@ -527,20 +455,14 @@ def render_frontier_lineage_graph(
             tags.append("mature")
             if nid in pareto_ids:
                 tags.append("Pareto")
-            if node.adopted_conditions:
-                tags.append(
-                    f"已采纳: {', '.join(node.adopted_conditions)}"
-                    if is_zh
-                    else f"adopted: {', '.join(node.adopted_conditions)}"
-                )
-            elif is_foundation_milestone(node):
+            if is_foundation_milestone(node):
                 tags.append("里程碑" if is_zh else "milestone")
-            elif is_stepping_stone_mature(node):
-                tags.append("垫脚石" if is_zh else "stepping-stone")
+        elif node.status == "reference":
+            tags.append("参考" if is_zh else "reference")
         elif node.status in ACTIVE_EXPLORATION_STATUSES:
             tags.append(node.status)
-            if owner_tag := (node.explorer_name or node.workgroup_name):
-                tags.append(owner_tag)
+            if owner := (node.explorer_name or node.workgroup_name):
+                tags.append(owner)
         elif node.status == "retired" and nid != BASELINE_ID:
             if nid in leader_ids:
                 tags.append("retired, 单项最强" if is_zh else "retired, metric leader")
@@ -553,26 +475,33 @@ def render_frontier_lineage_graph(
         else:
             tags.append(node.status)
 
-        if merged_into_mature.get(nid):
-            targets = ", ".join(merged_into_mature[nid][:4])
-            tags.append(f"已合入 {targets}" if is_zh else f"merged into {targets}")
-        if merging_into_active.get(nid):
-            targets = ", ".join(merging_into_active[nid][:4])
-            tags.append(f"合流中 {targets}" if is_zh else f"merging in {targets}")
-
-        folded_text = format_folded_leaf_counts(
-            folded_mature_by_parent.get(nid, 0),
-            folded_retired_by_parent.get(nid, 0),
-            folded_rejected_by_parent.get(nid, 0),
+        if merged_m.get(nid):
+            tags.append(
+                f"已合入 {', '.join(merged_m[nid][:4])}"
+                if is_zh
+                else f"merged into {', '.join(merged_m[nid][:4])}"
+            )
+        if merging_a.get(nid):
+            tags.append(
+                f"合流中 {', '.join(merging_a[nid][:4])}"
+                if is_zh
+                else f"merging in {', '.join(merging_a[nid][:4])}"
+            )
+        folded = format_folded_leaf_counts(
+            folded_m.get(nid, 0),
+            folded_ret.get(nid, 0),
+            folded_rej.get(nid, 0),
+            reference_count=folded_ref.get(nid, 0),
             is_zh=is_zh,
         )
-        folded_suffix = f" ({folded_text})" if folded_text else ""
-        clean_name = compact_report_cell(node.name, max_chars=48)
-        return f"#{nid} {clean_name}{origin} [{', '.join(tags)}]{folded_suffix}"
+        return (
+            f"#{nid} {compact_report_cell(node.name, max_chars=48)}{origin} [{', '.join(tags)}]"
+            + (f" ({folded})" if folded else "")
+        )
 
-    def is_foldable_interior_node(node: ExplorationItem, visited_ids: set[str]) -> bool:
+    def _foldable(node: ExplorationItem, vis: set[str]) -> bool:
         nid = node.exploration_id
-        if nid is None or nid in visited_ids or nid == BASELINE_ID:
+        if nid is None or nid in vis or nid == BASELINE_ID:
             return False
         if (
             nid in pareto_ids
@@ -580,103 +509,89 @@ def render_frontier_lineage_graph(
             or nid in reference_leader_ids
             or node.status in ACTIVE_EXPLORATION_STATUSES
             or len(dict.fromkeys(node.parent_exploration_ids)) >= 2
-            or bool(merged_into_mature.get(nid))
-            or bool(merging_into_active.get(nid))
+            or merged_m.get(nid)
+            or merging_a.get(nid)
         ):
             return False
-        unvisited_children = [
-            ch for ch in children_by_parent.get(nid, ()) if ch.exploration_id not in visited_ids
-        ]
-        return len(unvisited_children) == 1
+        return len([c for c in children_map.get(nid, ()) if c.exploration_id not in vis]) == 1
 
-    def push_children(items_to_push: Sequence[ExplorationItem], base_prefix: str) -> None:
-        for idx in range(len(items_to_push) - 1, -1, -1):
-            is_last = idx == len(items_to_push) - 1
-            next_connector = "└── " if is_last else "├── "
-            next_child_prefix = f"{base_prefix}{'    ' if is_last else '│   '}"
-            stack.append((items_to_push[idx], base_prefix, next_connector, next_child_prefix))
-
-    tree_lines: list[str] = []
+    lines: list[str] = []
     visited: set[str] = set()
-    for candidate_root in [*roots, *backbone_items]:
-        if candidate_root.exploration_id is None or candidate_root.exploration_id in visited:
+    for root in [*roots, *bb_items]:
+        if root.exploration_id is None or root.exploration_id in visited:
             continue
-        stack: list[tuple[ExplorationItem, str, str, str]] = [(candidate_root, "", "", "")]
+        stack: list[tuple[ExplorationItem, str, str, str]] = [(root, "", "", "")]
         while stack:
-            node, prefix, connector, child_prefix = stack.pop()
+            node, prefix, conn, c_prefix = stack.pop()
             nid = node.exploration_id
             if nid is None or nid in visited:
                 continue
             visited.add(nid)
-            tree_lines.append(f"{prefix}{connector}{format_node_line(node)}")
-            children = [
-                ch for ch in children_by_parent.get(nid, ()) if ch.exploration_id not in visited
-            ]
-            if len(children) == 1 and is_foldable_interior_node(children[0], visited):
+            lines.append(f"{prefix}{conn}{_fmt_node(node)}")
+            kids = [c for c in children_map.get(nid, ()) if c.exploration_id not in visited]
+            if len(kids) == 1 and _foldable(kids[0], visited):
                 chain: list[ExplorationItem] = []
-                cursor = children[0]
-                seen_in_chain: set[str] = set()
-                while is_foldable_interior_node(cursor, visited) and (
-                    cursor.exploration_id is not None and cursor.exploration_id not in seen_in_chain
+                cur = kids[0]
+                seen: set[str] = set()
+                while (
+                    _foldable(cur, visited)
+                    and cur.exploration_id
+                    and cur.exploration_id not in seen
                 ):
-                    chain.append(cursor)
-                    seen_in_chain.add(cursor.exploration_id)
-                    next_candidates = [
-                        ch
-                        for ch in children_by_parent.get(cursor.exploration_id, ())
-                        if ch.exploration_id not in visited
-                        and ch.exploration_id not in seen_in_chain
+                    chain.append(cur)
+                    seen.add(cur.exploration_id)
+                    nxt = [
+                        c
+                        for c in children_map.get(cur.exploration_id, ())
+                        if c.exploration_id not in visited and c.exploration_id not in seen
                     ]
-                    if len(next_candidates) != 1:
+                    if len(nxt) != 1:
                         break
-                    cursor = next_candidates[0]
+                    cur = nxt[0]
                 if len(chain) >= MIN_FOLDED_CHAIN_INTERIOR:
-                    for skipped in chain:
-                        if skipped.exploration_id is not None:
-                            visited.add(skipped.exploration_id)
-                    chain_ids = [s.exploration_id for s in chain if s.exploration_id is not None]
-                    extra_text = format_folded_leaf_counts(
-                        sum(folded_mature_by_parent.get(cid, 0) for cid in chain_ids),
-                        sum(folded_retired_by_parent.get(cid, 0) for cid in chain_ids),
-                        sum(folded_rejected_by_parent.get(cid, 0) for cid in chain_ids),
+                    cids = [s.exploration_id for s in chain if s.exploration_id]
+                    visited.update(cids)
+                    extra = format_folded_leaf_counts(
+                        sum(folded_m.get(c, 0) for c in cids),
+                        sum(folded_ret.get(c, 0) for c in cids),
+                        sum(folded_rej.get(c, 0) for c in cids),
+                        reference_count=sum(folded_ref.get(c, 0) for c in cids),
                         is_zh=is_zh,
                     )
-                    extra_clause = f", {extra_text}" if extra_text else ""
-                    fold_label = (
-                        f"...（折叠 {len(chain)} 个中间节点：#{chain_ids[0]} -> ... -> #{chain_ids[-1]}{extra_clause}）"
+                    ext = f", {extra}" if extra else ""
+                    lbl = (
+                        f"...（折叠 {len(chain)} 个中间节点：#{cids[0]} -> ... -> #{cids[-1]}{ext}）"
                         if is_zh
-                        else f"... ({len(chain)} intermediate nodes: #{chain_ids[0]} -> ... -> #{chain_ids[-1]}{extra_clause})"
+                        else f"... ({len(chain)} intermediate nodes: #{cids[0]} -> ... -> #{cids[-1]}{ext})"
                     )
-                    tree_lines.append(f"{child_prefix}└── {fold_label}")
-                    tail_next = [
-                        ch
-                        for ch in children_by_parent.get(chain_ids[-1], ())
-                        if ch.exploration_id not in visited
+                    lines.append(f"{c_prefix}└── {lbl}")
+                    kids = [
+                        c for c in children_map.get(cids[-1], ()) if c.exploration_id not in visited
                     ]
-                    push_children(tail_next, f"{child_prefix}    ")
-                    continue
+                    c_prefix = f"{c_prefix}    "
+            for idx in range(len(kids) - 1, -1, -1):
+                last = idx == len(kids) - 1
+                stack.append(
+                    (
+                        kids[idx],
+                        c_prefix,
+                        "└── " if last else "├── ",
+                        f"{c_prefix}{'    ' if last else '│   '}",
+                    )
+                )
 
-            push_children(children, child_prefix)
-
-    if len(tree_lines) > max_tree_lines:
-        omitted_lines = len(tree_lines) - max(1, max_tree_lines - 1)
-        tree_lines = [
-            *tree_lines[: max(1, max_tree_lines - 1)],
+    if len(lines) > max_tree_lines:
+        keep = max(1, max_tree_lines - 1)
+        omitted = len(lines) - keep
+        lines = [
+            *lines[:keep],
             (
-                f"...（另有 {omitted_lines} 行探索图已折叠，详见 explorations/lineage.sqlite3）"
+                f"...（另有 {omitted} 行探索图已折叠，详见 explorations/lineage.sqlite3）"
                 if is_zh
-                else f"... (+{omitted_lines} more graph lines omitted; query explorations/lineage.sqlite3)"
+                else f"... (+{omitted} more graph lines omitted; query explorations/lineage.sqlite3)"
             ),
         ]
-
-    return [
-        "## 探索图" if is_zh else "## Exploration Graph",
-        "",
-        "```text",
-        *tree_lines,
-        "```",
-        "",
-    ]
+    return ["## 探索图" if is_zh else "## Exploration Graph", "", "```text", *lines, "```", ""]
 
 
 def format_mature_brief_metrics(
@@ -686,54 +601,53 @@ def format_mature_brief_metrics(
     metrics: FrontierMetricSummary,
     is_zh: bool,
 ) -> str:
-    """Format a compact multi-condition metric signature preserving both peak and worst deltas."""
-    node_metrics = metrics.by_node.get(exploration_id)
-    gain_pairs = node_metrics.gains if node_metrics is not None else ()
-    if len(gain_pairs) >= 2:
-        gains = [g for g, _ in gain_pairs]
-        mean_lbl = format_improvement_percent(sum(gains) / len(gains))
-        min_lbl = format_improvement_percent(min(gains))
-        cov_lbl = (
-            f"{len(gain_pairs)}/{metrics.total_comparable_keys}"
-            if metrics.total_comparable_keys > 0
-            else str(len(gain_pairs))
+    """Format a compact multi-condition metric signature preserving peak and worst deltas."""
+    nm = metrics.by_node.get(exploration_id)
+    pairs = nm.gains if nm else ()
+    if len(pairs) >= 2:
+        gs = [g for g, _ in pairs]
+        cov = (
+            f"{len(pairs)}/{metrics.total_comparable_keys}"
+            if metrics.total_comparable_keys
+            else str(len(pairs))
+        )
+        avg_s, min_s = (
+            format_improvement_percent(sum(gs) / len(gs)),
+            format_improvement_percent(min(gs)),
         )
         prefix = (
-            f"{cov_lbl}项 均值{mean_lbl} 下限{min_lbl}: "
+            f"{cov}项 均值{avg_s} 下限{min_s}: "
             if is_zh
-            else f"{cov_lbl} metrics, avg {mean_lbl}, min {min_lbl}: "
+            else f"{cov} metrics, avg {avg_s}, min {min_s}: "
         )
-        if len(gain_pairs) <= 3:
-            selected = [clause for _, clause in gain_pairs]
+        if len(pairs) <= 3:
+            chosen = [c for _, c in pairs]
         else:
-            ordered = sorted(gain_pairs, key=lambda pair: pair[0], reverse=True)
-            selected = [ordered[0][1], ordered[len(ordered) // 2][1], ordered[-1][1]]
-        return prefix + "; ".join(selected)
-    clauses = node_metrics.headlines if node_metrics is not None else ()
-    if clauses:
-        return "; ".join(clauses[:3])
+            s_pairs = sorted(pairs, key=lambda p: p[0], reverse=True)
+            chosen = [s_pairs[0][1], s_pairs[len(s_pairs) // 2][1], s_pairs[-1][1]]
+        return prefix + "; ".join(chosen)
+    if nm and nm.headlines:
+        return "; ".join(nm.headlines[:3])
     return (
-        item.experiment_summary
-        or item.analysis_summary
+        item.checker_conclusion
+        or item.experiment_summary
+        or item.branch_stop_reason
         or ("非指标型里程碑" if is_zh else "unmeasured milestone")
     )
 
 
 def is_stepping_stone_mature(item: ExplorationItem) -> bool:
-    """Return True when a non-baseline `mature` node promotes with `adopted_conditions=[]`."""
+    """Return True when a non-baseline `mature` node has no valid quantitative measurements."""
     return (
         item.status == "mature"
-        and item.exploration_id is not None
-        and item.exploration_id != BASELINE_ID
-        and not item.adopted_conditions
+        and item.exploration_id not in (None, BASELINE_ID)
+        and not any(m.status == "valid" and m.value is not None for m in item.measurements)
     )
 
 
 def is_foundation_milestone(item: ExplorationItem) -> bool:
     """Return True when a non-baseline `mature` node banks a non-metric foundation milestone."""
-    return is_stepping_stone_mature(item) and not any(
-        m.status == "valid" for m in item.measurements
-    )
+    return is_stepping_stone_mature(item)
 
 
 def node_equivalence_tier(
@@ -742,11 +656,11 @@ def node_equivalence_tier(
 ) -> tuple[tuple[int, int, int, int], list[float], dict[ComparisonKey, float]]:
     """Return `((is_frontier, is_stepping_stone, no_regression, coverage), gains, oriented)`."""
     eid = item.exploration_id or ""
-    summary = metrics.by_node.get(eid)
-    oriented = summary.oriented if summary is not None else {}
-    gains = [g for g, _ in summary.gains] if summary is not None else []
+    sm = metrics.by_node.get(eid)
+    oriented = sm.oriented if sm else {}
+    gains = [g for g, _ in sm.gains] if sm else []
     tier = (
-        int(eid in metrics.pareto_ids or bool(item.adopted_conditions)),
+        int(eid in metrics.pareto_ids or bool(oriented)),
         int(is_stepping_stone_mature(item)),
         int((bool(gains) and min(gains) >= -0.5) or not gains),
         len(oriented),
@@ -761,32 +675,24 @@ def are_nodes_within_metric_equivalence(
     metrics: FrontierMetricSummary,
     rel_tol: float = PARSIMONY_METRIC_REL_TOL,
 ) -> bool:
-    """Return True when `anchor` and `candidate` sit in the same `<= rel_tol` metric equivalence cluster."""
+    """Return True when `anchor` and `candidate` sit in the same `<= rel_tol` metric cluster."""
     a_tier, a_gains, a_vec = node_equivalence_tier(anchor, metrics)
     c_tier, c_gains, c_vec = node_equivalence_tier(candidate, metrics)
     if a_tier != c_tier:
         return False
-
     if a_vec or c_vec:
-        if set(a_vec) != set(c_vec):
-            return False
-        for key, a_val in a_vec.items():
-            c_val = c_vec[key]
-            scale = max(1.0, abs(a_val), abs(c_val))
-            if abs(a_val - c_val) > rel_tol * scale:
-                return False
-        return True
-
+        return set(a_vec) == set(c_vec) and all(
+            abs(a_val - c_vec[k]) <= rel_tol * max(1.0, abs(a_val), abs(c_vec[k]))
+            for k, a_val in a_vec.items()
+        )
     if a_gains or c_gains:
         if len(a_gains) != len(c_gains):
             return False
-        pct_tol = rel_tol * 100.0
-        a_mean = sum(a_gains) / len(a_gains)
-        c_mean = sum(c_gains) / len(c_gains)
+        tol = rel_tol * 100.0
         return (
-            abs(a_mean - c_mean) <= pct_tol
-            and abs(min(a_gains) - min(c_gains)) <= pct_tol
-            and abs(max(a_gains) - max(c_gains)) <= pct_tol
+            abs(sum(a_gains) / len(a_gains) - sum(c_gains) / len(c_gains)) <= tol
+            and abs(min(a_gains) - min(c_gains)) <= tol
+            and abs(max(a_gains) - max(c_gains)) <= tol
         )
     return True
 
@@ -796,14 +702,18 @@ def format_folded_leaf_counts(
     retired_count: int,
     rejected_count: int,
     *,
+    reference_count: int = 0,
     is_zh: bool,
 ) -> str:
-    """Format folded non-backbone leaf counts (`+N mature, +M retired, +K rejected`)."""
-    parts: list[str] = []
-    if mature_count:
-        parts.append(f"+{mature_count} 个成熟" if is_zh else f"+{mature_count} mature")
-    if retired_count:
-        parts.append(f"+{retired_count} 未采纳" if is_zh else f"+{retired_count} retired")
-    if rejected_count:
-        parts.append(f"+{rejected_count} 已驳回" if is_zh else f"+{rejected_count} rejected")
+    """Format compact folded non-backbone leaf counts attached to a parent graph line."""
+    parts = [
+        (f"+{n} {zh}" if is_zh else f"+{n} {en}")
+        for n, zh, en in (
+            (mature_count, "成熟叶", "mature"),
+            (reference_count, "参考", "reference"),
+            (retired_count, "淘汰", "retired"),
+            (rejected_count, "驳回", "rejected"),
+        )
+        if n > 0
+    ]
     return ", ".join(parts)

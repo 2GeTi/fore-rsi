@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Scoped session message space (`global`, `workgroup`, `member`) under `<session>/shared/`."""
+"""Scoped session message space (`global`, `workgroup`, `member`) under `<session>/runtime/messages/`."""
 
 from __future__ import annotations
 
@@ -20,15 +20,14 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "CODEBASE_HOTSPOTS_FILENAME",
-    "CODE_EXTENSIONS",
-    "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
     "NETWORK_REACHABILITY_ENV_VAR",
     "OPERATOR_INTENT_FILENAME",
     "PER_ITEM_WRAPPER_RE",
-    "SHARED_DIR_NAME",
-    "TEXT_EXTENSIONS",
+    "REFERENCE_LANDMARKS_FILENAME",
+    "TARGET_PROFILE_FILENAME",
+    "UPSTREAM_GRADUATION_FILENAME",
+    "UPSTREAM_ISSUES_FILENAME",
     "WORKGROUPS_SHARED_DIR_NAME",
     "NetworkReachability",
     "SharedDocEntry",
@@ -37,13 +36,9 @@ __all__ = [
     "count_cached_corpus_entries",
     "extract_operator_intent_headings",
     "extract_target_profile_top_bottleneck",
-    "format_byte_size",
-    "is_abstract_or_landing_stub_file",
-    "is_operator_intent_entry_heading",
-    "list_cached_corpus_entries",
-    "list_cached_literature_stubs",
     "normalize_team_message_newlines",
     "probe_network_reachability",
+    "resolve_session_brief_path",
     "split_operator_intent_document",
 ]
 
@@ -54,9 +49,24 @@ NETWORK_REACHABILITY_ENV_VAR = "FORERSI_NETWORK_REACHABILITY"
 _REACHABILITY_TTL_SECONDS = 120.0
 _CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
 
-SHARED_DIR_NAME = "shared"
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
-CODEBASE_HOTSPOTS_FILENAME = "codebase_hotspots.md"
+TARGET_PROFILE_FILENAME = "target_profile.md"
+REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
+UPSTREAM_ISSUES_FILENAME = "upstream_issues.md"
+UPSTREAM_GRADUATION_FILENAME = UPSTREAM_ISSUES_FILENAME
+
+
+def resolve_session_brief_path(
+    session_directory: Path,
+    filename: str,
+    *,
+    for_write: bool = False,
+) -> Path:
+    """Resolve a session-root living brief (`operator_intent.md`, `target_profile.md`, etc.)."""
+    _ = for_write
+    return session_directory.expanduser().resolve() / filename
+
+
 _OPERATOR_INTENT_HEADING_RE = re.compile(r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S.*$")
 _OPERATOR_INTENT_ENTRY_SPLIT_RE = re.compile(
     r"(?m)(?=^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S)"
@@ -64,21 +74,6 @@ _OPERATOR_INTENT_ENTRY_SPLIT_RE = re.compile(
 MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
 MAX_SHARED_PREVIEW_BYTES = 512 * 1024
-EPHEMERAL_SHARED_DIRS = frozenset(
-    {
-        "state",
-        "locks",
-        "runs",
-        "tmp",
-        "temp",
-        "logs",
-        "cache",
-        "artifacts",
-        "checkpoints",
-        "deliverable_archive",
-        "replays",
-    }
-)
 CODE_EXTENSIONS = frozenset(
     {
         ".py",
@@ -141,7 +136,7 @@ CODE_BOILERPLATE_PREFIXES = (
 
 @dataclass(frozen=True, slots=True)
 class SharedDocEntry:
-    """Metadata, visibility scope, and disk location for one readable file in `<session>/shared/`."""
+    """Metadata, visibility scope, and disk location for one readable channel in `<session>/runtime/messages/`."""
 
     key: str
     title: str
@@ -166,20 +161,18 @@ class SharedDocEntry:
 
 
 class SharedDocs:
-    """Manage `<session>/shared/` files and scoped team message boards (`global`, `workgroup`, `member`).
+    """Manage scoped team message boards (`global`, `workgroup`, `member`) under `<session>/runtime/messages/`.
 
-    Directory visibility layout under `<session>/shared/`:
-        - `shared/<file>` & `shared/<topic>/...`          --> `scope="global"`, `audience="global"`
-        - `shared/messages/global.md`                     --> `scope="global"`, `audience="global"`
-        - `shared/workgroups/<wg>/...`                    --> `scope="workgroup"`, `audience="<wg>"`
-        - `shared/messages/workgroups/<wg>.md`            --> `scope="workgroup"`, `audience="<wg>"`
-        - `shared/messages/direct/<wg>--<agent>.md`       --> `scope="member"`, `audience="<wg>/<agent>"`
+    Directory visibility layout under `<session>/runtime/messages/`:
+        - `runtime/messages/global.md`                     --> `scope="global"`, `audience="global"`
+        - `runtime/messages/workgroups/<wg>.md`            --> `scope="workgroup"`, `audience="<wg>"`
+        - `runtime/messages/direct/<wg>--<agent>.md`       --> `scope="member"`, `audience="<wg>/<agent>"`
     """
 
     def __init__(self, session_directory: Path) -> None:
-        """Bind `<session>/shared/` for `session_directory`."""
+        """Bind `<session>/runtime/messages/` for `session_directory`."""
         self.session_directory = session_directory.resolve()
-        self.directory = self.session_directory / SHARED_DIR_NAME
+        self.messages_directory = self.session_directory / "runtime" / MESSAGES_DIR_NAME
         self._entry_cache: dict[tuple[Path, int, int, str, str], SharedDocEntry] = {}
 
     def append_message(
@@ -190,9 +183,9 @@ class SharedDocs:
         audience: str,
         message: str,
     ) -> Path:
-        """Append a timestamped Markdown message to the channel file matching `(scope, audience)`."""
+        """Append a timestamped Markdown message under `<session>/runtime/messages/` matching `(scope, audience)`."""
         stamp = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        messages_root = self.directory / MESSAGES_DIR_NAME
+        messages_root = self.messages_directory
         if scope == "global":
             channel_path = messages_root / "global.md"
             heading = "# Global Team Messages\n"
@@ -228,21 +221,21 @@ class SharedDocs:
         viewer_member: str | None = None,
         include_messages: bool = True,
     ) -> list[SharedDocEntry]:
-        """List readable files in `<session>/shared/` filtered by the viewer's visibility scope."""
-        if not self.directory.is_dir():
+        """List readable message channels under `<session>/runtime/messages/` filtered by scope."""
+        if not include_messages or not self.messages_directory.is_dir():
             return []
         if len(self._entry_cache) > 2048:
             self._entry_cache.clear()
 
         oversight_view = viewer_workgroup is None and viewer_member is None
         entries: list[SharedDocEntry] = []
-        for root_str, dirnames, filenames in os.walk(self.directory):
+        seen_rel_keys: set[str] = set()
+        walk_root = self.messages_directory
+        rel_base = self.session_directory / "runtime"
+        key_prefix = "runtime"
+        for root_str, dirnames, filenames in os.walk(walk_root):
             dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if not d.startswith(".")
-                and d != "__pycache__"
-                and d.lower() not in EPHEMERAL_SHARED_DIRS
+                d for d in dirnames if not d.startswith(".") and d != "__pycache__"
             )
             root_path = Path(root_str)
             for fname in sorted(filenames):
@@ -256,44 +249,43 @@ class SharedDocs:
                     continue
                 try:
                     resolved = path.resolve()
-                    if not resolved.is_relative_to(self.directory):
+                    if not resolved.is_relative_to(walk_root.resolve()):
                         continue
                     st = resolved.stat()
                 except OSError:
                     continue
                 if st.st_size == 0:
                     continue
-                rel = resolved.relative_to(self.directory)
+                rel = resolved.relative_to(rel_base.resolve())
+                rel_posix = rel.as_posix()
+                if rel_posix in seen_rel_keys:
+                    continue
                 scope, audience, is_msg, group = classify_shared_path(rel)
                 is_md = suffix in (".md", ".markdown")
                 if (
-                    (is_msg and not include_messages)
-                    or (
-                        not is_msg
-                        and not is_md
-                        and suffix not in CODE_EXTENSIONS
-                        and st.st_size > MAX_SHARED_PREVIEW_BYTES
-                    )
-                    or (
-                        not oversight_view
-                        and (
-                            (scope == "workgroup" and audience != viewer_workgroup)
-                            or (scope == "member" and audience != viewer_member)
-                        )
+                    not is_msg
+                    and not is_md
+                    and suffix not in CODE_EXTENSIONS
+                    and st.st_size > MAX_SHARED_PREVIEW_BYTES
+                ) or (
+                    not oversight_view
+                    and (
+                        (scope == "workgroup" and audience != viewer_workgroup)
+                        or (scope == "member" and audience != viewer_member)
                     )
                 ):
                     continue
-                rel_posix = rel.as_posix()
+                seen_rel_keys.add(rel_posix)
                 scope_tag = "global" if scope == "global" else f"{scope}:{audience}"
                 cache_key = (resolved, st.st_mtime_ns, st.st_size, scope_tag, group)
                 cached_entry = self._entry_cache.get(cache_key)
                 if cached_entry is None:
                     cached_entry = build_shared_entry(
-                        key=f"shared/{rel_posix}",
+                        key=f"{key_prefix}/{rel_posix}",
                         group=group,
-                        badge=f"{scope_tag}  shared/{rel_posix}  {format_byte_size(st.st_size)}",
+                        badge=f"{scope_tag}  {key_prefix}/{rel_posix}  {format_byte_size(st.st_size)}",
                         path=resolved,
-                        root=self.directory,
+                        root=rel_base.resolve(),
                         scope=scope,
                         audience=audience,
                         is_message_channel=is_msg,
@@ -320,7 +312,7 @@ class SharedDocs:
 def classify_shared_path(
     rel: Path,
 ) -> tuple[SharedVisibilityScope, str, bool, str]:
-    """Resolve `(scope, audience, is_message_channel, ui_group)` from a `shared/`-relative path."""
+    """Resolve `(scope, audience, is_message_channel, ui_group)` from a `runtime/`-relative path."""
     parts = rel.parts
     if len(parts) >= 2 and parts[0] == WORKGROUPS_SHARED_DIR_NAME:
         wg = parts[1]
@@ -525,40 +517,19 @@ def format_byte_size(num_bytes: int) -> str:
 
 
 _BOTTLENECK_SIGNAL_RE = re.compile(
-    r"(?:(?<!\d)\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
+    r"(?:\b\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
     flags=re.IGNORECASE,
 )
-_BOTTLENECK_SECTION_RE = re.compile(
-    r"(?:\bbottleneck|\bsink\b|\bsinks\b|\bhot\s*spot|\bheadroom|\bcost\s+breakdown|\bshare|\bfailure\s+sink|瓶颈|耗时|占比|余量)",
-    flags=re.IGNORECASE,
-)
-_DEAD_END_SECTION_RE = re.compile(
-    r"(?:\bdisproof|\bdisproved|\bfalsifi|\bdead[\s-]*end|\bruled[\s-]*out|\banti[\s-]*pattern|\bpitfall|\berrata|\bcard\s+repair|\bknowledge\s+card\s+repair|\bdo\s+not\b|证伪|死路|排除|禁区|勘误|避坑|反面)",
-    flags=re.IGNORECASE,
-)
-_DEAD_END_LINE_RE = re.compile(
-    r"(?:\bdisproof\b|\bdisproved\b|\bfalsified\b|\bis\s+falsified\b|\bruled[\s-]*out\b|\bdead[\s-]*end\b|\bdirectly\s+refuted\b|\bphysically\s+infeasible\b|已证伪|物理证伪|死路|直接反驳)",
-    flags=re.IGNORECASE,
-)
-_MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-_BULLET_SUBHEADING_RE = re.compile(r"^(\s*)[-*]\s+\*\*([^*]+)\*\*\s*:?\s*$")
-
-
-def _entry_mtime_ns(path: Path) -> int:
-    """Return `st_mtime_ns` for sorting cache entries newest-first, falling back to `0`."""
-    try:
-        return int(path.stat().st_mtime_ns)
-    except OSError:
-        return 0
 
 
 def extract_target_profile_top_bottleneck(
-    shared_directory: Path,
+    session_directory: Path,
     *,
     max_chars: int = 280,
 ) -> str:
-    """Extract the highest-signal unclosed bottleneck share summary from `shared/findings.json` or `target_profile.md`."""
-    findings_path = shared_directory / "findings.json"
+    """Extract the highest-signal unclosed bottleneck share summary from `findings.json` or `target_profile.md`."""
+    session_root = session_directory.expanduser().resolve()
+    findings_path = resolve_session_brief_path(session_root, "findings.json")
     if findings_path.is_file():
         with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
             parsed = json.loads(findings_path.read_text(encoding="utf-8"))
@@ -569,7 +540,7 @@ def extract_target_profile_top_bottleneck(
                         cleaned = " ".join(raw_val.split())
                         return cleaned[:max_chars]
 
-    profile_path = shared_directory / "target_profile.md"
+    profile_path = resolve_session_brief_path(session_root, TARGET_PROFILE_FILENAME)
     if not profile_path.is_file():
         return ""
     raw_text = ""
@@ -579,54 +550,20 @@ def extract_target_profile_top_bottleneck(
         return ""
 
     scored_lines: list[tuple[int, int, str]] = []
-    fallback_lines: list[str] = []
     in_fence = False
-    heading_stack: list[tuple[int, str]] = []
-    excluded_indent: int | None = None
     raw_lines = raw_text.splitlines()
     for idx, raw_line in enumerate(raw_lines):
         stripped = raw_line.strip()
         if stripped.startswith("```"):
-            if len(stripped) > 3 and stripped.endswith("```"):
-                continue
             in_fence = not in_fence
             continue
-        if in_fence or not stripped:
-            continue
-
-        heading_match = _MARKDOWN_HEADING_RE.match(stripped)
-        if heading_match is not None:
-            level = len(heading_match.group(1))
-            title = clean_shared_preview_line(heading_match.group(2))
-            while heading_stack and heading_stack[-1][0] >= level:
-                heading_stack.pop()
-            heading_stack.append((level, title))
-            excluded_indent = None
-            continue
-
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        if excluded_indent is not None and indent <= excluded_indent:
-            excluded_indent = None
-
-        sub_match = _BULLET_SUBHEADING_RE.match(raw_line)
-        if sub_match is not None and _DEAD_END_SECTION_RE.search(sub_match.group(2)):
-            excluded_indent = len(sub_match.group(1))
-            continue
-
         if (
-            excluded_indent is not None
-            or stripped.startswith(("---", "<!--", "| ---", "|---"))
+            in_fence
+            or not stripped
+            or stripped.startswith(("#", "---", "<!--", "| ---", "|---"))
             or DOC_AUDIENCE_BOILERPLATE_RE.search(stripped)
         ):
             continue
-
-        active_headings = " | ".join(title for _, title in heading_stack)
-        if _DEAD_END_SECTION_RE.search(active_headings):
-            continue
-        section_headings = " | ".join(
-            title for level, title in heading_stack if level >= 2
-        ) or active_headings
-
         if stripped.startswith("|") and "|" in stripped[1:]:
             next_stripped = raw_lines[idx + 1].strip() if idx + 1 < len(raw_lines) else ""
             if next_stripped.startswith("|") and set(next_stripped.replace(" ", "")) <= {
@@ -644,17 +581,11 @@ def extract_target_profile_top_bottleneck(
             cleaned = clean_shared_preview_line(stripped)
         if len(cleaned) < 12:
             continue
-        if _DEAD_END_LINE_RE.search(cleaned):
-            continue
-
-        fallback_lines.append(cleaned)
         score = 0
-        if re.search(r"(?<!\d)\d+(?:\.\d+)?\s*%", cleaned):
+        if re.search(r"\b\d+(?:\.\d+)?\s*%", cleaned):
             score += 4
         if _BOTTLENECK_SIGNAL_RE.search(cleaned):
             score += 3
-        if _BOTTLENECK_SECTION_RE.search(section_headings):
-            score += 5
         if stripped.startswith(("-", "*", "1.")):
             score += 1
         if score > 0:
@@ -666,8 +597,9 @@ def extract_target_profile_top_bottleneck(
         joined = "; ".join(chosen)
         return (joined[: max_chars - 3].rstrip() + "...") if len(joined) > max_chars else joined
 
-    for cleaned in fallback_lines:
-        if len(cleaned) >= 16:
+    for raw_line in raw_text.splitlines():
+        cleaned = clean_shared_preview_line(raw_line)
+        if len(cleaned) >= 16 and not raw_line.lstrip().startswith("#"):
             return (
                 (cleaned[: max_chars - 3].rstrip() + "...") if len(cleaned) > max_chars else cleaned
             )
@@ -810,8 +742,8 @@ _HTML_TAG_STRIP_RE = re.compile(
 def is_abstract_or_landing_stub_file(path: Path) -> bool:
     """Return `True` when `path` is an HTML abstract or paper-landing stub rather than a full text.
 
-    Called by `list_cached_corpus_entries`, `list_cached_literature_stubs`, and `external_refs`
-    validation so arXiv `/abs/` or scholarly abstract landing HTML pages in `cache/literature/`
+    Called by `list_cached_corpus_entries` and `external_refs` validation so arXiv `/abs/` or
+    scholarly abstract landing HTML pages in `cache/literature/`
     (including extensionless/numeric `curl -LO` saves such as `2502.00001`) are never counted or
     cited as read full-text papers while preserving full-text PDFs, LaTeX/text sources, large
     scholarly full-text HTML articles (`arxiv.org/html`, `ar5iv`, PMC, Nature, ACM), official API
@@ -833,9 +765,7 @@ def is_abstract_or_landing_stub_file(path: Path) -> bool:
     head_low = head_text.lower()
     if suffix not in (".html", ".htm"):
         prefix_low = head_low[:4096].lstrip()
-        if not (
-            prefix_low.startswith(("<!doctype html", "<html")) or "<html" in prefix_low[:1024]
-        ):
+        if not (prefix_low.startswith(("<!doctype html", "<html")) or "<html" in prefix_low[:1024]):
             return False
     if any(marker in head_low for marker in _FULLTEXT_HTML_MARKERS):
         return False
@@ -858,33 +788,16 @@ def is_abstract_or_landing_stub_file(path: Path) -> bool:
     return False
 
 
-def list_cached_literature_stubs(literature_dir: Path | None) -> tuple[Path, ...]:
-    """Return on-disk HTML abstract/landing stub files inside `literature_dir` excluded from full texts."""
-    stubs: list[Path] = []
-    if literature_dir is not None and literature_dir.is_dir():
-        with suppress(OSError):
-            for entry in sorted(
-                literature_dir.iterdir(),
-                key=lambda p: (-_entry_mtime_ns(p), p.name),
-            ):
-                if not entry.name.startswith(".") and is_abstract_or_landing_stub_file(entry):
-                    stubs.append(entry)
-    return tuple(stubs)
-
-
 def list_cached_corpus_entries(
     *,
     literature_dir: Path | None,
     repos_dir: Path | None,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
-    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` sorted newest-first by `mtime`."""
+    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` validated on disk in O(entries)."""
     papers: list[Path] = []
     if literature_dir is not None and literature_dir.is_dir():
         with suppress(OSError):
-            for entry in sorted(
-                literature_dir.iterdir(),
-                key=lambda p: (-_entry_mtime_ns(p), p.name),
-            ):
+            for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
                 if (
                     not entry.name.startswith(".")
                     and (entry.is_dir() or entry.is_file())
@@ -894,10 +807,7 @@ def list_cached_corpus_entries(
     repos: list[Path] = []
     if repos_dir is not None and repos_dir.is_dir():
         with suppress(OSError):
-            for entry in sorted(
-                repos_dir.iterdir(),
-                key=lambda p: (-_entry_mtime_ns(p), p.name),
-            ):
+            for entry in sorted(repos_dir.iterdir(), key=lambda p: p.name):
                 if (
                     not entry.name.startswith(".")
                     and entry.is_dir()

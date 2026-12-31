@@ -14,13 +14,14 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.pane_state import (
+from forersi.agent_runtimes.base_runtime import (
     COMPLETED_WORKFLOW_TOKENS,
     RESUMABLE_PAUSED_WORKFLOW_TOKENS,
     resolve_inactive_member_state,
 )
 from forersi.agent_runtimes.usage.saved_transcript import (
     agent_sort_key,
+    count_member_tool_calls,
     discover_saved_members,
     normalize_transcript_model_label,
     workgroup_order,
@@ -29,16 +30,15 @@ from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     split_member_reference,
 )
+from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation, infer_model_family
 
 __all__ = [
     "KERNEL_INFERENCE_OR_RSI_KEYWORDS",
     "MAX_ON_DEMAND_PARALLEL_CHECKERS",
     "derive_checker_sidecar_allocations",
-    "is_kernel_inference_or_rsi_task",
     "is_opus_model",
     "read_saved_role_quota_caps",
     "reconcile_checkpoint_seat_rosters",
@@ -72,25 +72,6 @@ KERNEL_INFERENCE_OR_RSI_KEYWORDS: tuple[str, ...] = (
 def is_opus_model(model: str | None) -> bool:
     """Return `True` when `model` selects an Anthropic Claude Opus variant."""
     return "opus" in (model or "").strip().lower()
-
-
-def is_kernel_inference_or_rsi_task(
-    *,
-    workflow_name: str | None = None,
-    knowledge: Sequence[str | Path] = (),
-    skills: Sequence[str | Path] = (),
-    goal: str = "",
-    task_comments: Sequence[str] = (),
-) -> bool:
-    """Return `True` when a workflow or task targets kernels, LLM serving, or RSI evolution."""
-    wf_low = (workflow_name or "").strip().lower()
-    if "inference" in wf_low or "rsi" in wf_low:
-        return True
-    mounted_tokens = {str(entry).strip().lower() for entry in (*knowledge, *skills)}
-    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
-        return True
-    haystack = " ".join((goal, *task_comments)).lower()
-    return any(keyword in haystack for keyword in KERNEL_INFERENCE_OR_RSI_KEYWORDS)
 
 
 def derive_checker_sidecar_allocations(
@@ -239,13 +220,9 @@ def derive_checker_sidecar_allocations(
                     min(max_parallel_checkers, len(checker_allocs)),
                 )
 
-    allow_auto_expand_checker = (not had_nonzero_source_checker) or any(
-        a.elastic_slots is True for a in checker_allocs
-    )
     if (
         explorer_allocs
         and checker_allocs
-        and allow_auto_expand_checker
         and not all(a.elastic_slots is False for a in checker_allocs)
         and not any(a.quota == "unlimited" for a in checker_allocs)
     ):
@@ -390,13 +367,18 @@ def reconcile_checkpoint_seat_rosters(
                     active_pairs.add(("explorers", ex_name))
 
         leased_owners: set[str] = set()
+        leased_logical_seats: set[str] = set()
         if isinstance(raw_runs := raw_checkpoint.get("interrupted_runs"), Mapping):
             for run_entry in raw_runs.values():
                 if isinstance(run_entry, Mapping):
                     raw_owner = str(run_entry.get("owner") or "").strip()
                     if raw_owner:
-                        _, bare_owner = split_member_reference(raw_owner)
-                        leased_owners.add(bare_owner or raw_owner)
+                        owner_wg, bare_owner = split_member_reference(raw_owner)
+                        clean_owner = bare_owner or raw_owner
+                        leased_owners.add(clean_owner)
+                        leased_logical_seats.add(
+                            resolve_logical_seat_identity(owner_wg or "", clean_owner)[0]
+                        )
         unit_cap: int | None = None
         if (
             isinstance(raw_units := raw_checkpoint.get("experiment_resource_units"), Mapping)
@@ -430,7 +412,11 @@ def reconcile_checkpoint_seat_rosters(
                 clean_ag = str(raw_ag or "").strip()
                 if not clean_ag or (wg_name, clean_ag) in retired_pairs:
                     continue
-                if desired_cap is not None and idx >= desired_cap and clean_ag not in leased_owners:
+                ag_logical_seat = resolve_logical_seat_identity(wg_name, clean_ag)[0]
+                owns_inflight_run = (
+                    clean_ag in leased_owners or ag_logical_seat in leased_logical_seats
+                )
+                if desired_cap is not None and idx >= desired_cap and not owns_inflight_run:
                     retired_pairs.add((wg_name, clean_ag))
                 else:
                     active_pairs.add((wg_name, clean_ag))
@@ -984,12 +970,7 @@ def _derive_companion_caps_from_parent(
                 for a in effective_roles.get(donor_role, ())
             )
             kb_cap = 1 if has_donor else 0
-        if kb_cap == 0:
-            ck_cap: int | None = 0
-        elif any(a.quota == "unlimited" for a in checker_allocs):
-            ck_cap = None
-        else:
-            ck_cap = sum(max(0, int(a.quota)) for a in checker_allocs if isinstance(a.quota, int))
+        ck_cap = 0 if kb_cap == 0 else sum(1 for a in checker_allocs if a.quota != 0)
         return {"knowledge": kb_cap, "checker": ck_cap}
 
     return {}

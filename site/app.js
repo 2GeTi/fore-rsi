@@ -851,7 +851,7 @@
 
     const groups = [
       ["global", [["coordinator", true, "gemini-4-carbon"]]],
-      ["explorers", [["explorer-1", true, "#209"], ["explorer-2", true, "#69"], ["explorer-3", true, t < 11.0 ? "#181" : "#73"], ["explorer-4", t > 15.2, "#81"]]],
+      ["explorers", [["explorer-1", true, "#87"], ["explorer-2", true, "#217"], ["explorer-3", true, t < 12.6 ? "#81" : "#222"], ["explorer-4", t > 15.2, "#231"]]],
       ["checkers", [["checker-1", true, "review"]]],
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
@@ -932,9 +932,9 @@
 
       const activeLowerIdx = isTeam ? 2 : 0;
       const nodePrefix = lang === "zh" ? "节点 " : "Node ";
-      const visibleNodeLabel = t < 8.2
+      const visibleNodeLabel = t < 10.4
         ? nodePrefix + "#0"
-        : (t < 11.4 ? nodePrefix + "#209" : (t < 15.8 ? nodePrefix + "#73" : W.dTabs[1]));
+        : (t < 11.8 ? nodePrefix + "#13" : (t < 13.4 ? nodePrefix + "#87" : (t < 15.8 ? nodePrefix + "#217" : W.dTabs[1])));
       const dTabsSynced = [
         ["overview", W.dTabs[0]],
         ["node", visibleNodeLabel],
@@ -993,12 +993,17 @@
         const w1p = easeOut((t - 10.0) / 0.45);
         const w2p = easeOut((t - 15.6) / 0.45);
         const N = [
-          { idx: 0, nid: "0",   x: 18,  y: 132, w: 214, h: 76, kind: "base",    t0: 5.6,  lane: 0 },
-          { idx: 1, nid: "209", x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.0,  lane: 0 },
-          { idx: 2, nid: "181", x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.6,  lane: 1 },
-          { idx: 4, nid: "73",  x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 11.4, lane: 0 },
-          { idx: 3, nid: "69",  x: 536, y: 224, w: 226, h: 76, kind: t < 15.8 ? "active" : "mature", t0: 12.2, lane: 1 },
-          { idx: 5, nid: "81",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8, lane: 0 },
+          { idx: 0,  nid: "0",   x: 14,   y: 146, w: 164, h: 74, kind: "base",    t0: 5.6,  lane: 0 },
+          { idx: 1,  nid: "1",   x: 208,  y: 58,  w: 168, h: 70, kind: "mature",  t0: 7.8,  lane: 0 },
+          { idx: 2,  nid: "2",   x: 208,  y: 148, w: 168, h: 70, kind: "retired", t0: 8.3,  lane: 1 },
+          { idx: 3,  nid: "4",   x: 208,  y: 238, w: 168, h: 70, kind: "mature",  t0: 8.8,  lane: 0 },
+          { idx: 4,  nid: "13",  x: 406,  y: 146, w: 168, h: 74, kind: "mature",  t0: 10.4, lane: 0 },
+          { idx: 5,  nid: "87",  x: 604,  y: 94,  w: 168, h: 74, kind: "mature",  t0: 11.8, lane: 0 },
+          { idx: 6,  nid: "81",  x: 604,  y: 204, w: 168, h: 72, kind: "retired", t0: 12.4, lane: 1 },
+          { idx: 7,  nid: "217", x: 802,  y: 94,  w: 168, h: 74, kind: t < 15.8 ? "active" : "mature", t0: 13.4, lane: 0 },
+          { idx: 8,  nid: "222", x: 802,  y: 204, w: 168, h: 74, kind: "mature",  t0: 14.1, lane: 0 },
+          { idx: 9,  nid: "231", x: 1000, y: 94,  w: 166, h: 76, kind: "win",     t0: 15.8, lane: 0 },
+          { idx: 10, nid: "235", x: 1000, y: 204, w: 166, h: 72, kind: "retired", t0: 16.5, lane: 1 },
         ];
 
         if (narrow) {
@@ -1019,40 +1024,54 @@
             });
           });
           const visEdges = [
-            { fromId: "0",   toId: "209", color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[1].t0) / 0.45) },
-            { fromId: "0",   toId: "181", color: "#94a3b8", dashed: true,  isSynthesis: false, opacity: easeOut((t - N[2].t0) / 0.45) },
-            { fromId: "209", toId: "73",  color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[3].t0) / 0.45) },
-            { fromId: "209", toId: "69",  color: t < 15.8 ? "#1668dc" : "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[4].t0) / 0.45) },
-            { fromId: "73",  toId: "81",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
-            { fromId: "69",  toId: "81",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
+            { fromId: "0",   toId: "1",   color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[1].t0) / 0.45) },
+            { fromId: "0",   toId: "2",   color: "#94a3b8", dashed: true,  isSynthesis: false, opacity: easeOut((t - N[2].t0) / 0.45) },
+            { fromId: "0",   toId: "4",   color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[3].t0) / 0.45) },
+            { fromId: "1",   toId: "13",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[4].t0) / 0.45) },
+            { fromId: "4",   toId: "13",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[4].t0) / 0.45) },
+            { fromId: "13",  toId: "87",  color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[5].t0) / 0.45) },
+            { fromId: "13",  toId: "81",  color: "#94a3b8", dashed: true,  isSynthesis: false, opacity: easeOut((t - N[6].t0) / 0.45) },
+            { fromId: "87",  toId: "217", color: t < 15.8 ? "#1668dc" : "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[7].t0) / 0.45) },
+            { fromId: "87",  toId: "222", color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[8].t0) / 0.45) },
+            { fromId: "217", toId: "231", color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[9].t0) / 0.45) },
+            { fromId: "222", toId: "231", color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[9].t0) / 0.45) },
+            { fromId: "217", toId: "235", color: "#94a3b8", dashed: true,  isSynthesis: false, opacity: easeOut((t - N[10].t0) / 0.45) },
           ];
           const nd = renderNarrowDagSvg(visNodes, visEdges, wds, null, "wt");
           out = nd.svg; svgW = nd.w; svgH = nd.h;
         } else {
+          svgW = 1180;
+          svgH = 340;
           if (w1p > 0.01) {
             out +=
               '<g opacity="' + w1p.toFixed(3) + '" transform="translate(0,' + ((1 - w1p) * -5).toFixed(1) + ')">' +
-                '<rect x="18" y="9.5" width="214" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
-                '<rect x="18" y="8" width="214" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
-                '<text x="29" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd1) + "</text>" +
+                '<rect x="14" y="9.5" width="224" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
+                '<rect x="14" y="8" width="224" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
+                '<text x="25" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd1) + "</text>" +
               "</g>";
           }
           if (w2p > 0.01) {
-            out += drawAnimatedEdge(232, 20, 272, 20, "#94a3b8", (t - 15.6) / 0.4, true);
+            out += drawAnimatedEdge(238, 20, 276, 20, "#94a3b8", (t - 15.6) / 0.4, true);
             out +=
               '<g opacity="' + w2p.toFixed(3) + '" transform="translate(0,' + ((1 - w2p) * -5).toFixed(1) + ')">' +
-                '<rect x="272" y="9.5" width="220" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
-                '<rect x="272" y="8" width="220" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
-                '<text x="283" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd2) + "</text>" +
+                '<rect x="276" y="9.5" width="228" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
+                '<rect x="276" y="8" width="228" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
+                '<text x="287" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd2) + "</text>" +
               "</g>";
           }
 
-          if (t >= N[1].t0) out += drawAnimatedEdge(232, 170, 272, 82,  "#64748b", (t - N[1].t0) / 0.45, false, false);
-          if (t >= N[2].t0) out += drawAnimatedEdge(232, 170, 272, 172, "#94a3b8", (t - N[2].t0) / 0.45, true, false);
-          if (t >= N[3].t0) out += drawAnimatedEdge(498, 82,  536, 82,  "#64748b", (t - N[3].t0) / 0.45, false, false);
-          if (t >= N[4].t0) out += drawAnimatedEdge(498, 82,  536, 262, t < 15.8 ? "#1668dc" : "#64748b", (t - N[4].t0) / 0.45, false, t < 15.8);
-          if (t >= N[5].t0) out += drawAnimatedEdge(762, 82,  794, 156, "#0b7550", (t - N[5].t0) / 0.45, false, true);
-          if (t >= N[5].t0) out += drawAnimatedEdge(762, 262, 794, 184, "#0b7550", (t - N[5].t0) / 0.45, false, true);
+          if (t >= N[1].t0)  out += drawAnimatedEdge(178, 183, 208, 93,  "#64748b", (t - N[1].t0) / 0.45, false, false);
+          if (t >= N[2].t0)  out += drawAnimatedEdge(178, 183, 208, 183, "#94a3b8", (t - N[2].t0) / 0.45, true,  false);
+          if (t >= N[3].t0)  out += drawAnimatedEdge(178, 183, 208, 273, "#64748b", (t - N[3].t0) / 0.45, false, false);
+          if (t >= N[4].t0)  out += drawAnimatedEdge(376, 93,  406, 170, "#0b7550", (t - N[4].t0) / 0.45, false, true);
+          if (t >= N[4].t0)  out += drawAnimatedEdge(376, 273, 406, 196, "#0b7550", (t - N[4].t0) / 0.45, false, true);
+          if (t >= N[5].t0)  out += drawAnimatedEdge(574, 183, 604, 131, "#64748b", (t - N[5].t0) / 0.45, false, false);
+          if (t >= N[6].t0)  out += drawAnimatedEdge(574, 183, 604, 240, "#94a3b8", (t - N[6].t0) / 0.45, true,  false);
+          if (t >= N[7].t0)  out += drawAnimatedEdge(772, 131, 802, 131, t < 15.8 ? "#1668dc" : "#64748b", (t - N[7].t0) / 0.45, false, t < 15.8);
+          if (t >= N[8].t0)  out += drawAnimatedEdge(772, 131, 802, 241, "#64748b", (t - N[8].t0) / 0.45, false, false);
+          if (t >= N[9].t0)  out += drawAnimatedEdge(970, 131, 1000, 120, "#0b7550", (t - N[9].t0) / 0.45, false, true);
+          if (t >= N[9].t0)  out += drawAnimatedEdge(970, 241, 1000, 145, "#0b7550", (t - N[9].t0) / 0.45, false, true);
+          if (t >= N[10].t0) out += drawAnimatedEdge(970, 131, 1000, 240, "#94a3b8", (t - N[10].t0) / 0.45, true,  false);
 
           N.forEach(function (n) {
             const p = easeOut((t - n.t0) / 0.4);
@@ -1788,7 +1807,9 @@
         svg.innerHTML = nt.svg;
       }
     } else {
-      setSvgViewBox(svg, 1000, 330);
+      const dagW = (upperTab === "dag" && sc.viewBoxW) ? sc.viewBoxW : 1000;
+      const dagH = (upperTab === "dag" && sc.viewBoxH) ? sc.viewBoxH : 330;
+      setSvgViewBox(svg, dagW, dagH);
       svg.innerHTML =
         upperTab === "dag"
           ? renderDag(sc)
@@ -1823,7 +1844,9 @@
             setSvgViewBox(svg, nr.w, nr.h);
             svg.innerHTML = nr.svg;
           } else {
-            setSvgViewBox(svg, 1000, 330);
+            const dagW = (upperTab === "dag" && sc.viewBoxW) ? sc.viewBoxW : 1000;
+      const dagH = (upperTab === "dag" && sc.viewBoxH) ? sc.viewBoxH : 330;
+      setSvgViewBox(svg, dagW, dagH);
             svg.innerHTML = renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
           }
         }
@@ -2094,7 +2117,7 @@
       const tabEl = ev.target && ev.target.closest ? ev.target.closest("[data-wt-lower]") : null;
       if (!tabEl) return;
       const targetLower = tabEl.getAttribute("data-wt-lower");
-      const activeNid = wtTime < 12.2 ? "0" : (wtTime < 15.8 ? "209" : SCENARIOS[0].defaultNode);
+      const activeNid = wtTime < 10.4 ? "0" : (wtTime < 11.8 ? "13" : (wtTime < 13.4 ? "87" : (wtTime < 15.8 ? "217" : SCENARIOS[0].defaultNode)));
       enterInteractiveFromWalkthrough(activeNid, targetLower);
       const nextTab = document.querySelector('#lower-tabbar [data-lower="' + String(targetLower).replace(/"/g, "") + '"]');
       if (ev.detail === 0 && nextTab && typeof nextTab.focus === "function") nextTab.focus();

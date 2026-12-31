@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-可直接传给 `--task` 运行的任务说明模板。安装 `forersi` 后可在任意目录直接运行随包内置的本地 CPU 房价预测任务（`--task house-prices-cpu_zh`，无需克隆仓库、无需 GPU 或注册网页）；GPU 集群可复制推理优化或工作流演进模板，按实际设备与路径调整后启动。沐曦 24 卡 1P2D 分离式推理、Google Quantum AI 量子编译与本地 CPU 示例的经核验实证成绩见[真实硬件与算法实证](../README_zh.md#真实硬件与算法实证)。
+可直接传给 `--task` 运行的任务说明模板。安装 `forersi` 后可在任意目录直接运行随包内置的本地 CPU 房价预测任务（`--task house-prices-cpu_zh`，无需克隆仓库、无需 GPU 或注册网页）；GPU 集群可复制推理优化或工作流演进模板，按实际设备与路径调整后启动。分布式 SGLang（分离式推理）吞吐优化、Google Quantum AI 量子编译与本地 CPU 示例的经核验实证成绩见[真实硬件与算法实证](../README_zh.md#真实硬件与算法实证)。
 
 ## 启动示例任务
 
@@ -31,4 +31,4 @@ forersi --session house-prices --task house-prices-cpu_zh
 
 | 任务 | 目标与验证 | 团队 |
 | --- | --- | --- |
-| [监督与改进 Task-Inference 推理工作流](rsi-default/rsi-inference_zh.md) | 基于内层会话真实运行记录改进 `src/forersi/workflows/task/inference`，交付经实验验证与独立盲审的 `--workflow <dir>` 工作流目录 | 1 Supervisor、1 跨模型家族 Checker |
+| [监督与改进 Task-Inference 推理工作流](rsi-default/rsi-inference_zh.md) | 基于内层会话真实运行记录改进 `src/forersi/workflows/task/inference`，交付经实验验证与独立审查的 `--workflow <dir>` 工作流目录 | 1 Supervisor、1 跨模型家族 Checker |

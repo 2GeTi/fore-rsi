@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
@@ -25,7 +26,6 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskSubmission,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     provision_workspace_checkout,
@@ -119,7 +119,7 @@ def test_session_stores_and_git_lineage_lifecycle(
         message="Warm server harness ready.",
     )
     docs.append_message(
-        sender="watchdog/auditor-1",
+        sender="watchdogs/watchdog-1",
         scope="member",
         audience="explorers/explorer-2",
         message="Avoid duplicating #1.",
@@ -155,7 +155,6 @@ def test_session_stores_and_git_lineage_lifecycle(
             description="Unmodified starting baseline",
             code_workspace_path=str(ws0),
             status="mature",
-            adopted_conditions=["c16"],
             measurements=[
                 ExperimentMetricResult(
                     condition="c16",
@@ -173,10 +172,23 @@ def test_session_stores_and_git_lineage_lifecycle(
     id1 = pool.add(
         ExplorationItem(
             name="RetiredChild",
-            description="Retired stepping stone with untracked probe",
+            description="Retired branch with untracked probe",
             parent_exploration_ids=[id0],
             code_workspace_path=str(ws1),
             status="retired",
+        ),
+        task_revision_number=2,
+    )
+    ws_ref = session_dir / "workspaces" / "2-reference-tool"
+    provision_workspace_checkout(ws0, ws_ref)
+    write_private_text(ws_ref / "fast_verifier.py", "VERIFIER = True\n")
+    id_ref = pool.add(
+        ExplorationItem(
+            name="ReferenceVerifier",
+            description="Verified reusable fast verifier preserved as reference node",
+            parent_exploration_ids=[id0],
+            code_workspace_path=str(ws_ref),
+            status="reference",
         ),
         task_revision_number=2,
     )
@@ -186,7 +198,6 @@ def test_session_stores_and_git_lineage_lifecycle(
             description="Kernel tiling optimization",
             parent_exploration_ids=[id0],
             status="mature",
-            adopted_conditions=["c16"],
             target_metrics=[
                 MetricTarget(
                     condition="c16",
@@ -202,26 +213,31 @@ def test_session_stores_and_git_lineage_lifecycle(
     id3 = pool.add(
         ExplorationItem(
             name="Synthesis",
-            description="Combine retired probe insight with kernel tiling",
-            parent_exploration_ids=[id1, id2],
+            description="Combine retired probe insight with kernel tiling and reference verifier",
+            parent_exploration_ids=[id1, id_ref, id2],
             status="exploring",
             active_work_seconds=120.0,
         ),
         task_revision_number=2,
     )
-    assert pool.ancestor_ids(id3) == {id0, id1, id2}
+    assert pool.ancestor_ids(id3) == {id0, id1, id_ref, id2}
     assert pool.get(id3).node_duration_seconds(500.0) == 120
 
-    snapshot_portable_git_lineage(session_dir)
+    assert snapshot_portable_git_lineage(session_dir) is True
     assert (session_dir / "runtime" / "git_lineage" / "lineage.bundle").is_file()
 
     # In-flight child `id3` (`status="exploring"`) keeps parent checkout `ws1` pinned until settled.
     reclaim_retired_workspaces(pool, session_dir / "workspaces", recent_mature_retention=1)
     assert ws1.is_dir()
+    assert ws_ref.is_dir()
 
     pool.update(id3, status="mature")
     reclaim_retired_workspaces(pool, session_dir / "workspaces", recent_mature_retention=1)
     assert not ws1.exists()
+    # Reference node workspace must remain preserved intact across reclamation!
+    assert ws_ref.is_dir()
+    assert (ws_ref / "fast_verifier.py").read_text(encoding="utf-8") == "VERIFIER = True\n"
+    assert resolve_node_snapshot_ref(pool, id_ref) is not None
 
     snap_ref = resolve_node_snapshot_ref(pool, id1)
     assert snap_ref is not None

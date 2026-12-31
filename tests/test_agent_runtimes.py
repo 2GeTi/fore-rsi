@@ -246,7 +246,7 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
 
                 steered = await agent.preempt_and_steer(
                     "Calibrated H100 SRAM tile limit is 228 KiB.",
-                    sender="sidecar-watchdog/auditor-1",
+                    sender="sidecar-watchdog/watchdog-1",
                 )
                 assert steered is True
                 submission = await asyncio.wait_for(ask_task, timeout=8.0)
@@ -258,7 +258,7 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 assert calls[1]["cid"] == first_cid
                 assert calls[1]["is_resume"] is True
                 assert calls[1]["prompt"].startswith("Calibrated H100 SRAM tile limit is 228 KiB.")
-                assert "sidecar-watchdog/auditor-1:" not in calls[1]["prompt"]
+                assert "sidecar-watchdog/watchdog-1:" not in calls[1]["prompt"]
 
                 owned_tx = (
                     claude_session_directory(agent.agent_runtime.get_agent_file_path(""))
@@ -293,7 +293,7 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
 
                 directive = KickDirective(
                     reason="unprobed_wrapper_bloat",
-                    sender="sidecar-watchdog/auditor-1",
+                    sender="sidecar-watchdog/watchdog-1",
                     reset_workspace_path=str(ws_dir),
                     archive_patch_path=str(patch_archive),
                     briefing=Turn1Briefing(
@@ -372,7 +372,7 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 assert (
                     await agent.preempt_and_steer(
                         "Early pre-init calibration fact.",
-                        sender="sidecar-watchdog/auditor-1",
+                        sender="sidecar-watchdog/watchdog-1",
                     )
                     is True
                 )

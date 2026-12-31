@@ -18,6 +18,7 @@ Reuses `saved_transcript` streaming-message coalescing and `antigravity` argumen
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -27,14 +28,19 @@ from pathlib import Path
 
 from forersi.agent_runtimes.antigravity.acp import extract_user_request, format_tool_label
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
+from forersi.utils.paths import write_private_text
 
 __all__ = [
     "TranscriptTurnRecord",
     "extract_human_dialogue_heritage",
     "extract_settled_step_heritage",
+    "format_transcript_file_stats",
     "inspect_transcript_principle_reads",
     "is_synthetic_api_error_record",
+    "materialize_transcript_text_view",
     "parse_transcript_turn_records",
+    "render_transcript_text_view",
+    "resolve_full_transcript_path",
     "resolve_heritage_transcript_paths",
     "resolve_logical_seat_identity",
     "strip_injected_prompt_wrappers",
@@ -56,8 +62,8 @@ _INJECTED_TURN1_OR_COMPACTION_PREFIXES = (
     "Your earlier conversation context was just compacted.",
 )
 _INJECTED_HANDOFF_END_MARKERS = (
-    "Turn-1 mandatory reread (`shared/operator_intent.md` + session reference files on disk):",
-    "Re-read `shared/operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
+    "Turn-1 mandatory reread (`operator_intent.md` + session reference files on disk):",
+    "Re-read `operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
     "Mandatory post-compaction re-anchor rule:",
     "Session reference files on disk (open as needed):",
 )
@@ -102,17 +108,26 @@ STRUCTURED_SUBMISSION_TOOLS = frozenset(
         "complete_escalation_arbitration",
         "complete_checkpoint_review",
         "complete_closeout_verification",
+        "complete_study",
+        "enter_study",
+        "enter_reflect",
+        "complete_reflection",
         "complete_primary_study",
         "submit_primary_study",
         "submit_reference_adoption",
         "adopt_reference_explorations",
+        "set_parents",
         "submit_exploration_item",
-        "switch_primary_parent",
+        "submit_experiment",
+        "submit_for_check",
         "submit_exploration_update",
         "submit_next_action",
         "conclude_exploration",
         "complete_environment_study",
         "submit_environment_study",
+        "submit_result",
+        "schedule_checkin",
+        "return_experiment",
         "claim_experiment",
         "track_experiment",
         "return_queued_experiment",
@@ -144,6 +159,10 @@ STRUCTURED_SUBMISSION_TOOLS = frozenset(
 )
 HIGH_SIGNAL_SUBMISSION_KEYS = (
     "action",
+    "intent",
+    "next_step",
+    "label",
+    "expected_outcome",
     "mode",
     "scope",
     "disposition",
@@ -154,7 +173,6 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "name",
     "description",
     "parent_exploration_ids",
-    "adopted_conditions",
     "reusable_contributions",
     "mechanism_family",
     "external_refs",
@@ -186,6 +204,10 @@ READ_TOOL_NAMES = frozenset({"read_file", "Read", "read", "mcp_read_file"})
 READ_PATH_KEYS = ("Path", "file_path", "path", "target_file")
 
 
+_SAFE_VIEW_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SOURCE_LINE_KEY = "_frsi_source_line"
+
+
 @dataclass(frozen=True, slots=True)
 class TranscriptTurnRecord:
     """Coalesced noise-stripped view of one root user-to-assistant exchange from saved JSONL."""
@@ -195,6 +217,8 @@ class TranscriptTurnRecord:
     structured_submissions: tuple[str, ...] = ()
     peer_notices: tuple[str, ...] = ()
     is_automated_bootstrap: bool = False
+    start_line: int = 0
+    end_line: int = 0
 
 
 def strip_injected_prompt_wrappers(raw_text: str) -> str:
@@ -411,13 +435,45 @@ def inspect_transcript_principle_reads(
     return compactions, frozenset(reads_since_compaction)
 
 
+def _streaming_coalesce_key(entry: Mapping[str, object]) -> str | None:
+    """Return the streaming coalesce key matching `coalesce_streaming_message_entries`, if any."""
+    rtype = entry.get("type")
+    if rtype == "PLANNER_RESPONSE" and entry.get("step_index") is not None:
+        return f"agy:step:{entry.get('step_index')}"
+    if (
+        rtype == "response_item"
+        and isinstance(payload := entry.get("payload"), Mapping)
+        and payload.get("type") == "message"
+        and isinstance(payload_id := payload.get("id"), str)
+        and payload_id.strip()
+        and isinstance(payload.get("content"), list)
+    ):
+        return f"codex:msg:{payload_id.strip()}"
+    raw_message = entry.get("message")
+    if not isinstance(raw_message, Mapping):
+        return None
+    role = raw_message.get("role") or rtype
+    message_id = str(raw_message.get("id") or entry.get("id") or "").strip()
+    if role in ("assistant", "agent") and message_id and isinstance(raw_message.get("content"), list):
+        return f"msg:{message_id}"
+    return None
+
+
 def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
     """Parse one `agy`, `claude`, `codex`, or `pi` JSONL transcript into coalesced turns."""
     from forersi.agent_runtimes.usage.saved_transcript import coalesce_streaming_message_entries
 
-    raw_records = [rec for rec in load_non_tool_output_records(path) if not is_subagent_record(rec)]
+    loaded_records, total_lines = _load_non_tool_output_records_with_lines(path)
+    raw_records = [rec for rec in loaded_records if not is_subagent_record(rec)]
     if not raw_records:
         return []
+    first_line_by_key: dict[str, int] = {}
+    for rec in raw_records:
+        key = _streaming_coalesce_key(rec)
+        raw_lineno = rec.get(_SOURCE_LINE_KEY)
+        if key is not None and isinstance(raw_lineno, int) and key not in first_line_by_key:
+            first_line_by_key[key] = raw_lineno
+
     entries = [
         rec
         for rec in coalesce_streaming_message_entries(raw_records)
@@ -439,9 +495,30 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
     assistant_parts: list[str] = []
     submissions: list[str] = []
     notices: list[str] = []
+    turn_start_line = 0
+    turn_last_line = 0
+
+    def _entry_line_span(rec: Mapping[str, object]) -> tuple[int, int]:
+        raw_end = rec.get(_SOURCE_LINE_KEY)
+        end_ln = raw_end if isinstance(raw_end, int) else 0
+        key = _streaming_coalesce_key(rec)
+        start_ln = first_line_by_key.get(key, end_ln) if key is not None else end_ln
+        if start_ln <= 0:
+            start_ln = end_ln
+        return start_ln, max(start_ln, end_ln)
+
+    def _touch_lines(start_ln: int, end_ln: int) -> None:
+        nonlocal turn_start_line, turn_last_line
+        if start_ln > 0:
+            turn_start_line = start_ln if turn_start_line == 0 else min(turn_start_line, start_ln)
+        if end_ln > 0:
+            turn_last_line = max(turn_last_line, end_ln)
 
     def flush_turn() -> None:
+        nonlocal turn_start_line, turn_last_line
         if not (user_parts or assistant_parts or submissions or notices):
+            turn_start_line = 0
+            turn_last_line = 0
             return
         joined_user = "\n".join(user_parts).strip()
         joined_assistant = "\n\n".join(assistant_parts).strip()
@@ -461,29 +538,35 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
                         and any(m in joined_user for m in AUTOMATED_COORDINATOR_STARTUP_MARKERS)
                     )
                 ),
+                start_line=turn_start_line,
+                end_line=max(turn_start_line, turn_last_line),
             )
         )
         user_parts.clear()
         assistant_parts.clear()
         submissions.clear()
         notices.clear()
+        turn_start_line = 0
+        turn_last_line = 0
 
-    def push_user(raw_user: str) -> None:
+    def push_user(raw_user: str, start_ln: int, end_ln: int) -> None:
         cleaned = strip_injected_prompt_wrappers(raw_user)
         if not cleaned:
             return
         if assistant_parts or submissions:
             flush_turn()
+        _touch_lines(start_ln, end_ln)
         if not user_parts or user_parts[-1] != cleaned:
             user_parts.append(cleaned)
         for match in WORKFLOW_NOTICE_HEADER_RE.finditer(cleaned):
             if snippet := " ".join(match.group(0).split()):
                 notices.append(snippet)
 
-    def push_assistant(raw_reply: str) -> None:
+    def push_assistant(raw_reply: str, start_ln: int, end_ln: int) -> None:
         cleaned = raw_reply.strip()
         if not cleaned:
             return
+        _touch_lines(start_ln, end_ln)
         if assistant_parts:
             prev = assistant_parts[-1]
             if cleaned == prev or prev.startswith(cleaned):
@@ -496,16 +579,18 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
     for rec in entries:
         rtype = rec.get("type")
         payload = rec.get("payload")
+        start_ln, end_ln = _entry_line_span(rec)
 
         if rtype == "USER_INPUT":
-            push_user(str(rec.get("content") or rec.get("user_input") or ""))
+            push_user(str(rec.get("content") or rec.get("user_input") or ""), start_ln, end_ln)
             continue
         if rtype == "PLANNER_RESPONSE":
             reply = rec.get("content") or rec.get("response")
             if isinstance(reply, str) and reply.strip():
-                push_assistant(reply)
+                push_assistant(reply, start_ln, end_ln)
             for name, raw_args in iter_record_tool_calls(rec):
                 if summary := format_submission_call_if_relevant(name, raw_args):
+                    _touch_lines(start_ln, end_ln)
                     submissions.append(summary)
             continue
         if rtype == "response_item" and isinstance(payload, Mapping):
@@ -514,15 +599,16 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
                 role = payload.get("role")
                 text = extract_visible_prose_blocks(payload.get("content"))
                 if role == "user" and text:
-                    push_user(text)
+                    push_user(text, start_ln, end_ln)
                 elif role in ("assistant", "agent") and text:
-                    push_assistant(text)
+                    push_assistant(text, start_ln, end_ln)
             elif ptype in ("function_call", "custom_tool_call") and (
                 summary := format_submission_call_if_relevant(
                     str(payload.get("name") or ""),
                     payload.get("arguments") or payload.get("input"),
                 )
             ):
+                _touch_lines(start_ln, end_ln)
                 submissions.append(summary)
             continue
         if (
@@ -534,9 +620,9 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             ev_msg = payload.get("message")
             if isinstance(ev_msg, str) and ev_msg.strip():
                 if ev_type == "user_message":
-                    push_user(ev_msg)
+                    push_user(ev_msg, start_ln, end_ln)
                 elif ev_type == "agent_message":
-                    push_assistant(ev_msg)
+                    push_assistant(ev_msg, start_ln, end_ln)
             continue
 
         msg = raw_msg if isinstance(raw_msg := rec.get("message"), Mapping) else rec
@@ -567,30 +653,173 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             ):
                 continue
             if text := extract_visible_prose_blocks(raw_content):
-                push_user(text)
+                push_user(text, start_ln, end_ln)
         elif role in ("assistant", "agent"):
             if text := extract_visible_prose_blocks(raw_content):
-                push_assistant(text)
+                push_assistant(text, start_ln, end_ln)
             for name, raw_args in iter_record_tool_calls(rec):
                 if summary := format_submission_call_if_relevant(name, raw_args):
+                    _touch_lines(start_ln, end_ln)
                     submissions.append(summary)
 
     flush_turn()
-    return turns
+    if not turns:
+        return turns
+
+    # Extend each turn's `end_line` to just before the next turn's `start_line` so raw
+    # tool-output lines emitted after the last assistant message stay inside the turn span.
+    spanned: list[TranscriptTurnRecord] = []
+    for idx, turn in enumerate(turns):
+        if turn.start_line <= 0:
+            spanned.append(turn)
+            continue
+        next_start = 0
+        for later in turns[idx + 1 :]:
+            if later.start_line > turn.start_line:
+                next_start = later.start_line
+                break
+        extended_end = (
+            max(turn.end_line, next_start - 1)
+            if next_start > 0
+            else max(turn.end_line, total_lines)
+        )
+        spanned.append(
+            TranscriptTurnRecord(
+                user_text=turn.user_text,
+                assistant_visible_text=turn.assistant_visible_text,
+                structured_submissions=turn.structured_submissions,
+                peer_notices=turn.peer_notices,
+                is_automated_bootstrap=turn.is_automated_bootstrap,
+                start_line=turn.start_line,
+                end_line=max(turn.start_line, extended_end),
+            )
+        )
+    return spanned
+
+
+def resolve_full_transcript_path(path: Path) -> Path:
+    """Return the complete lossless raw JSONL transcript matching `path` across all 4 harnesses."""
+    resolved = path.expanduser().resolve()
+    if resolved.name == "transcript.jsonl":
+        full_sibling = resolved.with_name("transcript_full.jsonl")
+        if full_sibling.is_file():
+            return full_sibling.resolve()
+    return resolved
+
+
+def format_transcript_file_stats(path: Path) -> str:
+    """Return concise `(NL, XKB)` size stats for a transcript or text-view file."""
+    size_bytes = 0
+    line_count = 0
+    with suppress(OSError):
+        raw = path.read_bytes()
+        size_bytes = len(raw)
+        line_count = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+    size_label = f"{round(size_bytes / 1_024):,}KB" if size_bytes >= 1_024 else f"{size_bytes:,}B"
+    return f"({line_count}L, {size_label})"
+
+
+def render_transcript_text_view(
+    transcript_path: Path,
+    *,
+    full_source_path: Path | None = None,
+) -> str:
+    """Render a deterministic, zero-LLM text-only Markdown view with raw `[Lstart-Lend]` pointers."""
+    parse_source = transcript_path.expanduser().resolve()
+    full_target = (
+        full_source_path.expanduser().resolve()
+        if full_source_path is not None
+        else resolve_full_transcript_path(parse_source)
+    )
+    turns = parse_transcript_turn_records(parse_source)
+    full_stats = format_transcript_file_stats(full_target)
+    lines: list[str] = [
+        "# Filtered Transcript Text View",
+        f"- Complete raw transcript: `{full_target}` {full_stats}",
+        f"- Filtered turns: `{len(turns)}` (tool outputs and JSON envelopes stripped; `[Lstart-Lend]` maps to exact lines in the complete raw transcript above).",
+        (
+            "- Reading guide: use `read_file` selectively across the full arc in as many passes "
+            "as needed (never read only the tail); then use `read_file` on specific "
+            "`[Lstart-Lend]` ranges in the complete raw transcript only for tool calls, outputs, "
+            "or state you care about."
+        ),
+        "",
+    ]
+    for idx, turn in enumerate(turns, start=1):
+        span = (
+            f" [L{turn.start_line}-L{turn.end_line}]"
+            if turn.start_line > 0 and turn.end_line >= turn.start_line
+            else ""
+        )
+        tag = " (bootstrap)" if turn.is_automated_bootstrap else ""
+        lines.append(f"## Turn {idx}{span}{tag}")
+        if turn.peer_notices:
+            for notice in turn.peer_notices:
+                lines.append(f"- Notice: {notice}")
+        if turn.user_text:
+            lines.append("### User / Step")
+            lines.append(turn.user_text)
+        if turn.structured_submissions:
+            lines.append("### Submissions")
+            for sub in turn.structured_submissions:
+                lines.append(f"- {sub}")
+        if turn.assistant_visible_text:
+            lines.append("### Assistant")
+            lines.append(turn.assistant_visible_text)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def materialize_transcript_text_view(
+    transcript_path: Path,
+    *,
+    output_dir: Path,
+    stem_hint: str = "",
+) -> tuple[Path | None, Path]:
+    """Create or refresh a cached filtered text view under `output_dir`, returning `(text_view, full_raw)`."""
+    resolved = transcript_path.expanduser().resolve()
+    full_target = resolve_full_transcript_path(resolved)
+    parse_source = resolved
+    if resolved.name == "transcript_full.jsonl":
+        compact_sibling = resolved.with_name("transcript.jsonl")
+        if compact_sibling.is_file():
+            parse_source = compact_sibling.resolve()
+    if not parse_source.is_file():
+        return None, full_target
+
+    safe_hint = _SAFE_VIEW_TOKEN_RE.sub("--", stem_hint.strip().strip("/")).strip("-")
+    if not safe_hint:
+        safe_hint = _SAFE_VIEW_TOKEN_RE.sub("--", parse_source.stem).strip("-") or "transcript"
+    digest = hashlib.sha1(str(full_target).encode("utf-8")).hexdigest()[:8]
+    target_view = output_dir.expanduser().resolve() / f"{safe_hint}_{digest}_text.md"
+
+    with suppress(OSError):
+        src_mtime = parse_source.stat().st_mtime_ns
+        if full_target.is_file():
+            src_mtime = max(src_mtime, full_target.stat().st_mtime_ns)
+        if target_view.is_file() and target_view.stat().st_mtime_ns >= src_mtime:
+            return target_view, full_target
+
+    try:
+        rendered = render_transcript_text_view(parse_source, full_source_path=full_target)
+        write_private_text(target_view, rendered)
+        return target_view, full_target
+    except OSError:
+        return None, full_target
 
 
 def resolve_heritage_transcript_paths(paths: Iterable[Path]) -> list[Path]:
-    """Deduplicate existing JSONL paths, upgrading `transcript.jsonl` to `transcript_full.jsonl`."""
+    """Deduplicate existing JSONL paths while preserving compact `transcript.jsonl` over `_full`."""
     result: list[Path] = []
     seen: set[Path] = set()
     for candidate in paths:
         if not candidate.is_file():
             continue
         target = candidate
-        if candidate.name == "transcript.jsonl":
-            full_sibling = candidate.with_name("transcript_full.jsonl")
-            if full_sibling.is_file():
-                target = full_sibling
+        if candidate.name == "transcript_full.jsonl":
+            compact_sibling = candidate.with_name("transcript.jsonl")
+            if compact_sibling.is_file():
+                target = compact_sibling
         resolved = target.resolve()
         if resolved not in seen:
             seen.add(resolved)
@@ -598,11 +827,13 @@ def resolve_heritage_transcript_paths(paths: Iterable[Path]) -> list[Path]:
     return result
 
 
-def load_non_tool_output_records(path: Path) -> list[dict[str, object]]:
-    """Load JSONL dict rows while skipping multi-megabyte tool-output lines before `json.loads`."""
+def _load_non_tool_output_records_with_lines(path: Path) -> tuple[list[dict[str, object]], int]:
+    """Load JSONL dict rows with 1-indexed source line numbers, skipping tool-output lines."""
     records: list[dict[str, object]] = []
+    total_lines = 0
     with suppress(OSError), path.open("r", encoding="utf-8", errors="replace") as handle:
-        for raw_line in handle:
+        for lineno, raw_line in enumerate(handle, start=1):
+            total_lines = lineno
             stripped = raw_line.strip()
             if not stripped.startswith("{") or any(
                 marker in stripped for marker in FAST_SKIP_LINE_MARKERS
@@ -611,7 +842,14 @@ def load_non_tool_output_records(path: Path) -> list[dict[str, object]]:
             with suppress(ValueError):
                 parsed = json.loads(stripped)
                 if isinstance(parsed, dict):
+                    parsed[_SOURCE_LINE_KEY] = lineno
                     records.append(parsed)
+    return records, total_lines
+
+
+def load_non_tool_output_records(path: Path) -> list[dict[str, object]]:
+    """Load JSONL dict rows while skipping multi-megabyte tool-output lines before `json.loads`."""
+    records, _ = _load_non_tool_output_records_with_lines(path)
     return records
 
 
@@ -786,8 +1024,7 @@ def is_synthetic_api_error_record(rec: Mapping[str, object]) -> bool:
             )
             p_out = _extract_record_output_tokens(rec, payload)
             if payload.get("is_error") is True or (
-                (p_stop == "error" or bool(payload.get("error")))
-                and (p_out is None or p_out <= 0)
+                (p_stop == "error" or bool(payload.get("error"))) and (p_out is None or p_out <= 0)
             ):
                 return True
         return False

@@ -169,19 +169,6 @@ impl PendingEndpointActivation {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn begin(
-        shell: &crate::client::shell::ClientShellState,
-        endpoints: &mut EndpointRegistry,
-        target: ClientEndpointId,
-        focus: Option<crate::client::shell::ClientEndpointFocusTarget>,
-        resize: crate::protocol::ClientMessage,
-        serial: u64,
-        now: Instant,
-    ) -> Result<Self, ActivationBeginError> {
-        Self::prepare(shell, endpoints, target, focus, resize, serial, now)?.start(endpoints)
-    }
-
     pub(crate) fn abandon(&self, endpoints: &mut EndpointRegistry) {
         endpoints.freeze_input();
         for lease in [&self.source, &self.target] {
@@ -321,30 +308,6 @@ impl PendingEndpointActivation {
 
     pub(crate) fn expired(&self, now: Instant) -> bool {
         now >= self.deadline
-    }
-
-    #[cfg(test)]
-    pub(crate) fn receive_response(
-        &mut self,
-        endpoint_id: &ClientEndpointId,
-        generation: u64,
-        request_id: &str,
-        data: &[u8],
-        endpoints: &mut EndpointRegistry,
-    ) -> SurfaceActivationProgress {
-        let boot_id = if self.source.endpoint_id == *endpoint_id {
-            self.source.boot_id.clone()
-        } else {
-            self.target.boot_id.clone()
-        };
-        self.receive_response_for_boot(
-            endpoint_id,
-            generation,
-            &boot_id,
-            request_id,
-            data,
-            endpoints,
-        )
     }
 
     pub(crate) fn receive_response_for_boot(
@@ -1206,9 +1169,6 @@ impl PendingEndpointActivation {
                         .iter()
                         .any(|pane| pane.focused && &pane.pane_id == pane_id)
             }
-            Some(crate::client::shell::ClientEndpointFocusTarget::Tab(tab_id)) => {
-                evidence.focused_tab_id.as_deref() == Some(tab_id)
-            }
             Some(crate::client::shell::ClientEndpointFocusTarget::Workspace(workspace_id)) => {
                 evidence.focused_workspace_id.as_deref() == Some(workspace_id)
             }
@@ -1216,7 +1176,3 @@ impl PendingEndpointActivation {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "activation_tests.rs"]
-mod tests;

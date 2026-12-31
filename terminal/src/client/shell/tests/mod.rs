@@ -154,6 +154,7 @@ fn pane_scroll_result(
             managed_key: None,
             created: false,
             dormant: false,
+            dormant_text_loaded: false,
             pane_id: "pane_1".into(),
             terminal_id: "terminal_1".into(),
             workspace_id: "ws_1".into(),
@@ -229,5 +230,4 @@ mod close_tab;
 mod endpoint_requests;
 mod graphics;
 mod keybindings_settings;
-mod mobile;
 mod startup_overlays;

@@ -10,16 +10,13 @@ span interval algebra shared across `ExplorationPool` and runtime telemetry read
 
 from __future__ import annotations
 
-import math
-import os
 import re
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 from typing import Annotated, Literal
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
 
 from pydantic import (
     BaseModel,
@@ -27,14 +24,15 @@ from pydantic import (
     Field,
     FiniteFloat,
     PositiveInt,
-    ValidationInfo,
     field_validator,
 )
 
 from forersi.workflow_runtimes.evaluation.report import (
     ExecutionMode,
     ExperimentMetricResult,
+    ExperimentResultRecord,
     MetricTarget,
+    ResultVisibilityRole,
     RetryEvaluationRecord,
     StageEvaluationRecord,
 )
@@ -46,9 +44,6 @@ __all__ = [
     "EXPLORATION_DB_FILENAME",
     "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
-    "NODE_PREFIX_PATH_RE",
-    "NON_KNOWLEDGE_BARE_PREFIXES",
-    "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
     "ExecutionEfficiencySummary",
     "ExplorationItem",
@@ -56,15 +51,14 @@ __all__ = [
     "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
-    "adoptable_conditions_for_measurements",
     "claim_uncovered_active_work_window",
     "exploration_item_directory",
     "format_item_execution_efficiency",
     "format_minute_duration",
     "format_seconds",
     "latest_closed_overlap_end",
-    "looks_like_local_file_path_description",
     "merge_closed_active_work_interval",
+    "normalize_external_ref_entry",
     "normalize_knowledge_ref_entry",
     "summarize_evaluation_turnaround_telemetry",
     "summarize_execution_efficiency",
@@ -73,11 +67,10 @@ __all__ = [
 EXPLORATIONS_DIR_NAME = "explorations"
 EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
-PROGRESS_FILENAME = "progress.md"
 _BARE_KNOWLEDGE_REL_RE = re.compile(
-    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*){1,3}\.[A-Za-z0-9_-]+)$"
+    r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*|\.[A-Za-z0-9_-]+))$"
 )
-NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
+_NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
     {
         "cache",
         "shared",
@@ -87,254 +80,60 @@ NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
         "artifacts",
         "report_assets",
         "subworkflows",
-        "runtime",
-        "outputs",
-        "tmp",
         "src",
         "docs",
         "tests",
         "scripts",
-        "configs",
-        "benchmarks",
-        "benchmark",
-        "tasks",
-        "skills",
-        "notes",
-        "examples",
-        "reports",
-        "report",
     }
-)
-_NON_KNOWLEDGE_BARE_FILENAMES: frozenset[str] = frozenset(
-    {
-        "index.md",
-        "readme.md",
-        "readme_zh.md",
-        "record.md",
-        "progress.md",
-        "report.md",
-        "target_profile.md",
-        "frontier_brief.md",
-        "experiment_runbook.md",
-        "operator_intent.md",
-        "codebase_hotspots.md",
-        "code_refs.md",
-        "local_code_refs.md",
-        "agents.md",
-        "claude.md",
-    }
-)
-_EXPLICIT_DISPROVED_PREFIX_RE = re.compile(
-    r"^(?:\[\s*)?(?:disproved|falsified|refuted|outdated|narrowed|inapplicable|已证伪|证伪)(?:\s*\])?\s*[:：]\s*",
-    re.IGNORECASE,
 )
 _EXPLICIT_DISPROVED_SUFFIX_RE = re.compile(
-    r"\s*(?:\(|\[)\s*(?:disproved|falsified|refuted|outdated|superseded|narrowed|inapplicable|"
-    r"cannot\s+fire|does\s+not\s+apply|已证伪|证伪|不适用|失效)(?:[^)\]]*)\s*(?:\)|\])\s*$",
+    r"\s*\((?:disproved|falsified|outdated|narrowed|已证伪|证伪)\)\s*$",
     re.IGNORECASE,
 )
 EXPLORATION_NAME_FIELD_DESCRIPTION = (
-    "Natural everyday engineering title in the active task's language (aim for ~64 display cells, "
-    "around 32 Chinese characters or 64 English characters, so UI cards stay scannable): for "
-    "derived nodes, state plainly with ordinary verbs which parent `#ID` (or merged `#ID`s) this "
-    "node builds on and what concrete change it makes (for example, 'Build on #12 to replace "
-    "linear scan with hash join' or 'Merge #12 and #15 shard routing and zero-copy buffer' in the "
-    "task's language; on `#0`, name the starting baseline), avoiding telegraphic abbreviations, "
-    "verb-less noun piles, or ceremonial wrappers."
+    "Natural concise engineering title in the active task's language: for derived nodes, state "
+    "plainly which parent `#ID` (or merged `#ID`s) this node builds on and what concrete change "
+    "it makes; on `#0`, name the starting baseline."
 )
 
-NODE_PREFIX_PATH_RE = re.compile(r"^#([A-Za-z0-9][A-Za-z0-9._-]*)[/\\](.+)$")
 
-_WINDOWS_DRIVE_PATH_RE = re.compile(r"^[a-zA-Z]:[\\/]")
-_OS_ABSOLUTE_PATH_RE = re.compile(
-    r"^(?:/Users/[^/\s]+/|/home/[^/\s]+/|/root/|/tmp/|/export/|/var/folders/|/private/(?:tmp|var)/|"
-    r"/mnt/[^/\s]+/|/workspace/|/workspaces/|/scratch/|/opt/|/srv/)"
-)
-_UNAMBIGUOUS_LOCAL_PATH_PREFIXES: tuple[str, ...] = (
-    "./",
-    "../",
-    "~/",
-    "~\\",
-    ".\\",
-    "..\\",
-    "file://",
-)
-_SENTENCE_PUNCTUATION_CHARS: tuple[str, ...] = (
-    "`",
-    '"',
-    "'",
-    ",",
-    ";",
-    "?",
-    "!",
-    "(",
-    ")",
-    "[",
-    "]",
-    "，",
-    "。",
-    "；",
-    "？",
-    "！",
-    "：",
-    "、",
-    "（",
-    "）",
-    "【",
-    "】",
-)
-_MAX_EXPLORATION_DIR_NAME_BYTES = 200
-
-
-def looks_like_local_file_path_description(
-    raw_description: str,
-    *,
-    search_roots: Sequence[Path] = (),
-    node_roots: Mapping[str, Sequence[Path]] | None = None,
-) -> bool:
-    """Return `True` when `raw_description` is a bare local file path rather than a prose summary.
-
-    Relies strictly on `file://` URIs, real on-disk path existence (directly or under
-    `search_roots` / `node_roots`), and unambiguous single-token local path prefixes (`./`, `../`,
-    `~/`, drive letters, or OS root prefixes) rather than lexical prose heuristics.
-    """
-    cleaned = raw_description.strip()
-    if (
-        len(cleaned) >= 2
-        and cleaned[0] == cleaned[-1]
-        and cleaned[0] in ("'", '"', "`")
-        and cleaned[0] not in cleaned[1:-1]
-    ):
-        cleaned = cleaned[1:-1].strip()
-    if not cleaned or "\n" in cleaned or "\r" in cleaned or "\x00" in cleaned or len(cleaned) > 512:
-        return False
-
-    lower = cleaned.lower()
-    if lower.startswith(("http://", "https://")):
-        return False
-    is_file_uri = lower.startswith("file://")
-    raw_path_text = _extract_file_uri_local_path(cleaned) if is_file_uri else cleaned
-    node_prefix_match = None if is_file_uri else NODE_PREFIX_PATH_RE.match(raw_path_text)
-    if raw_path_text not in ("", "/", "\\", ".", ".."):
-        with suppress(OSError, ValueError):
-            probes: list[Path] = []
-            if node_prefix_match is not None:
-                probes.extend(
-                    _iter_node_prefix_probes(
-                        node_prefix_match.group(1),
-                        node_prefix_match.group(2),
-                        search_roots=search_roots,
-                        node_roots=node_roots,
-                    )
-                )
-            candidate = Path(raw_path_text).expanduser()
-            probes.append(candidate)
-            if not candidate.is_absolute():
-                probes.extend(root / candidate for root in search_roots)
-            for probe in probes:
-                if probe.exists() and probe.resolve() != Path(probe.anchor or "/"):
-                    return True
-            if (
-                candidate.is_absolute()
-                and not any(ch in cleaned for ch in _SENTENCE_PUNCTUATION_CHARS)
-                and _is_within_any_search_root(candidate, search_roots)
-            ):
-                return True
-    if is_file_uri:
-        return bool(raw_path_text.strip("/\\"))
-
-    if any(ch.isspace() for ch in cleaned) or any(
-        ch in cleaned for ch in _SENTENCE_PUNCTUATION_CHARS
-    ):
-        return False
-
-    return bool(
-        lower.startswith(_UNAMBIGUOUS_LOCAL_PATH_PREFIXES)
-        or _WINDOWS_DRIVE_PATH_RE.match(cleaned)
-        or _OS_ABSOLUTE_PATH_RE.match(cleaned)
-    )
-
-
-def _extract_file_uri_local_path(uri_text: str) -> str:
-    """Decode a `file://` URI into a local POSIX, UNC, or Windows drive filesystem path."""
-    parsed = urlsplit(uri_text)
-    path_text = unquote(parsed.path or "")
-    if parsed.netloc and parsed.netloc.lower() != "localhost":
-        return f"//{parsed.netloc}{path_text}"
-    if len(path_text) >= 3 and path_text[0] == "/" and _WINDOWS_DRIVE_PATH_RE.match(path_text[1:]):
-        return path_text[1:]
-    return path_text
-
-
-def _is_within_any_search_root(candidate: Path, search_roots: Sequence[Path]) -> bool:
-    """Return `True` when absolute `candidate` is nested inside any configured `search_roots`."""
-    cand_abs = Path(os.path.abspath(candidate))
-    cand_resolved = candidate.resolve(strict=False)
-    for root in search_roots:
-        with suppress(OSError, ValueError):
-            expanded = root.expanduser()
-            root_abs = Path(os.path.abspath(expanded))
-            if cand_abs != root_abs and cand_abs.is_relative_to(root_abs):
-                return True
-            root_resolved = expanded.resolve(strict=False)
-            if cand_resolved != root_resolved and cand_resolved.is_relative_to(root_resolved):
-                return True
-    return False
-
-
-def _iter_node_prefix_probes(
-    node_id: str,
-    rel_subpath: str,
-    *,
-    search_roots: Sequence[Path],
-    node_roots: Mapping[str, Sequence[Path]] | None,
-) -> list[Path]:
-    """Expand `#<node_id>/<rel_subpath>` against explicit node roots and workspace directories."""
-    rel = Path(rel_subpath)
-    if rel.is_absolute():
-        return []
-    probes: list[Path] = []
-    if node_roots is not None:
-        for n_root in node_roots.get(node_id, ()):
-            probes.append(n_root / rel)
-    prefix = f"{node_id}-"
-    for s_root in search_roots:
-        if s_root.name == node_id or s_root.name.startswith(prefix):
-            probes.append(s_root / rel)
-        with suppress(OSError):
-            if not s_root.is_dir():
-                continue
-            direct = s_root / node_id
-            if direct.is_dir():
-                probes.append(direct / rel)
-            for match_dir in s_root.glob(f"{node_id}-*"):
-                if match_dir.is_dir():
-                    probes.append(match_dir / rel)
-            for sub_name in ("workspaces", "explorations"):
-                sub_dir = s_root / sub_name
-                if sub_dir.is_dir():
-                    sub_direct = sub_dir / node_id
-                    if sub_direct.is_dir():
-                        probes.append(sub_direct / rel)
-                    for match_dir in sub_dir.glob(f"{node_id}-*"):
-                        if match_dir.is_dir():
-                            probes.append(match_dir / rel)
-    return probes
+def normalize_external_ref_entry(raw_entry: str) -> str:
+    """Normalize an external reference cleanly, collapsing cached repo/literature paths to relative form."""
+    text = " ".join(str(raw_entry).strip().split()).strip("`'\"")
+    if not text:
+        return ""
+    if "://" in text:
+        return text
+    normalized = text.replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    lower = normalized.lower()
+    for marker in ("cache/repos/", "cache/literature/"):
+        if lower.startswith(marker):
+            return normalized
+        nested = f"/{marker}"
+        pos = lower.rfind(nested)
+        if pos >= 0:
+            return normalized[pos + 1 :]
+    return normalized
 
 
 type ExplorationItemStatus = Literal[
+    "selecting",
     "pending_confirmation",
     "approved",
     "rejected",
     "exploring",
     "queued_for_experiment",
     "experimenting",
+    "reference",
     "retired",
     "mature",
 ]
 
 ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
     {
+        "selecting",
         "pending_confirmation",
         "approved",
         "exploring",
@@ -346,6 +145,7 @@ ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
 SETTLED_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
     {
         "mature",
+        "reference",
         "retired",
         "rejected",
     }
@@ -367,35 +167,22 @@ class ExplorationSubmission(BaseModel):
         max_length=160,
         description=EXPLORATION_NAME_FIELD_DESCRIPTION,
     )
-
     description: RequiredText = Field(
         description=(
-            "Concise Markdown executive summary displayed at the top of `Work progress -> Proposal -> "
-            "Proposal summary` (`方案说明`). For non-baseline nodes, state directly in 2-4 plain "
-            "sentences: (1) the concrete bottleneck or correctness bug addressed and core mechanism "
-            "change, (2) the expected quantitative net delta vs the strongest parent (and `#0`) plus "
-            "concrete target value on the actual requested evaluation condition (`screen` or `full`, "
-            "matching `target_metrics[i].expected_value`), and (3) the targeted sub-component's "
-            "measured cost/loss ceiling from `target_profile.md`, diagnostic artifacts, or `<5-15s` "
-            "probes bounding that prediction. `ExplorationPool` renders `record.md` deterministically "
-            "from your structured submission fields."
+            "Plain-human proposal summary (`方案说明`) displayed at the top of the node card: explain "
+            "clearly in natural language what you plan to do and why (never pile up code function "
+            "names or identifier jargon), and include 1-2 clear sentences of expectation (which "
+            "slice/domain should improve, rough magnitude, and runtime/resource cost)."
         )
     )
-
-    @field_validator("description")
-    @classmethod
-    def reject_bare_local_file_path_description(cls, value: str, info: ValidationInfo) -> str:
-        """Reject bare local file paths on new submissions while keeping persisted sessions readable."""
-        if isinstance(info.context, Mapping) and (
-            info.context.get("from_storage") or info.context.get("allow_legacy_description")
-        ):
-            return value
-        if looks_like_local_file_path_description(value):
-            raise ValueError(
-                f"`description` looks like a bare local file path ({value!r}); pass the actual "
-                "2-4 sentence proposal summary text directly instead of a path."
-            )
-        return value
+    expected_outcome: str = Field(
+        default="",
+        description=(
+            "Optional concise 1-2 sentence plain-human expectation stating which slice/metric should "
+            "improve, approximate magnitude, and expected runtime or resource cost (reconciled "
+            "later by Checker against firsthand measurements)."
+        ),
+    )
 
     parent_exploration_ids: list[RequiredText] = Field(
         default_factory=list,
@@ -411,9 +198,10 @@ class ExplorationSubmission(BaseModel):
     experiment_spec: RequiredText | None = Field(
         default=None,
         description=(
-            "Experiment requirements and evaluation goal for the Experimenter (what to evaluate in "
-            "code_workspace_path, target workload/conditions, configuration/entry points, and "
-            "diagnostic or acceptance criteria); null when no experiment run is needed."
+            "Question, hypothesis, workload/invariants, and diagnostic criteria you want the "
+            "Experimenter to verify in code_workspace_path (any command listed is advisory only; "
+            "Experimenter holds full authority to optimize execution, batching, tiering, and warm "
+            "reuse); null when no experiment run is needed."
         ),
     )
     required_units: PositiveInt = Field(
@@ -457,17 +245,14 @@ class ExplorationSubmission(BaseModel):
     probe_command: str = Field(
         default="",
         description=(
-            "Optional `<15s` local feasibility, call-chain, or capability + regression-boundary "
-            "probe command executed off shared evaluation leases (leave empty on `#0` or pure "
-            "architectural decoupling nodes when no numeric probe applies)."
+            "Optional lightweight local verification command run off shared evaluation leases "
+            "(purely optional; never a rigid pre-coding gate)."
         ),
     )
     probe_summary: str = Field(
         default="",
         description=(
-            "Optional concise 1-3 sentence empirical summary of what the `<15s` probe verified on "
-            "target and non-target regression boundaries (call-chain execution, sub-component sink "
-            "share, intermediate observables, and parity checks)."
+            "Optional concise summary of local sanity or diagnostic checks performed during `WORK`."
         ),
     )
     reusable_contributions: list[SingleLineText] = Field(
@@ -476,7 +261,7 @@ class ExplorationSubmission(BaseModel):
             "Optional concise list of reusable assets left behind by this node (for any node, "
             "whether dedicated infrastructure or not, and whether promoted or retired), such as "
             "C/C++/CUDA/Rust rewrites, alternative algorithmic or mathematical formulations, "
-            "decoupled modules, data/feature/placement pipelines, shared/ probes or evaluation "
+            "decoupled modules, data/feature/placement pipelines, reusable probes or evaluation "
             "scripts, or verified sub-stage findings with their paths."
         ),
     )
@@ -487,11 +272,19 @@ class ExplorationSubmission(BaseModel):
         """Collapse whitespace so mechanism-family labels group cleanly across nodes."""
         return " ".join(value.split())
 
-    @field_validator("probe_command", "probe_summary")
+    @field_validator("probe_command", "probe_summary", "expected_outcome")
     @classmethod
     def strip_probe_fields(cls, value: str) -> str:
-        """Strip outer whitespace from optional `<15s` probe command and observation text."""
+        """Strip outer whitespace from optional probe and expectation text fields."""
         return value.strip()
+
+    @field_validator("external_refs")
+    @classmethod
+    def normalize_external_refs(cls, value: list[str]) -> list[str]:
+        """Deduplicate and normalize `external_refs`, collapsing cached paths to relative `cache/...`."""
+        return list(
+            dict.fromkeys(norm for raw in value if (norm := normalize_external_ref_entry(raw)))
+        )
 
     @field_validator("knowledge_refs")
     @classmethod
@@ -526,6 +319,13 @@ class ExplorationItem(ExplorationSubmission):
         description="Path within the item's directory to its Markdown plan, design notes, experiments and conclusions.",
     )
     status: ExplorationItemStatus = "pending_confirmation"
+    direction_committed: bool = Field(
+        default=True,
+        description=(
+            "True once `submit_exploration_item` commits the direction and freezes parent anchors; "
+            "False while auto-allocated in `selecting`."
+        ),
+    )
     branch_stop_reason: RequiredText | None = Field(
         default=None,
         description="Why the workflow stopped this branch early, independent of the item's status.",
@@ -556,7 +356,7 @@ class ExplorationItem(ExplorationSubmission):
     completed_at_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
-        description="Active session runtime in seconds when this node settled (`mature`, `retired`, `rejected`).",
+        description="Active session runtime in seconds when this node settled (`mature`, `reference`, `retired`, `rejected`).",
     )
     active_work_seconds: FiniteFloat | None = Field(
         default=None,
@@ -626,18 +426,33 @@ class ExplorationItem(ExplorationSubmission):
     experiment_summary: SingleLineText | None = Field(
         default=None, description="Short outcome label submitted with the experiment report."
     )
+    experiment_results: list[ExperimentResultRecord] = Field(
+        default_factory=list,
+        description=(
+            "Append-only objective experiment results recorded across run labels "
+            "(such as `'fast'`, `'dev_150'`, `'blind_90'`, or `'ablation_1'`)."
+        ),
+    )
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
-    analysis_summary: RequiredText | None = None
+    analysis_summary: RequiredText | None = Field(
+        default=None,
+        description="Explorer's concise process summary submitted for review (not the official Checker conclusion).",
+    )
+    checker_conclusion: RequiredText | None = Field(
+        default=None,
+        description=(
+            "Official node conclusion and expectation reconciliation written strictly by independent "
+            "`Checker` (whether expectations matched firsthand outcomes and root cause of any gap)."
+        ),
+    )
     causal_notes: str = Field(
         default="",
         description=(
-            "Concise post-run `actual vs expected` gap attribution from raw `artifacts/` (or "
-            "falsification triad `mechanism / blocking physical premise / measured delta` when "
-            "retiring), plus any disproved or narrowed `knowledge/<category>/<slug>.md` or "
-            "`shared/target_profile.md` claim with primary counter-evidence."
+            "Explorer's firsthand process observations from raw logs/artifacts (and any disproved "
+            "or narrowed `knowledge/` or `target_profile.md` claim with counter-evidence; never "
+            "replaces Checker's official `checker_conclusion`)."
         ),
     )
-    adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     workgroup_name: SingleLineText | None = None
     explorer_name: SingleLineText | None = None
     explorer_model: SingleLineText | None = None
@@ -661,18 +476,41 @@ class ExplorationItem(ExplorationSubmission):
         """Strip outer whitespace from post-run causal reconciliation and counter-evidence notes."""
         return value.strip()
 
-    @property
-    def adoptable_conditions(self) -> list[str]:
-        """Return canonical condition names backed by global `valid` metrics with zero failed rows.
+    def results_for_viewer(
+        self,
+        viewer: ResultVisibilityRole = "explorer",
+        *,
+        label: str | None = None,
+    ) -> list[ExperimentResultRecord]:
+        """Return objective experiment results projected for `viewer` with optional `label` filter."""
+        target_label = label.strip() if label is not None else None
+        return [
+            record.for_viewer(viewer)
+            for record in self.experiment_results
+            if target_label is None or record.label == target_label
+        ]
 
-        Consumed by `submit_next_action`, `CheckerAgent`, and reporting views so global
-        condition-adopting `mature` promotions require aligned canonical measurements, while
-        pure-`reference` screens or scoped ladder wins (`scope != 'global'`) promote with
-        `adopted_conditions=[]` as orthogonal stepping stones.
-        """
-        if not self.experiment_result:
-            return []
-        return adoptable_conditions_for_measurements(self.measurements)
+    def latest_result_by_label(
+        self,
+        viewer: ResultVisibilityRole = "explorer",
+    ) -> dict[str, ExperimentResultRecord]:
+        """Return `{label: latest_record}` projected for `viewer` in chronological order."""
+        latest: dict[str, ExperimentResultRecord] = {}
+        for record in self.experiment_results:
+            latest[record.label] = record.for_viewer(viewer)
+        return latest
+
+    def for_viewer(self, viewer: ResultVisibilityRole = "explorer") -> ExplorationItem:
+        """Return a view of this item with `experiment_results` projected for `viewer`."""
+        if not self.experiment_results:
+            return self
+        projected = [record.for_viewer(viewer) for record in self.experiment_results]
+        if all(
+            original is view
+            for original, view in zip(self.experiment_results, projected, strict=True)
+        ):
+            return self
+        return self.model_copy(update={"experiment_results": projected})
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -680,7 +518,10 @@ class ExplorationItem(ExplorationSubmission):
             self.verified_workspace_fingerprint is None
             and self.submitted_workspace_fingerprint is not None
             and not self.cleanup_pending
-            and any(m.status in ("valid", "reference") for m in self.measurements)
+            and (
+                any(m.status in ("valid", "reference") for m in self.measurements)
+                or bool(self.experiment_results)
+            )
         )
 
     def current_experiment_seconds(self) -> int:
@@ -1097,50 +938,6 @@ class SessionProgress:
     blocked_experiments: frozenset[str] = frozenset()
 
 
-def _is_valid_finite_number(value: object) -> bool:
-    """Return `True` when `value` is a non-boolean finite `int` or `float`."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
-
-
-def adoptable_conditions_for_measurements(
-    measurements: Sequence[ExperimentMetricResult],
-) -> list[str]:
-    """Return canonical conditions backed by global `valid` metrics with zero failed/invalid rows.
-
-    A condition is adoptable when it has at least one global-scoped (`scope` empty or `'global'`)
-    `status='valid'` measurement with a finite numeric value and zero disqualifying rows
-    (`status='failed'`, value-less/non-finite/boolean `'valid'`, non-finite/boolean `'reference'`,
-    or any status outside `('valid', 'reference')`) under the same condition. Co-located finite or
-    value-less `status='reference'` diagnostic rows (such as `runtime_seconds`) and scoped
-    breakdown rows neither grant global adoptability on their own nor disqualify a condition
-    already backed by global `valid` primary metrics.
-    """
-    has_canonical_valid: dict[str, bool] = {}
-    disqualified: set[str] = set()
-    for measurement in measurements:
-        condition = measurement.condition
-        has_canonical_valid.setdefault(condition, False)
-        status = measurement.status
-        if status == "valid":
-            if not _is_valid_finite_number(measurement.value):
-                disqualified.add(condition)
-                continue
-            if not measurement.scope or measurement.scope.strip().lower() == "global":
-                has_canonical_valid[condition] = True
-        elif status == "reference":
-            if measurement.value is not None and not _is_valid_finite_number(measurement.value):
-                disqualified.add(condition)
-        else:
-            disqualified.add(condition)
-    return [
-        condition
-        for condition, has_valid in has_canonical_valid.items()
-        if has_valid and condition not in disqualified
-    ]
 
 
 def exploration_item_directory(
@@ -1148,19 +945,10 @@ def exploration_item_directory(
     exploration_id: str,
     name: str,
 ) -> Path:
-    """Return `<explorations_directory>/<encoded-id>-<sanitized-name>` within filesystem byte limits."""
+    """Return `<explorations_directory>/<encoded-id>-<sanitized-name>` for one exploration item."""
     key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
     label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
-    prefix = f"{key}-"
-    max_label_bytes = max(16, _MAX_EXPLORATION_DIR_NAME_BYTES - len(prefix.encode("utf-8")))
-    encoded_label = label.encode("utf-8")
-    if len(encoded_label) > max_label_bytes:
-        raw_candidate = explorations_directory / f"{prefix}{label}"
-        with suppress(OSError):
-            if raw_candidate.is_dir():
-                return raw_candidate
-        label = encoded_label[:max_label_bytes].decode("utf-8", errors="ignore").rstrip(" .") or "-"
-    return explorations_directory / f"{prefix}{label}"
+    return explorations_directory / f"{key}-{label}"
 
 
 def format_seconds(seconds: int) -> str:
@@ -1196,12 +984,8 @@ def normalize_knowledge_ref_entry(
     text = " ".join(str(raw_entry).strip().split()).strip("`'\"")
     if not text:
         return "", False
-    explicit_disproved = False
-    if _EXPLICIT_DISPROVED_PREFIX_RE.search(text):
-        explicit_disproved = True
-        text = _EXPLICIT_DISPROVED_PREFIX_RE.sub("", text).strip().strip("`'\"")
-    if _EXPLICIT_DISPROVED_SUFFIX_RE.search(text):
-        explicit_disproved = True
+    explicit_disproved = bool(_EXPLICIT_DISPROVED_SUFFIX_RE.search(text))
+    if explicit_disproved:
         text = _EXPLICIT_DISPROVED_SUFFIX_RE.sub("", text).strip().strip("`'\"")
     normalized = text.replace("\\", "/").strip()
     while normalized.startswith("./"):
@@ -1221,17 +1005,11 @@ def normalize_knowledge_ref_entry(
             rel_knowledge = normalized[pos + 1 :]
             break
     if not rel_knowledge and allow_bare_category:
-        trimmed = normalized.rstrip(".,;:!?)]}'\"`")
-        match = _BARE_KNOWLEDGE_REL_RE.match(trimmed)
+        match = _BARE_KNOWLEDGE_REL_RE.match(normalized)
         if match is not None:
             rel_body = match.group(1)
-            parts = rel_body.split("/")
-            head = parts[0].lower()
-            tail_name = parts[-1].lower()
-            if (
-                head not in NON_KNOWLEDGE_BARE_PREFIXES
-                and tail_name not in _NON_KNOWLEDGE_BARE_FILENAMES
-            ):
+            head = rel_body.split("/", 1)[0].lower()
+            if head not in _NON_KNOWLEDGE_BARE_PREFIXES:
                 rel_knowledge = f"knowledge/{rel_body}"
     rel_knowledge = rel_knowledge.rstrip(".,;:!?)]}'\"`")
     if not rel_knowledge or rel_knowledge.lower().endswith("/index.md"):

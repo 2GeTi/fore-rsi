@@ -846,6 +846,7 @@ pub struct AppState {
     pub integration_recommendations: Vec<crate::integration::IntegrationRecommendation>,
     pub agent_manifest_summaries: Vec<crate::detect::manifest::AgentManifestSummary>,
     /// Cached remote detection manifest update diagnostics for runtime/API status.
+    #[cfg(test)]
     pub agent_manifest_update_status: crate::detect::manifest_update::ManifestUpdateStatus,
     /// Session-modal terminal popup. This is intentionally outside workspace layouts.
     pub(crate) popup_pane: Option<PopupPaneState>,
@@ -1071,6 +1072,7 @@ impl AppState {
             host_terminal_appearance_explicit: false,
             integration_recommendations: Vec::new(),
             agent_manifest_summaries: Vec::new(),
+            #[cfg(test)]
             agent_manifest_update_status:
                 crate::detect::manifest_update::ManifestUpdateStatus::default(),
             popup_pane: None,

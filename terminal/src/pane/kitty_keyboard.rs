@@ -127,7 +127,7 @@ impl KittyKeyboardTracker {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     pub(crate) fn replay_ansi(&self) -> Option<String> {
         let mut ansi = String::new();
         if self.stack.is_empty() {

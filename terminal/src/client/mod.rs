@@ -45,8 +45,6 @@ use state::RetiredDirectGraphicsMatch;
 use transport::*;
 
 pub use host::terminal_sessions::{run_terminal_session_control, run_terminal_session_observe};
-#[cfg(test)]
-pub(crate) use shell::{ClientShellConfig, ClientShellState};
 pub(crate) use startup::{init_logging, run_fore_rsi_client};
 pub use startup::{run_client, run_terminal_attach};
 
@@ -866,7 +864,6 @@ async fn run_client_loop(
                     write_stream.resume_health(now);
                 }
             }
-            ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(mut data) => {
                 // Coalesce back-to-back SGR trackpad scroll/motion bursts already queued in `event_rx`

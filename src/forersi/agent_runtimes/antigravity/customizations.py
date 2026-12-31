@@ -21,8 +21,8 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_host_home,
     resolve_profile_config_dir,
 )
+from forersi.agent_runtimes.base_runtime import LOOPBACK_MCP_TIMEOUT_SECONDS
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
-from forersi.agent_runtimes.pane_state import LOOPBACK_MCP_TIMEOUT_SECONDS
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import remove_directory_tree, write_private_text
@@ -341,7 +341,7 @@ def agy_healthy_family_model_slugs(
             )
         )
     if "gemini" in clean_family:
-        preferred_pro = ("gemini-4-neon", "gemini-4-carbon")
+        preferred_pro = ("gemini-4-neon",)
         return tuple(
             dict.fromkeys(
                 [
@@ -466,7 +466,9 @@ def normalize_and_validate_agy_model_effort(
                 else agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home)
             ),
         ]
-        slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
+        slug_hint = (
+            ", ".join(f"`{slug}`" for slug in valid_slugs) or "a model slug from `agy models`"
+        )
         raise ValueError(
             f"Model {cleaned_raw!r} looks like a display label rather than an executable "
             f"Antigravity (`agy`) slug. Use a canonical slug (for example: {slug_hint})."
@@ -507,7 +509,7 @@ def normalize_and_validate_agy_model_effort(
         *agy_healthy_family_model_slugs("Gemini Flash", is_api_key=False, home=home),
         *agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home),
     ]
-    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "`gemini-4-neon`"
+    slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "a model slug from `agy models`"
     raise ValueError(
         f"Model {cleaned_raw!r} is not a recognized Antigravity (`agy`) model slug. "
         f"Use a canonical `agy` slug from a healthy family (for example: {slug_hint})."
@@ -529,11 +531,9 @@ def agy_base_environment(
 
 
 def resolve_agy_model_args(model: str | None, effort: str | None) -> list[str]:
-    """Build `agy` `--model` / `--effort` flags, normalizing display names and suffixed/standalone models."""
-    clean_model = (model or "").strip()
+    """Build `agy` `--model` / `--effort` flags, pinning default `gemini-4-neon` so `agy` never drifts to carbon."""
+    clean_model = (model or "").strip() or "gemini-4-neon"
     clean_effort = (effort or "").strip().lower()
-    if not clean_model:
-        return ["--effort", clean_effort] if clean_effort else []
 
     families, standalones, _ = _effective_agy_catalog()
     canonical, embedded_effort = canonicalize_agy_model_slug(clean_model)
@@ -661,6 +661,7 @@ def materialize_agy_member_workspace(
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
     use_gemini_api_key: bool,
+    freeze_existing_role_rule: bool = False,
 ) -> tuple[str | None, bool]:
     """Materialize member-private `.agents/` (`mcp_config.json`, rules, skills, hooks) and `settings.json`.
 
@@ -690,7 +691,12 @@ def materialize_agy_member_workspace(
         mcp_path.unlink(missing_ok=True)
 
     has_mounted_skills = write_agy_skills_manifest(agents_root, skill_directories)
-    _write_agy_role_rule(agents_root, effective_prompt, has_tools=has_tools)
+    _write_agy_role_rule(
+        agents_root,
+        effective_prompt,
+        has_tools=has_tools,
+        freeze_existing=freeze_existing_role_rule,
+    )
 
     hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
     matcher = (
@@ -736,13 +742,19 @@ def refresh_agy_member_rules_and_skills(
     *,
     skill_directories: Sequence[Path],
     effective_prompt: str | None,
+    freeze_existing_role_rule: bool = False,
 ) -> None:
     """Update `.agents/skills.json` and `.agents/rules/forersi-role.md` in place."""
     agents_root = member_workspace / ".agents"
     if not agents_root.is_dir():
         return
     write_agy_skills_manifest(agents_root, skill_directories)
-    _write_agy_role_rule(agents_root, effective_prompt, has_tools=True)
+    _write_agy_role_rule(
+        agents_root,
+        effective_prompt,
+        has_tools=True,
+        freeze_existing=freeze_existing_role_rule,
+    )
 
 
 def materialize_agy_ephemeral_workspace(
@@ -828,11 +840,14 @@ def _write_agy_role_rule(
     effective_prompt: str | None,
     *,
     has_tools: bool,
+    freeze_existing: bool = False,
 ) -> None:
-    """Write or remove `.agents/rules/forersi-role.md` (`trigger: always_on`)."""
+    """Write or remove `.agents/rules/forersi-role.md` (`trigger: always_on`), freezing resumed bytes."""
     rules_dir = agents_root / "rules"
     (rules_dir / "fore-rsi-role.md").unlink(missing_ok=True)
     rule_path = rules_dir / "forersi-role.md"
+    if freeze_existing and rule_path.is_file():
+        return
     if effective_prompt:
         body = effective_prompt.strip()
         if has_tools:

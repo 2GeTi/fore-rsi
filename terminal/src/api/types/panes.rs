@@ -537,6 +537,9 @@ pub struct PaneInfo {
     /// True when this pane is reconciled in zero-PTY dormant mode without a live child PTY.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub dormant: bool,
+    /// True when this dormant pane's raw transcript buffer is currently resident in memory.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub dormant_text_loaded: bool,
     pub workspace_id: String,
     pub tab_id: String,
     pub focused: bool,

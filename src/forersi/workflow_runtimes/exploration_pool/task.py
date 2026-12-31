@@ -12,7 +12,7 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -36,10 +36,12 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, write_private_text
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_IMPASSE_RESTUDY_STREAK,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
+    DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
@@ -66,7 +68,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     resolve_exploration_cadence_policy,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
@@ -229,6 +230,14 @@ class TaskConstraints(BaseModel):
             "nodes (defaults to `3`, i.e., `> 2` non-merge nodes; lower to `0` or `1` when banking "
             "orthogonal breakthroughs rapidly, or raise after a trunk merge to keep fresh mechanism "
             "injection ahead of patchwork re-merging)."
+        ),
+    )
+    max_concurrent_direction_selections: Annotated[int, Field(strict=True, ge=1)] = Field(
+        default=DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
+        description=(
+            "Maximum Explorer seats allowed in `SELECT_DIRECTION` concurrently (defaults to `2`; "
+            "lower to `1` on tightly coupled single-bottleneck sprints to eliminate overlap, or "
+            "raise to `3`-`6` when domains/sub-problems are cleanly orthogonal and fast fan-out helps)."
         ),
     )
     impasse_restudy_streak: Annotated[int, Field(strict=True, ge=1)] = Field(
@@ -551,13 +560,20 @@ class Task:
         elastic_slots: bool | None = None,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
+        max_concurrent_direction_selections: int | None = None,
         impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
         clear_knowledge_curation_interval: bool = False,
         watchdog_reflection_interval: int | None = None,
         team_roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
+        time_budget: float | None = None,
+        cost_budget: float | None = None,
+        token_budget: int | None = None,
+        add_time_budget_seconds: float | None = None,
+        add_cost_budget_usd: float | None = None,
+        clear_stop_if_extended: bool = True,
     ) -> TaskRevision | None:
-        """Persist updated runtime preferences, cadence policy, or team role allocations."""
+        """Persist updated runtime preferences, cadence policy, hot budget/timeout extensions, or roles."""
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with exclusive_file_lock(self.directory / ".task-revision.lock"):
             self.reload_external_revisions()
@@ -573,6 +589,42 @@ class Task:
                 and current_constraints.auto_resume_on_quota_reset != auto_resume_on_quota_reset
             ):
                 constraint_updates["auto_resume_on_quota_reset"] = auto_resume_on_quota_reset
+            if add_time_budget_seconds is not None:
+                delta_t = float(add_time_budget_seconds)
+                if delta_t <= 0.0:
+                    raise ValueError("`add_time_budget_seconds` must be > 0.")
+                base_t = max(
+                    float(current_constraints.time_budget or 0.0),
+                    float(self.elapsed_seconds),
+                )
+                time_budget = base_t + delta_t
+            if time_budget is not None:
+                clean_tb = float(time_budget)
+                if clean_tb <= 0.0:
+                    raise ValueError("`time_budget` must be > 0.")
+                if current_constraints.time_budget != clean_tb:
+                    constraint_updates["time_budget"] = clean_tb
+            if add_cost_budget_usd is not None:
+                delta_c = float(add_cost_budget_usd)
+                if delta_c <= 0.0:
+                    raise ValueError("`add_cost_budget_usd` must be > 0.")
+                base_c = max(
+                    float(current_constraints.cost_budget or 0.0),
+                    float(self.used_cost_usd),
+                )
+                cost_budget = round(base_c + delta_c, 6)
+            if cost_budget is not None:
+                clean_cb = float(cost_budget)
+                if clean_cb <= 0.0:
+                    raise ValueError("`cost_budget` must be > 0.")
+                if current_constraints.cost_budget != clean_cb:
+                    constraint_updates["cost_budget"] = clean_cb
+            if token_budget is not None:
+                clean_tok = int(token_budget)
+                if clean_tok <= 0:
+                    raise ValueError("`token_budget` must be > 0.")
+                if current_constraints.token_budget != clean_tok:
+                    constraint_updates["token_budget"] = clean_tok
             if max_inflight_syntheses is not None:
                 clean_max = int(max_inflight_syntheses)
                 if clean_max < 0:
@@ -593,6 +645,16 @@ class Task:
                 ):
                     constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
                     explicit_cadence.append("min_non_merge_nodes_between_syntheses")
+            if max_concurrent_direction_selections is not None:
+                clean_dir = int(max_concurrent_direction_selections)
+                if clean_dir < 1:
+                    raise ValueError("`max_concurrent_direction_selections` must be >= 1.")
+                if (
+                    current_constraints.max_concurrent_direction_selections != clean_dir
+                    or active_policy.max_concurrent_direction_selections != clean_dir
+                ):
+                    constraint_updates["max_concurrent_direction_selections"] = clean_dir
+                    explicit_cadence.append("max_concurrent_direction_selections")
             if impasse_restudy_streak is not None:
                 clean_streak = int(impasse_restudy_streak)
                 if clean_streak < 1:
@@ -661,75 +723,30 @@ class Task:
                 )
             if not updates:
                 return current
+            budget_extended = bool(
+                {"time_budget", "cost_budget", "token_budget"} & set(constraint_updates)
+            )
             revision = self.write_task_revision(
                 len(self.task_revisions) + 1,
                 current.task_submission.model_copy(update=updates),
             )
             if explicit_cadence:
                 self._record_explicit_cadence_revisions(revision.revision_number, explicit_cadence)
-        self.notify_observers()
-        return revision
-
-    def update_team_roles_atomic(
-        self,
-        transform_roles: Callable[[TaskRevision], dict[str, list[AgentAllocation]] | None],
-    ) -> TaskRevision | None:
-        """Atomically read-modify-write `agent_team.roles` under `.task-revision.lock`.
-
-        Reloads any external revisions inside the exclusive file lock before invoking
-        `transform_roles` so concurrent TUI or outer-workflow edits are never overwritten.
-        Enforces active budget and stop guards consistently with `publish_task`.
-        """
-        if self.submissions_closed:
-            raise ValueError("This workflow is no longer accepting task submissions.")
-        if (reason := self.stop_reason) is not None:
-            raise ValueError(reason)
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with exclusive_file_lock(self.directory / ".task-revision.lock"):
-            self.reload_external_revisions()
-            current = self.current_task
-            if current is None:
-                return None
-            constraints = current.task_submission.constraints
-            elapsed = self.elapsed_seconds
-            if constraints.time_budget is not None and elapsed >= constraints.time_budget:
-                raise ValueError(
-                    f"Active runtime has already reached {elapsed:.1f}s; increase "
-                    f"constraints.time_budget above {elapsed:.1f} or set it to null to continue."
-                )
-            if (
-                constraints.token_budget is not None
-                and self.used_tokens >= constraints.token_budget
-            ):
-                raise ValueError(
-                    f"Session token usage has already reached {self.used_tokens:,} tokens; "
-                    f"increase constraints.token_budget above {self.used_tokens} or set it to "
-                    "null to continue."
-                )
-            if (
-                constraints.cost_budget is not None
-                and self.used_cost_usd >= constraints.cost_budget
-            ):
-                bound = format_usd_bound(self.used_cost_usd)
-                raise ValueError(
-                    f"Session estimated cost has already reached ${bound}; increase "
-                    f"constraints.cost_budget above {bound} or set it to null to continue."
-                )
-            updated_roles = transform_roles(current)
-            if (
-                updated_roles is None
-                or updated_roles == current.task_submission.agent_team.roles
-            ):
-                return current
-            updated_team = current.task_submission.agent_team.model_copy(
-                update={"roles": updated_roles}
-            )
-            updated_sub = current.task_submission.model_copy(
-                update={"agent_team": updated_team}
-            )
-            revision = self.write_task_revision(len(self.task_revisions) + 1, updated_sub)
             self.task_revisions.append(revision)
-        self.flush_elapsed()
+            if (
+                clear_stop_if_extended
+                and budget_extended
+                and self.recorded_stop is not None
+                and self.recorded_stop.is_budget_limit
+            ):
+                c = revision.task_submission.constraints
+                time_ok = c.time_budget is None or self.elapsed_seconds < c.time_budget
+                tok_ok = c.token_budget is None or self.used_tokens < c.token_budget
+                cost_ok = c.cost_budget is None or self.used_cost_usd < c.cost_budget
+                if time_ok and tok_ok and cost_ok:
+                    self.clear_stop()
+                    if self.auto_start_clock and self.recorded_stop is None:
+                        self.start_clock()
         self.notify_observers()
         return revision
 
@@ -1088,7 +1105,7 @@ class Task:
     def budget_status(self) -> dict[str, object] | None:
         """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
 
-        Consumed by strategic oversight roles (`sidecar-watchdog` `AuditorAgent`) using raw numeric
+        Consumed by strategic oversight roles (`sidecar-watchdog` `WatchdogAgent`) using raw numeric
         seconds/tokens/USD fields; returns `None` before revision 1 is published or without budget caps.
         """
         revision = self.current_task
@@ -1381,10 +1398,8 @@ async def check_team_backends_ready(
 
         if is_opus_model(model) and not is_opus_model(entry_model):
             if operator_text is None:
-                from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
-                    TaskPoolWorkflow,
-                    extract_operator_raw_texts,
-                )
+                from forersi.workflow_runtimes.coordinator_agent import extract_operator_raw_texts
+                from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
                 operator_text = (
                     extract_operator_raw_texts(workflow)
@@ -1456,7 +1471,8 @@ def find_unpriced_budget_models(
     for role_name, allocations in roles.items():
         if role_name != "Coordinator" and any(item.quota != 0 for item in allocations):
             for allocation in allocations:
-                candidates.append(allocation.model)
+                if allocation.model:
+                    candidates.append(allocation.model)
     for model_name in candidates:
         slugs = pricing_slug_candidates(model_name)
         if (

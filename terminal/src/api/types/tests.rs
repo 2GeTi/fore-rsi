@@ -867,6 +867,7 @@ fn create_response_round_trips_with_root_pane() {
                 managed_key: None,
                 created: false,
                 dormant: false,
+                dormant_text_loaded: false,
                 pane_id: "w_1-3".into(),
                 terminal_id: "term_example".into(),
                 workspace_id: "w_1".into(),
