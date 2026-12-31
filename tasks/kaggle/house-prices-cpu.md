@@ -29,7 +29,7 @@ ForeRSI runs built-in starter tasks inside an isolated per-session working direc
 
 ## Evaluation
 
-On baseline `#0`, initialize a clean standalone Git workspace containing `train_and_eval.py` (for example median and mode imputation, one-hot encoding, and Ridge regression on log-transformed prices) without copying unrelated files from the launch directory. Resolve `data/ames_housing.csv.gz` next to this task file to an absolute path once during startup, record it in `shared/experiment_runbook.md`, and evaluate each candidate from its workspace:
+On baseline `#0`, initialize a clean standalone Git workspace containing `train_and_eval.py` (for example median and mode imputation, one-hot encoding, and Ridge regression on log-transformed prices) without copying unrelated files from the launch directory. Resolve `data/ames_housing.csv.gz` next to this task file to an absolute path once during startup, record it in `target_profile.md` and your evaluation harness under `runtime/eval/workers/<seat>/`, and evaluate each candidate from its workspace:
 
 ```bash
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4

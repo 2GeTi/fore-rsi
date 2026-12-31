@@ -29,7 +29,7 @@ ForeRSI 会自动在独立的会话工作目录中运行内置任务，并将任
 
 ## 评测命令
 
-在基线 `#0` 建立干净的独立 Git 建模工作区，仅放置 `train_and_eval.py`（如中位数与众数填充、独热编码加对数房价上的 Ridge 回归）及切分配置，不复制启动目录下的无关文件。启动时将同目录 `data/ames_housing.csv.gz` 解析为绝对路径并记入 `shared/experiment_runbook.md`，随后在各候选工作区运行评测：
+在基线 `#0` 建立干净的独立 Git 建模工作区，仅放置 `train_and_eval.py`（如中位数与众数填充、独热编码加对数房价上的 Ridge 回归）及切分配置，不复制启动目录下的无关文件。启动时将同目录 `data/ames_housing.csv.gz` 解析为绝对路径并记入 `target_profile.md` 与 `runtime/eval/workers/<seat>/` 下的评测脚本，随后在各候选工作区运行评测：
 
 ```bash
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4

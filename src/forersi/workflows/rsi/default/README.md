@@ -25,12 +25,12 @@ forersi run --workflow rsi-default \
 
 ## How it works
 
-1. **Supervise and evolve**: `Supervisor` sleeps at zero tokens while the inner session runs healthy. When timer or wave triggers fire, it inspects raw inner trajectories and artifacts firsthand, either leaving healthy runs untouched (`observe`) or writing a clean immutable workflow directory under `workspaces/<id>-<slug>/`.
-2. **Safe switching and rollback**: Before switching the inner session, the host checks Python syntax, imports, and Jinja2 templates, pauses the inner session cleanly at a step boundary without killing running background evaluations, and rolls back automatically to the previous version on startup or mid-run faults. Switching to `#0` restores `v0` anytime.
-3. **Blind verification**: A zero-context `Checker` compares each candidate workflow against `v0` using raw files and inner evidence before promotion.
+1. Supervise and evolve: `Supervisor` sleeps at zero tokens while the inner session runs healthy. When timer or wave triggers fire, it inspects raw inner trajectories and artifacts firsthand, either leaving healthy runs untouched (`observe`) or writing a clean immutable workflow directory under `workspaces/<id>-<slug>/`.
+2. Safe switching and rollback: Before switching the inner session, the host checks Python syntax, imports, and Jinja2 templates, pauses the inner session cleanly at a step boundary without killing running background evaluations, and rolls back automatically to the previous version on startup or mid-run faults. Switching to `#0` restores `v0` anytime.
+3. Blind verification: A zero-context `Checker` compares each candidate workflow against `v0` using raw files and inner evidence before promotion.
 
 ## Decoupling and ownership
 
-- **Single-owner handoff**: `<inner>/runtime/parent_outer_session.json` is the single source of truth for outer ownership. When a stopped prior outer session is replaced via `--attach-inner`, the old outer session stops claiming budget, UI ownership, or stop/delete cascades for that inner session; live outer sessions cannot be hijacked.
-- **Unified budget and Watchdog**: Outer and managed inner sessions share one combined budget and symmetric `--pause-after-cost` ledger (anchored above pre-existing inner spend when adopting a mid-run session), supervised by one unified `Watchdog`.
-- **Three-layer boundary**: Single-seat hiccups belong to `Watchdog`, recurring workflow flaws belong to `rsi-default`, and verified platform bugs go to root `upstream_issues.md` for Layer-3 `forersi-maintain`.
+- Single-owner handoff: `<inner>/runtime/parent_outer_session.json` is the single source of truth for outer ownership. When a stopped prior outer session is replaced via `--attach-inner`, the old outer session stops claiming budget, UI ownership, or stop/delete cascades for that inner session; live outer sessions cannot be hijacked.
+- Unified budget and Watchdog: Outer and managed inner sessions share one combined budget and symmetric `--pause-after-cost` ledger (anchored above pre-existing inner spend when adopting a mid-run session), supervised by one unified `Watchdog`.
+- Three-layer boundary: Single-seat hiccups belong to `Watchdog`, recurring workflow flaws belong to `rsi-default`, and verified platform bugs go to root `upstream_issues.md` for Layer-3 `forersi-maintain`.

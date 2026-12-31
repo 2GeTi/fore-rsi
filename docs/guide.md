@@ -443,7 +443,7 @@ You do not need to wait for a round to finish before changing course. Message th
 
 ### Built-in oversight and knowledge sidecars
 
-Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live`) mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published. Each keeps its own runtime state, transcripts, and workspaces inside that folder while writing curated nine-section articles to `<session>/knowledge/`:
+Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live`) mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published. Each keeps its own runtime state, transcripts, and workspaces inside that folder, while `sidecar-knowledge-live` publishes curated nine-section articles to `<session>/knowledge/`:
 
 - Watchdog circuit breaker: Sleeps at zero idle tokens during healthy runs. Routine wakeups inspect diffs, exit codes, queue backlogs, idle-hardware spinning, and expected versus measured trajectories, keeping healthy turns quiet (`normal`) while steering or resetting drifted turns with clean Turn-1 briefings.
 - Watchdog periodic reflection: Runs every `watchdog_reflection_interval` cycles (default 5, 0 to disable; adjustable live and synced across `rsi-default` inner runs) to evaluate primary bottlenecks, gain magnitude, iteration speed, token/USD efficiency, tree diversity, and supervision spend share.
@@ -452,55 +452,13 @@ Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-
 - Standalone sidecar runs: Run `sidecar-watchdog --reference` externally to inspect any session, distill completed sessions with `sidecar-knowledge-distill`, or survey upstream repositories and papers with `sidecar-knowledge-survey`.
 
 <details>
-<summary>Run manual external experiments or clear unconfirmed cleanup</summary>
+<summary>Run manual external experiments when Experimenter is paused</summary>
 
-When benchmarks must run manually on an external cluster, ask the Coordinator to set Experimenter quota to 0 after in-flight runs finish. Once a candidate enters the experiment queue, check `<output-dir>/<session>/explorations/<id>-<name>/record.md` for its workspace path and benchmark request.
+By default, `Experimenter` seats run benchmarks from `runtime/eval/workers/<seat>/` and append verdict-free `ExperimentResultRecord` entries via `submit_result`, waking the owning `Explorer` immediately.
 
-After running the benchmark and stopping all test processes, write structured results to `experiment_report.json` (plus optional notes in `experiment_report.md`, up to 1 MiB) in that node folder. Then tell the Coordinator in chat to record the report.
+When benchmarks must run manually on an external cluster, set Experimenter concurrency to 0 (press `b` or ask the Coordinator) after in-flight runs finish. Once a candidate enters the experiment queue, open `<output-dir>/<session>/explorations/<id>-<slug>/record.md` to inspect its workspace path (`workspaces/<id>/`) and benchmark request.
 
-Use these `status` values for each entry in `experiment_report.json`:
-
-| `status` value | When to use it |
-| --- | --- |
-| `"valid"` | Full baseline-equivalent evaluation completed with zero errors |
-| `"reference"` | Reduced-sample or single-component fast screening measurement |
-| `"failed"` | Crashed, timed-out, or truncated run (set `value` to `null`) |
-| Empty list `[]` | Qualitative build or correctness check with no numeric metrics (`"measurements": []`) |
-
-If an interrupted benchmark reports `resources_released: false`, ForeRSI holds the hardware lease and marks the node as waiting for cleanup confirmation so queued runs do not collide with stray processes. Once you verify on the host that processes, GPUs, and ports are free, tell the Coordinator in chat to confirm cleanup and release the queue without re-running valid measurements.
-
-Sample `experiment_report.json` recording launch mode, startup-load versus active-evaluation seconds, on-disk diagnostic files, and the executed benchmark commands:
-
-```json
-{
-  "exploration_id": "1",
-  "experiment_summary": "C16 throughput +14.2% vs #0",
-  "resources_released": true,
-  "execution_mode": "hot_reload",
-  "startup_load_seconds": 3.2,
-  "active_eval_seconds": 28.5,
-  "profile_paths": ["artifacts/iter-1/trace_summary.json"],
-  "experiment_commands": ["python runtime/eval/workers/experimenter-1/run_bench.py --concurrency 16"],
-  "measurements": [
-    {
-      "condition": "random, concurrency 16",
-      "metric": "output throughput",
-      "unit": "tok/s",
-      "direction": "higher",
-      "status": "valid",
-      "value": 1485.4,
-      "evidence": "artifacts/iter-1/summary.json#output_throughput",
-      "parents": [
-        {
-          "exploration_id": "0",
-          "value": 1300.6,
-          "evidence": "../0-baseline/artifacts/summary.json#output_throughput"
-        }
-      ]
-    }
-  ]
-}
-```
+After running the benchmark externally, save raw logs and diagnostic outputs under the node's `artifacts/` folder and message the Coordinator with the candidate ID, run label (such as `"fast"` or `"full"`), primary numeric metrics, pass/fail check flags, artifact paths, and elapsed time. The Coordinator records the `ExperimentResultRecord` through `relay_experiment_result` (the same schema `Experimenter` uses in `submit_result`) and wakes the owning `Explorer` immediately.
 
 </details>
 

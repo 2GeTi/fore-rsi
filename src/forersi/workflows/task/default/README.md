@@ -27,7 +27,7 @@ forersi check --workflow task-default --task house-prices-cpu
 
 | Role | Responsibility |
 | --- | --- |
-| `Explorer` | Develops candidates in isolated Git checkouts and moves freely across study, direction selection, coding, and waiting for results |
+| `Explorer` | Develops candidates in isolated Git checkouts and moves freely across study, reflection, direction selection, coding, and waiting for results |
 | `Experimenter` | Owns `runtime/eval/workers/<seat>/`, runs evaluations and ablations with plain scripts, coordinates shared hardware with peers, and reports objective facts |
 | `Checker` | Reviews every promotion and retirement request blindly from raw code, logs, and artifacts before writing the official conclusion |
 | `Watchdog` | Monitors all seats for stalled, drifted, or invalid work and intervenes early when real defects appear |
@@ -49,7 +49,7 @@ forersi check --workflow task-default --task house-prices-cpu
 - Objective evaluation facts: `Experimenter` batches runs, tiers fast screens ahead of full sweeps, and submits `ExperimentResultRecord` facts via `submit_result(...)` without deciding promotion. New evaluation criteria add a fresh label paired with a `#0` baseline run.
 - Idle sleep and pause safety: `Experimenter` sleeps at zero token cost when idle and wakes on its own timers during long jobs to catch hangs early. Pausing pauses LLM seats without killing running experiments; only explicit `stop` runs `cleanup.sh` and reaps local process groups.
 - Immutability and nonlinear branching: Baseline `#0`, published checkouts, `--reference` sessions, and `SharedCache` stay read-only. Each eligible Explorer receives its `#N` (`status="selecting"`) and writable `workspaces/<N>/` at cycle start, pulls or merges code directly from any settled parent checkout, records or updates parent metadata anytime before settlement with `set_parents`, commits the plan into `WORK` via `submit_exploration_item`, and may run pre-commit profiling or disproof checks before committing.
-- Blind settlement and direct feedback: Explorers message `knowledge/knowledge-1` directly when primary evidence disproves a card. Both promotions and retirements pass through blind `Checker` review, which routes the explorer to `SELECT_DIRECTION`, `WORK`, or `STUDY`.
+- Blind settlement and direct feedback: Explorers message `knowledge/knowledge-1` directly when primary evidence disproves a card. Both promotions and retirements pass through blind `Checker` review, which routes the explorer to `SELECT_DIRECTION`, `REFLECT`, `WORK`, or `STUDY`.
 - Context rotation and live hot-switch: Long-lived seats rotate cleanly to successor seats after two compactions rebound to 55% context usage. Under `rsi-default`, updated prompts, hooks, and quotas swap live while in-flight nodes finish on their starting workflow.
 
 ## Customization

@@ -188,7 +188,7 @@ Six built-in roles divide that work:
 | --- | --- | --- |
 | Coordinator | Session entry | Parses goals and constraints, updates team size and budgets live, and relays user directions |
 | Explorer | Exploration pool | Studies external primary sources and mounted knowledge, probes hypotheses in isolated workspaces, and concludes branches from measurements |
-| Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, knowledge diffs, and stop conditions in a fresh context |
+| Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, and stop conditions in a fresh context |
 | Experimenter | Experiment pool | Owns evaluation infrastructure, schedules fair concurrent batches to saturate shared hardware slots, researches faster evaluation/serving practices, and confirms processes and devices are released |
 | Watchdog | Session oversight | Wakes on physical progress anomalies to check raw diffs and exit codes, steer healthy slots, reset drifted turns with clean handoff briefings, and repair invalid pool records |
 | Knowledge | Knowledge pool | Synthesizes empirical trajectories and primary sources into verified 9-section articles, prunes disproved claims at write time, and scouts uncovered primary bottlenecks non-blockingly |

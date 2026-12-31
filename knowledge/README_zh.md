@@ -7,9 +7,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](README.md) | 简体中文
 
-ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域存放可复用的只读知识包。传入 `--knowledge` 会将指定知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。单场任务运行期间，`sidecar-knowledge-live` 将经实验确认的实证发现以及针对未闭合主瓶颈主动拓荒的一手先验写入 `<output-dir>/<session>/knowledge/`（尚未经本场全量评测的主动拓荒卡片会在第 5 节与第 6 节显式标注），把跨场输入与单场产出清晰隔开；需要跨会话长期复用时，再运行 `sidecar-knowledge-distill` 剥离单场偶然参数并合入目标持久知识包。无论在 `live`、`distill` 还是 `survey` 模式下，`submit_knowledge_turn` 都会在同回合先执行九小节格式、相对链接、第 9 节引用编号范围、零字节码残留与 15 秒内 `verify_probe.py` 伴随探针的确定性预检，随后对所有实质文件增删改统一交由 `sidecar-checker` 在零历史上下文中独立盲审，未通过时 1 ms 内从内存快照无损回滚。
+ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下存放可复用的领域知识包。传入 `--knowledge` 会将挂载的知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`，单场任务运行期间则由 `sidecar-knowledge-live` 将场内发现写入 `<output-dir>/<session>/knowledge/`。
 
-每篇知识卡片都将第 5 节的受限实验出处（如实记录测出数据的具体硬件型号、软件版本与负载分布）同标题及第 3、4 节的参数化核心机理、第 2 与第 6 节的三层适用边界（跨平台与跨框架通用不变量层、换平台或换规模时需重标定的参数层、特定厂商驱动或版本专属约束层）清晰分开。一线角色将一切知识条目当作绑定前提的可证伪先验假设：即使第 5 节数据测自其他厂商硬件，只要第一层通用不变量命中当前主瓶颈，就会代入本机参数在当前源码上跑 15 秒内本地探针验证；遇到前人记录的负面死路时，只要当初导致失败的物理前提已经改变，就会重新用秒级探针检验突破，并在实验推翻旧结论时记录一手反证，交由 `Knowledge`（`knowledge-1`）原地修订或删除过时卡片。
+每篇文章都将第 5 节的实证出处同第 3、4 节的参数化机理以及第 2、6 节的适用边界清晰分开。各角色把卡片视为可证伪假设，用快速探针核验本地参数，并在发现反证时通知 `knowledge-1` 原地修订或删除过时卡片。
 
 ## 公共与私有知识包查找优先级
 
@@ -23,27 +23,28 @@ ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域
 
 运行提纯或外部调研知识边车产出持久知识包时，`Coordinator` 通过 `submit_task(output_dir=...)` 显式写入上述任一可写路径或当前会话 `knowledge/` 目录。
 
-## 扁平九小节 Markdown 与独立配套文件结构
+## 递归九小节 Markdown 与配套文件结构
 
-每个知识包与会话知识目录统一采用零 YAML Frontmatter、零操作系统软链接的扁平结构。指向 `cache/repos/` 或节点工作区的操作系统软链接在跨机 `--ssh` 镜像、缓存回收与工作区清理后会断成死链。目录根部放置 `index.md`，下一级存放纯认知 `<category>/<slug>.md` 主文章，同名配套目录按需存放代码坐标文件与可运行探针：
+每个知识包与会话知识目录都采用零 YAML Frontmatter、零操作系统软链接的纯 Markdown 目录树。操作系统软链接在跨机 `--ssh` 镜像与工作区清理后会断成死链。知识树支持任意深度的专题嵌套，在每个非配套目录下维护精简的 `index.md`，并按需放置同名 `<slug>/` 配套目录：
 
 ```text
 knowledge/inference/
 ├── index.md
-└── kernels/
+└── kernel-design/
+    ├── index.md
     ├── wgmma-register-bounds.md
     └── wgmma-register-bounds/
         ├── code_refs.md
         └── verify_probe.py
 
 local/knowledge/inference/
-└── kernels/
+└── kernel-design/
     └── wgmma-register-bounds/
         ├── local_code_refs.md
         └── cluster_probe.py
 ```
 
-每篇文章第一行写 `# 命题式标题`，标题下方（第一个 `##` 之前）用一两句平实自然的话写出核心导读摘要，`rebuild_knowledge_index` 会在 1 ms 内提取该导读自动生成 `<root>/index.md`。导读下方按固定顺序包含同一种语言（英文或简体中文）的九个二级小节：
+每篇文章第一行写 `# 命题式标题`，标题下方（第一个 `##` 之前）用一两句平实自然的话写出核心导读摘要，`rebuild_knowledge_index()` 会自动提取导读并维护各级目录的 `index.md`。导读下方按固定顺序包含同一种语言（英文或简体中文）的九个二级小节：
 
 | 顺序 | 英文标题 | 中文标题 | 内容要求 |
 | --- | --- | --- | --- |
@@ -61,17 +62,21 @@ local/knowledge/inference/
 
 ### 五种公私组合、本地叠加层与场内知识场景
 
-同一套 `<category>/<slug>.md` 加 `<category>/<slug>/` 结构覆盖全部五种公私与本地代码组合，既不重复分叉公开卡片，也杜绝私有路径外泄：
+同一套 `<slug>.md` 加 `<slug>/` 结构覆盖全部五种公私与本地代码组合，既不重复分叉公开卡片，也不外泄私有路径：
 
 | 组合场景 | 主文档与配套目录位置 | 坐标记录与校验规则 |
 | --- | --- | --- |
-| 文档公开 + 配套公开 | `knowledge/<pkg>/<cat>/<slug>{.md,/}` | `code_refs.md` 记录固定 commit 公开链接、仓内相对路径与核心符号；公开脚本带 Apache-2.0 头；校验器拦截 `/Users/...` 等本机或私有路径 |
-| 文档私有 + 配套私有 | `local/knowledge/<pkg>/<cat>/<slug>{.md,/}` | 受 `.gitignore` 保护；`code_refs.md` 与第 9 节可直接记录私有仓库、容器或项目相对路径、版本摘要与函数符号，无需公开网址 |
-| 文档私有 + 配套公开 | `local/knowledge/<pkg>/<cat>/<slug>.md` | 私有文档引用公开上游 `https://...` 链接，或在 `code_refs.md` 中以普通行内代码记录 `knowledge/<public_pkg>/...` 仓内相对路径坐标，免去重复拷贝公开代码 |
-| 文档公开 + 配套本地私有叠加 | `knowledge/<pkg>/<cat>/<slug>.md` + `local/knowledge/<pkg>/<cat>/<slug>/` | 无需建 `index.md` 或分叉公开 `.md`，直接在 `local/knowledge/<pkg>/<cat>/<slug>/` 放置 `local_code_refs.md` 或私有探针；自动合并快照至 `runtime/knowledge/` 并标注本地私有，公开 Git 仓零触碰 |
-| 场内实时知识与提纯 | `<session>/knowledge/<cat>/<slug>{.md,/}` | `sidecar-knowledge-live` 在 `code_refs.md` 记录本场成熟节点相对路径、符号与提交或树指纹；`sidecar-knowledge-distill` 按目标公私作用域自动对齐校验规则 |
+| 文档公开 + 配套公开 | `knowledge/<pkg>/<dir/...>/<slug>{.md,/}` | `code_refs.md` 记录固定 commit 公开链接、仓内相对路径与核心符号；公开脚本带 Apache-2.0 头；校验器拦截本机或私有路径 |
+| 文档私有 + 配套私有 | `local/knowledge/<pkg>/<dir/...>/<slug>{.md,/}` | 受 `.gitignore` 保护；`code_refs.md` 与第 9 节可直接记录私有仓库或项目相对路径、版本摘要与符号，无需公开网址 |
+| 文档私有 + 配套公开 | `local/knowledge/<pkg>/<dir/...>/<slug>.md` | 私有文档引用公开上游 `https://...` 链接，或在 `code_refs.md` 中记录 `knowledge/<public_pkg>/...` 仓内相对路径坐标，免去重复拷贝公开代码 |
+| 文档公开 + 配套本地私有叠加 | `knowledge/<pkg>/<dir/...>/<slug>.md` + `local/knowledge/<pkg>/<dir/...>/<slug>/` | 无需建 `index.md` 或分叉公开 `.md`，直接在本地叠加目录放置 `local_code_refs.md` 或私有探针；自动合并快照至 `runtime/knowledge/` 并保持公开 Git 仓干净 |
+| 场内实时知识与提纯 | `<session>/knowledge/<dir/...>/<slug>{.md,/}` | `sidecar-knowledge-live` 在 `code_refs.md` 记录本场节点相对路径、符号与指纹；`sidecar-knowledge-distill` 按目标公私作用域对齐校验规则 |
 
-`validate_knowledge_tree` 与 `validate_companion_overlay_tree` 会在 3 ms 内完成目录树与本地叠加层校验。九个二级小节必须非空，正文不含双星号粗体墙与行内反引号胶囊串，正文 `[k]` 标引须落在第 9 节编号范围内，包内相对链接必须指向真实非软链接文件，且每个配套目录或本地叠加目录都对应已收录的 `<slug>.md` 卡片。提交知识回合时，`verify_knowledge_turn_precheck` 还会核验目录内无字节码残留、解析配套 Python 语法，并以 `python3 -B` 在 15 秒时限内执行本次涉及的 `verify_probe.py` 探针脚本。
+### 校验与原子发布
+
+`validate_knowledge_tree` 与 `validate_companion_overlay_tree` 校验路径安全，拒绝软链接与未收录文件，核对包内相对链接，并确认每个配套目录或本地叠加目录都对应已收录卡片。
+
+在 `live`、`distill` 与 `survey` 回合中，`submit_knowledge_turn` 在隔离的私有草稿工作区（`runtime/workflow/draft/`）内完成编辑，清理字节码残留，重建受影响的各级递归 `index.md`，校验涉及路径与链接后再原子发布。`Watchdog` 会异步对照原始证据抽查已发布卡片。
 
 ## 挂载知识包与子专题切片
 

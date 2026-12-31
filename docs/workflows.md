@@ -23,7 +23,7 @@ Each built-in workflow documents its roles, directory conventions, and extension
 | Task | `task-default` | Direct single-layer workflow for parallel exploration, benchmark runs, and blind verification | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | Task | `task-inference` | Direct single-layer workflow that profiles GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
-| Sidecar | `sidecar-checker` | Reviews baselines, imports, candidate promotions, and knowledge diffs in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
+| Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | Sidecar | `sidecar-watchdog` | Runs incremental circuit-breaker checks and periodic strategic reflections to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | Sidecar | `sidecar-knowledge-live` | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | Sidecar | `sidecar-knowledge-distill` | Distills transferable mechanisms and boundaries from `--reference` sessions into a knowledge package | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
@@ -222,7 +222,7 @@ Anchor turns (Turn 1, 55% boundary rotation, model-quota failover, and task upda
 
 If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of building worker pools from scratch. Subclasses inherit the full exploration and evaluation runtime while letting you layer domain prompts, knowledge packages, and validation hooks:
 
-- Nonlinear 5-step `Explorer` StateGraph: Runs `STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`, with `WORK -> BLIND_CHECK` as the sole exit gate. Branches open isolated CoW checkouts from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
+- Nonlinear 6-step `Explorer` StateGraph: Connects `STUDY`, `REFLECT`, `SELECT_DIRECTION`, `WORK`, `AWAIT_EXPERIMENT`, and `BLIND_CHECK`, allowing entry to `BLIND_CHECK` from `STUDY`, `SELECT_DIRECTION`, or `WORK`. Branches open isolated checkouts from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
 - Dual-engine primary research: Combines mounted nine-section `knowledge/` articles (plus `<category>/<slug>/` probes) with external repos and papers in `SharedCache`. Every role treats cards, skills, papers, vendor libraries, and prior records as falsifiable hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to revise or delete it in place.
 - First-principles modeling and clean rebuilds: Combines problem-structure modeling, architectural simplification from a clean parent or `#0`, cross-branch synthesis, and lock-free `STUDY` research. Inside `WORK`, explorers probe risky assumptions cheaply, queue experiments via `submit_experiment`, read raw logs and `artifacts/`, and route all acceptances or retirements through independent `Checker`.
 - Single-source SQLite lineage: `ExplorationPool` renders a structured `record.md` under 8 KB directly from `lineage.sqlite3` and projects the whole-tree overview into `explorations/exploration_map.md`.
@@ -231,7 +231,7 @@ If your domain fits parallel exploration, benchmark evaluation, and blind promot
 from pathlib import Path
 from typing import ClassVar
 from forersi import TaskDefaultWorkflow, WorkflowValidationError
-from forersi.workflow_runtimes import ExperimentReport, ExplorationItem
+from forersi.workflow_runtimes import ExplorationItem
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -257,14 +257,24 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             "kernel_cache_dir": str(self.shared_cache.root),
         }
 
-    def validate_experiment_report(
+    def validate_exploration_submission(
         self,
         item: ExplorationItem,
-        report: ExperimentReport,
+        *,
+        record_markdown: str | None = None,
+        experiment_spec: str | None,
+        evaluation_mode: str | None,
     ) -> None:
-        super().validate_experiment_report(item, report)
-        if any(m.status == "valid" for m in report.measurements) and not report.summary:
-            raise WorkflowValidationError("Include a concise measured outcome summary.")
+        super().validate_exploration_submission(
+            item,
+            record_markdown=record_markdown,
+            experiment_spec=experiment_spec,
+            evaluation_mode=evaluation_mode,
+        )
+        if evaluation_mode == "full" and not (experiment_spec or "").strip():
+            raise WorkflowValidationError(
+                "Specify concrete kernel benchmark conditions in `experiment_spec`."
+            )
 ```
 
 Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `select_direction.j2`).

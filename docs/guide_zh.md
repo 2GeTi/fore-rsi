@@ -435,7 +435,7 @@ forersi resume --session /data/runs/sglang-round1
 
 ### 异常巡检与知识子工作流
 
-已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，并将核验通过的九小节知识卡片写入 `<session>/knowledge/`：
+已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将九小节知识卡片原子发布到 `<session>/knowledge/`：
 
 - Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时纠偏或重开。
 - Watchdog 周期反思：每满 `watchdog_reflection_interval` 周期（默认 5 轮，0 为关闭，可动态调整并同步至 `rsi-default` 内层会话），对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
@@ -444,55 +444,13 @@ forersi resume --session /data/runs/sglang-round1
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 
 <details>
-<summary>手动执行外部集群实验与解除资源清理受阻状态</summary>
+<summary>在暂停 Experimenter 时手动执行外部集群实验</summary>
 
-如果评测必须在隔离集群上由人工手动运行，可在当前在跑实验结束后让 Coordinator 将 Experimenter 配额设为 0。候选节点进入排队中状态后，打开 `<output-dir>/<session>/explorations/<id>-<name>/record.md` 查看其代码目录与评测要求。
+默认情况下，`Experimenter` 在各自的 `runtime/eval/workers/<seat>/` 目录运行评测，并通过 `submit_result` 写入不含晋升裁定的 `ExperimentResultRecord`，落库后立即唤醒对应的 `Explorer`。
 
-跑完评测并确认测试进程退出后，在同目录写入结构化数据 `experiment_report.json`（可选补充不超过 1 MiB 的 `experiment_report.md`），随后在聊天窗通知 Coordinator 录入结果。
+如果评测必须在外部隔离集群上由人工手动运行，可在在跑实验结束后把 Experimenter 并发数设为 0（按 `b` 调整或通知 Coordinator）。候选节点进入实验队列后，打开 `<output-dir>/<session>/explorations/<id>-<slug>/record.md` 查看其工作区路径（`workspaces/<id>/`）与评测要求。
 
-`experiment_report.json` 中每条测量记录的 `status` 取值含义如下：
-
-| `status` 取值 | 适用场景 |
-| --- | --- |
-| `"valid"` | 与 `#0` 基线同等工作量且零报错完成的正式评测 |
-| `"reference"` | 缩小样本或单算子级别的快速筛查数据 |
-| `"failed"` | 评测崩溃、超时或请求被截断（此时 `value` 填 `null`） |
-| 空数组 `[]` | 仅做定性编译或功能核验、无数值指标时将 `measurements` 设为空数组 |
-
-若某次实验中断时上报了 `resources_released: false`，系统会保留硬件占用标记并将节点标为待确认资源清理，防止后续实验撞上残留进程。登录机器确认进程、显卡与端口均已释放后，在聊天窗告知 Coordinator 已清理完毕即可放行排队实验，已有合格数据无需重跑。
-
-包含启动复用模式、加载与有效压测耗时、磁盘剖析文件路径及实际执行命令的 `experiment_report.json` 示例：
-
-```json
-{
-  "exploration_id": "1",
-  "experiment_summary": "C16 吞吐较 #0 提升 +14.2%",
-  "resources_released": true,
-  "execution_mode": "hot_reload",
-  "startup_load_seconds": 3.2,
-  "active_eval_seconds": 28.5,
-  "profile_paths": ["artifacts/iter-1/trace_summary.json"],
-  "experiment_commands": ["python runtime/eval/workers/experimenter-1/run_bench.py --concurrency 16"],
-  "measurements": [
-    {
-      "condition": "random, concurrency 16",
-      "metric": "output throughput",
-      "unit": "tok/s",
-      "direction": "higher",
-      "status": "valid",
-      "value": 1485.4,
-      "evidence": "artifacts/iter-1/summary.json#output_throughput",
-      "parents": [
-        {
-          "exploration_id": "0",
-          "value": 1300.6,
-          "evidence": "../0-baseline/artifacts/summary.json#output_throughput"
-        }
-      ]
-    }
-  ]
-}
-```
+在外部集群跑完评测后，将原始日志与产物放进该节点的 `artifacts/` 目录，并在聊天窗把节点编号、运行标签（如 `"fast"` 或 `"full"`）、核心数值指标、通过检查项、产物路径与耗时发给 Coordinator。Coordinator 会按与 `submit_result` 相同的结构调用 `relay_experiment_result` 落库，并立即唤醒对应的 `Explorer`。
 
 </details>
 

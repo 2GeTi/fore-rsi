@@ -14,8 +14,10 @@ Monitor a saved or running session standalone:
 ```bash
 forersi run --workflow sidecar-knowledge-live \
   --reference my-task-run \
-  --task "Curate verified empirical breakthroughs and scout uncovered bottlenecks for my-task-run"
+  --task path/to/task.md
 ```
+
+Omit `--task` to describe curation priorities directly in Coordinator chat.
 
 ## How it works
 

@@ -14,8 +14,10 @@ Distill findings from a completed session into a local package:
 ```bash
 forersi run --workflow sidecar-knowledge-distill \
   --reference my-inference-session \
-  --task "Distill reusable KV-cache and kernel mechanisms into local/knowledge/inference"
+  --task path/to/distill-task.md
 ```
+
+Omit `--task` to specify the target package and distillation scope in Coordinator chat.
 
 ## How it works
 

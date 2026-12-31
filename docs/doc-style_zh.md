@@ -110,7 +110,7 @@ SIGKILL / OOM 执行自动拉起）在额度重置后自动恢复。
 从 `forersi` 导入 `TaskDefaultWorkflow`，按需定制 `agent_roles`、
 `effective_team_roles`、`extra_role_tools`、`prompts_dirs`、
 `knowledge`、`knowledge_dirs`、`extra_prompt_context()` 或各阶段提交校验钩子
-（`validate_direction_submission`、`validate_experiment_report` 等）。
+（`validate_direction_submission`、`validate_exploration_submission` 等）。
 
 正例：
 如果任务适合“多路探索 + 实验评测 + 独立审查”模式，直接继承 `TaskDefaultWorkflow`

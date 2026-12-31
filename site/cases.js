@@ -726,7 +726,7 @@ window.FORERSI_SCENARIOS = [
             "即时淘汰并归档进 target_profile.md，避免后续分支重复踩坑。",
           ],
         },
-        file: "shared/target_profile.md",
+        file: "target_profile.md",
         diff: [
           ["h", "@@ Verified Dead-End Archive (#81) @@"],
           ["d", "- cross_expert_l2_atomic_add  # 4.97x slower"],
@@ -1427,24 +1427,24 @@ window.FORERSI_SCENARIOS = [
       {
         id: "2", kind: "mature", x: 300, y: 198, w: 234, h: 74, parents: ["0"],
         card: {
-          en: ["#2 Shared warm harness & hooks", "validate_experiment_report", "✓ faster screening"],
-          zh: ["#2 共享热环境与校验钩子", "validate_experiment_report", "✓ 加速分层验证"],
+          en: ["#2 Shared warm harness & hooks", "validate_exploration_submission", "✓ faster screening"],
+          zh: ["#2 共享热环境与校验钩子", "validate_exploration_submission", "✓ 加速分层验证"],
         },
         title: { en: "#2: Clean Validation Hooks & Shared Warm Evaluation Flow", zh: "#2：代码级校验钩子与共享热评测流程" },
         notes: {
           en: [
-            "Moved measurement parity checks into validate_experiment_report() and structured minute-0 shared warm harness preparation.",
+            "Moved benchmark spec and parity checks into validate_exploration_submission() and structured minute-0 shared warm harness preparation.",
           ],
           zh: [
-            "在 validate_experiment_report() 中落实简洁的数据完整性校验，并规范开局共享热评测环境准备。",
+            "在 validate_exploration_submission() 中落实简洁的评测规格与完整性校验，并规范开局共享热评测环境准备。",
           ],
         },
         file: "workspaces/2-warm-harness-hooks/workflow.py",
         diff: [
           ["h", "@@ class RefinedInferenceWorkflow(TaskInferenceWorkflow): @@"],
-          ["a", "+ def validate_experiment_report(self, item, report):"],
-          ["a", "+     verify_sample_parity(self.pool.baseline(), report)"],
-          ["a", "+     return super().validate_experiment_report(item, report)"],
+          ["a", "+ def validate_exploration_submission(self, item, **kwargs):"],
+          ["a", "+     verify_spec_parity(self.pool.baseline(), kwargs.get(\"experiment_spec\"))"],
+          ["a", "+     return super().validate_exploration_submission(item, **kwargs)"],
         ],
       },
       {
@@ -1481,13 +1481,13 @@ window.FORERSI_SCENARIOS = [
       en: [
         ["#0 workflows/task/inference", "Mature", "100% (baseline)", "Default", "Reference baseline", false],
         ["#1 Verbose prompt checklist", "Not adopted", "+58%", "None", "Skipped (superseded by #2)", false],
-        ["#2 Shared warm harness & hooks", "Mature", "-15%", "validate_experiment_report", "Local & smoke verified", false],
+        ["#2 Shared warm harness & hooks", "Mature", "-15%", "validate_exploration_submission", "Local & smoke verified", false],
         ["#3 Validated reusable workflow", "Mature", "-18%", "Parity + synthesis flow", "Faster convergence on live run", true],
       ],
       zh: [
         ["#0 内置 task-inference 工作流", "已成熟", "100% (起始基线)", "默认", "起始参考基线", false],
         ["#1 冗长提示词规则清单", "未采纳", "+58%", "无", "已由 #2 机制替代", false],
-        ["#2 共享热环境与校验钩子", "已成熟", "-15%", "validate_experiment_report", "本地加载与快筛通过", false],
+        ["#2 共享热环境与校验钩子", "已成熟", "-15%", "validate_exploration_submission", "本地加载与快筛通过", false],
         ["#3 实验定稿可复用工作流目录", "已成熟", "-18%", "数据完整性 + 合流机制", "真实会话验证收敛更快", true],
       ],
     },

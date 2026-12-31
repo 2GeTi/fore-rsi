@@ -2115,6 +2115,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def release_stale_pointer_drag(self) -> None:
         self.pointer_button_down = self.pointer_dragged = False
         self.pointer_down_offset, self.pointer_down_at = None, 0.0
+        if self.screen_stack:
+            self.screen.clear_selection()
         self.end_split_drag()
         if self.deferred_refresh_after_drag:
             self.deferred_refresh_after_drag = False

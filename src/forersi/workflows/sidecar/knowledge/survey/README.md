@@ -13,10 +13,10 @@ Survey external sources into a local knowledge package:
 
 ```bash
 forersi run --workflow sidecar-knowledge-survey \
-  --task "Survey speculative decoding and paged KV-cache kernels into local/knowledge/inference"
+  --task path/to/survey-task.md
 ```
 
-In structured YAML or JSON task files, set `output_dir: local/knowledge/inference` so target package resolution stays deterministic.
+Omit `--task` to give the survey scope in Coordinator chat. In structured YAML or JSON task files, set `output_dir: local/knowledge/inference` so target package resolution stays deterministic.
 
 ## Two-stage pipeline
 
