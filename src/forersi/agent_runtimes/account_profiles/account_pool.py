@@ -59,11 +59,13 @@ from .quota_ledger import (
 )
 from .session_keys import (
     SESSION_API_KEYS_FILENAME,
+    SESSION_OAUTH_PROFILES_FILENAME,
     SESSION_SINGLE_API_KEY_FILENAME,
     _candidate_session_harness_dirs,
     _deterministic_member_slot_index,
     _resolve_owning_pool_session_dir,
     _session_harness_dir,
+    configure_session_oauth_mode,
     infer_enclosing_session_dir,
     match_seat_assignment,
     mutate_locked_private_json,
@@ -93,7 +95,7 @@ __all__ = [
     "validate_cli_account_profile_specs",
 ]
 
-_SESSION_OAUTH_PROFILES_FILENAME = "account_profiles.json"
+_SESSION_OAUTH_PROFILES_FILENAME = SESSION_OAUTH_PROFILES_FILENAME
 _HARNESS_ORDER = ("antigravity", "codex", "claude", "pi")
 _SHORT_HARNESS = {"antigravity": "agy", "codex": "codex", "claude": "claude", "pi": "pi"}
 _MAX_SIBLING_COUPLED_SCAN = 128
@@ -258,18 +260,18 @@ def release_member_session_oauth_lease(
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES or workflow_directory is None:
         return
-    owning_dir = _owning_session_dir(normalized, workflow_directory)
+    lease_dir = workflow_directory.expanduser().resolve()
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
     _sync_seat_occupancy(
         normalized,
-        session_dir=owning_dir,
+        session_dir=lease_dir,
         base_full_seat=base_full,
         workgroup_name=workgroup_name,
         agent_name=agent_name,
         profile=None,
         home=home,
     )
-    pool_file = _session_harness_dir(normalized, owning_dir) / _SESSION_OAUTH_PROFILES_FILENAME
+    pool_file = _session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
     if not pool_file.is_file():
         return
     with suppress(OSError, TimeoutError), mutate_locked_private_json(pool_file) as payload:
@@ -410,12 +412,18 @@ def _weighted_profile_loads(
     pool: _SessionOAuthPoolSnapshot,
     *,
     exclude_seat: str = "",
+    exclude_session_dir: Path | None = None,
     home: Path | None = None,
 ) -> dict[str, float]:
     loads: dict[str, float] = {}
     occupancy = _read_active_occupancy(normalized, home=home)
+    exclude_occupancy_key = (
+        f"{exclude_session_dir.expanduser().resolve()}::{exclude_seat}"
+        if (exclude_seat and exclude_session_dir is not None)
+        else ""
+    )
     for entry in occupancy.values():
-        if exclude_seat and entry.seat == exclude_seat:
+        if exclude_occupancy_key and entry.occupancy_key == exclude_occupancy_key:
             continue
         loads[entry.profile_id] = loads.get(entry.profile_id, 0.0) + entry.weight
     if not occupancy:
@@ -555,7 +563,7 @@ def _should_preempt_warm_lease(
     if delta_deadline <= -_EDF_DEADLINE_WAVE_SECONDS:
         return False
     if (
-        not current_low_short
+        not (current_low_short and best_low_short)
         and best_short is not None
         and best_short < _PREEMPT_SHORT_HYSTERESIS_FLOOR
     ):
@@ -608,7 +616,13 @@ def _desired_seat_profile(
     ]
     if not candidates:
         return (None, None, False)
-    loads = _weighted_profile_loads(normalized, pool, exclude_seat=base_full, home=home)
+    loads = _weighted_profile_loads(
+        normalized,
+        pool,
+        exclude_seat=base_full,
+        exclude_session_dir=session_dir,
+        home=home,
+    )
     ranked = _rank_candidates(
         normalized,
         candidates,
@@ -734,7 +748,7 @@ def _mark_seat_quota_exhausted(
     leases: dict[str, _SeatProfileLease],
     *,
     normalized: str,
-    owning_dir: Path,
+    session_dir: Path,
     base_full_seat: str,
     workgroup_name: str,
     agent_name: str,
@@ -746,7 +760,7 @@ def _mark_seat_quota_exhausted(
     """Drop active occupancy and mark seat lease `quota_exhausted` while preserving conversation."""
     _sync_seat_occupancy(
         normalized,
-        session_dir=owning_dir,
+        session_dir=session_dir,
         base_full_seat=base_full_seat,
         workgroup_name=workgroup_name,
         agent_name=agent_name,
@@ -767,7 +781,6 @@ def _commit_seat_profile_lease(
     *,
     normalized: str,
     workflow_directory: Path,
-    owning_dir: Path,
     base_full_seat: str,
     workgroup_name: str,
     agent_name: str,
@@ -801,7 +814,7 @@ def _commit_seat_profile_lease(
     _write_leases(payload, leases)
     _sync_seat_occupancy(
         normalized,
-        session_dir=owning_dir,
+        session_dir=workflow_directory,
         base_full_seat=base_full_seat,
         workgroup_name=workgroup_name,
         agent_name=agent_name,
@@ -837,13 +850,13 @@ def bind_member_session_oauth_lease(
             home=home,
             now=base_now,
         )
-    owning_dir = _owning_session_dir(normalized, workflow_directory)
+    lease_dir = workflow_directory.expanduser().resolve()
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
     model_key = _normalize_quota_model_key(default_model)
-    pool_file = _session_harness_dir(normalized, owning_dir) / _SESSION_OAUTH_PROFILES_FILENAME
+    pool_file = _session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
     with mutate_locked_private_json(pool_file) as payload:
-        pool = describe_session_oauth_pool(normalized, owning_dir, home=home, now=base_now)
+        pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
         if not pool.enabled_profiles:
             return (
                 SIGNED_OUT_PROFILE_ID
@@ -856,7 +869,7 @@ def bind_member_session_oauth_lease(
             workgroup_name=workgroup_name,
             agent_name=agent_name,
             default_model=default_model,
-            session_dir=owning_dir,
+            session_dir=lease_dir,
             home=home,
             now=base_now,
         )
@@ -868,7 +881,7 @@ def bind_member_session_oauth_lease(
                 payload,
                 leases,
                 normalized=normalized,
-                owning_dir=owning_dir,
+                session_dir=lease_dir,
                 base_full_seat=base_full,
                 workgroup_name=workgroup_name,
                 agent_name=agent_name,
@@ -886,8 +899,7 @@ def bind_member_session_oauth_lease(
             payload,
             leases,
             normalized=normalized,
-            workflow_directory=workflow_directory,
-            owning_dir=owning_dir,
+            workflow_directory=lease_dir,
             base_full_seat=base_full,
             workgroup_name=workgroup_name,
             agent_name=agent_name,
@@ -918,13 +930,13 @@ def reconcile_seat_oauth_lease_after_turn(
     if normalized not in ISOLATED_PROFILE_HARNESSES or workflow_directory is None:
         return None
     now = time.time() if turn_completed_at is None else turn_completed_at
-    owning_dir = _owning_session_dir(normalized, workflow_directory)
+    lease_dir = workflow_directory.expanduser().resolve()
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
     model_key = _normalize_quota_model_key(model)
-    pool_file = _session_harness_dir(normalized, owning_dir) / _SESSION_OAUTH_PROFILES_FILENAME
+    pool_file = _session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
     with mutate_locked_private_json(pool_file) as payload:
-        pool = describe_session_oauth_pool(normalized, owning_dir, home=home, now=now)
+        pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=now)
         if not pool.enabled_profiles:
             return None
         by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
@@ -937,12 +949,18 @@ def reconcile_seat_oauth_lease_after_turn(
             workgroup_name=workgroup_name,
             agent_name=agent_name,
             default_model=model,
-            session_dir=owning_dir,
+            session_dir=lease_dir,
             home=home,
             now=now,
             allow_switch=allow_conversation_switch,
         )
-        loads = _weighted_profile_loads(normalized, pool, exclude_seat=base_full, home=home)
+        loads = _weighted_profile_loads(
+            normalized,
+            pool,
+            exclude_seat=base_full,
+            exclude_session_dir=lease_dir,
+            home=home,
+        )
         current_assessment = (
             evaluate_profile_runway_slack(
                 normalized,
@@ -985,8 +1003,7 @@ def reconcile_seat_oauth_lease_after_turn(
                 payload,
                 leases,
                 normalized=normalized,
-                workflow_directory=workflow_directory,
-                owning_dir=owning_dir,
+                workflow_directory=lease_dir,
                 base_full_seat=base_full,
                 workgroup_name=workgroup_name,
                 agent_name=agent_name,
@@ -1028,7 +1045,7 @@ def reconcile_seat_oauth_lease_after_turn(
             _write_leases(payload, leases)
             _sync_seat_occupancy(
                 normalized,
-                session_dir=owning_dir,
+                session_dir=lease_dir,
                 base_full_seat=base_full,
                 workgroup_name=workgroup_name,
                 agent_name=agent_name,
@@ -1056,13 +1073,13 @@ def failover_member_oauth_profile(
     if normalized not in ISOLATED_PROFILE_HARNESSES or workflow_directory is None:
         return None
     base_now = time.time() if now is None else now
-    owning_dir = _owning_session_dir(normalized, workflow_directory)
+    lease_dir = workflow_directory.expanduser().resolve()
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
     model_key = _normalize_quota_model_key(model)
-    pool_file = _session_harness_dir(normalized, owning_dir) / _SESSION_OAUTH_PROFILES_FILENAME
+    pool_file = _session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
     with mutate_locked_private_json(pool_file) as payload:
-        pool = describe_session_oauth_pool(normalized, owning_dir, home=home, now=base_now)
+        pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
         by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
         old_profile = by_id.get(exhausted_profile_id)
         chosen, assessment, _ = _desired_seat_profile(
@@ -1071,7 +1088,7 @@ def failover_member_oauth_profile(
             workgroup_name=workgroup_name,
             agent_name=agent_name,
             default_model=model,
-            session_dir=owning_dir,
+            session_dir=lease_dir,
             home=home,
             now=base_now,
             exclude_ids={exhausted_profile_id},
@@ -1084,7 +1101,7 @@ def failover_member_oauth_profile(
                 payload,
                 leases,
                 normalized=normalized,
-                owning_dir=owning_dir,
+                session_dir=lease_dir,
                 base_full_seat=base_full,
                 workgroup_name=workgroup_name,
                 agent_name=agent_name,
@@ -1106,8 +1123,7 @@ def failover_member_oauth_profile(
             payload,
             leases,
             normalized=normalized,
-            workflow_directory=workflow_directory,
-            owning_dir=owning_dir,
+            workflow_directory=lease_dir,
             base_full_seat=base_full,
             workgroup_name=workgroup_name,
             agent_name=agent_name,
@@ -1277,6 +1293,12 @@ def _configure_session_oauth_profiles(
                     mutate_locked_private_json(sibling_file) as sibling_payload,
                 ):
                     sibling_payload["enabled_profiles"] = list(final_ids)
+                    sibling_allowed = set(final_ids)
+                    sibling_leases = _parse_leases(sibling_payload.get("seat_leases"))
+                    for seat, lease in list(sibling_leases.items()):
+                        if lease.profile_id not in sibling_allowed:
+                            sibling_leases.pop(seat, None)
+                    _write_leases(sibling_payload, sibling_leases)
                     sibling_payload["updated_at"] = now
     return describe_session_oauth_pool(normalized, owning_dir, home=home)
 
@@ -1317,7 +1339,7 @@ def _set_session_seat_assignment(
 ) -> tuple[_SessionOAuthPoolSnapshot, bool]:
     normalized = normalize_budget_harness_key(harness_key)
     owning_dir = _owning_session_dir(normalized, session_directory)
-    pool = describe_session_oauth_pool(normalized, owning_dir, home=home)
+    pool = describe_session_oauth_pool(normalized, session_directory, home=home)
     _, _, _, base_full = normalize_member_base_seat(workgroup_name, agent_name)
     selector = (
         f"{node_label.strip().lower()}:{base_full}"
@@ -1347,7 +1369,7 @@ def _set_session_seat_assignment(
             default_model=default_model,
             home=home,
         )
-        snapshot = describe_session_oauth_pool(normalized, owning_dir, home=home)
+        snapshot = describe_session_oauth_pool(normalized, session_directory, home=home)
     return (snapshot, deferred)
 
 
@@ -1423,6 +1445,7 @@ def apply_cli_session_account_profiles(
             assignments=assignments,
             home=home,
         )
+        configure_session_oauth_mode(harness, session_directory)
 
 
 def export_session_account_profile_specs(
@@ -1541,27 +1564,28 @@ def _locate_pool_payloads(
     normalized: str, session_directory: Path
 ) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None]:
     candidates = _candidate_session_harness_dirs(normalized, session_directory)
-    raw_leases = next(
-        (
-            doc
-            for harness_dir in candidates
-            if isinstance(
-                doc := read_stat_cached_json(harness_dir / _SESSION_OAUTH_PROFILES_FILENAME),
-                Mapping,
-            )
-        ),
-        None,
+    # Seat leases are strictly local to `session_directory` (`candidates[0]`) so coupled
+    # outer/inner RSI sessions and subworkflows never inherit or overwrite each other's leases.
+    raw_leases = (
+        doc
+        if candidates
+        and isinstance(
+            doc := read_stat_cached_json(candidates[0] / _SESSION_OAUTH_PROFILES_FILENAME),
+            Mapping,
+        )
+        else None
     )
+    docs = [
+        doc
+        for harness_dir in candidates
+        if isinstance(
+            doc := read_stat_cached_json(harness_dir / _SESSION_OAUTH_PROFILES_FILENAME),
+            Mapping,
+        )
+    ]
     raw_policy = next(
-        (
-            doc
-            for harness_dir in reversed(candidates)
-            if isinstance(
-                doc := read_stat_cached_json(harness_dir / _SESSION_OAUTH_PROFILES_FILENAME),
-                Mapping,
-            )
-        ),
-        None,
+        (doc for doc in reversed(docs) if "enabled_profiles" in doc or "assignments" in doc),
+        docs[-1] if docs else None,
     )
     return (raw_policy, raw_leases)
 

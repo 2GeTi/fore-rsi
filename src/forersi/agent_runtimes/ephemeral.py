@@ -79,6 +79,15 @@ class EphemeralSubagentError(ToolError):
         self.partial_result = partial_result
 
 
+def _has_token_usage(result: EphemeralSubagentResult) -> bool:
+    return (
+        max(0, result.input_tokens)
+        + max(0, result.cache_read_tokens)
+        + max(0, result.cache_write_tokens)
+        + max(0, result.output_tokens)
+    ) > 0
+
+
 def merge_ephemeral_results(
     prior: EphemeralSubagentResult | None,
     current: EphemeralSubagentResult,
@@ -86,8 +95,24 @@ def merge_ephemeral_results(
     """Combine partial token/cost usage from earlier failed-over profile attempts into `current`."""
     if prior is None:
         return current
+    prior_has_tokens = _has_token_usage(prior)
+    current_has_tokens = _has_token_usage(current)
+    prior_has_provider = prior.provider_cost_usd is not None and prior.provider_cost_usd > 0.0
+    current_has_provider = current.provider_cost_usd is not None and current.provider_cost_usd > 0.0
+    missing_provider = (prior_has_tokens and not prior_has_provider) or (
+        current_has_tokens and not current_has_provider
+    )
     combined_provider = (prior.provider_cost_usd or 0.0) + (current.provider_cost_usd or 0.0)
-    if prior.accumulated_cost_usd is not None or current.accumulated_cost_usd is not None:
+    merged_provider_cost = (
+        combined_provider if (combined_provider > 0.0 and not missing_provider) else None
+    )
+
+    missing_acc = (prior_has_tokens and prior.accumulated_cost_usd is None) or (
+        current_has_tokens and current.accumulated_cost_usd is None
+    )
+    if (
+        prior.accumulated_cost_usd is not None or current.accumulated_cost_usd is not None
+    ) and not missing_acc:
         combined_acc: float | None = (prior.accumulated_cost_usd or 0.0) + (
             current.accumulated_cost_usd or 0.0
         )
@@ -101,7 +126,7 @@ def merge_ephemeral_results(
         cache_read_tokens=prior.cache_read_tokens + current.cache_read_tokens,
         cache_write_tokens=prior.cache_write_tokens + current.cache_write_tokens,
         output_tokens=prior.output_tokens + current.output_tokens,
-        provider_cost_usd=combined_provider if combined_provider > 0.0 else None,
+        provider_cost_usd=merged_provider_cost,
         timed_out=current.timed_out,
         completed_rounds=prior.completed_rounds + current.completed_rounds,
         budget_exceeded=prior.budget_exceeded or current.budget_exceeded,

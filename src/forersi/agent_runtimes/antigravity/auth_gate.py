@@ -63,6 +63,7 @@ from forersi.agent_runtimes.isolation import build_isolated_harness_env
 from forersi.config import user_state_dir
 from forersi.utils.paths import (
     exclusive_file_lock,
+    open_lock_file_handle,
     try_lock_file_nonblocking,
     unlock_file,
     write_private_text,
@@ -553,7 +554,7 @@ async def _acquire_account_auth_singleflight(
             return
         lock_path = account_profile_lock_path("antigravity", profile_shard, scope="auth_gate")
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        handle = lock_path.open("a+b")
+        handle = open_lock_file_handle(lock_path)
         locked = False
         try:
             while True:

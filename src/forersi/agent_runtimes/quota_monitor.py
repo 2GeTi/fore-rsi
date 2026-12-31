@@ -25,6 +25,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import time
 from typing import Any, BinaryIO
+from weakref import WeakKeyDictionary
 
 from loguru import logger
 
@@ -104,8 +105,12 @@ _MAX_PROFILE_LOCK_ENTRIES = 256
 
 _PROBE_COOLDOWN_LOCK = threading.Lock()
 _ON_DEMAND_PROBE_COOLDOWNS: OrderedDict[tuple[str, str], float] = OrderedDict()
-_ON_DEMAND_PROFILE_LOCKS: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
-_BACKGROUND_PROBE_TASKS: dict[tuple[str, str, tuple[str, ...]], asyncio.Task[None]] = {}
+_ON_DEMAND_PROFILE_LOCKS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, OrderedDict[tuple[str, str], asyncio.Lock]
+] = WeakKeyDictionary()
+_BACKGROUND_PROBE_TASKS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str, tuple[str, ...]], asyncio.Task[None]]
+] = WeakKeyDictionary()
 
 
 def _record_probe_cooldown(lock_key: tuple[str, str], next_allowed_at: float) -> None:
@@ -117,18 +122,24 @@ def _record_probe_cooldown(lock_key: tuple[str, str], next_allowed_at: float) ->
 
 
 def _get_on_demand_profile_lock(lock_key: tuple[str, str]) -> asyncio.Lock:
-    lock = _ON_DEMAND_PROFILE_LOCKS.get(lock_key)
+    loop = asyncio.get_running_loop()
+    with _PROBE_COOLDOWN_LOCK:
+        loop_locks = _ON_DEMAND_PROFILE_LOCKS.get(loop)
+        if loop_locks is None:
+            loop_locks = OrderedDict()
+            _ON_DEMAND_PROFILE_LOCKS[loop] = loop_locks
+    lock = loop_locks.get(lock_key)
     if lock is None:
         lock = asyncio.Lock()
-        _ON_DEMAND_PROFILE_LOCKS[lock_key] = lock
+        loop_locks[lock_key] = lock
     else:
-        _ON_DEMAND_PROFILE_LOCKS.move_to_end(lock_key)
-    if len(_ON_DEMAND_PROFILE_LOCKS) > _MAX_PROFILE_LOCK_ENTRIES:
-        for candidate_key in list(_ON_DEMAND_PROFILE_LOCKS):
-            if len(_ON_DEMAND_PROFILE_LOCKS) <= _MAX_PROFILE_LOCK_ENTRIES:
+        loop_locks.move_to_end(lock_key)
+    if len(loop_locks) > _MAX_PROFILE_LOCK_ENTRIES:
+        for candidate_key in list(loop_locks):
+            if len(loop_locks) <= _MAX_PROFILE_LOCK_ENTRIES:
                 break
-            if candidate_key != lock_key and not _ON_DEMAND_PROFILE_LOCKS[candidate_key].locked():
-                _ON_DEMAND_PROFILE_LOCKS.pop(candidate_key, None)
+            if candidate_key != lock_key and not loop_locks[candidate_key].locked():
+                loop_locks.pop(candidate_key, None)
     return lock
 
 
@@ -313,8 +324,13 @@ def schedule_session_pool_quota_probe(
         return None
     filter_tuple = tuple(sorted(set(only_profile_ids))) if only_profile_ids is not None else ()
     task_key = (normalized, str(session_directory), filter_tuple)
+    with _PROBE_COOLDOWN_LOCK:
+        loop_tasks = _BACKGROUND_PROBE_TASKS.get(loop)
+        if loop_tasks is None:
+            loop_tasks = {}
+            _BACKGROUND_PROBE_TASKS[loop] = loop_tasks
     if (
-        (existing := _BACKGROUND_PROBE_TASKS.get(task_key)) is not None
+        (existing := loop_tasks.get(task_key)) is not None
         and not existing.done()
         and min_checked_at <= 0.0
     ):
@@ -336,11 +352,11 @@ def schedule_session_pool_quota_probe(
                 "Background quota probe for {} skipped ({})", normalized, type(error).__name__
             )
         finally:
-            if _BACKGROUND_PROBE_TASKS.get(task_key) is task:
-                _BACKGROUND_PROBE_TASKS.pop(task_key, None)
+            if loop_tasks.get(task_key) is task:
+                loop_tasks.pop(task_key, None)
 
     task = loop.create_task(_runner())
-    _BACKGROUND_PROBE_TASKS[task_key] = task
+    loop_tasks[task_key] = task
     return task
 
 
@@ -545,13 +561,12 @@ async def _query_account_windows(
             env=env,
             timeout_seconds=10,
         )
+        if timed_out:
+            raise TimeoutError("Timed out checking Claude CLI version for quota probe.")
+        if exit_code:
+            raise RuntimeError(f"Claude CLI --version exited with code {exit_code}.")
         version_match = re.match(r"v?(\d+)\.(\d+)\.(\d+)\b", version_text.strip())
-        if (
-            timed_out
-            or exit_code
-            or not version_match
-            or tuple(map(int, version_match.groups())) < (2, 1, 273)
-        ):
+        if not version_match or tuple(map(int, version_match.groups())) < (2, 1, 273):
             return []
     stdout, _, exit_code, timed_out = await run_headless_cli(
         [str(executable), *args],
@@ -560,14 +575,22 @@ async def _query_account_windows(
         env=env,
         timeout_seconds=QUERY_TIMEOUT,
     )
-    if timed_out or exit_code:
-        return []
+    if timed_out:
+        raise TimeoutError(f"Timed out querying {harness} quota windows.")
+    if exit_code:
+        raise RuntimeError(f"{harness} quota query exited with code {exit_code}.")
+    saw_valid_envelope = False
     for line in stdout.splitlines() if harness == "claude" else [stdout]:
         with suppress(ValueError, RecursionError):
-            if isinstance(payload := json.loads(line), dict) and (
-                windows := parse_account_windows(harness, payload)
-            ):
-                return windows
+            if isinstance(payload := json.loads(line), dict):
+                if (harness == "antigravity" and payload.get("status") == "SUCCESS") or (
+                    harness == "claude" and isinstance(payload.get("usage_report"), dict)
+                ):
+                    saw_valid_envelope = True
+                if windows := parse_account_windows(harness, payload):
+                    return windows
+    if not saw_valid_envelope:
+        raise RuntimeError(f"{harness} quota query returned unparseable or unsuccessful output.")
     return []
 
 

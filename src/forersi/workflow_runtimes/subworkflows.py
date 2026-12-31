@@ -33,6 +33,7 @@ from forersi.agent_runtimes.authentication import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
 )
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
@@ -729,6 +730,7 @@ def resolve_subworkflow_target(
         BaseWorkflow as RuntimeBaseWorkflow,
     )
     from forersi.workflow_runtimes.loader import (
+        BUILTIN_WORKFLOWS_ROOT,
         canonicalize_workflow_spec,
         discover_builtin_workflows,
         load_workflow_class,
@@ -741,9 +743,15 @@ def resolve_subworkflow_target(
             (key for key, decl in builtins.items() if decl.target == target_qual),
             None,
         )
-        if builtin_match is None and workflow.workflow_name in builtins:
-            builtin_match = workflow.workflow_name
-        workflow_spec = builtin_match or (
+        if builtin_match is not None:
+            return workflow, builtin_match
+        if workflow.workflow_package_dir is not None:
+            pkg_dir = workflow.workflow_package_dir.expanduser().resolve()
+            if not pkg_dir.is_relative_to(BUILTIN_WORKFLOWS_ROOT):
+                return workflow, str(pkg_dir)
+        if workflow.workflow_name in builtins:
+            return workflow, workflow.workflow_name
+        workflow_spec = (
             str(workflow.workflow_package_dir)
             if workflow.workflow_package_dir is not None
             else target_qual
@@ -1211,6 +1219,8 @@ async def delegate_subagent(
                 context_scope_root=scope_root,
             )
     except ToolError as error:
+        if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
+            record_ephemeral_subagent_usage(caller, error.partial_result)
         _, is_auth_fault = classify_profile_quota_or_auth_fault(str(error))
         if is_auth_fault:
             caller.base_workflow.set_harness_auth_required(short_harness, True)
@@ -1259,21 +1269,31 @@ def record_ephemeral_subagent_usage(
     cache_write_tokens = max(0, result.cache_write_tokens)
     output_tokens = max(0, result.output_tokens)
     total_tokens = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
-    if total_tokens == 0 and not (result.provider_cost_usd and result.provider_cost_usd > 0.0):
+    has_provider_cost = result.provider_cost_usd is not None and result.provider_cost_usd > 0.0
+    has_accumulated_cost = (
+        result.accumulated_cost_usd is not None and result.accumulated_cost_usd > 0.0
+    )
+    if total_tokens == 0 and not has_provider_cost and not has_accumulated_cost:
         return TokenUsage()
 
-    overrides = load_pricing_overrides()
     clean_model = result.model.strip() if result.model and result.model.strip() else None
     model_label = clean_model or f"{result.harness}:default"
-    cost_usd, is_priced = estimate_call_cost(
-        clean_model,
-        input_tokens=input_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-        output_tokens=output_tokens,
-        provider_cost_usd=result.provider_cost_usd,
-        custom_pricing=overrides,
-    )
+    if has_provider_cost:
+        assert result.provider_cost_usd is not None
+        cost_usd, is_priced = float(result.provider_cost_usd), True
+    elif result.accumulated_cost_usd is not None and result.is_priced:
+        cost_usd, is_priced = float(result.accumulated_cost_usd), True
+    else:
+        overrides = load_pricing_overrides()
+        cost_usd, is_priced = estimate_call_cost(
+            clean_model,
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
+            provider_cost_usd=result.provider_cost_usd,
+            custom_pricing=overrides,
+        )
     call_usage = TokenUsage(
         turns=1,
         input_tokens=input_tokens,

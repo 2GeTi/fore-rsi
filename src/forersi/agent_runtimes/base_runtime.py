@@ -27,7 +27,6 @@ from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
     SessionApiKeyEntry,
     SessionAuthMode,
-    active_account_profile_id,
     active_account_profile_stamp,
     bind_member_session_oauth_lease,
     classify_profile_quota_or_auth_fault,
@@ -1448,6 +1447,8 @@ class AgentRuntime(ABC):
 
     def resolve_member_oauth_profile_id(self) -> str:
         """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
+        if self.session_auth_mode() == "api_key" and self.resolve_member_api_key_entry() is None:
+            return SIGNED_OUT_PROFILE_ID
         return resolve_member_session_oauth_profile_id(
             self.harness_name,
             self.workflow_directory,
@@ -2578,14 +2579,17 @@ class AgentRuntime(ABC):
         while True:
             total_attempts += 1
             if total_attempts > _MAX_EPHEMERAL_FAILOVER_ATTEMPTS:
-                raise RuntimeError(
+                msg = (
                     f"Ephemeral {harness_name} subagent exceeded maximum failover attempts "
                     f"({_MAX_EPHEMERAL_FAILOVER_ATTEMPTS})."
                 )
-            if supports_profiles and (
-                describe_session_auth(harness_key, inferred_session, default_model=model).mode
-                != "api_key"
-            ):
+                if prior_usage is not None and _ephemeral_result_has_usage(prior_usage):
+                    raise EphemeralSubagentError(msg, partial_result=prior_usage)
+                raise RuntimeError(msg)
+            auth_mode = describe_session_auth(
+                harness_key, inferred_session, default_model=model
+            ).mode
+            if supports_profiles and auth_mode != "api_key":
                 current_profile = select_ephemeral_session_oauth_profile(
                     harness_key,
                     (context_scope_root, cwd, *extra_directories),
@@ -2593,10 +2597,10 @@ class AgentRuntime(ABC):
                     default_model=model,
                     exclude_profile_ids=tried_profiles,
                 )[0]
+            elif auth_mode == "api_key":
+                current_profile = SIGNED_OUT_PROFILE_ID
             else:
-                current_profile = (
-                    active_account_profile_id(harness_key) if supports_profiles else "default"
-                )
+                current_profile = "default"
             tried_profiles.add(current_profile)
             if timeout_seconds is not None:
                 remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
@@ -2851,6 +2855,11 @@ class AgentRuntime(ABC):
                                 max_exhausted_at=recorded_now,
                                 now=recorded_now,
                             )
+                if prior_usage is not None and _ephemeral_result_has_usage(prior_usage):
+                    raise EphemeralSubagentError(
+                        str(error),
+                        partial_result=prior_usage,
+                    ) from error
                 raise
 
 
@@ -2867,6 +2876,21 @@ def parse_member_pane_key(pane_key: str) -> tuple[str, str] | None:
     if not sep or not raw_group or not raw_agent or "/" in raw_agent:
         return None
     return (unquote(raw_group), unquote(raw_agent))
+
+
+def _ephemeral_result_has_usage(result: EphemeralSubagentResult) -> bool:
+    """Return whether `result` recorded any non-zero token counts or USD cost."""
+    return (
+        (
+            max(0, result.input_tokens)
+            + max(0, result.cache_read_tokens)
+            + max(0, result.cache_write_tokens)
+            + max(0, result.output_tokens)
+        )
+        > 0
+        or (result.provider_cost_usd is not None and result.provider_cost_usd > 0.0)
+        or (result.accumulated_cost_usd is not None and result.accumulated_cost_usd > 0.0)
+    )
 
 
 def resolve_ephemeral_subagent_auth(
@@ -2888,18 +2912,23 @@ def resolve_ephemeral_subagent_auth(
         shard_seed=shard_seed,
         default_model=model,
     )
+    if auth_mode == "api_key" and key_entry is None:
+        raise ToolError(
+            f"Session API key pool for {harness_key!r} has no healthy API keys remaining; "
+            "refusing to fall back to host OAuth credentials."
+        )
     effective_profile = (
-        profile_id
-        if profile_id is not None
+        None
+        if key_entry is not None
         else (
-            select_ephemeral_session_oauth_profile(
+            profile_id
+            if profile_id is not None
+            else select_ephemeral_session_oauth_profile(
                 harness_key,
                 scope_paths,
                 shard_seed=shard_seed,
                 default_model=model,
             )[0]
-            if key_entry is None
-            else None
         )
     )
     key_overrides = session_key_launch_overrides(

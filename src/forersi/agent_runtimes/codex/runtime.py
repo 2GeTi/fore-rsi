@@ -420,13 +420,16 @@ class CodexAgentRuntime(AgentRuntime):
             ).items()
             if k != "CODEX_HOME"
         }
+        session_key_overrides = {
+            k: v for k, v in self.member_session_key_overrides().items() if k != "CODEX_HOME"
+        }
         await server.start(
             await self.ensure_installed(),
             settings,
             codex_home=str(isolated_home),
             cwd=self.agent_working_directory,
             skill_roots=self.skill_directories,
-            env_overrides={**profile_env_overrides, **self.member_session_key_overrides()},
+            env_overrides={**profile_env_overrides, **session_key_overrides},
         )
         return server
 

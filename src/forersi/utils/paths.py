@@ -499,10 +499,6 @@ def open_lock_file_handle(canonical: Path) -> BinaryIO:
         flags |= os.O_BINARY
     fd = os.open(str(canonical), flags, 0o600)
     try:
-        if os.name == "nt" and os.fstat(fd).st_size == 0:
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, b"\0")
-            os.lseek(fd, 0, os.SEEK_SET)
         return os.fdopen(fd, "r+b", buffering=0)
     except BaseException:
         with suppress(OSError):

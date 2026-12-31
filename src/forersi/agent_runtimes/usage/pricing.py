@@ -115,10 +115,11 @@ def estimate_call_cost(
     if pricing is None:
         return (0.0, False)
     in_rate, out_rate, cr_rate, cw_rate = pricing.rate_for_input(total_input)
+    effective_cw = cw_rate if cw_rate > 0.0 else in_rate
     cost = (
         input_tokens * in_rate
         + cache_read_tokens * cr_rate
-        + cache_write_tokens * cw_rate
+        + cache_write_tokens * effective_cw
         + output_tokens * out_rate
     ) / 1_000_000.0
     return (cost, True)

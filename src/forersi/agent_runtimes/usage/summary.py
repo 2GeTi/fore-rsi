@@ -174,9 +174,8 @@ class SessionUsageSummary:
         elif members:
             agg_harness: dict[str, TokenUsage] = defaultdict(TokenUsage)
             for m in members:
-                if not m.harness.startswith("ephemeral:"):
-                    harness_key = normalize_budget_harness_key(m.harness)
-                    agg_harness[harness_key] = agg_harness[harness_key].add(m.usage)
+                harness_key = normalize_budget_harness_key(m.harness.removeprefix("ephemeral:"))
+                agg_harness[harness_key] = agg_harness[harness_key].add(m.usage)
             parsed_by_harness = sort_usage_map(agg_harness)
         else:
             parsed_by_harness = {}
@@ -477,9 +476,8 @@ def build_session_usage_summary(
     for member in ordered_members:
         total = total.add(member.usage)
         by_role[member.role] = by_role[member.role].add(member.usage)
-        if not member.harness.startswith("ephemeral:"):
-            harness_key = normalize_budget_harness_key(member.harness)
-            by_harness[harness_key] = by_harness[harness_key].add(member.usage)
+        harness_key = normalize_budget_harness_key(member.harness.removeprefix("ephemeral:"))
+        by_harness[harness_key] = by_harness[harness_key].add(member.usage)
         for model_name, model_usage in member.by_model.items():
             by_model[model_name] = by_model[model_name].add(model_usage)
             if model_usage.unpriced_tokens > 0:

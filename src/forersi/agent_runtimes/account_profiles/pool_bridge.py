@@ -1286,9 +1286,14 @@ def _discover_session_seat_bindings(
     for scope_dir in _coupled_session_dirs(owning_dir):
         if describe_session_auth(normalized, scope_dir).mode == "api_key":
             continue
+        scope_pool = (
+            pool
+            if scope_dir == owning_dir
+            else describe_session_oauth_pool(normalized, scope_dir, home=home, now=base_now)
+        )
         scope_label = "" if scope_dir == owning_dir else scope_dir.name
         seat_records, _, session_state = _collect_scope_raw_seats(
-            normalized, scope_dir=scope_dir, pool=pool
+            normalized, scope_dir=scope_dir, pool=scope_pool
         )
         inactive_all = session_state in _STOPPED_SESSION_STATES
         ordered_keys = sorted(
@@ -1330,7 +1335,7 @@ def _discover_session_seat_bindings(
                 else None
             )
             live_profile_id = row["live_profile_id"]
-            lease = pool.seat_leases.get(full_key)
+            lease = scope_pool.seat_leases.get(full_key)
             if live_profile_id and live_profile_id in saved_by_id:
                 active_profile = saved_by_id[live_profile_id]
             elif lease and lease.profile_id in enabled_by_id:

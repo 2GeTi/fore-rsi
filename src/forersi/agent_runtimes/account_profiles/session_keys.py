@@ -70,6 +70,7 @@ from .quota_ledger import (
 
 __all__ = [
     "SESSION_API_KEYS_FILENAME",
+    "SESSION_OAUTH_PROFILES_FILENAME",
     "SESSION_SINGLE_API_KEY_FILENAME",
     "ApiKeyProbeError",
     "SessionApiKeyEntry",
@@ -106,6 +107,7 @@ type _ProbeVerdictStatus = Literal[
 ]
 
 SESSION_API_KEYS_FILENAME = "api_keys.json"
+SESSION_OAUTH_PROFILES_FILENAME = "account_profiles.json"
 SESSION_SINGLE_API_KEY_FILENAME = "api_key"
 _API_KEY_PROBE_CACHE_FILENAME = "api_key_probes.json"
 _PROBE_CACHE_TTL_SECONDS = 600.0
@@ -475,7 +477,8 @@ def configure_session_oauth_mode(harness_key: str, session_directory: Path) -> N
 
 def clear_session_auth_override(harness_key: str, session_directory: Path) -> None:
     normalized = normalize_budget_harness_key(harness_key)
-    for harness_dir in _candidate_session_harness_dirs(normalized, session_directory):
+    candidates = _candidate_session_harness_dirs(normalized, session_directory)
+    for harness_dir in candidates:
         pool_file = harness_dir / SESSION_API_KEYS_FILENAME
         pool_file.unlink(missing_ok=True)
         invalidate_stat_cached_json(pool_file)
@@ -549,7 +552,8 @@ def describe_session_auth(
         return _SessionAuthSnapshot(normalized, "default", (), (), {}, {}, "none")
     pi_provider = _infer_pi_provider(default_model, session_directory) if normalized == "pi" else ""
 
-    for harness_dir in _candidate_session_harness_dirs(normalized, session_directory):
+    candidates = _candidate_session_harness_dirs(normalized, session_directory)
+    for harness_dir in candidates:
         pool_file = harness_dir / SESSION_API_KEYS_FILENAME
         if pool_file.is_file():
             _chmod_private(pool_file)
@@ -603,6 +607,9 @@ def describe_session_auth(
                             return _SessionAuthSnapshot(
                                 normalized, "api_key", (entry,), (entry,), {}, {}, "file"
                             )
+
+    if any((harness_dir / SESSION_OAUTH_PROFILES_FILENAME).is_file() for harness_dir in candidates):
+        return _SessionAuthSnapshot(normalized, "oauth", (), (), {}, {}, "file")
 
     if env_entries := _load_env_keys(normalized, pi_provider=pi_provider):
         return _SessionAuthSnapshot(normalized, "api_key", env_entries, env_entries, {}, {}, "env")
@@ -735,7 +742,7 @@ def session_key_launch_overrides(
     overrides = isolated_harness_env_unsets(
         normalized,
         mode=effective_mode,
-        include_oauth_tokens=(entry is not None or auth_mode == "oauth"),
+        include_oauth_tokens=(entry is not None or auth_mode in ("oauth", "api_key")),
     )
     if entry is None:
         return overrides

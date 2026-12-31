@@ -352,7 +352,10 @@ def observe_agent_prompt_tokens(
             )
         else:
             # Transition state right after explicit compaction marker before next LLM call:
-            # never overwrite watermarks with 0 or log a misleading `-> 0 tokens` drop.
+            # clear stale pre-compaction watermarks so compaction #2 never triggers immediate
+            # premature rotation before post-compaction context actually regrows past 55%.
+            agent.last_observed_prompt_tokens = 0
+            agent.peak_prompt_tokens = 0
             logger.info(
                 "Detected compaction on {} (events={}, awaiting post-compaction prompt size).",
                 name,
