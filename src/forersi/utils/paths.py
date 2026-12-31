@@ -191,10 +191,19 @@ def read_text_optional(path: Path) -> str | None:
 
 def read_json_object(path: Path) -> dict[str, Any] | None:
     """Read a top-level JSON dictionary from UTF-8 `path`, returning `None` if absent or malformed."""
-    try:
-        raw_text = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, IsADirectoryError, UnicodeError):
-        return None
+    # Windows text opens can report a sharing violation as EACCES without a winerror.
+    delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
+    while True:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            break
+        except (FileNotFoundError, IsADirectoryError, UnicodeError):
+            return None
+        except PermissionError:
+            delay = next(delays, None)
+            if os.name != "nt" or delay is None:
+                raise
+            time.sleep(delay)
     try:
         parsed = json.loads(raw_text)
     except ValueError:
