@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
-from asyncio import CancelledError
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -36,7 +35,6 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     spawn_detached_session_resume,
     stop_detached_recovery_helpers,
 )
-from forersi.workflow_runtimes.handoffs.turn_errors import first_recoverable_fault
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
@@ -178,13 +176,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
 
     async def after_lead_subflow(self) -> None:
         """Cooperatively pause (preserving background experiments) or stop managed inner sessions."""
-        active_exc, settled, stop_rec = (
-            sys.exc_info()[1],
-            self._run_settlement.kind,
-            self.task.recorded_stop,
-        )
+        settled, stop_rec = self._run_settlement.kind, self.task.recorded_stop
         hard_cancel = (
-            isinstance(active_exc, CancelledError) and not self.standby and settled != "paused"
+            (self.host_cancelled or self.is_operator_host_stopping())
+            and not self.standby
+            and settled != "paused"
         )
         is_pause = (
             not self.lead_subflow_concluded
@@ -192,8 +188,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             and not hard_cancel
             and (stop_rec is None or stop_rec.is_budget_limit)
             and (
-                settled == "paused"
-                or (active_exc is not None and first_recoverable_fault(active_exc) is not None)
+                settled in ("paused", "failed")
                 or self._silent_operator_pause
                 or self.operator_pause_reason is not None
                 or self._pause_cost_triggered
@@ -205,6 +200,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             or self.lead_subflow_concluded
             or self.task.should_stop
             or self.stop_requested.is_set()
+            or hard_cancel
         ):
             await self.stop_managed_inner_sessions(pause_only=is_pause)
 
@@ -451,17 +447,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         ):
             self._pause_cost_triggered = True
             return
-        raw_pause = getattr(self.config, "pause_after_cost", None)
-        if (
-            isinstance(raw_pause, int | float)
-            and not isinstance(raw_pause, bool)
-            and float(raw_pause) > 0
-            and not self._pause_cost_triggered
-            and (combined.total.cost_usd - self.checkpoint.pause_cost_baseline_usd)
-            >= float(raw_pause)
-        ):
-            self._pause_cost_triggered = True
-            self.request_operator_stop("Reached operator cost pause checkpoint", finish_task=False)
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
                 self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))

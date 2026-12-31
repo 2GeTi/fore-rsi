@@ -39,7 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.agent_runtimes.usage.summary import format_token_count, format_usd
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
@@ -74,6 +74,7 @@ _COORDINATOR_REGISTER_FILENAME = "coordinator_register.md"
 _COURTESY_INPUT_QUIET_SECONDS = 25.0
 _AUTO_ROTATE_IDLE_SECONDS = 60.0
 _EVENT_POLL_INTERVAL_SECONDS = 2.0
+_MAX_CLOSEOUT_TURN_RETRIES = 3
 
 type CoordinatorEventKind = Literal[
     "intent_notice",
@@ -259,6 +260,11 @@ def _write_coordinator_events_atomic(
     return queue_file
 
 
+def _coordinator_events_lock_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/workflow/coordinator_events.lock`."""
+    return coordinator_events_path(session_directory).with_suffix(".lock")
+
+
 def enqueue_coordinator_event(
     session_directory: Path,
     *,
@@ -274,12 +280,7 @@ def enqueue_coordinator_event(
     cleaned_summary = summary.strip()
     if not cleaned_summary:
         return None
-    existing = _read_pending_coordinator_events(session_directory)
     effective_key = coalesce_key.strip()
-    if effective_key:
-        existing = [
-            ev for ev in existing if not (ev.kind == kind and ev.coalesce_key == effective_key)
-        ]
     new_event = CoordinatorEvent(
         kind=kind,
         source=source.strip() or "workflow",
@@ -289,8 +290,14 @@ def enqueue_coordinator_event(
         relay_to_team=relay_to_team,
         metadata=dict(metadata) if metadata else {},
     )
-    existing.append(new_event)
-    return _write_coordinator_events_atomic(session_directory, existing)
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        existing = _read_pending_coordinator_events(session_directory)
+        if effective_key:
+            existing = [
+                ev for ev in existing if not (ev.kind == kind and ev.coalesce_key == effective_key)
+            ]
+        existing.append(new_event)
+        return _write_coordinator_events_atomic(session_directory, existing)
 
 
 def pop_coordinator_events(
@@ -300,19 +307,22 @@ def pop_coordinator_events(
     coalesce_all_of_kind: bool = False,
 ) -> list[CoordinatorEvent]:
     """Atomically pop one (or all matching) `CoordinatorEvent` rows of `kind` from disk."""
-    existing = _read_pending_coordinator_events(session_directory)
-    if not existing:
+    if not coordinator_events_path(session_directory).is_file():
         return []
-    popped: list[CoordinatorEvent] = []
-    remaining: list[CoordinatorEvent] = []
-    for ev in existing:
-        if ev.kind == kind and (coalesce_all_of_kind or not popped):
-            popped.append(ev)
-        else:
-            remaining.append(ev)
-    if popped:
-        _write_coordinator_events_atomic(session_directory, remaining)
-    return popped
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        existing = _read_pending_coordinator_events(session_directory)
+        if not existing:
+            return []
+        popped: list[CoordinatorEvent] = []
+        remaining: list[CoordinatorEvent] = []
+        for ev in existing:
+            if ev.kind == kind and (coalesce_all_of_kind or not popped):
+                popped.append(ev)
+            else:
+                remaining.append(ev)
+        if popped:
+            _write_coordinator_events_atomic(session_directory, remaining)
+        return popped
 
 
 def write_coordinator_register(
@@ -428,33 +438,19 @@ async def _query_coordinator_courtesy_state(
     now_ms = int(time.time() * 1000)
     last_input_ms = 0
     editor_ms = getattr(runtime, "last_editor_change_unix_ms", 0)
-    if isinstance(editor_ms, int | float) and editor_ms > 0:
+    if isinstance(editor_ms, int | float) and not isinstance(editor_ms, bool) and editor_ms > 0:
         last_input_ms = max(last_input_ms, int(editor_ms))
 
-    pane_id = str(getattr(runtime, "pane_id", "") or "").strip()
-    session_name = coordinator.workflow.session_directory.name
-    if pane_id and getattr(runtime, "workspace_id", ""):
+    latest_input_fn = getattr(runtime, "latest_operator_input_unix_ms", None)
+    if callable(latest_input_fn):
         with suppress(Exception):
-            from forersi.utils.terminal import terminal_session_snapshot
-
-            snapshot = await terminal_session_snapshot(session_name)
-            raw_panes = snapshot.get("panes") if isinstance(snapshot, Mapping) else None
-            if isinstance(raw_panes, Sequence):
-                for pane in raw_panes:
-                    pane_entry_id = (
-                        pane.get("pane_id") or pane.get("id")
-                        if isinstance(pane, Mapping)
-                        else getattr(pane, "id", None)
-                    )
-                    if str(pane_entry_id or "") == pane_id:
-                        pane_input_ms = (
-                            pane.get("last_input_unix_ms", 0)
-                            if isinstance(pane, Mapping)
-                            else getattr(pane, "last_input_unix_ms", 0)
-                        )
-                        if isinstance(pane_input_ms, int | float) and pane_input_ms > 0:
-                            last_input_ms = max(last_input_ms, int(pane_input_ms))
-                        break
+            pane_input_ms = await latest_input_fn()
+            if (
+                isinstance(pane_input_ms, int | float)
+                and not isinstance(pane_input_ms, bool)
+                and pane_input_ms > 0
+            ):
+                last_input_ms = max(last_input_ms, int(pane_input_ms))
 
     if last_input_ms <= 0:
         return busy, None
@@ -502,6 +498,7 @@ async def run_resident_coordinator_loop(
         if stop_wait in done:
             return
 
+    closeout_failures = 0
     while (
         not workflow.shutting_down
         and not workflow.stop_requested.is_set()
@@ -611,6 +608,7 @@ async def run_resident_coordinator_loop(
                         metadata=ev.metadata,
                     )
 
+            should_exit_loop = False
             try:
                 await _dispatch_coordinator_event_turn(
                     workflow,
@@ -618,6 +616,8 @@ async def run_resident_coordinator_loop(
                     step=state,
                     events=batch,
                 )
+                if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
+                    closeout_failures = 0
             except AgentKickedTurnError:
                 await _requeue_batch(batch)
             except AgentQuotaExhaustedError as quota_err:
@@ -625,7 +625,16 @@ async def run_resident_coordinator_loop(
                     await _requeue_batch(batch)
                 elif target_state == CoordinatorStep.VERIFY_CLOSEOUT:
                     await _requeue_batch(batch)
-                    raise
+                    logger.warning(
+                        "Resident Coordinator quota exhausted during `{}`; pausing session cleanly for resume: {}",
+                        target_state.value,
+                        quota_err,
+                    )
+                    workflow.request_operator_stop(
+                        f"Resident Coordinator quota exhausted during closeout verification: {quota_err}",
+                        finish_task=False,
+                    )
+                    should_exit_loop = True
                 else:
                     logger.warning(
                         "Resident Coordinator quota exhausted during non-blocking `{}`; returning to RESIDENT_WATCH: {}",
@@ -634,13 +643,35 @@ async def run_resident_coordinator_loop(
                     )
             except TURN_RUNTIME_EXCEPTIONS as turn_err:
                 if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
+                    closeout_failures += 1
                     await _requeue_batch(batch)
-                    raise
-                logger.warning(
-                    "Resident Coordinator background turn `{}` failed; returning to RESIDENT_WATCH: {}",
-                    target_state.value,
-                    turn_err,
-                )
+                    if closeout_failures >= _MAX_CLOSEOUT_TURN_RETRIES:
+                        logger.error(
+                            "Resident Coordinator failed `{}` after {} attempts; pausing session cleanly: {}",
+                            target_state.value,
+                            closeout_failures,
+                            turn_err,
+                        )
+                        workflow.request_operator_stop(
+                            f"Resident Coordinator failed closeout verification after {closeout_failures} attempts: {turn_err}",
+                            finish_task=False,
+                        )
+                        should_exit_loop = True
+                    else:
+                        logger.warning(
+                            "Resident Coordinator `{}` fault ({}/{}); retrying after backoff: {}",
+                            target_state.value,
+                            closeout_failures,
+                            _MAX_CLOSEOUT_TURN_RETRIES,
+                            turn_err,
+                        )
+                        await asyncio.sleep(min(30.0, 5.0 * closeout_failures))
+                else:
+                    logger.warning(
+                        "Resident Coordinator background turn `{}` failed; returning to RESIDENT_WATCH: {}",
+                        target_state.value,
+                        turn_err,
+                    )
             finally:
                 state = graph.validate_transition(
                     state,
@@ -653,6 +684,8 @@ async def run_resident_coordinator_loop(
                     active_state=state,
                     open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
                 )
+            if should_exit_loop:
+                return
             continue
 
         # 2. Idle overnight lossless auto-rotation at post-compaction high-water mark (60s quiet).
@@ -736,29 +769,19 @@ async def _dispatch_coordinator_event_turn(
         },
     )
     step_body = workflow.render_role_prompt(template_name, context)
-    # Deduplicate inbox entries already carried in `events` so `take_inbox()` does not repeat
-    # the exact same Watchdog or teammate escalation above `primary_summary`.
-    if coordinator.inbox:
-        event_keys = {ev.coalesce_key.strip() for ev in events if ev.coalesce_key.strip()}
-        event_summaries = {" ".join(ev.summary.split()) for ev in events if ev.summary.strip()}
-        if event_keys or event_summaries:
-            coordinator.inbox = [
-                entry
-                for entry in coordinator.inbox
-                if not (
-                    (
-                        str(entry.get("coalesce_key") or "").strip() in event_keys
-                        and bool(str(entry.get("coalesce_key") or "").strip())
-                    )
-                    or " ".join(str(entry.get("message") or "").split()) in event_summaries
-                )
-            ]
-    submitted = await coordinator.request_submission(
-        merge_prompts([user_hdr, step_body]),
-        expected_tools,
-        retry_prompt=retry_hint,
-        max_attempts=3,
-    )
+    prev_closeout_cid = coordinator.active_closeout_candidate_id
+    if step == CoordinatorStep.VERIFY_CLOSEOUT:
+        coordinator.active_closeout_candidate_id = candidate_id
+    try:
+        submitted = await coordinator.request_submission(
+            merge_prompts([user_hdr, step_body]),
+            expected_tools,
+            retry_prompt=retry_hint,
+            max_attempts=3,
+        )
+    finally:
+        if step == CoordinatorStep.VERIFY_CLOSEOUT:
+            coordinator.active_closeout_candidate_id = prev_closeout_cid
     if not submitted:
         raise AgentStepSubmissionError(
             f"{coordinator.get_full_name()} did not call {sorted(expected_tools.tools)} in `{step.value}`.",
@@ -773,12 +796,18 @@ async def _maybe_auto_rotate_idle_coordinator(
 ) -> None:
     """Losslessly rotate `Coordinator` at the post-2-compaction 55% watermark during 60s operator idle."""
     await workflow.poll_operator_chat_lifecycle()
+    if (
+        coordinator.foreground_turn_lock.locked()
+        or bool(getattr(coordinator, "operator_rotation_in_flight", False))
+        or coordinator.agent_runtime.turn_active
+    ):
+        return
     trigger = coordinator.evaluate_window_lifecycle_decision().reason
     if trigger is None:
         return
 
     is_busy, secs_since_input = await _query_coordinator_courtesy_state(coordinator)
-    if is_busy or (secs_since_input is not None and secs_since_input < _AUTO_ROTATE_IDLE_SECONDS):
+    if is_busy or secs_since_input is None or secs_since_input < _AUTO_ROTATE_IDLE_SECONDS:
         return
 
     await coordinator.execute_operator_confirmed_rotation()

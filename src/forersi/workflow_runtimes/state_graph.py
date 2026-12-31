@@ -207,7 +207,11 @@ def discover_workflow_state_graphs(
         if (pkg := getattr(mod, "__package__", None) or getattr(mod, "__name__", None))
     ]
     packages = [pkg for pkg in raw_packages if pkg != "forersi.workflow_runtimes"]
-    if package_dir is not None and raw_packages and "." in raw_packages[0]:
+    if (
+        package_dir is not None
+        and raw_packages
+        and hasattr(sys.modules.get(raw_packages[0]), "__path__")
+    ):
         for py_file in sorted(package_dir.glob("*.py")):
             if py_file.stem != "__init__":
                 with suppress(Exception):

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 
 if TYPE_CHECKING:
@@ -1293,7 +1293,10 @@ def pop_knowledge_curation_request(session_directory: Path) -> KnowledgeCuration
     queue_file = knowledge_curation_requests_path(session_directory)
     if not queue_file.is_file():
         return None
-    req = _read_knowledge_curation_request_file(queue_file)
-    with suppress(OSError):
-        queue_file.unlink(missing_ok=True)
+    with exclusive_file_lock(queue_file.with_suffix(".lock")):
+        if not queue_file.is_file():
+            return None
+        req = _read_knowledge_curation_request_file(queue_file)
+        with suppress(OSError):
+            queue_file.unlink(missing_ok=True)
     return req if req.has_work else None

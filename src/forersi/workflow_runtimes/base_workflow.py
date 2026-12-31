@@ -2268,21 +2268,32 @@ class BaseWorkflow(ABC):
             coord_coalesce_key = (
                 coordinator_message_coalesce_key() if target_is_resident_coordinator else None
             )
-            was_running = target_agent.state == AgentState.RUNNING
-            if await target_wf.deliver_agent_notice(
-                target_agent,
-                clean_msg,
-                sender=sender,
-                steer=effective_urgent,
-                coalesce_key=coord_coalesce_key,
-                recipient=resolved_audience,
-            ):
-                delivered_to.append(resolved_audience)
-                if target_is_resident_coordinator and not was_running:
+            if target_is_resident_coordinator:
+                steered = (
+                    effective_urgent
+                    and target_agent.state == AgentState.RUNNING
+                    and await target_agent.preempt_and_steer(clean_msg, sender=sender)
+                )
+                if not steered:
                     emit_resident_coordinator_escalation(
                         target_wf,
                         coalesce_key=coord_coalesce_key or f"team_message:{sender_id}",
                     )
+                delivered_to.append(resolved_audience)
+                target_wf.notify_team_message_received(
+                    direct=True,
+                    urgent=effective_urgent,
+                    target=resolved_audience,
+                )
+            elif await target_wf.deliver_agent_notice(
+                target_agent,
+                clean_msg,
+                sender=sender,
+                steer=effective_urgent,
+                coalesce_key=None,
+                recipient=resolved_audience,
+            ):
+                delivered_to.append(resolved_audience)
                 target_wf.notify_team_message_received(
                     direct=True,
                     urgent=effective_urgent,
@@ -2327,22 +2338,21 @@ class BaseWorkflow(ABC):
                 audience=logical_saved_audience,
                 message=clean_msg,
             )
-            saved_notice: InboxMessage = {
-                "sender": sender_id,
-                "message": clean_msg,
-                "recipient": resolved_audience,
-            }
             saved_coord_key = coordinator_message_coalesce_key() if is_saved_coordinator else None
-            if saved_coord_key is not None:
-                saved_notice["coalesce_key"] = saved_coord_key
-            saved_workgroup.stash_saved_inbox(saved_name, [saved_notice])
-            await asyncio.to_thread(saved_wf.save_checkpoint)
-            delivered_to.append(resolved_audience)
             if is_saved_coordinator:
                 emit_resident_coordinator_escalation(
                     saved_wf,
                     coalesce_key=saved_coord_key or f"team_message:{sender_id}",
                 )
+            else:
+                saved_notice: InboxMessage = {
+                    "sender": sender_id,
+                    "message": clean_msg,
+                    "recipient": resolved_audience,
+                }
+                saved_workgroup.stash_saved_inbox(saved_name, [saved_notice])
+                await asyncio.to_thread(saved_wf.save_checkpoint)
+            delivered_to.append(resolved_audience)
             saved_wf.notify_team_message_received(
                 direct=True,
                 urgent=effective_urgent_saved,

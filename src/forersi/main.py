@@ -275,6 +275,7 @@ async def dispatch_workflow_check(
     from forersi.logging import setup_logging
     from forersi.sessions.manager import read_session_bindings
     from forersi.sessions.portability import inspect_cli_session_target
+    from forersi.workflow_runtimes.loader import detect_active_session_workflow_spec
     from forersi.workflow_runtimes.workflow_check import (
         format_walkthrough_terminal_report,
         run_workflow_cognitive_check,
@@ -307,6 +308,13 @@ async def dispatch_workflow_check(
         except (OSError, ValueError, RuntimeError) as error:
             usage_error(str(error))
 
+    reference_workflow_specs = tuple(
+        dict.fromkeys(
+            spec
+            for ref_dir in reference_dirs
+            if (spec := detect_active_session_workflow_spec(ref_dir))
+        )
+    )
     try:
         bundle = await asyncio.to_thread(
             verify_workflow_contracts,
@@ -314,6 +322,7 @@ async def dispatch_workflow_check(
             task_file=config.workflow.task,
             skills=config.workflow.skills,
             knowledge=config.workflow.knowledge,
+            reference_workflow_specs=reference_workflow_specs,
         )
     except (OSError, ValueError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None

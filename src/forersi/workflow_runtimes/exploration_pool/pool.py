@@ -1226,11 +1226,15 @@ class ExplorationPool:
         experiment_results: Sequence[Mapping[str, object]] | None = None,
         experiment_result: str | None = None,
         analysis_summary: str | None = None,
+        causal_notes: str | None = None,
+        experiment_summary: str | None = None,
+        reusable_contributions: Sequence[str] | None = None,
+        prior_stage_evaluations: Sequence[Mapping[str, object]] | None = None,
         checker_conclusion: str | None = None,
         verified_workspace_fingerprint: str | None = None,
         reason: str = "Restored prior node state after invalidation reversal.",
     ) -> bool:
-        """Atomically restore an invalidated node's status, measurements, and metadata."""
+        """Atomically restore an invalidated node's status, measurements, metadata, and archived workspace."""
         clean_reason = " ".join(reason.split()).strip() or "Restored prior node state."
         restored_measurements = [ExperimentMetricResult.model_validate(m) for m in measurements]
         restored_results = (
@@ -1241,6 +1245,11 @@ class ExplorationPool:
             if experiment_results is not None
             else None
         )
+        restored_prior_stages = (
+            [StageEvaluationRecord.model_validate(s) for s in prior_stage_evaluations]
+            if prior_stage_evaluations is not None
+            else None
+        )
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
             restored = ExplorationItem.model_validate(
@@ -1249,6 +1258,11 @@ class ExplorationPool:
                     "exploration_id": exploration_id,
                     "status": status,
                     "measurements": restored_measurements,
+                    "prior_stage_evaluations": (
+                        restored_prior_stages
+                        if restored_prior_stages is not None
+                        else item.prior_stage_evaluations
+                    ),
                     "experiment_results": (
                         restored_results
                         if restored_results is not None
@@ -1265,6 +1279,19 @@ class ExplorationPool:
                     ),
                     "analysis_summary": (
                         analysis_summary if analysis_summary is not None else item.analysis_summary
+                    ),
+                    "causal_notes": (
+                        causal_notes if causal_notes is not None else item.causal_notes
+                    ),
+                    "experiment_summary": (
+                        experiment_summary
+                        if experiment_summary is not None
+                        else item.experiment_summary
+                    ),
+                    "reusable_contributions": (
+                        list(reusable_contributions)
+                        if reusable_contributions is not None
+                        else list(item.reusable_contributions)
                     ),
                     "checker_conclusion": (
                         checker_conclusion
@@ -1285,6 +1312,21 @@ class ExplorationPool:
             database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
             directory = self.item_directory(exploration_id, restored.name)
             sync_record_file(directory, item, restored, undo, extra_entry=clean_reason)
+        restored_ws_raw = restored.code_workspace_path
+        if restored_ws_raw and status != "retired" and not Path(restored_ws_raw).is_dir():
+            patch_path = self.item_directory(exploration_id, restored.name) / "workspace.patch"
+            if patch_path.is_file():
+                from forersi.workflow_runtimes.workspaces.reclamation import (
+                    provision_workspace_from_parent,
+                )
+
+                with suppress(OSError, ValueError, RuntimeError):
+                    provision_workspace_from_parent(
+                        self,
+                        exploration_id,
+                        Path(restored_ws_raw),
+                        overwrite_non_empty=False,
+                    )
         return True
 
     def _settle_candidate_timing_and_spans(

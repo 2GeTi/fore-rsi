@@ -47,6 +47,7 @@ def verify_workflow_contracts(
     task_file: Path | None = None,
     skills: Sequence[str] = (),
     knowledge: Sequence[str] = (),
+    reference_workflow_specs: Sequence[str] = (),
 ) -> WorkflowCheckBundle:
     """Verify `StateGraph` topology, `.j2` templates, and FastMCP schemas at 0 LLM tokens."""
     canonical_spec = loader.canonicalize_workflow_spec(str(workflow_spec).strip())
@@ -62,6 +63,7 @@ def verify_workflow_contracts(
                 task_file=task_file,
                 skills=skills,
                 knowledge=knowledge,
+                reference_workflow_specs=reference_workflow_specs,
             )
     finally:
         sys.dont_write_bytecode = prior_no_bytecode
@@ -91,6 +93,7 @@ def verify_state_graph(
     registered_tools: set[str],
     *,
     prompt_env: Environment | None = None,
+    check_orphan_submits: bool = True,
 ) -> list[str]:
     """Verify `StateGraph` reachability, reset-origin liveness, template existence, and exit tools."""
     tag = f"[{graph.name}]"
@@ -137,11 +140,13 @@ def verify_state_graph(
             issues.append(
                 f"{tag} State `{state}` has unregistered exit_tools {sorted(missing_tools)}."
             )
-    if orphan_submits := {
-        tool
-        for tool in registered_tools
-        if tool.startswith(("submit_", "complete_")) and tool not in all_exit_tools
-    }:
+    if check_orphan_submits and (
+        orphan_submits := {
+            tool
+            for tool in registered_tools
+            if tool.startswith(("submit_", "complete_")) and tool not in all_exit_tools
+        }
+    ):
         issues.append(f"{tag} Orphan submit MCP tool(s) unbound: {sorted(orphan_submits)}")
     return issues
 
@@ -242,38 +247,59 @@ def verify_workflow_templates(
                 except TemplateError as error:
                     issues.append(f"{tag} Broken template ref `{target.value}`: {error}")
                     continue
-                if isinstance(link, jnodes.Extends) and (
-                    dead_blocks := {block.name for block in tree.find_all(jnodes.Block)}
-                    - _collect_parent_blocks(prompt_env, target.value)
-                ):
-                    issues.append(
-                        f"{tag} Dead block override(s) {sorted(dead_blocks)} in `{target.value}`."
+                if isinstance(link, jnodes.Extends):
+                    parent_blocks, cycle_path = _inspect_extends_chain(
+                        prompt_env,
+                        relative_name,
+                        target.value,
                     )
+                    if cycle_path is not None:
+                        issues.append(
+                            f"{tag} Cyclic template inheritance detected: {' -> '.join(cycle_path)}."
+                        )
+                    elif dead_blocks := (
+                        {block.name for block in tree.find_all(jnodes.Block)} - parent_blocks
+                    ):
+                        issues.append(
+                            f"{tag} Dead block override(s) {sorted(dead_blocks)} in `{target.value}`."
+                        )
     return len(seen_templates), list(dict.fromkeys(issues))
 
 
-def _collect_parent_blocks(prompt_env: Environment, template_name: str) -> set[str]:
-    if prompt_env.loader is None:
-        return set()
+def _inspect_extends_chain(
+    prompt_env: Environment,
+    root_template: str,
+    first_parent: str,
+) -> tuple[set[str], list[str] | None]:
+    """Collect inherited block names from `first_parent` while detecting cyclic `{% extends %}` chains."""
+    loader_obj = prompt_env.loader
+    if loader_obj is None:
+        return set(), None
     blocks: set[str] = set()
     visited: set[str] = set()
-    queue: deque[str] = deque([template_name])
-    while queue:
-        current = queue.popleft()
+    cycle: list[str] | None = None
+
+    def _walk(current: str, stack: list[str]) -> None:
+        nonlocal cycle
+        if current in stack:
+            if cycle is None:
+                cycle = [*stack[stack.index(current) :], current]
+            return
         if current in visited:
-            continue
+            return
         visited.add(current)
+        next_stack = [*stack, current]
         with suppress(TemplateError):
-            parsed = prompt_env.parse(
-                prompt_env.loader.get_source(prompt_env, current)[0], name=current
-            )
+            parsed = prompt_env.parse(loader_obj.get_source(prompt_env, current)[0], name=current)
             blocks.update(block.name for block in parsed.find_all(jnodes.Block))
             for extends_node in parsed.find_all(jnodes.Extends):
                 if isinstance(extends_node.template, jnodes.Const) and isinstance(
                     extends_node.template.value, str
                 ):
-                    queue.append(extends_node.template.value)
-    return blocks
+                    _walk(extends_node.template.value, next_stack)
+
+    _walk(first_parent, [root_template])
+    return blocks, cycle
 
 
 def _collapse_nested_directories(directories: Sequence[Path]) -> tuple[Path, ...]:
@@ -291,12 +317,16 @@ def _resolve_coupled_inner_package_dir(
     *,
     task_text: str,
     builtins: Mapping[str, Any],
+    reference_workflow_specs: Sequence[str] = (),
 ) -> Path | None:
     hook = getattr(workflow_cls.resolve_coupled_inner_workflow_spec, "__func__", None)
     base_hook = getattr(BaseWorkflow.resolve_coupled_inner_workflow_spec, "__func__", None)
     if hook is None or hook is base_hook:
         return None
-    inner_spec = workflow_cls.resolve_coupled_inner_workflow_spec(task_text=task_text)
+    inner_spec = workflow_cls.resolve_coupled_inner_workflow_spec(
+        task_text=task_text,
+        reference_workflow_specs=reference_workflow_specs,
+    )
     if not inner_spec:
         return None
     if inner_spec in builtins:
@@ -318,6 +348,7 @@ def _verify_loaded_workflow(
     task_file: Path | None = None,
     skills: Sequence[str] = (),
     knowledge: Sequence[str] = (),
+    reference_workflow_specs: Sequence[str] = (),
 ) -> WorkflowCheckBundle:
     workflow_name = workflow_cls.workflow_name
     outputs_dir = sandbox_root / "outputs"
@@ -458,6 +489,25 @@ def _verify_loaded_workflow(
             continue
         if matched_tools is not None:
             violations.extend(verify_state_graph(graph, matched_tools, prompt_env=prompt_env))
+        else:
+            non_coord_tools = {
+                tool
+                for role_name, tools in role_schemas.items()
+                if role_name != "Coordinator"
+                for tool in tools
+            }
+            graph_issues = verify_state_graph(
+                graph,
+                non_coord_tools,
+                prompt_env=prompt_env,
+                check_orphan_submits=False,
+            )
+            violations.extend(graph_issues)
+            if graph_exits and not any("unregistered exit_tools" in msg for msg in graph_issues):
+                violations.append(
+                    f"[{graph.name}] StateGraph could not be matched to any single non-Coordinator role "
+                    f"(exit_tools={sorted(graph_exits)})."
+                )
         steps = tuple(
             (
                 str(state),
@@ -496,7 +546,10 @@ def _verify_loaded_workflow(
         if sidecar_name and sidecar_name in builtins:
             source_dirs.append(builtins[sidecar_name].package_dir.resolve())
     if inner_dir := _resolve_coupled_inner_package_dir(
-        workflow_cls, task_text=task_text, builtins=builtins
+        workflow_cls,
+        task_text=task_text,
+        builtins=builtins,
+        reference_workflow_specs=reference_workflow_specs,
     ):
         source_dirs.append(inner_dir)
     source_dirs.extend(prompts_dirs)

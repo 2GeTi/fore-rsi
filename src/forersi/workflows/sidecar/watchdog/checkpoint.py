@@ -130,6 +130,10 @@ class InvalidatedNodeBackup(BaseModel):
     prior_experiment_results: list[dict[str, Any]] = Field(default_factory=list)
     prior_experiment_result: str | None = None
     prior_analysis_summary: str | None = None
+    prior_causal_notes: str = ""
+    prior_experiment_summary: str | None = None
+    prior_reusable_contributions: list[str] = Field(default_factory=list)
+    prior_prior_stage_evaluations: list[dict[str, Any]] = Field(default_factory=list)
     prior_checker_conclusion: str | None = None
     prior_verified_workspace_fingerprint: str | None = None
     restored: bool = False

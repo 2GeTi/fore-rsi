@@ -164,6 +164,7 @@ class BaseCoordinatorAgent(BaseAgent):
         self.operator_rotation_requested = False
         self.operator_rotation_requested_at = 0.0
         self.operator_rotation_in_flight = False
+        self.active_closeout_candidate_id: str | None = None
         tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
         for builtin_tool in (self.resume_workflow, self.stop_workflow):
             if not any(existing.__name__ == builtin_tool.__name__ for existing in tools):
@@ -345,15 +346,42 @@ class BaseCoordinatorAgent(BaseAgent):
         if not approved and not cleaned_directions:
             cleaned_directions = [cleaned_summary]
         verdict_tag = "approved" if approved else "rejected_for_followup"
+        verified_cid = self.active_closeout_candidate_id
+        current_pending_cid = self.workflow.pending_closeout_candidate_id()
+        concurrent_newer_closeout = (
+            not approved
+            and verified_cid is not None
+            and current_pending_cid is not None
+            and current_pending_cid != verified_cid
+        )
+        saved_pending_fields: dict[str, object] = {}
+        ckpt = getattr(self.workflow, "checkpoint", None)
+        if concurrent_newer_closeout and ckpt is not None:
+            for field_name in (
+                "pending_closeout_due",
+                "pending_closeout_candidate_id",
+                "pending_closeout_stop_condition",
+                "pending_closeout_evidence",
+                "pending_stop_condition",
+                "pending_stop_evidence",
+            ):
+                if hasattr(ckpt, field_name):
+                    saved_pending_fields[field_name] = getattr(ckpt, field_name)
+        cid_clause = f" #{verified_cid}" if verified_cid else ""
         stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
         self.workflow.coordinator_decision_log.append(
-            f"[{stamp}] VERIFY_CLOSEOUT ({verdict_tag}): {cleaned_summary}"
+            f"[{stamp}] VERIFY_CLOSEOUT ({verdict_tag}{cid_clause}): {cleaned_summary}"
         )
         result = await self.workflow.apply_coordinator_closeout_verdict(
             approved=bool(approved),
             summary=cleaned_summary,
             followup_directions=cleaned_directions,
         )
+        if saved_pending_fields and ckpt is not None:
+            for field_name, field_value in saved_pending_fields.items():
+                setattr(ckpt, field_name, field_value)
+        if verified_cid and isinstance(result, dict):
+            result = {**result, "candidate_id": verified_cid}
         write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.VERIFY_CLOSEOUT,
@@ -1387,8 +1415,12 @@ async def commit_coordinator_task_submission(
 
     try:
         team = task_submission.agent_team
-        scheduler_roles = await workflow.with_standby_harness_allocations(
+        effective_with_overrides = workflow.apply_surviving_watchdog_quota_overrides(
             effective_roles,
+            declared_roles=team.roles,
+        )
+        scheduler_roles = await workflow.with_standby_harness_allocations(
+            effective_with_overrides,
             constraints=task_submission.constraints,
         )
         async with workflow.agent_scheduler.role_quota_update(
@@ -1396,7 +1428,6 @@ async def commit_coordinator_task_submission(
             auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
-            workflow.clear_watchdog_quota_overrides()
             previous = workflow.task.current_task
             force_new_revision = False
             if previous is not None and explicit_cadence_fields:
@@ -1442,6 +1473,7 @@ async def commit_coordinator_task_submission(
                 explicit_cadence_fields=frozenset(explicit_cadence_fields),
                 force_new_revision=force_new_revision,
             )
+            workflow.reconcile_watchdog_quota_overrides(revision)
             if applied_cli_budgets:
                 workflow.cli_cost_budget = None
                 workflow.cli_time_budget = None

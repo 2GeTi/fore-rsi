@@ -303,30 +303,48 @@ async def execute_maintenance_decision(
     if maintainer is not None:
         maintainer.awaiting_blind_check, maintainer.blind_check_candidate_id = True, target_cid
     workflow.publish_agent_states()
+    active_checker: CheckerAgent | None = None
+    after_fp: str | None = None
     try:
         before_fp = (
             await asyncio.to_thread(compute_workspace_fingerprint, wt_path)
             if wt_path.is_dir()
             else None
         )
-        active_checker, verdict = await workflow.run_resilient_checker_turn(
-            workspace_id,
-            lambda ch: run_blind_check(ch, revision, decision=decision, candidate=cand),
-            explicit_checker=checker,
-            retry_delay_seconds=10.0,
-        )
-        after_fp = (
-            await asyncio.to_thread(compute_workspace_fingerprint, wt_path)
-            if wt_path.is_dir()
-            else None
-        )
-        if before_fp is not None and after_fp != before_fp:
+        if (
+            decision.action == "finish"
+            and cand.verified_workspace_fingerprint
+            and before_fp != cand.verified_workspace_fingerprint
+        ):
             verdict = MaintenanceCheckDecision(
                 inspected_files=[str(wt_path)],
                 approved=False,
                 rejection_kind="premise_or_bloat",
-                reason=f"Worktree git fingerprint mutated during blind review (`before={before_fp}` -> `after={after_fp}`); rejecting unreviewed edits.",
+                reason=(
+                    f"Worktree git fingerprint changed after promotion "
+                    f"(`verified={cand.verified_workspace_fingerprint}` -> `current={before_fp}`); "
+                    "re-promote a clean verified candidate before calling `finish`."
+                ),
             )
+        else:
+            active_checker, verdict = await workflow.run_resilient_checker_turn(
+                workspace_id,
+                lambda ch: run_blind_check(ch, revision, decision=decision, candidate=cand),
+                explicit_checker=checker,
+                retry_delay_seconds=10.0,
+            )
+            after_fp = (
+                await asyncio.to_thread(compute_workspace_fingerprint, wt_path)
+                if wt_path.is_dir()
+                else None
+            )
+            if before_fp is not None and after_fp != before_fp:
+                verdict = MaintenanceCheckDecision(
+                    inspected_files=[str(wt_path)],
+                    approved=False,
+                    rejection_kind="premise_or_bloat",
+                    reason=f"Worktree git fingerprint mutated during blind review (`before={before_fp}` -> `after={after_fp}`); rejecting unreviewed edits.",
+                )
     except BaseException:
         if decision.action == "promote_candidate":
             workflow.exploration_pool.update(
@@ -363,6 +381,7 @@ async def execute_maintenance_decision(
                     parent_base=parent_wt,
                     git_base=base_rev,
                 )
+            assert active_checker is not None
             workflow.exploration_pool.update(
                 target_cid,
                 status="exploring",
@@ -377,6 +396,7 @@ async def execute_maintenance_decision(
         return False, ("checker_rework_requested",)
 
     if decision.action == "promote_candidate":
+        assert active_checker is not None
         workflow.exploration_pool.update(
             target_cid,
             status="mature",

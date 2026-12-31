@@ -430,15 +430,29 @@ def commit_maintenance_turn(
             raise ToolError(
                 "Promote at least one verified candidate to `mature` before calling `finish`."
             )
-        cid = (
-            cid
+        cand = (
+            require_maintenance_candidate_item(wf, cid)
             if (
                 cid
                 and cid != BASELINE_ID
                 and require_maintenance_candidate_item(wf, cid).status == "mature"
             )
-            else mature[-1].exploration_id
+            else mature[-1]
         )
+        cid = cand.exploration_id
+        if cand.verified_workspace_fingerprint:
+            if not cand.code_workspace_path or not Path(cand.code_workspace_path).is_dir():
+                raise ToolError(
+                    f"Mature candidate #{cid} worktree directory is missing on disk; "
+                    "re-promote a verified candidate before calling `finish`."
+                )
+            before_fp = compute_workspace_fingerprint(Path(cand.code_workspace_path).resolve())
+            if before_fp != cand.verified_workspace_fingerprint:
+                raise ToolError(
+                    f"Mature candidate #{cid} worktree fingerprint changed since promotion "
+                    f"(`verified={cand.verified_workspace_fingerprint}` -> `current={before_fp}`); "
+                    "re-promote the updated candidate before calling `finish`."
+                )
     pub_report: str | None = None
     if decision.report_path and decision.report_path.strip():
         try:

@@ -357,7 +357,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             raise
 
         workflow.checkpoint.supervisor_review_number += 1
-        workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
         workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
         workflow.checkpoint.last_review_elapsed_seconds = round(workflow.task.elapsed_seconds, 3)
         workflow.checkpoint.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
@@ -365,6 +364,18 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
+        active_hyp = workflow.checkpoint.first_lap_hypothesis
+        if decision.next_check_after_seconds is not None:
+            workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
+        elif active_hyp is None:
+            workflow.checkpoint.next_check_after_seconds = None
+        if active_hyp is not None:
+            cur_next = workflow.checkpoint.next_check_after_seconds
+            workflow.checkpoint.next_check_after_seconds = (
+                min(cur_next, active_hyp.verification_horizon_sec)
+                if cur_next is not None
+                else active_hyp.verification_horizon_sec
+            )
         concluded, state, feedback, wake_reasons = await _apply_decision(
             workflow, workspace_id, supervisor, decision, state
         )
@@ -404,8 +415,18 @@ async def _rollback_observing_candidate_if_active(
                 and fallback_dir.is_dir()
                 and fallback_dir.resolve() != cand_dir
             ):
+                base_dir = workflow.baseline_workspace_path()
+                rollback_prev = (
+                    base_dir
+                    if (
+                        base_dir is not None
+                        and base_dir.is_dir()
+                        and base_dir.resolve() != fallback_dir.resolve()
+                    )
+                    else None
+                )
                 rb_ok, rb_err = await reload_inner_session_with_workflow(
-                    inner_dir, target_workflow_dir=fallback_dir, previous_workflow_dir=cand_dir
+                    inner_dir, target_workflow_dir=fallback_dir, previous_workflow_dir=rollback_prev
                 )
                 note = (
                     f"Auto-rolled inner `{inner_dir.name}` back to `{fallback_dir}`."
@@ -747,17 +768,28 @@ async def _sleep_until_macro_wakeup(
                 and snap.state in (WorkflowState.FAILED.value, WorkflowState.INTERRUPTED.value)
                 and await asyncio.to_thread(read_task_stop, inner_dir) is None
             ):
+                base_dir = workflow.baseline_workspace_path()
                 prev_dir = (
                     Path(hyp.previous_workflow_dir)
-                    if hyp.previous_workflow_dir
-                    else workflow.baseline_workspace_path()
+                    if hyp.previous_workflow_dir and Path(hyp.previous_workflow_dir).is_dir()
+                    else base_dir
                 )
                 if prev_dir and prev_dir.is_dir():
+                    rollback_prev = (
+                        base_dir
+                        if (
+                            base_dir is not None
+                            and base_dir.is_dir()
+                            and base_dir.resolve() != prev_dir.resolve()
+                        )
+                        else None
+                    )
                     rb_ok, rb_err = await reload_inner_session_with_workflow(
                         inner_dir,
                         target_workflow_dir=prev_dir,
-                        previous_workflow_dir=Path(hyp.switched_workflow_dir),
+                        previous_workflow_dir=rollback_prev,
                     )
+                    workflow.checkpoint.observing_candidate_id = None
                     workflow.checkpoint.first_lap_hypothesis = None
                     workflow.save_checkpoint()
                     if rb_ok:

@@ -118,7 +118,7 @@ def discover_upstream_issues_paths(
 
 
 def prune_upstream_issue_lines(issues_file: Path, match_substrings: Sequence[str]) -> int:
-    """Remove fixed or falsified bullet lines matching any substring from writable `issues_file`."""
+    """Remove fixed or falsified bullet entries or `###` blocks matching any substring from `issues_file`."""
     resolved = issues_file.expanduser().resolve()
     if not resolved.is_file():
         raise ToolError(f"`upstream_issues.md` does not exist: {resolved}")
@@ -127,12 +127,30 @@ def prune_upstream_issue_lines(issues_file: Path, match_substrings: Sequence[str
         raise ToolError(
             "Provide at least one non-empty substring to prune from `upstream_issues.md`."
         )
-    kept, removed = [], 0
-    for line in resolved.read_text(encoding="utf-8").splitlines():
+    lines = resolved.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    removed = 0
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.lstrip().startswith("### "):
+            end = idx + 1
+            while end < len(lines) and not lines[end].lstrip().startswith("#"):
+                end += 1
+            block = lines[idx:end]
+            if any(needle in block_line.lower() for block_line in block for needle in needles):
+                while kept and not kept[-1].strip():
+                    kept.pop()
+                removed += 1
+            else:
+                kept.extend(block)
+            idx = end
+            continue
         if line.lstrip().startswith(("-", "*")) and any(n in line.lower() for n in needles):
             removed += 1
         else:
             kept.append(line)
+        idx += 1
     if removed > 0:
         write_private_text(resolved, "\n".join(kept).rstrip() + "\n")
     return removed
@@ -142,7 +160,19 @@ def resolve_parent_worktree_path(
     workflow: ForersiMaintainWorkflow, worktree_base: Path, candidate_item: ExplorationItem
 ) -> Path | None:
     resolved_wt = worktree_base.expanduser().resolve()
-    for pid in candidate_item.parent_exploration_ids:
+    if candidate_item.provisioned_from_parent_id == BASELINE_ID:
+        return None
+    ordered_parent_ids = list(
+        dict.fromkeys(
+            pid
+            for pid in (
+                candidate_item.provisioned_from_parent_id,
+                *candidate_item.parent_exploration_ids,
+            )
+            if pid
+        )
+    )
+    for pid in ordered_parent_ids:
         if pid == BASELINE_ID:
             continue
         with suppress(FileNotFoundError):

@@ -34,7 +34,7 @@ from forersi.sessions.manager import find_terminal_session, stop_workflow_and_te
 from forersi.sessions.snapshots import snapshot_active_workflow_overlay
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.utils.prompt_renderer import build_prompt_environment, merge_prompts
+from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
@@ -48,6 +48,7 @@ from forersi.workflow_runtimes.coordinator_agent import (
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationNameInput,
     ExplorationSubmission,
@@ -74,8 +75,10 @@ from forersi.workflow_runtimes.loader import (
     append_workflow_transition_history,
     archive_prior_session_workflow,
     copy_workflow_tree,
+    detect_active_session_workflow_spec,
     discover_builtin_workflows,
     load_workflow_class_from_directory,
+    resolve_local_workflow_directory,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ensure_inner_session_attachable,
@@ -88,6 +91,7 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
 from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
+from forersi.workflow_runtimes.workflow_check.static_contracts import verify_workflow_templates
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -595,17 +599,51 @@ async def commit_supervision_turn(
     if decision.active_inner_session:
         await validate_non_recursive_inner_session(wf, decision.active_inner_session)
         wf.register_managed_inner_session(decision.active_inner_session, make_active=True)
-    if decision.action == "promote_candidate":
-        cid = (decision.candidate_id or supervisor.active_candidate_id or "").strip().lstrip("#")
+    cid = (
+        (
+            decision.candidate_id
+            or supervisor.active_candidate_id
+            or wf.checkpoint.observing_candidate_id
+            or ""
+        )
+        .strip()
+        .lstrip("#")
+    )
+    if decision.action in ("retire_candidate", "promote_candidate"):
         if not cid:
-            raise ToolError("`action='promote_candidate'` requires `candidate_id`.")
-        cand = wf.exploration_pool.get(cid)
-        if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
+            raise ToolError(f"`action={decision.action!r}` requires `candidate_id`.")
+        if cid == BASELINE_ID:
+            raise ToolError(
+                f"`action={decision.action!r}` cannot target baseline `#{BASELINE_ID}`."
+            )
+        try:
+            cand = wf.exploration_pool.get(cid)
+        except FileNotFoundError as error:
+            raise ToolError(
+                f"Candidate `#{cid}` does not exist in the exploration pool."
+            ) from error
+        if cand.status in SETTLED_EXPLORATION_STATUSES:
+            raise ToolError(
+                f"Candidate `#{cid}` is already settled (`{cand.status}`) and cannot be {decision.action}."
+            )
+        if (
+            decision.action == "promote_candidate"
+            and cand.code_workspace_path
+            and Path(cand.code_workspace_path).is_dir()
+        ):
             await asyncio.to_thread(
                 validate_candidate_workflow_directory,
                 Path(cand.code_workspace_path).resolve(),
                 label=f"Candidate `#{cid}`",
             )
+        decision = decision.model_copy(update={"candidate_id": cid})
+    elif decision.action == "finish" and cid:
+        try:
+            wf.exploration_pool.get(cid)
+        except FileNotFoundError as error:
+            raise ToolError(
+                f"Candidate `#{cid}` does not exist in the exploration pool."
+            ) from error
         decision = decision.model_copy(update={"candidate_id": cid})
     return decision
 
@@ -760,22 +798,11 @@ def _scaffold_v0_dir(target_dir: Path, builtin_name: str, builtin_target: str) -
 
 def read_inner_workflow_dir(inner_dir: Path) -> str | None:
     """Read the active immutable workflow directory path for `inner_dir`, if recorded."""
-    rt = WorkflowRunner.runtime_directory(inner_dir)
-    for fn, key in (
-        (_ACTIVE_WORKFLOW_FILE, "workflow_dir"),
-        (WorkflowConfig.SESSION_RECORD_NAME, "workflow_spec"),
-    ):
-        if (path := rt / fn).is_file():
-            with suppress(OSError, json.JSONDecodeError):
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, Mapping) and (raw := str(data.get(key) or "").strip()):
-                    cand = Path(raw).expanduser()
-                    return (
-                        str(cand.parent.resolve())
-                        if cand.is_file() and cand.name == "workflow.py"
-                        else (str(cand.resolve()) if cand.is_dir() else None)
-                    )
-    return None
+    spec = detect_active_session_workflow_spec(inner_dir)
+    if not spec:
+        return None
+    resolved = resolve_local_workflow_directory(spec, base_dir=inner_dir)
+    return str(resolved) if resolved is not None else None
 
 
 async def pause_inner_session(
@@ -815,7 +842,19 @@ async def run_detached_inner_cli(
     inner_dir: Path, cmd: Sequence[str], *, cwd: Path
 ) -> tuple[bool, str]:
     """Spawn detached `forersi run/resume` and wait for `<inner>/runtime/workflow.json` to reach `RUNNING`."""
+
+    def _host_identity(record: Mapping[str, object] | None) -> tuple[object, object, str]:
+        if not isinstance(record, Mapping):
+            return (None, None, "")
+        return (
+            record.get("pid"),
+            record.get("process_created_at"),
+            str(record.get("workflow_spec") or "").strip(),
+        )
+
+    pre_launch_identity = _host_identity(WorkflowRunner.read_workflow_session(inner_dir))
     proc: asyncio.subprocess.Process | None = None
+    succeeded = False
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -832,7 +871,10 @@ async def run_detached_inner_cli(
             rec = WorkflowRunner.read_workflow_session(inner_dir)
             if isinstance(rec, Mapping):
                 st = str(rec.get("state") or "").strip().lower()
-                if st == WorkflowState.RUNNING.value or bool(rec.get("standby_live")):
+                if st == WorkflowState.RUNNING.value and (
+                    _host_identity(rec) != pre_launch_identity or proc.returncode == 0
+                ):
+                    succeeded = True
                     return True, ""
                 if (
                     st in (WorkflowState.STOPPED.value, WorkflowState.INTERRUPTED.value, "failed")
@@ -852,7 +894,7 @@ async def run_detached_inner_cli(
     except Exception as error:
         return False, str(error)
     finally:
-        if proc is not None and proc.returncode is None:
+        if not succeeded and proc is not None and proc.returncode is None:
             with suppress(ProcessLookupError, OSError):
                 proc.terminate()
 
@@ -952,34 +994,30 @@ async def reload_inner_session_with_workflow(
 
 
 def validate_candidate_workflow_directory(cand_dir: Path, *, label: str) -> None:
-    """Verify mechanical hygiene, Python syntax/import load, and `.j2` template syntax on `cand_dir`."""
+    """Verify mechanical hygiene, Python syntax/import load, non-recursive role type, and `.j2` templates."""
     if (hygiene := check_workflow_hygiene(cand_dir, knowledge_source="builtin")).violations:
         raise ToolError(f"{label} failed mechanical hygiene: {list(hygiene.violations)}")
     try:
         loaded_cls = load_workflow_class_from_directory(cand_dir)
     except Exception as error:
         raise ToolError(f"{label} failed syntax/import load: {error}") from error
+    from .workflow import RsiDefaultWorkflow
+
+    wf_name = str(getattr(loaded_cls, "workflow_name", "") or "").strip()
+    if issubclass(loaded_cls, RsiDefaultWorkflow) or wf_name.startswith("sidecar-"):
+        raise ToolError(f"{label} must be a Task-layer workflow, not `{wf_name}`.")
     if (prompts_root := cand_dir / "prompts").is_dir():
-        env = build_prompt_environment(
-            tuple(
-                dict.fromkeys(
-                    [
-                        prompts_root.resolve(),
-                        *(Path(p).resolve() for p in getattr(loaded_cls, "prompts_dirs", ())),
-                    ]
-                )
+        candidate_prompt_dirs = tuple(
+            dict.fromkeys(
+                [
+                    prompts_root.resolve(),
+                    *(Path(p).resolve() for p in getattr(loaded_cls, "prompts_dirs", ())),
+                ]
             )
         )
-        for tpl in sorted(prompts_root.rglob("*.j2")):
-            if tpl.is_file():
-                rel = tpl.relative_to(prompts_root).as_posix()
-                try:
-                    env.parse(tpl.read_text(encoding="utf-8"))
-                    env.get_template(rel)
-                except Exception as error:
-                    raise ToolError(
-                        f"{label} template `{rel}` failed syntax check: {error}"
-                    ) from error
+        _, template_violations = verify_workflow_templates(wf_name, candidate_prompt_dirs)
+        if template_violations:
+            raise ToolError(f"{label} failed template checks: {template_violations}")
 
 
 def _zero_inner_watchdog_roles(

@@ -312,10 +312,22 @@ class LeadCheckerPoolWorkflow[
         """Settle `VERIFY_CLOSEOUT` and wake the in-loop `await_coordinator_closeout_verdict` caller."""
         stop_cond = self.checkpoint.pending_closeout_stop_condition
         prior_evidence = (self.checkpoint.pending_closeout_evidence or "").strip()
-        self.checkpoint.pending_closeout_due = False
-        self.checkpoint.pending_closeout_candidate_id = None
-        self.checkpoint.pending_closeout_stop_condition = None
-        self.checkpoint.pending_closeout_evidence = None
+        verified_cid = (
+            getattr(self.coordinator, "active_closeout_candidate_id", None)
+            if self.coordinator is not None
+            else None
+        )
+        preserve_newer_pending = (
+            not approved
+            and verified_cid is not None
+            and self.checkpoint.pending_closeout_candidate_id is not None
+            and self.checkpoint.pending_closeout_candidate_id != verified_cid
+        )
+        if not preserve_newer_pending:
+            self.checkpoint.pending_closeout_due = False
+            self.checkpoint.pending_closeout_candidate_id = None
+            self.checkpoint.pending_closeout_stop_condition = None
+            self.checkpoint.pending_closeout_evidence = None
         self.checkpoint.coordinator_decision_log = list(self.coordinator_decision_log)
         self.checkpoint.coordinator_open_watchpoints = list(self.coordinator_open_watchpoints)
 
@@ -1625,12 +1637,16 @@ class LeadCheckerPoolWorkflow[
     def _configured_role_quota_cap(self, role_cls: type[BaseAgent]) -> int | None:
         """Return configured concurrent seat cap (`None` for unlimited, `0` when disabled) for `role_cls`."""
         if self.task.current_task is not None:
-            raw_role = self.task.current_task.task_submission.agent_team.roles.get(
-                role_cls.role_name
-            )
-            if raw_role and not any(alloc.quota != 0 for alloc in raw_role):
+            current_rev = self.task.current_task
+            effective = self.effective_revision_team_roles(current_rev)
+            override_roles = self.active_watchdog_quota_overrides(current_rev)
+            raw_role = current_rev.task_submission.agent_team.roles.get(role_cls.role_name)
+            if (
+                role_cls.role_name not in override_roles
+                and raw_role
+                and not any(alloc.quota != 0 for alloc in raw_role)
+            ):
                 return 0
-            effective = self.effective_revision_team_roles(self.task.current_task)
             active_allocs = [
                 alloc for alloc in effective.get(role_cls.role_name, ()) if alloc.quota != 0
             ]
@@ -2801,6 +2817,7 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint = cast(
             "CheckpointT", load_pool_checkpoint(self.session_directory, self.checkpoint_cls)
         )
+        self._ensure_watchdog_quota_overrides_loaded()
         if not self.exploration_pool.read_only:
             for item in self.exploration_pool.list():
                 if item.exploration_id and item.status == "pending_confirmation":
