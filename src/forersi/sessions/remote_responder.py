@@ -128,9 +128,11 @@ _EXCLUDED_DIRS = frozenset(
         ".mypy_cache",
     }
 )
+_EXCLUDED_RUNTIME_DIRS = frozenset({"research"})
 _EXCLUDED_FILES = frozenset(
     {
         ".account-control.jsonl",
+        ".client-cell-size",
         ".client-kitty",
         ".client-light",
         ".client-ssh",
@@ -139,6 +141,7 @@ _EXCLUDED_FILES = frozenset(
         ".operator-pause.json",
         ".resume-request",
         ".stop-request",
+        ".view-request",
         ".workflow-switch",
         "account_profiles.json",
         "api_key",
@@ -817,7 +820,9 @@ def _collect_session_delta(
             elif wpath.name == ".system_generated":
                 dir_names[:] = ["logs"] if "logs" in dir_names else []
             else:
-                dir_names[:] = [d for d in sorted(dir_names) if _is_syncable_dir(d)]
+                dir_names[:] = [
+                    d for d in sorted(dir_names) if _is_syncable_dir(d, parent_name=wpath.name)
+                ]
             for fname in sorted(file_names):
                 rel_path = (rel_root / fname) if rel_root.parts else Path(fname)
                 if not _should_sync_path(rel_path.parts):
@@ -1455,15 +1460,21 @@ def _resolve_target_workflow_dir(session_dir: Path, raw_sub: object) -> Path | N
     return cand if cand.parent == (base / "subworkflows").resolve() and cand.is_dir() else None
 
 
-def _is_syncable_dir(name: str) -> bool:
+def _is_syncable_dir(name: str, *, parent_name: str = "") -> bool:
+    if parent_name == "runtime" and name in _EXCLUDED_RUNTIME_DIRS:
+        return False
     return name not in _EXCLUDED_DIRS and not (
         name.startswith(".") and name not in _ALLOWED_DOT_DIRS
     )
 
 
 def _should_sync_path(parts: Sequence[str]) -> bool:
-    if not parts or any(not _is_syncable_dir(p) for p in parts[:-1]):
+    if not parts:
         return False
+    for idx, part in enumerate(parts[:-1]):
+        parent = parts[idx - 1] if idx > 0 else ""
+        if not _is_syncable_dir(part, parent_name=parent):
+            return False
     fname = parts[-1]
     if "workflow_archive" in parts[:-1]:
         return parts[-2] == "workflow_archive" and fname == "history.jsonl"

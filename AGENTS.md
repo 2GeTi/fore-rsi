@@ -30,7 +30,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 2. Derive from first principles, trace `git log -S/-L` upfront, and subtract inherited debt:
    - Inspect `git log -S/-L`, Issues/PRs, complete modules, and `rg` consumers upfront to preserve physical safeguards while deleting debt in one cut.
-   - Write zero code when absent or upstream. Compare Route A (upstream state simplification under one owner), Route B (primary context and causal judgment), and Route C (deterministic code strictly for irreversible external actions, locks, transactions, billing/quotas, auth, read-only isolation, and exact syntax).
+   - Write zero code when the issue is absent or upstream. Solve real problems at the single upstream owner through clean full-chain simplification rather than stacking defensive patches or partial-edit shims.
    - Lead prompts and handoffs with positive expectations over ban walls. Reject monolith patches, parallel mutable dicts, wrappers, and isolated unit tests at Pass 0.
 
 3. Follow official framework tutorials, PEP 8 `_name` privacy, and single-owner deep modules:

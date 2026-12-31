@@ -28,7 +28,7 @@ Verify that the change physically blocks the main failure mode without creating 
 
 ### 2. Simplest state ownership and official framework idioms
 
-Compare three routes before adding new plumbing: simplifying upstream state ownership so extra wrappers vanish, giving agents primary context and positive causal expectations instead of hardcoded thresholds or ban walls, or writing deterministic code strictly for irreversible external actions, locks, persistence, billing, auth, read-only isolation, and exact syntax.
+Before adding new code or wrappers, verify whether simplifying the single upstream state owner removes the inconsistency outright, and sweep every downstream reader and writer together so no half-migrated state or conflicting layer remains.
 
 Check the current major version's official tutorial and architecture guide for every touched stack (see [docs/code-style.md](code-style.md)). Reject at Pass 0 any candidate that adds parallel state dicts, hand-rolls imperative glue that the framework solves declaratively, or monkey-patches private framework methods.
 
