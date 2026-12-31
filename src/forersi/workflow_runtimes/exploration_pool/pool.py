@@ -3,7 +3,7 @@
 
 """Transactional SQLite and Markdown exploration lineage store (`ExplorationPool`).
 
-`ExplorationPool` owns `<session>/explorations/lineage.sqlite3` and each item's `<id>-<label>/`
+`ExplorationPool` owns `<session>/explorations/lineage.sqlite3` and each item's `<id>/`
 directory (`record.md`). Active workflows open the pool in read-write mode to register items,
 record reviews and measurements, and publish team slot occupancy; viewers such as `WorkProgressApp`
 and `write_task_report` read consistent snapshots without mutating saved sessions.
@@ -26,7 +26,7 @@ from urllib.parse import quote
 
 from loguru import logger
 
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentMetricResult,
     ExperimentResultRecord,
@@ -463,18 +463,17 @@ class ExplorationPool:
             return float(raw)
         return None
 
-    def item_directory(self, exploration_id: str, name: str) -> Path:
-        """Return `<pool>/<encoded-id>-<sanitized-name>` for an exploration item's working files."""
-        return exploration_item_directory(self.directory, exploration_id, name)
+    def item_directory(self, exploration_id: str) -> Path:
+        """Return `<pool>/<encoded-id>` for an exploration item's working files."""
+        return exploration_item_directory(self.directory, exploration_id)
 
-    def item_file(self, exploration_id: str, filename: str, *, name: str | None = None) -> Path:
+    def item_file(self, exploration_id: str, filename: str) -> Path:
         """Return the absolute path of `filename` inside `exploration_id`'s directory without following symlinks."""
-        resolved_name = name if name is not None else self.get(exploration_id).name
-        return (self.item_directory(exploration_id, resolved_name) / filename).absolute()
+        return (self.item_directory(exploration_id) / filename).absolute()
 
-    def exploration_record_path(self, exploration_id: str, *, name: str | None = None) -> Path:
+    def exploration_record_path(self, exploration_id: str) -> Path:
         """Return the absolute path to `exploration_id`'s `record.md` file."""
-        return self.item_file(exploration_id, EXPLORATION_RECORD_FILENAME, name=name)
+        return self.item_file(exploration_id, EXPLORATION_RECORD_FILENAME)
 
     # ------------------------------------------------------------------
     # Transactional graph & record mutations
@@ -492,13 +491,13 @@ class ExplorationPool:
 
         Called by `submit_exploration_item` when registering baseline `#0` or a candidate proposal.
         When `exploration.code_workspace_path` is `None` and `workspace_root` is supplied, allocates
-        a matching `<workspace_root>/<id>-<name>/` directory atomically inside the same transaction.
+        a matching `<workspace_root>/<id>/` directory atomically inside the same transaction.
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> allocate next numeric ID (or check explicit ID uniqueness)
-                --> validate acyclic parent links --> [optional] allocate `<workspace_root>/<id>-<name>`
+                --> validate acyclic parent links --> [optional] allocate `<workspace_root>/<id>`
                 --> stamp active-runtime timing & evaluation step --> INSERT row into `explorations`
-                --> create `<id>-<name>/` with `record.md`
+                --> create `<id>/` with `record.md`
                 --> COMMIT (or unwind created files via `ExitStack`) --> fire `on_update`
         """
         with self.write_transaction() as (database, undo):
@@ -518,7 +517,7 @@ class ExplorationPool:
                 raise FileExistsError(f"Exploration {exploration_id!r} already exists.")
 
             validate_parent_links(database, exploration_id, exploration.parent_exploration_ids)
-            directory = self.item_directory(exploration_id, exploration.name)
+            directory = self.item_directory(exploration_id)
             updates: dict[str, object] = {"exploration_id": exploration_id}
             if exploration.code_workspace_path is None and workspace_root is not None:
                 allocated_ws = allocate_item_workspace(workspace_root, directory.name, undo)
@@ -604,7 +603,7 @@ class ExplorationPool:
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> merge & validate `ExplorationItem` --> recheck parent DAG & ancestors
                 --> stamp evaluation completion / node settlement timing --> UPDATE `explorations` row
-                --> rename item directory if `name` changed --> sync `record.md`
+                --> sync `record.md`
                 --> append optional `record_entry` and attributed follow-ups on ancestor items
                 --> COMMIT (or restore files via `ExitStack`) --> fire `on_update`
         """
@@ -683,11 +682,7 @@ class ExplorationPool:
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
-            previous_dir = self.item_directory(exploration_id, item.name)
-            directory = self.item_directory(exploration_id, updated.name)
-            if directory != previous_dir:
-                replace_path(previous_dir, directory)
-                undo.callback(replace_path, directory, previous_dir)
+            directory = self.item_directory(exploration_id)
             sync_record_file(directory, item, updated, undo, extra_entry=record_entry)
             self.append_parent_followups(exploration_id, directory, parents, undo)
         became_reclaimable = (
@@ -717,7 +712,7 @@ class ExplorationPool:
             )
 
         assert item.exploration_id is not None
-        directory = self.item_directory(item.exploration_id, item.name)
+        directory = self.item_directory(item.exploration_id)
         had_evaluation = bool(
             item.experiment_result
             or item.experiment_results
@@ -916,7 +911,7 @@ class ExplorationPool:
                     context={"from_storage": True},
                 )
                 database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
-                directory = self.item_directory(candidate_id, updated.name)
+                directory = self.item_directory(candidate_id)
                 sync_record_file(directory, item, updated, undo, only_if_exists=True)
 
         return stamped_records
@@ -948,7 +943,7 @@ class ExplorationPool:
             )
             self.active_work_span_counts.pop(BASELINE_ID, None)
             self.closed_active_work_spans.pop(BASELINE_ID, None)
-            removed_dir = self.item_directory(BASELINE_ID, baseline.name)
+            removed_dir = self.item_directory(BASELINE_ID)
         if removed_dir is not None and removed_dir.is_dir():
             remove_directory_tree(removed_dir, ignore_errors=True)
         return True
@@ -1158,7 +1153,7 @@ class ExplorationPool:
             updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
-            directory = self.item_directory(exploration_id, updated.name)
+            directory = self.item_directory(exploration_id)
             cond_clause = (
                 f" ({', '.join(f'`{c}`' for c in affected_conditions)})"
                 if affected_conditions
@@ -1310,11 +1305,11 @@ class ExplorationPool:
                 context={"from_storage": True},
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
-            directory = self.item_directory(exploration_id, restored.name)
+            directory = self.item_directory(exploration_id)
             sync_record_file(directory, item, restored, undo, extra_entry=clean_reason)
         restored_ws_raw = restored.code_workspace_path
         if restored_ws_raw and status != "retired" and not Path(restored_ws_raw).is_dir():
-            patch_path = self.item_directory(exploration_id, restored.name) / "workspace.patch"
+            patch_path = self.item_directory(exploration_id) / "workspace.patch"
             if patch_path.is_file():
                 from forersi.workflow_runtimes.workspaces.reclamation import (
                     provision_workspace_from_parent,
@@ -1981,7 +1976,7 @@ class ExplorationPool:
     ) -> None:
         """Append attributed follow-up comparison notes onto ancestor `record.md` files."""
         for parent_id, (parent, entry) in parents.items():
-            parent_directory = self.item_directory(parent_id, parent.name)
+            parent_directory = self.item_directory(parent_id)
             link = f"../{quote(child_directory.name)}/{EXPLORATION_RECORD_FILENAME}"
             sync_record_file(
                 parent_directory,
@@ -2038,7 +2033,7 @@ class ExplorationPool:
                 )
                 for row in database.execute("SELECT * FROM explorations"):
                     decoded_item = item_from_row(row, session_directory=self.directory.parent)
-                    item_dir = self.item_directory(row["exploration_id"], row["name"])
+                    item_dir = self.item_directory(row["exploration_id"])
                     items_to_sync.append((decoded_item, item_dir))
                 database.execute("COMMIT")
             except BaseException:

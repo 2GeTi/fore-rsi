@@ -594,7 +594,7 @@ class SidecarGraphPollCache:
             loaded, root = pool.list(), pool.directory.resolve()
             recs = {
                 it.exploration_id: (
-                    pool.exploration_record_path(it.exploration_id, name=it.name),
+                    pool.exploration_record_path(it.exploration_id),
                     root,
                 )
                 for it in loaded

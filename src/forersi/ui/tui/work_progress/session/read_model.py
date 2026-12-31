@@ -422,7 +422,7 @@ class SessionReadModel:
                 pool_root = self.pool.directory.resolve()
                 self.item_record_paths = {
                     item.exploration_id: (
-                        self.pool.exploration_record_path(item.exploration_id, name=item.name),
+                        self.pool.exploration_record_path(item.exploration_id),
                         pool_root,
                     )
                     for item in self.items

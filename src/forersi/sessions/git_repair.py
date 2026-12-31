@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 from contextlib import closing, suppress
 from pathlib import Path
+from urllib.parse import unquote
 
 from loguru import logger
 
@@ -499,15 +500,15 @@ def _remap_relocated_workspace_patch_heads(
             if head_idx is None or has_snapshot_hdr:
                 continue
 
-            item_prefix = patch_file.parent.name.split("-", 1)[0].strip()
+            item_id = unquote(patch_file.parent.name).strip()
             candidates = [
                 *([hinted_parent] if hinted_parent else []),
-                *parents_by_id.get(item_prefix, ()),
+                *parents_by_id.get(item_id, ()),
             ]
             diff_body = b"".join(lines[diff_start:]) if diff_start is not None else b""
             chosen_head: str | None = None
             for aid in iter_lineage_ancestor_ids(
-                item_prefix if item_prefix in parents_by_id else None,
+                item_id if item_id in parents_by_id else None,
                 candidates,
                 lambda k: parents_by_id.get(k, ()),
             ):

@@ -456,16 +456,11 @@ def _copy_portable_directory_atomic(
 
 
 def _baseline_record_mtime(session_root: Path) -> int:
-    """Return `mtime_ns` of `<session>/explorations/0-*/record.md` (or `0` when absent)."""
-    explorations_dir = session_root / "explorations"
-    if not explorations_dir.is_dir():
-        return 0
+    """Return `mtime_ns` of `<session>/explorations/0/record.md` (or `0` when absent)."""
+    record_md = session_root / "explorations" / "0" / "record.md"
     with suppress(OSError):
-        for entry in explorations_dir.iterdir():
-            if entry.is_dir() and (entry.name == "0" or entry.name.startswith("0-")):
-                record_md = entry / "record.md"
-                if record_md.is_file():
-                    return int(record_md.stat().st_mtime_ns)
+        if record_md.is_file():
+            return int(record_md.stat().st_mtime_ns)
     return 0
 
 

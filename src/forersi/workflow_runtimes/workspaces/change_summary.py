@@ -864,7 +864,7 @@ def collect_candidate_diff_coordinates(
     for pid in anchor_ids:
         with suppress(FileNotFoundError):
             p_item = pool.get(pid)
-            p_dir = pool.item_directory(pid, p_item.name)
+            p_dir = pool.item_directory(pid)
             p_ws = (
                 Path(p_item.code_workspace_path).resolve()
                 if p_item.code_workspace_path and Path(p_item.code_workspace_path).is_dir()
@@ -907,7 +907,7 @@ def collect_candidate_diff_coordinates(
         ):
             base_fp = f"git:{snap.commit_sha}"
 
-    item_dir = pool.item_directory(eid, item.name) if eid else checkout
+    item_dir = pool.item_directory(eid) if eid else checkout
     archived_patch = item_dir / WORKSPACE_PATCH_FILENAME
     patch_arg = archived_patch if archived_patch.is_file() else None
     base_label = f"`#{base_id}`" if base_id is not None else "`HEAD`"
@@ -1146,7 +1146,7 @@ def _cached_settled_item_diff[ValT](
     b_lbl = f"#{p_it.exploration_id}" if p_it and p_it.exploration_id else "HEAD"
     pf: Path | None = None
     if use_patch and pool is not None and item.exploration_id:
-        cand = pool.item_file(item.exploration_id, WORKSPACE_PATCH_FILENAME, name=item.name)
+        cand = pool.item_file(item.exploration_id, WORKSPACE_PATCH_FILENAME)
         if cand.is_file():
             pf = cand
     n_fp, p_fp, ws_ok = (

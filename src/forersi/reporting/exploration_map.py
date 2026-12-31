@@ -438,9 +438,9 @@ def _render_header(
             else f"Pool summary: {total} total ({counts['mature']} mature, {counts['reference']} reference, {active_count} active, {counts['retired']} retired, {counts['rejected']} rejected)"
         ),
         (
-            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>/`、知识目录 `knowledge/`。"
+            "目录约定：节点记录 `explorations/<id>/record.md`、节点代码目录 `workspaces/<id>/`、知识目录 `knowledge/`。"
             if is_zh
-            else "Directory layout: records `explorations/<id>-<slug>/record.md`, checkouts `workspaces/<id>/`, knowledge `knowledge/`."
+            else "Directory layout: records `explorations/<id>/record.md`, checkouts `workspaces/<id>/`, knowledge `knowledge/`."
         ),
     ]
     for opt in (budget_line, exec_line, cadence_line):
@@ -628,7 +628,7 @@ def _render_mature_lines(
             item.checker_conclusion or item.description, max_chars=profile.mature_desc_chars
         )
         reus = _reusable_clause(item.reusable_contributions, profile.mature_desc_chars, is_zh)
-        rec = _rel_record(pool, directory, eid, item.name)
+        rec = _rel_record(pool, directory, eid)
         ws = _workspace_hint(pool, directory, item, footprints.get(eid))
         lines.append(
             f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}){badge_s}: {m_txt}; {desc}{reus} [record: `{rec}`{ws}]"
@@ -664,7 +664,7 @@ def _render_reference_lines(
             item.checker_conclusion or item.description, max_chars=profile.mature_desc_chars
         )
         reus = _reusable_clause(item.reusable_contributions, profile.mature_desc_chars, is_zh)
-        rec = _rel_record(pool, directory, eid, item.name)
+        rec = _rel_record(pool, directory, eid)
         ws = _workspace_hint(pool, directory, item, footprints.get(eid))
         lines.append(
             f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}): {m_txt}; {desc}{reus} [record: `{rec}`{ws}]"
@@ -737,7 +737,7 @@ def _render_settled_lines(
     ]
     for item in reversed(settled):
         eid = item.exploration_id or ""
-        rec = _rel_record(pool, directory, eid, item.name)
+        rec = _rel_record(pool, directory, eid)
         hint = _workspace_hint(pool, directory, item)
         if eid in all_leaders:
             tag = (
@@ -1084,9 +1084,9 @@ def _parent_clause(parent_ids: Sequence[str], is_zh: bool) -> str:
     return f"{'父节点' if is_zh else 'parents'}: {ps}"
 
 
-def _rel_record(pool: ExplorationPool, session_dir: Path, eid: str, name: str) -> str:
+def _rel_record(pool: ExplorationPool, session_dir: Path, eid: str) -> str:
     return (
-        pool.item_directory(eid, name).relative_to(session_dir) / EXPLORATION_RECORD_FILENAME
+        pool.item_directory(eid).relative_to(session_dir) / EXPLORATION_RECORD_FILENAME
     ).as_posix()
 
 
@@ -1104,7 +1104,7 @@ def _workspace_hint(
             tot_l, max_f, max_l = footprint
             return f" | code: `{rel_ws}` | LOC: {tot_l}L{f', max: `{max_f}` {max_l}L' if max_f else ''}"
         return f" | code: `{rel_ws}`"
-    patch = pool.item_directory(eid, item.name) / "workspace.patch"
+    patch = pool.item_directory(eid) / "workspace.patch"
     return f" | patch: `{_rel_posix(patch, session_dir)}`" if patch.is_file() else ""
 
 

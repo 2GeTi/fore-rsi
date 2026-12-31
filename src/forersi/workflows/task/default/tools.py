@@ -308,10 +308,7 @@ class ExplorerAgent(BaseAgent):
         if slot.active_item_id:
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(slot.active_item_id)
-                item_dir = self.workflow.exploration_pool.item_directory(
-                    slot.active_item_id,
-                    item.name,
-                )
+                item_dir = self.workflow.exploration_pool.item_directory(slot.active_item_id)
                 lines.append(
                     f"- Active node `#{slot.active_item_id}` (`{item.name}`, status=`{item.status}`, "
                     f"parents={list(item.parent_exploration_ids)}): workspace=`{item.code_workspace_path}`, "
@@ -1052,10 +1049,7 @@ class ExplorerAgent(BaseAgent):
             )
 
             def _is_empty_shell_submission() -> bool:
-                artifacts_dir = (
-                    self.workflow.exploration_pool.item_directory(eid, preview_item.name)
-                    / "artifacts"
-                )
+                artifacts_dir = self.workflow.exploration_pool.item_directory(eid) / "artifacts"
                 has_artifacts = artifacts_dir.is_dir() and any(
                     p.is_file() for p in artifacts_dir.rglob("*")
                 )

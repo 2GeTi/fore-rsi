@@ -1058,7 +1058,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             return ""
         with suppress(Exception):
             item = self.exploration_pool.get(candidate_id)
-            item_dir = self.exploration_pool.item_directory(candidate_id, item.name)
+            item_dir = self.exploration_pool.item_directory(candidate_id)
             ws_clause = (
                 f", workspace=`{item.code_workspace_path}`" if item.code_workspace_path else ""
             )

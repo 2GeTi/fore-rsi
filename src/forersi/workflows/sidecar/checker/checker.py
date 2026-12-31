@@ -498,7 +498,7 @@ class CheckerAgent(BaseAgent):
         candidate_entries: list[dict[str, object]] = []
         for spec in specs:
             item = pool.get(spec.exploration_id, viewer="checker")
-            item_dir = pool.item_directory(spec.exploration_id, item.name)
+            item_dir = pool.item_directory(spec.exploration_id)
             checkout = (
                 spec.verification_workspace
                 if spec.verification_workspace is not None
@@ -845,7 +845,7 @@ def is_verified_zero_code_diff_candidate(
 
     if not ws_path.is_dir():
         if eid:
-            patch_path = pool.item_directory(eid, item.name) / WORKSPACE_PATCH_FILENAME
+            patch_path = pool.item_directory(eid) / WORKSPACE_PATCH_FILENAME
             if patch_path.is_file():
                 meta = read_archived_patch_metadata(patch_path)
                 if meta.is_unpopulated_workspace:

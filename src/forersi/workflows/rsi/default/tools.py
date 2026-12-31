@@ -419,7 +419,7 @@ class SupervisorAgent(BaseAgent):
         target_metrics: list[MetricTarget] | None = None,
         measurements: list[ExperimentMetricResult] | None = None,
     ) -> dict[str, object]:
-        """Allocate `#0` (`v0`) baseline or a new immutable workflow directory under `workspaces/<id>-<slug>/`."""
+        """Allocate `#0` (`v0`) baseline or a new immutable workflow directory under `workspaces/<id>/`."""
         result = await allocate_workflow_candidate(
             self.workflow,
             name=name,
@@ -772,8 +772,7 @@ async def allocate_workflow_candidate(
         "status": created.status,
         "workspace_path": str(ws_dir),
         "record_path": str(
-            workflow.exploration_pool.item_directory(cid, created.name)
-            / created.exploration_record_path
+            workflow.exploration_pool.item_directory(cid) / created.exploration_record_path
         ),
     }
 

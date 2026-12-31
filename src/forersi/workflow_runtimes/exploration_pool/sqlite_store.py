@@ -715,7 +715,6 @@ def sync_rebased_exploration_files(
             item_dir = exploration_item_directory(
                 explorations_dir,
                 rebased_item.exploration_id,
-                rebased_item.name,
             )
             if not item_dir.is_dir():
                 continue

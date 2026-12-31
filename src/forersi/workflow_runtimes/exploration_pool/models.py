@@ -943,12 +943,10 @@ class SessionProgress:
 def exploration_item_directory(
     explorations_directory: Path,
     exploration_id: str,
-    name: str,
 ) -> Path:
-    """Return `<explorations_directory>/<encoded-id>-<sanitized-name>` for one exploration item."""
+    """Return `<explorations_directory>/<encoded-id>` for one exploration item."""
     key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
-    label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
-    return explorations_directory / f"{key}-{label}"
+    return explorations_directory / key
 
 
 def format_seconds(seconds: int) -> str:

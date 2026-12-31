@@ -769,7 +769,7 @@ class ExperimenterDriver:
         now_elapsed = float(self.workflow.task.elapsed_seconds)
         for eid in ordered:
             item = by_id[eid]
-            item_dir = self.workflow.exploration_pool.item_directory(eid, item.name).resolve()
+            item_dir = self.workflow.exploration_pool.item_directory(eid).resolve()
             est_sec = (
                 int(item.estimated_seconds)
                 if item.estimated_seconds is not None
@@ -822,7 +822,7 @@ class ExperimenterDriver:
         """Persist pure objective `ExperimentResultRecord` via `ExplorationPool` and wake Explorer immediately."""
         cid = record.candidate_id.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(cid, viewer="experimenter")
-        (self.workflow.exploration_pool.item_directory(cid, item.name) / "artifacts").mkdir(
+        (self.workflow.exploration_pool.item_directory(cid) / "artifacts").mkdir(
             parents=True, exist_ok=True
         )
 

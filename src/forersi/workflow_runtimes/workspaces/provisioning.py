@@ -648,7 +648,7 @@ def is_imported_code_snapshot(pool: ExplorationPool, item: ExplorationItem) -> b
         return False
     if item.code_workspace_path:
         return True
-    return (pool.item_directory(item.exploration_id, item.name) / "workspace.patch").is_file()
+    return (pool.item_directory(item.exploration_id) / "workspace.patch").is_file()
 
 
 def settled_trunk_exploration_ids(

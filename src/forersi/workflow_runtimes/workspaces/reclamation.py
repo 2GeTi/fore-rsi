@@ -298,7 +298,7 @@ def ensure_pool_item_workspace_git_metadata(pool: ExplorationPool, item: Explora
 def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) -> Path:
     """Resolve `item`'s live parent checkout and archive its diff to `<item_dir>/workspace.patch`."""
     assert item.exploration_id is not None
-    patch_path = pool.item_file(item.exploration_id, "workspace.patch", name=item.name)
+    patch_path = pool.item_file(item.exploration_id, "workspace.patch")
     if not (item.code_workspace_path and Path(item.code_workspace_path).is_dir()):
         return patch_path
     resolved_ws = Path(item.code_workspace_path).resolve()
@@ -385,7 +385,7 @@ def resolve_parent_checkout_source(
     if live_checkout := populated_checkout(parent_item.code_workspace_path):
         return live_checkout, None
 
-    patch_path = pool.item_directory(parent_id, parent_item.name) / "workspace.patch"
+    patch_path = pool.item_directory(parent_id) / "workspace.patch"
     has_patch_file = patch_path.is_file() and not patch_path.is_symlink()
     if not parent_item.code_workspace_path and not has_patch_file:
         return None
@@ -1160,7 +1160,7 @@ def execute_reclaim_targets(
                     if member.exploration_id is None:
                         continue
                     member_id = member.exploration_id
-                    member_dir = pool.item_directory(member_id, member.name)
+                    member_dir = pool.item_directory(member_id)
                     member_patch = member_dir / "workspace.patch"
                     member_snap = committed_snapshots.get(member_id)
                     if member_snap is None:
@@ -1205,7 +1205,7 @@ def execute_reclaim_targets(
         for member in group_items:
             if member.exploration_id is None:
                 continue
-            member_dir = pool.item_directory(member.exploration_id, member.name)
+            member_dir = pool.item_directory(member.exploration_id)
             member_patch = member_dir / "workspace.patch"
             existing_meta = (
                 read_archived_patch_metadata(member_patch) if member_patch.is_file() else None

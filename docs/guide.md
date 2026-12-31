@@ -456,7 +456,7 @@ Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-
 
 By default, `Experimenter` seats run benchmarks from `runtime/eval/workers/<seat>/` and append verdict-free `ExperimentResultRecord` entries via `submit_result`, waking the owning `Explorer` immediately.
 
-When benchmarks must run manually on an external cluster, set Experimenter concurrency to 0 (press `b` or ask the Coordinator) after in-flight runs finish. Once a candidate enters the experiment queue, open `<output-dir>/<session>/explorations/<id>-<slug>/record.md` to inspect its workspace path (`workspaces/<id>/`) and benchmark request.
+When benchmarks must run manually on an external cluster, set Experimenter concurrency to 0 (press `b` or ask the Coordinator) after in-flight runs finish. Once a candidate enters the experiment queue, open `<output-dir>/<session>/explorations/<id>/record.md` to inspect its workspace path (`workspaces/<id>/`) and benchmark request.
 
 After running the benchmark externally, save raw logs and diagnostic outputs under the node's `artifacts/` folder and message the Coordinator with the candidate ID, run label (such as `"fast"` or `"full"`), primary numeric metrics, pass/fail check flags, artifact paths, and elapsed time. The Coordinator records the `ExperimentResultRecord` through `relay_experiment_result` (the same schema `Experimenter` uses in `submit_result`) and wakes the owning `Explorer` immediately.
 

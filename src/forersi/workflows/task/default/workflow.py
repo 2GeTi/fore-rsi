@@ -1853,7 +1853,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if slot.active_item_id:
             with suppress(FileNotFoundError):
                 item = self.exploration_pool.get(slot.active_item_id)
-                item_dir = self.exploration_pool.item_directory(slot.active_item_id, item.name)
+                item_dir = self.exploration_pool.item_directory(slot.active_item_id)
                 ws_block = ""
                 if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
                     ws_lines = collect_workspace_numstat_lines(Path(item.code_workspace_path))
@@ -1926,8 +1926,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         )
                         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
                             attempts_dir = (
-                                self.exploration_pool.item_directory(active_eid, item.name)
-                                / "attempts"
+                                self.exploration_pool.item_directory(active_eid) / "attempts"
                             )
                             seq = (
                                 len(list(attempts_dir.glob("attempt-*.patch"))) + 1

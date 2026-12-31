@@ -308,63 +308,17 @@ def _read_rel_bytes_subset(
     return subset
 
 
-def _resolve_renamed_exploration_path(candidate: Path) -> Path | None:
-    """Resolve an `explorations/<id>-<slug>/...` path after a mid-lifecycle node directory rename."""
-    parts = candidate.parts
-    for idx in range(len(parts) - 2, -1, -1):
-        if parts[idx] != EXPLORATIONS_DIR_NAME:
-            continue
-        item_dir_name = parts[idx + 1]
-        item_id, sep, _ = item_dir_name.partition("-")
-        if not sep or not item_id or item_id in (".", ".."):
-            continue
-        explorations_dir = Path(*parts[: idx + 1])
-        if not explorations_dir.is_dir():
-            continue
-        subpath_parts = parts[idx + 2 :]
-        prefix = f"{item_id}-"
-        with suppress(OSError):
-            for entry in sorted(explorations_dir.iterdir(), key=lambda p: p.name):
-                if entry.is_symlink() or not entry.is_dir() or not entry.name.startswith(prefix):
-                    continue
-                resolved_entry = entry.resolve()
-                relocated = (
-                    resolved_entry.joinpath(*subpath_parts) if subpath_parts else resolved_entry
-                )
-                resolved_relocated = relocated.resolve()
-                if (
-                    resolved_relocated.is_relative_to(resolved_entry)
-                    and resolved_relocated.exists()
-                ):
-                    return resolved_relocated
-    return None
-
-
 def _resolve_existing_primary_path(raw_path: str, search_roots: Sequence[Path]) -> Path | None:
-    """Resolve `raw_path` directly or relative to `search_roots`, tolerating renamed `explorations/<id>-*` dirs."""
+    """Resolve `raw_path` directly or relative to `search_roots`."""
     cand = Path(raw_path).expanduser()
     if cand.is_absolute():
-        if cand.exists():
-            return cand
-        if ".." in cand.parts:
-            return None
-        return _resolve_renamed_exploration_path(cand.resolve())
-    fallback_candidates: list[Path] = []
+        return cand if cand.exists() else None
     for root in search_roots:
         resolved = (root / cand).resolve()
         if resolved.exists():
             return resolved
-        fallback_candidates.append(resolved)
     cwd_resolved = cand.resolve()
-    if cwd_resolved.exists():
-        return cwd_resolved
-    fallback_candidates.append(cwd_resolved)
-    if ".." in cand.parts:
-        return None
-    for candidate in fallback_candidates:
-        if (relocated := _resolve_renamed_exploration_path(candidate)) is not None:
-            return relocated
-    return None
+    return cwd_resolved if cwd_resolved.exists() else None
 
 
 def collect_primary_node_coordinates(
@@ -409,7 +363,7 @@ def collect_primary_node_coordinates(
     record_lines: list[str] = []
     for item in [*baseline, *selected_others]:
         eid = (item.exploration_id or "?").strip()
-        item_dir = pool.item_directory(eid, item.name)
+        item_dir = pool.item_directory(eid)
         coords: list[str] = []
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             coords.append(f"workspace `{Path(item.code_workspace_path).resolve()}`")

@@ -25,7 +25,7 @@ forersi run --workflow rsi-default \
 
 ## How it works
 
-1. Supervise and evolve: `Supervisor` sleeps at zero tokens while the inner session runs healthy. When timer or wave triggers fire, it inspects raw inner trajectories and artifacts firsthand, either leaving healthy runs untouched (`observe`) or writing a clean immutable workflow directory under `workspaces/<id>-<slug>/`.
+1. Supervise and evolve: `Supervisor` sleeps at zero tokens while the inner session runs healthy. When timer or wave triggers fire, it inspects raw inner trajectories and artifacts firsthand, either leaving healthy runs untouched (`observe`) or writing a clean immutable workflow directory under `workspaces/<id>/`.
 2. Safe switching and rollback: Before switching the inner session, the host checks Python syntax, imports, and Jinja2 templates, pauses the inner session cleanly at a step boundary without killing running background evaluations, and rolls back automatically to the previous version on startup or mid-run faults. Switching to `#0` restores `v0` anytime.
 3. Blind verification: A zero-context `Checker` compares each candidate workflow against `v0` using raw files and inner evidence before promotion.
 

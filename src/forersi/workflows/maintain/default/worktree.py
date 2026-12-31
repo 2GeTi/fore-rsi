@@ -317,7 +317,7 @@ async def archive_and_retire_candidate(
         if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
             wt = Path(cand.code_workspace_path)
             retired_fp = await asyncio.to_thread(compute_workspace_fingerprint, wt)
-            patch = workflow.exploration_pool.item_directory(cid, cand.name) / "workspace.patch"
+            patch = workflow.exploration_pool.item_directory(cid) / "workspace.patch"
             parent = (
                 await asyncio.to_thread(resolve_parent_worktree_path, workflow, wt, cand)
                 or base_repo

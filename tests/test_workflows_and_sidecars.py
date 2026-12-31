@@ -208,7 +208,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
         "            target = next(it for it in pool.list() if it.status in ('experimenting', 'queued_for_experiment'))\n"
         "            eid = str(target.exploration_id)\n"
-        "            item_dir = pool.item_directory(eid, target.name)\n"
+        "            item_dir = pool.item_directory(eid)\n"
         "            art_dir = item_dir / 'artifacts'\n"
         "            art_dir.mkdir(parents=True, exist_ok=True)\n"
         "            val = 100.0 if eid == '0' else 168.0\n"
@@ -246,7 +246,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
         "            items = pool.list()\n"
         "            target_item = next((it for it in reversed(items) if it.status == 'mature' and it.exploration_id != '0'), pool.get('0'))\n"
-        "            eval_json = pool.item_directory(str(target_item.exploration_id), target_item.name) / 'artifacts' / 'eval.json'\n"
+        "            eval_json = pool.item_directory(str(target_item.exploration_id)) / 'artifacts' / 'eval.json'\n"
         "            res = await client.call_tool('submit_knowledge_turn', {\n"
         "                'summary': 'Distilled verified c16 shared-memory tiled epilogue card.',\n"
         "                'inspected_primary_paths': [str(eval_json)],\n"
@@ -596,12 +596,9 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert "c1 edge-batch fp16 regression check" in win_item.probe_summary
         assert "knowledge/inference/naive-unroll.md" in win_item.causal_notes
         assert not (sess_dir / "runtime" / "workflow" / "drafts").exists()
-        for checked_eid, checked_item in (("0", base_item), ("1", ref_item), ("3", win_item)):
-            rec_path = pool.item_file(
-                checked_eid,
-                "record.md",
-                name=checked_item.name,
-            )
+        for checked_eid in ("0", "1", "3"):
+            rec_path = pool.item_file(checked_eid, "record.md")
+            assert rec_path.parent.name == checked_eid
             assert rec_path.is_file()
             rec_bytes = rec_path.read_bytes()
             assert 0 < len(rec_bytes) < 8192
@@ -610,9 +607,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             assert "## Plan & Expectations" in rec_text
             assert "## Progress & Experiment Log" in rec_text
             assert "## Checker Official Conclusion & Expectation Reconciliation" in rec_text
-        win_record_text = pool.item_file("3", "record.md", name=win_item.name).read_text(
-            encoding="utf-8"
-        )
+        win_record_text = pool.item_file("3", "record.md").read_text(encoding="utf-8")
         assert "Candidate #3 verified cleanly as mature." in win_record_text
         assert "knowledge/inference/naive-unroll.md" in win_record_text
         assert {
@@ -859,12 +854,12 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
 
     archive_retired_workspace(
         ws2,
-        pool.item_file(reclaimed_retired_id, "workspace.patch", name="ReclaimedRetired"),
+        pool.item_file(reclaimed_retired_id, "workspace.patch"),
     )
     shutil.rmtree(ws2)
     archive_retired_workspace(
         ws3,
-        pool.item_file(reclaimed_mature_id, "workspace.patch", name="ReclaimedMature"),
+        pool.item_file(reclaimed_mature_id, "workspace.patch"),
     )
     shutil.rmtree(ws3)
     prior_wf.shared_cache.prune_worktrees()
@@ -916,9 +911,9 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         ),
         reusable_contributions=["eval_probe.py: fast dispatch probe"],
     )
-    relocated_rec1_text = relocated_pool.item_file(
-        leaf_id, "record.md", name="FrontierWin"
-    ).read_text(encoding="utf-8")
+    relocated_rec1_text = relocated_pool.item_file(leaf_id, "record.md").read_text(
+        encoding="utf-8"
+    )
     assert "- Status: `mature`" in relocated_rec1_text
     assert str((prior_dir / "workspaces" / "1-frontier").resolve()) in relocated_rec1_text
     assert "orig_host_outputs" not in relocated_rec1_text

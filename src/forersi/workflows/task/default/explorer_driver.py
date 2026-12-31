@@ -813,7 +813,7 @@ class ExplorerPoolDriver:
         ws_str = active.code_workspace_path if active else ""
         ws = Path(ws_str).resolve() if (ws_str and Path(ws_str).is_dir()) else None
         active_item_dir = (
-            pool.item_directory(slot.active_item_id, active.name)
+            pool.item_directory(slot.active_item_id)
             if (active is not None and slot.active_item_id)
             else None
         )

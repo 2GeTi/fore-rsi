@@ -417,7 +417,7 @@ def resolve_node_snapshot_ref(
         item = pool.get(clean_id)
     except (FileNotFoundError, KeyError):
         return None
-    patch_file = pool.item_directory(clean_id, item.name) / "workspace.patch"
+    patch_file = pool.item_directory(clean_id) / "workspace.patch"
     has_patch = patch_file.is_file() and not patch_file.is_symlink()
     if not item.code_workspace_path and not has_patch:
         return None
@@ -986,9 +986,8 @@ def read_session_snapshot_namespace(
 
     if fallback_item_id is not None:
         with suppress(FileNotFoundError, KeyError, OSError):
-            item = pool.get(fallback_item_id)
             patch_ref = read_patch_snapshot_ref(
-                pool.item_directory(fallback_item_id, item.name) / "workspace.patch"
+                pool.item_directory(fallback_item_id) / "workspace.patch"
             )
             if (ns := extract_namespace_from_snapshot_ref(patch_ref)) is not None:
                 return ns
@@ -997,7 +996,7 @@ def read_session_snapshot_namespace(
         if item.exploration_id is None:
             continue
         patch_ref = read_patch_snapshot_ref(
-            pool.item_directory(item.exploration_id, item.name) / "workspace.patch"
+            pool.item_directory(item.exploration_id) / "workspace.patch"
         )
         if (ns := extract_namespace_from_snapshot_ref(patch_ref)) is not None:
             return ns

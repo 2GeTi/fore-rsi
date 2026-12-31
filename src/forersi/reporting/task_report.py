@@ -497,7 +497,7 @@ def _build_exploration_rows(
     for item in items:
         eid = item.exploration_id
         assert eid is not None
-        loc = pool.item_directory(eid, item.name).relative_to(directory)
+        loc = pool.item_directory(eid).relative_to(directory)
         dur = item.node_duration_seconds(active_seconds)
         raw_c = (
             item.checker_conclusion
