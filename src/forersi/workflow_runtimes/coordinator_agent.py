@@ -245,7 +245,6 @@ class BaseCoordinatorAgent(BaseAgent):
         write_coordinator_register(
             self.workflow,
             active_state=step,
-            recent_decisions=tuple(self.workflow.coordinator_decision_log),
             open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
         self.workflow.save_checkpoint()
@@ -351,7 +350,6 @@ class BaseCoordinatorAgent(BaseAgent):
         write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.VERIFY_CLOSEOUT,
-            recent_decisions=tuple(self.workflow.coordinator_decision_log),
             open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
         self.workflow.save_checkpoint()
@@ -435,14 +433,13 @@ class BaseCoordinatorAgent(BaseAgent):
         coord_reg = write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
-            recent_decisions=tuple(self.workflow.coordinator_decision_log),
             open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
         if coord_reg.is_file():
             verified.append(
                 VerifiedFact(
                     source=str(coord_reg),
-                    fact="Persistent Coordinator working register across shifts (charter, budget, decisions, open watchpoints).",
+                    fact="Persistent Coordinator working register across shifts (charter, budget, exploration map pointer, open watchpoints).",
                 )
             )
         return Turn1Briefing(
@@ -1432,7 +1429,6 @@ async def commit_coordinator_task_submission(
         write_coordinator_register(
             workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
-            recent_decisions=tuple(workflow.coordinator_decision_log),
             open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
         )
     except (OSError, sqlite3.Error, ValueError) as error:

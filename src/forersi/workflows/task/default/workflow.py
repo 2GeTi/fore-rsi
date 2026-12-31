@@ -784,7 +784,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         stop_confirmation: Any,
         reason: str,
     ) -> None:
-        """Route approved `mature` candidates to Coordinator closeout, `TaskStop`, or stage review."""
+        """Route approved `mature` closeout candidates to Coordinator sign-off or `TaskStop`."""
+        _ = is_base
         cond = stop_confirmation.stop_condition if stop_confirmation else None
         ev = stop_confirmation.reason if stop_confirmation else reason
         is_closeout = stop_confirmation is not None
@@ -811,19 +812,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     revision_number=rev.revision_number if rev is not None else 1,
                     evidence=ev,
                 )
-            )
-        elif self.is_resident_coordinator_enabled() and not self.watchdog_sidecar_running:
-            msg = (
-                f"Baseline `#0` (`{item.name}`) settled as `mature`"
-                if is_base
-                else f"Candidate `#{eid}` (`{item.name}`) promoted to `mature`"
-            )
-            self.emit_coordinator_event(
-                kind="checkpoint_review",
-                source="blind-checker",
-                candidate_id=eid,
-                coalesce_key="stage_checkpoint",
-                summary=f"{msg}: {reason}",
             )
 
     def _iter_active_saved_member_specs(

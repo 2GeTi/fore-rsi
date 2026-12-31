@@ -254,13 +254,10 @@ def _record_lease(
     skip_active: bool,
     exp_items: dict[str, list[str]],
     exp_units: dict[str, list[str]],
-    exp_had_lease: set[str] | None = None,
 ) -> None:
     ag = split_member_reference(owner_raw)[1] or owner_raw.strip()
     if not ag:
         return
-    if exp_had_lease is not None:
-        exp_had_lease.add(ag)
     if lid and not skip_active:
         _append_uniq(exp_items.setdefault(ag, []), lid)
     if isinstance(raw_units, list):
@@ -300,7 +297,6 @@ def build_agent_team_snapshot(
     slot_meta: dict[str, tuple[str | None, str | None]] = {}
     exp_items: dict[str, list[str]] = {}
     exp_units: dict[str, list[str]] = {}
-    exp_had_lease: set[str] = set()
     pend_conc: list[str] = []
     saved = dict(discovered_saved_members or {})
     fb_steps = fallback_tool_calls or {}
@@ -348,18 +344,6 @@ def build_agent_team_snapshot(
                 )
                 if s and d and (s, d) not in links:
                     links.append((s, d))
-        for lse in _as_list(raw_states, "hardware_leases"):
-            if isinstance(lse, Mapping):
-                lid = _clean_id(lse.get("item_id"))
-                _record_lease(
-                    str(lse.get("owner") or ""),
-                    lid,
-                    lse.get("units"),
-                    skip_active=lid in standby_ids or bool(lse.get("co_lease_standby")),
-                    exp_items=exp_items,
-                    exp_units=exp_units,
-                    exp_had_lease=exp_had_lease,
-                )
 
     wg_by_pfx = {
         "coordinator": "global",
@@ -576,7 +560,7 @@ def build_agent_team_snapshot(
         lids = tuple(c for x in _as_list(raw, "item_ids") if (c := _clean_id(x)))
 
         if wg == "experimenters" or units:
-            mids = eids if (ag in exp_had_lease) else (eids or lids)
+            mids = eids or lids
         elif wg == "checkers":
             if state not in ("running", "queued") or step in (
                 "check_reference_adoption",
@@ -1704,9 +1688,6 @@ def _subphase(
         and eid not in tctx.active_leases_by_node
     )
     if st == "experimenting" and not unleased_obs:
-        lse = tctx.active_leases_by_node.get(eid)
-        if lse and lse.pid_running:
-            return None
         exps = [m for m in bound if m.workgroup == "experimenters" or m.role == "Experimenter"]
         return _alert_sp(exps) if (exps and not any(m.state == "running" for m in exps)) else None
     if live and st in ("selecting", "exploring", "approved", "mature"):

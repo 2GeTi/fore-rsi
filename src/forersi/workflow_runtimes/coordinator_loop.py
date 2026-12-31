@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Opt-in 5-state resident `Coordinator` event loop, cross-process event bus, and uncapped register.
+"""Opt-in 5-state resident `Coordinator` event loop, cross-process event bus, and live register.
 
 Drives the single continuous operator-facing `Coordinator` conversation (`operator_chat_owned=True`)
 for workflows declaring `uses_resident_coordinator = True` (when `attached_parent is None`):
@@ -41,6 +41,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -212,7 +213,7 @@ __all__ = [
 
 
 # ------------------------------------------------------------------
-# Cross-process `coordinator_events.jsonl` queue & uncapped register
+# Cross-process `coordinator_events.jsonl` queue & live register
 # ------------------------------------------------------------------
 
 
@@ -329,18 +330,20 @@ def write_coordinator_register(
     workflow: TaskPoolWorkflow,
     *,
     active_state: CoordinatorStep,
-    recent_decisions: Sequence[str] = (),
     open_watchpoints: Sequence[str] = (),
 ) -> Path:
-    """Write `<session>/runtime/workflow/coordinator_register.md` in place without byte/line caps."""
+    """Write a compact `<session>/runtime/workflow/coordinator_register.md` pointing to live stores."""
     session_dir = workflow.session_directory
     register_file = coordinator_register_path(session_dir)
     register_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    explorations_dir = (session_dir / EXPLORATIONS_DIR_NAME).resolve()
+    exploration_map_file = explorations_dir / EXPLORATION_MAP_FILENAME
+    lineage_db_file = explorations_dir / EXPLORATION_DB_FILENAME
+
     items = (
         workflow.exploration_pool.list()
-        if not workflow.exploration_pool.read_only
-        or (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+        if not workflow.exploration_pool.read_only or lineage_db_file.is_file()
         else []
     )
     eff_budget = resolve_effective_session_budget_and_usage(
@@ -404,17 +407,14 @@ def write_coordinator_register(
         "## Exploration & Deliverable Progress",
         f"- Baseline `#0`: `{baseline_item.status if baseline_item is not None else 'unregistered'}`",
         f"- Settled candidates: `{len(mature_non_base)}` mature promoted, `{len(retired_non_base)}` retired, `{len(items)}` total nodes",
+        f"- Exploration map (read firsthand for live DAG and slice attribution): `{exploration_map_file}` ({'present' if exploration_map_file.is_file() else 'pending'})",
+        f"- Lineage store: `{lineage_db_file}` ({'present' if lineage_db_file.is_file() else 'pending'})",
     ]
 
     if open_watchpoints:
         lines.extend(["", "## Open Watchpoints & Acceptance Checks"])
         for wp in open_watchpoints:
             lines.append(f"- {wp}")
-
-    if recent_decisions:
-        lines.extend(["", "## Coordinator Arbitration, Checkpoint & Closeout Log"])
-        for entry in recent_decisions:
-            lines.append(f"- {entry}")
 
     write_private_text(register_file, "\n".join(lines).rstrip() + "\n")
     return register_file
@@ -494,7 +494,6 @@ async def run_resident_coordinator_loop(
         write_coordinator_register,
         workflow,
         active_state=state,
-        recent_decisions=tuple(workflow.coordinator_decision_log),
         open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
     )
 
@@ -605,7 +604,6 @@ async def run_resident_coordinator_loop(
                 write_coordinator_register,
                 workflow,
                 active_state=state,
-                recent_decisions=tuple(workflow.coordinator_decision_log),
                 open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
             )
 
@@ -663,7 +661,6 @@ async def run_resident_coordinator_loop(
                     write_coordinator_register,
                     workflow,
                     active_state=state,
-                    recent_decisions=tuple(workflow.coordinator_decision_log),
                     open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
                 )
             continue

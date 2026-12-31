@@ -84,7 +84,6 @@ class _ActiveLeaseTiming:
     execution_mode: str | None = None
     units: tuple[str, ...] = ()
     pid: int | None = None
-    pid_running: bool = False
     has_commands: bool = False
     shared_pipeline: bool = False
     co_lease_standby: bool | None = None
@@ -93,7 +92,7 @@ class _ActiveLeaseTiming:
 
     @property
     def is_executing_on_hardware(self) -> bool:
-        return self.pid is not None or self.pid_running or self.has_commands
+        return self.pid is not None or self.has_commands
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,15 +370,6 @@ def build_phase_timing_context(
                 if (eid := _clean_id(rk)) and (sec := _opt_nonneg(rv)) is not None:
                     rec_q[eid] = max(rec_q.get(eid, 0.0), sec)
     for sm in [m for m in (raw_agent_states, *extra_state_maps) if isinstance(m, Mapping)]:
-        raw_oq = sm.get("ordered_queued_experiments")
-        for e in raw_oq if isinstance(raw_oq, list) else ():
-            if isinstance(e, Mapping) and (eid := _clean_id(e.get("item_id"))):
-                qe_l, qe_p = (
-                    _opt_nonneg(e.get("queued_at_elapsed")),
-                    _opt_pos_f(e.get("queued_at_epoch")),
-                )
-                pe, pp = q_starts.get(eid, (None, None))
-                q_starts[eid] = (qe_l if qe_l is not None else pe, qe_p if qe_p is not None else pp)
         raw_ms = sm.get("members")
         for m in raw_ms if isinstance(raw_ms, list) else ():
             if not isinstance(m, Mapping) or str(m.get("state") or "").lower() != "running":
@@ -406,9 +396,7 @@ def build_phase_timing_context(
                 for eid in cids:
                     live_turns[eid].append((phase, ts))
 
-    leases = extract_active_leases_from_snapshots(
-        raw_agent_states, raw_checkpoint, extra_state_maps
-    )
+    leases = extract_active_leases_from_snapshots(raw_checkpoint)
     return SessionPhaseTimingContext(
         activity_index.has_ledger,
         saved_elapsed,
@@ -430,75 +418,39 @@ def build_phase_timing_context(
     )
 
 
-def _parse_lease(
-    e: Mapping[str, object], prev: _ActiveLeaseTiming | None, seq: int, *, live_map: bool
-) -> _ActiveLeaseTiming:
+def _parse_lease(e: Mapping[str, object], seq: int) -> _ActiveLeaseTiming:
     rc = e.get("experiment_commands")
-    has_c = (
-        (isinstance(rc, list) and any(isinstance(c, str) and bool(c.strip()) for c in rc))
-        if (not live_map or "experiment_commands" in e)
-        else (prev.has_commands if prev else False)
-    )
+    has_c = isinstance(rc, list) and any(isinstance(c, str) and bool(c.strip()) for c in rc)
     sb = e.get("co_lease_standby")
-    s_el, s_ep = _opt_nonneg(e.get("started_at_elapsed")), _opt_pos_f(e.get("started_at_epoch"))
-    est, lt, pid = (
+    return _ActiveLeaseTiming(
+        str(e.get("owner") or "").strip(),
+        _opt_nonneg(e.get("started_at_elapsed")),
+        _opt_pos_f(e.get("started_at_epoch")),
         _opt_pos_i(e.get("estimated_seconds")),
         _opt_pos_i(e.get("live_target_seconds")),
+        str(e.get("execution_mode") or "").strip() or None,
+        _clean_units(e.get("units")),
         _opt_pos_i(e.get("pid")),
-    )
-    em = str(e.get("execution_mode") or "").strip() or None
-    return _ActiveLeaseTiming(
-        str(e.get("owner") or "").strip() or (prev.owner if prev else ""),
-        s_el if s_el is not None else (prev.started_at_elapsed if prev else None),
-        s_ep if s_ep is not None else (prev.started_at_epoch if prev else None),
-        est if est is not None else (prev.estimated_seconds if prev else None),
-        lt
-        if lt is not None
-        else (prev.live_target_seconds if (prev and "live_target_seconds" not in e) else None),
-        em if em is not None else (prev.execution_mode if prev else None),
-        _clean_units(e.get("units"))
-        if (not live_map or "units" in e)
-        else (prev.units if prev else ()),
-        pid if pid is not None else (prev.pid if prev else None),
-        bool(e.get("pid_running")) if live_map else False,
         has_c,
-        bool(e.get("shared_pipeline"))
-        if (not live_map or "shared_pipeline" in e)
-        else (prev.shared_pipeline if prev else False),
-        sb if isinstance(sb, bool) else (prev.co_lease_standby if prev else None),
-        bool(e.get("is_inline_fast_screen"))
-        if (not live_map or "is_inline_fast_screen" in e)
-        else (prev.is_inline_fast_screen if prev else False),
-        prev.order_index if prev else seq,
+        bool(e.get("shared_pipeline")),
+        sb if isinstance(sb, bool) else None,
+        bool(e.get("is_inline_fast_screen")),
+        seq,
     )
 
 
 def extract_active_leases_from_snapshots(
-    primary_states: Mapping[str, object] | None,
     raw_checkpoint: Mapping[str, object] | None,
-    extra_state_maps: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, _ActiveLeaseTiming]:
-    ckpt_l: dict[str, _ActiveLeaseTiming] = {}
+    active: dict[str, _ActiveLeaseTiming] = {}
     seq = 0
     if isinstance(raw_checkpoint, Mapping) and isinstance(
         ir := raw_checkpoint.get("interrupted_runs"), Mapping
     ):
         for rk, e in ir.items():
             if (eid := _clean_id(rk)) and isinstance(e, Mapping):
-                ckpt_l[eid] = _parse_lease(e, None, seq, live_map=False)
+                active[eid] = _parse_lease(e, seq)
                 seq += 1
-    has_live = isinstance(primary_states, Mapping) and isinstance(
-        primary_states.get("hardware_leases"), list
-    )
-    active: dict[str, _ActiveLeaseTiming] = {} if has_live else dict(ckpt_l)
-    for sm in [m for m in (primary_states, *extra_state_maps) if isinstance(m, Mapping)]:
-        raw_hl = sm.get("hardware_leases")
-        for e in raw_hl if isinstance(raw_hl, list) else ():
-            if isinstance(e, Mapping) and (eid := _clean_id(e.get("item_id"))):
-                prev = active.get(eid) or ckpt_l.get(eid)
-                active[eid] = _parse_lease(e, prev, seq, live_map=True)
-                if prev is None:
-                    seq += 1
     if len(active) > 1:
         items = list(active.items())
         for i, (eid_a, la) in enumerate(items):

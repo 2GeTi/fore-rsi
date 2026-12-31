@@ -43,9 +43,10 @@ from ..agents import KnowledgeAgent
 from .workflow import (
     DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
     SidecarKnowledgeLiveWorkflow,
-    count_settled_nodes,
+    evaluate_live_wake,
     has_settled_baseline,
     normalize_focus_note,
+    resolve_last_positive_settled_count,
 )
 
 if TYPE_CHECKING:
@@ -87,7 +88,7 @@ class AttachedKnowledgeLiveSidecar:
         self._synced_prompts_dirs: tuple[Path, ...] = ()
         self._pending_focuses: list[str] = []
         self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
-        self._periodic_wait_pending = False
+        self._periodic_wait_interval_seconds: float | None = None
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -166,13 +167,13 @@ class AttachedKnowledgeLiveSidecar:
         while not self._is_stopping():
             wait_timeout: float | None = None
             if (
-                self._periodic_wait_pending
+                self._periodic_wait_interval_seconds is not None
                 and self.subworkflow is not None
                 and self.subworkflow.checkpoint.opening_pioneer_done
                 and self.subworkflow.checkpoint.last_turn_epoch > 0.0
             ):
                 elapsed = time.time() - self.subworkflow.checkpoint.last_turn_epoch
-                wait_timeout = max(1.0, self.interval_seconds - elapsed)
+                wait_timeout = max(1.0, self._periodic_wait_interval_seconds - elapsed)
 
             waiter = self.parent.wait_for_first_signal(
                 self.wake_event.wait(),
@@ -278,11 +279,11 @@ class AttachedKnowledgeLiveSidecar:
         """Start `sidecar-knowledge-live` at 0 tokens and run a turn on `#0` ready, message, or gentle timer."""
         async with self._curation_lock:
             if self._parent_blocked_by_budget_quota_or_stop():
-                self._periodic_wait_pending = False
+                self._periodic_wait_interval_seconds = None
                 return False
             revision = self.parent.task.current_task
             if revision is None:
-                self._periodic_wait_pending = False
+                self._periodic_wait_interval_seconds = None
                 return False
 
             if (
@@ -298,7 +299,7 @@ class AttachedKnowledgeLiveSidecar:
                             self._pending_focuses.append(foc)
 
             if build_knowledge_live_sidecar_submission(self.parent, revision) is None:
-                self._periodic_wait_pending = False
+                self._periodic_wait_interval_seconds = None
                 if self.subworkflow is not None or self.runner_task is not None:
                     await self.sync_with_parent(revision)
                     await self._stop_and_reclaim_if_disabled(
@@ -320,13 +321,17 @@ class AttachedKnowledgeLiveSidecar:
 
             await self.sync_with_parent(revision)
             if not sub_wf.agent_scheduler.has_healthy_role_quota(KnowledgeAgent):
-                self._periodic_wait_pending = False
+                self._periodic_wait_interval_seconds = None
                 return False
 
             items = await asyncio.to_thread(self.parent.exploration_pool.list)
-            settled_count = count_settled_nodes(items)
-            settled_delta = settled_count - sub_wf.checkpoint.last_seen_settled_count
-            has_new_settled = settled_delta > 0
+            baseline_positive, migrated = resolve_last_positive_settled_count(
+                sub_wf.checkpoint,
+                items,
+            )
+            if migrated:
+                sub_wf.save_checkpoint()
+
             policy_fn = getattr(self.parent, "effective_exploration_policy", None)
             policy = policy_fn() if callable(policy_fn) else None
             raw_kb_interval = (
@@ -338,11 +343,18 @@ class AttachedKnowledgeLiveSidecar:
                 else None
             )
             periodic_enabled = kb_interval is None or kb_interval > 0
-            nodes_ready = (
-                settled_delta >= kb_interval
-                if (kb_interval is not None and kb_interval > 0)
-                else has_new_settled
+            wake_eval = evaluate_live_wake(
+                items,
+                last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
+                last_positive_settled_count=baseline_positive,
+                last_turn_epoch=sub_wf.checkpoint.last_turn_epoch,
+                opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
+                interval_seconds=self.interval_seconds,
+                kb_interval=kb_interval,
+                require_interval_for_positive_when_unbounded=False,
+                allow_proactive_scouting=allow_proactive_scouting,
             )
+            has_new_settled = wake_eval.settled_delta > 0
             has_message = sub_wf.has_pending_lead_wakeup() or bool(
                 sub_wf.checkpoint.pending_focuses
             )
@@ -352,15 +364,7 @@ class AttachedKnowledgeLiveSidecar:
                 and not sub_wf.checkpoint.opening_pioneer_done
                 and has_settled_baseline(items)
             )
-            interval_elapsed = (
-                time.time() - sub_wf.checkpoint.last_turn_epoch
-            ) >= self.interval_seconds
-            periodic_due = (
-                periodic_enabled
-                and sub_wf.checkpoint.opening_pioneer_done
-                and has_new_settled
-                and (nodes_ready or interval_elapsed)
-            )
+            periodic_due = wake_eval.periodic_due
             resumed_draft_due = sub_wf.has_unfinished_draft()
             closeout_due = not allow_proactive_scouting and explicit_flush and has_new_settled
 
@@ -372,10 +376,8 @@ class AttachedKnowledgeLiveSidecar:
                 or periodic_due
                 or closeout_due
             ):
-                # Arm timer whenever periodic curation is enabled and new settled nodes await the gentle interval.
-                self._periodic_wait_pending = (
-                    periodic_enabled and sub_wf.checkpoint.opening_pioneer_done and has_new_settled
-                )
+                # Arm timer only when waiting for time alone will satisfy either the positive or retired-only gate.
+                self._periodic_wait_interval_seconds = wake_eval.wait_interval_seconds
                 return False
             if (
                 not allow_proactive_scouting
@@ -383,10 +385,10 @@ class AttachedKnowledgeLiveSidecar:
                 and not has_message
                 and not resumed_draft_due
             ):
-                self._periodic_wait_pending = False
+                self._periodic_wait_interval_seconds = None
                 return False
 
-            self._periodic_wait_pending = False
+            self._periodic_wait_interval_seconds = None
             wake_reason = (
                 "teammate_or_watchdog_message"
                 if has_message
@@ -399,7 +401,15 @@ class AttachedKnowledgeLiveSidecar:
                         else (
                             "closeout_flush"
                             if closeout_due
-                            else ("explicit_flush" if explicit_flush else "periodic_curation")
+                            else (
+                                "explicit_flush"
+                                if explicit_flush
+                                else (
+                                    "stagnation_scouting"
+                                    if wake_eval.is_stagnation_scouting_turn
+                                    else "periodic_curation"
+                                )
+                            )
                         )
                     )
                 )
@@ -412,7 +422,9 @@ class AttachedKnowledgeLiveSidecar:
                 sub_wf.active_workspace_id,
                 wake_reason=wake_reason,
                 focuses=tuple(sub_wf.checkpoint.pending_focuses),
-                settled_count=settled_count,
+                settled_count=wake_eval.settled_count,
+                positive_settled_count=wake_eval.positive_settled_count,
+                is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
                 network_reachability=net_state,
             )
             # Re-wake immediately if a teammate or Watchdog messaged mid-turn.

@@ -959,29 +959,6 @@ def _extract_leased_host(raw_unit: object) -> str | None:
     return None
 
 
-def _resolve_scope_member_nodes(scope_dir: Path) -> dict[str, str]:
-    states = read_stat_cached_json(
-        scope_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-    )
-    if not isinstance(states, Mapping) or not isinstance(
-        leases := states.get("hardware_leases"), list
-    ):
-        return {}
-    node_map: dict[str, str] = {}
-    for row in leases:
-        if isinstance(row, Mapping):
-            holder = str(row.get("holder") or row.get("member") or "").strip().lower()
-            raw_host = row.get("host") or row.get("node")
-            host = (
-                _normalize_node_host(str(raw_host))
-                if isinstance(raw_host, str) and raw_host.strip()
-                else _extract_leased_host(row.get("unit_id"))
-            )
-            if holder and host:
-                node_map[holder] = host
-    return node_map
-
-
 def _collect_scope_raw_seats(
     normalized: str,
     *,
@@ -1005,7 +982,6 @@ def _collect_scope_raw_seats(
     )
     session_state = str(workflow_record.get("state") or "").strip().lower()
     default_node = _default_node_label()
-    leased_nodes = _resolve_scope_member_nodes(scope_dir)
 
     seats: dict[str, dict[str, Any]] = {}
     foreign_seats: set[str] = set()
@@ -1123,10 +1099,7 @@ def _collect_scope_raw_seats(
                         else None
                     ),
                     node_label=(
-                        _extract_leased_host(entry.get("node") or entry.get("host"))
-                        or leased_nodes.get(base_full)
-                        or leased_nodes.get(f"{workgroup_raw}/{agent_raw}".lower())
-                        or default_node
+                        _extract_leased_host(entry.get("node") or entry.get("host")) or default_node
                     ),
                 )
 
@@ -1204,7 +1177,7 @@ def _collect_scope_raw_seats(
                         role_name=role_key.strip(),
                         model=slot_model or default_model,
                         state="paused" if session_state == "stopped" else "unspawned",
-                        node_label=leased_nodes.get(base_full, default_node),
+                        node_label=default_node,
                     )
 
     if default_harness == normalized:
@@ -1226,7 +1199,7 @@ def _collect_scope_raw_seats(
                     has_conversation=_has_persisted_member_conversation(
                         normalized, scope_dir, saved_workgroup, saved_agent
                     ),
-                    node_label=leased_nodes.get(base_full, default_node),
+                    node_label=default_node,
                 )
 
     if pool is not None:
@@ -1239,7 +1212,7 @@ def _collect_scope_raw_seats(
                     agent_part,
                     agent_part,
                     state="paused" if session_state == "stopped" else "sleeping",
-                    node_label=leased_nodes.get(seat_key, default_node),
+                    node_label=default_node,
                 )
 
     return seats, active_models, session_state

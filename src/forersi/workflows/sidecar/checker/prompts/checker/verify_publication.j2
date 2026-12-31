@@ -14,7 +14,7 @@ Run a zero-context blind review on session `{{ target_session_directory }}`. {{ 
 
 Host fingerprint and diff verification confirmed zero code changes against the primary parent (or an unpopulated workspace) for every candidate below, so no isolated source checkout was provisioned. Perform a genuine, concise 1-turn blind verification (zero hardcoded outcomes):
 1. Skip full-repository source module reads and `private_eval_dir`.
-2. Inspect each candidate's `artifacts/` inventory and raw files, `experiment_report.json` (if present), and author plan/claims file, `record.md`, and prior Checker rounds (if any) directly.
+2. Inspect each candidate's `artifacts/` inventory and raw files, recorded `ExperimentResultRecord` entries, and author plan/claims file, `record.md`, and prior Checker rounds (if any) directly.
 3. Confirm no hidden salvageable code, profiler, verifier, or reusable diagnostic script was overlooked in the workspace or `artifacts/`, and spot-check the core disproof evidence, profiling metrics, or failure trace firsthand.
 4. Settle in one concise turn via `{{ tool }}`: `retire` for confirmed dead ends or unpopulated shells with no reusable value, `reference` only when `artifacts/` contains genuine high-value profiling or verified disproof findings worth preserving, or `revise` if warranted (for example, when salvageable work or an incomplete check needs follow-up).
 
@@ -30,7 +30,6 @@ Host fingerprint and diff verification confirmed zero code changes against the p
 {% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
 {% for row in cand.experiment_result_lines %}  - {{ row }}
 {% endfor %}{% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
-- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
 - Author plan, expectations & claims: `{{ cand.claim_file_path }}` (node record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior Checker review rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
 {% endfor %}
 
@@ -69,7 +68,6 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 {% endfor %}{% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
 {% for row in cand.experiment_result_lines %}  - {{ row }}
 {% endfor %}{% endif %}- Raw `artifacts/` (read full logs from start to finish and per-slice/per-domain breakdowns, never only tail lines): `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
-- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
 {% endfor %}
 
 ### Step 2: Author Plan, Expectations & Prior Checker Rounds (Open ONLY After Step 1)
@@ -78,7 +76,7 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 
 ### Step 3: Write Official Conclusion & Submit Verdict
 
-Explain your independent findings plainly in visible prose (never judging from a single score or `git diff` alone: read complete post-edit source modules and upstream/downstream call chains for `mature` and code-bearing `reference` nodes, stay skeptical of special-case overfitting, weigh added complexity against mechanism value, send back noise-band gains or inexplicable untouched-slice jumps for `Experimenter` re-run confirmation, check missed/disproved nodes for verified reusable assets to salvage into `reference` or strip-and-keep via `revise`, and supply `stop_confirmation` whenever `outcome="mature"` meets `stop_conditions` with a clean reproducible workspace), then call `{{ tool }}` in this turn with four core fields per candidate:
+Explain your independent findings plainly in visible prose (never judging from a single score or `git diff` alone: read complete post-edit source modules and upstream/downstream call chains for `mature` and code-bearing `reference` nodes, stay skeptical of special-case overfitting, weigh added complexity against mechanism value, send back noise-band gains or inexplicable untouched-slice jumps for `Experimenter` re-run confirmation, check missed/disproved nodes for verified reusable assets to salvage into `reference` or strip-and-keep via `revise`, prefer 1-round `outcome="revise"` (`next_step="work"`) with a concrete fix scope on first-review evaluated code branches that show clear target-slice mechanism signal and only miss overall due to a localized fixable bug, legacy-shell conflict, or untouched-slice noise instead of immediately wiping them with `retire`, and supply `stop_confirmation` whenever `outcome="mature"` meets `stop_conditions` with a clean reproducible workspace), then call `{{ tool }}` in this turn with four core fields per candidate:
 - `next_step`: `select_direction` (settled cleanly -> open new branch), `reflect` (pause 1 lock-free turn to reconcile missed expectations, retired premises, or repeated blind spots before acting next), `work` (fix bug/module conflict, strip failed code around a salvageable asset, or keep pushing instead of giving up), or `study` (recalibrate underlying understanding when study is shallow).
 - `outcome`: `mature` (verified trunk win, `#0` baseline, or trunk-ready speedup/foundation), `reference` (preserved settled reference anchor with workspace & `git_lineage` intact: verified reusable kernel/verifier/profiler, clean mechanism-matched complementary slice/domain win, clean runnable higher-ceiling prototype, or high-value profiling/disproof findings; never noise-band luck or broken patches), `retire` (confirmed dead end or broken run with workspace reclaimed), or `revise`.
 - `feedback`: clear, actionable guidance persisted for the Explorer (collaborative attribution on flat/regressed/retire nodes; zero hidden holdout item/answer leakage).

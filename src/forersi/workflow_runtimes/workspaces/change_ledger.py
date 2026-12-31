@@ -187,6 +187,10 @@ def collect_inherited_overlay_entries(
         if ("prompts/", resolved_prompt_dir) not in scanned_dirs:
             scanned_dirs.add(("prompts/", resolved_prompt_dir))
             scan_tree(resolved_prompt_dir, "prompts/")
+    shared_runtime_prompts = (Path(__file__).resolve().parent.parent / "prompts").resolve()
+    if ("prompts/", shared_runtime_prompts) not in scanned_dirs:
+        scanned_dirs.add(("prompts/", shared_runtime_prompts))
+        scan_tree(shared_runtime_prompts, "prompts/")
     inherited_kb_dirs: list[Path] = [
         Path(raw_dir).resolve() for raw_dir in getattr(loaded_class, "knowledge_dirs", ())
     ]
@@ -284,7 +288,9 @@ def collect_changed_git_snapshots(
 
 
 def compute_directory_overlay_ledger(
-    candidate_directory: Path, base_directory: Path | None, effective_j2_delta_bytes: int | None
+    candidate_directory: Path,
+    base_directory: Path | None,
+    effective_j2_delta_bytes: int | None = None,
 ) -> WorkspaceChangeLedger:
     """Compute symmetric `WorkspaceChangeLedger` between delta-only workflow overlays and inherited bases."""
     candidate_files = collect_workflow_files(candidate_directory)

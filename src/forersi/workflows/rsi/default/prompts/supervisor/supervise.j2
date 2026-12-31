@@ -8,7 +8,9 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% endif %}
 Supervision turn for task revision {{ revision }} (`{{ task_file }}`; woke on {{ (wake_reasons | default([])) | human_wake_reasons }}).
 - Active inner session: `{{ active_inner_session | default(none) or "none" }}` (observing candidate: `{{ ("#" ~ observing_candidate_id) if (observing_candidate_id is defined and observing_candidate_id) else "none (v0 active)" }}`).
-- Combined spend: {{ spend_telemetry | human_budget }}.
+{% if live_v0_ledger_headline is defined and live_v0_ledger_headline %}- Live inner workflow vs clean `v0` (`{{ live_inner_workflow_dir }}`): {{ live_v0_ledger_headline }}.
+{% endif %}{% if inner_exploration_map_path is defined and inner_exploration_map_path %}- Inner firsthand paths: exploration map `{{ inner_exploration_map_path }}`, live runtime checkpoint/overrides `{{ inner_checkpoint_path }}`.
+{% endif %}- Combined spend: {{ spend_telemetry | human_budget }}.
 {% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`.
 {% endif %}{% if upstream_issues_path is defined and upstream_issues_path %}- Platform bug list (`record_upstream_issue`): `{{ upstream_issues_path }}`.
 {% endif %}{% if inner_launch_defaults is defined and inner_launch_defaults %}- Inner launch flags: `{{ inner_launch_defaults.cli_flags }}`.
@@ -23,7 +25,7 @@ Workflow versions in pool:
 {% endfor %}
 
 1. If no `#0` baseline or inner session exists yet: seed `#0` (`create_workflow_candidate(..., source_workflow=...)`), optionally derive a clean cold-start `v1/` for domains needing a custom loop, pre-stage via `prepare_managed_inner_session`, launch the detached inner session with an explicit Task-layer `--workflow`, and bind it with `attach_inner_session`.
-2. Otherwise, inspect firsthand inner raw trajectories (`<inner>/runtime/harnesses/`), code under `<inner>/workspaces/`, raw `artifacts/`, `lineage.sqlite3`, and `runtime/workflow_archive/history.jsonl` FIRST:
+2. Otherwise, inspect the inner session's firsthand evidence FIRST rather than relying solely on Watchdog or worker summaries: read `explorations/exploration_map.md`, raw `artifacts/`, `runtime/workflow/checkpoint.json` (to check active live runtime overrides such as Watchdog cadence or direction-concurrency settings before authoring workflow changes so you never hardcode conflicting overrides against live state), raw trajectories under `<inner>/runtime/harnesses/`, candidate code under `<inner>/workspaces/`, `lineage.sqlite3`, and `runtime/workflow_archive/history.jsonl`:
    - If the inner session is healthy, leave it untouched and call `{{ tool }}(action="observe")`.
    - If you find a platform/runtime bug, log it via `record_upstream_issue` instead of patching around it in the workflow.
    - If a recurring cross-node workflow flaw warrants a new version, delete superseded rules first, write a clean immutable directory (`{{ create_tool }}`), verify syntax/imports, and switch cleanly via `switch_inner_workflow` with an explicit behavioral expectation (`expected_observable_delta`). Roll back to clean `v0` (`switch_inner_workflow(candidate_id="0")`) anytime evolution gets messy.

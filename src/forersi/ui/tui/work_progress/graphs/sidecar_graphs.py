@@ -1035,18 +1035,6 @@ class SidecarGraphPollCache:
             for it in items
             if it.exploration_id is not None and it.status == "queued_for_experiment"
         ]
-        units: list[str] = []
-        for ls in _list(
-            _as_map(read_json_object(tdir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"))
-            if tdir
-            else {},
-            "hardware_leases",
-        ):
-            if isinstance(ls, Mapping):
-                lid = "" if ls.get("item_id") is None else str(ls.get("item_id")).strip()
-                if lid and lid not in runs:
-                    runs.append(lid)
-                units.extend(u for u in _strs(_list(ls, "units")) if u not in units)
 
         latest = nodes[-1].review_number if nodes else (_strict_int(ckpt.get("review_number")) or 0)
         pos, snz = (
@@ -1113,9 +1101,9 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 "downstream",
                 "Monitored target session",
-                units[0] if units else _bi(zh, "实验与硬件队列", "Experiment & lease queue"),
+                _bi(zh, "实验队列", "Experiment queue"),
                 translate("Eval pipeline", lang),
-                f"{len(units)} {_bi(zh, '槽占用', 'leased')}" if units else "",
+                "",
                 "●" if runs else ("◷" if qs else "✓"),
                 q_st,
                 q_col,

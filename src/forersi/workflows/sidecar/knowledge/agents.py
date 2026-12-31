@@ -389,10 +389,23 @@ def collect_primary_node_coordinates(
     ]
     baseline = [it for it in settled if (it.exploration_id or "").strip() == BASELINE_ID]
     others = [it for it in settled if (it.exploration_id or "").strip() != BASELINE_ID]
+    if len(others) <= max_recent:
+        selected_others = others
+    else:
+        positive_quota = max(1, max_recent // 2)
+        positive_indices = [
+            idx for idx, it in enumerate(others) if it.status in ("mature", "reference")
+        ][-positive_quota:]
+        chosen_indices = set(positive_indices)
+        for idx in range(len(others) - 1, -1, -1):
+            if len(chosen_indices) >= max_recent:
+                break
+            chosen_indices.add(idx)
+        selected_others = [others[idx] for idx in sorted(chosen_indices)]
 
     primary_lines: list[str] = []
     record_lines: list[str] = []
-    for item in [*baseline, *others[-max_recent:]]:
+    for item in [*baseline, *selected_others]:
         eid = (item.exploration_id or "?").strip()
         item_dir = pool.item_directory(eid, item.name)
         coords: list[str] = []
@@ -401,7 +414,6 @@ def collect_primary_node_coordinates(
         for label, rel in (
             ("patch", "workspace.patch"),
             ("artifacts", "artifacts"),
-            ("report", "experiment_report.json"),
         ):
             p = item_dir / rel
             if p.exists():

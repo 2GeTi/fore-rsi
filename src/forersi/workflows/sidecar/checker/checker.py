@@ -37,10 +37,6 @@ from forersi.workflow_runtimes.coordinator_agent import (
     TaskSubmissionInput,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.evaluation.report import (
-    EXPERIMENT_REPORT_FILENAME,
-    ExperimentReportSubmission,
-)
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -527,7 +523,6 @@ class CheckerAgent(BaseAgent):
             )
             diff_coords = collect_candidate_diff_coordinates(pool, item, checkout)
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
-            report_json_path = item_dir / EXPERIMENT_REPORT_FILENAME
             checker_results = item.results_for_viewer("checker")
             experiment_result_lines: list[str] = []
             for rec in checker_results:
@@ -576,7 +571,6 @@ class CheckerAgent(BaseAgent):
                     "artifacts_inventory_text": (
                         ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
                     ),
-                    "experiment_report_json_path": report_json_path,
                     "claim_file_path": claim_file,
                     "prior_checker_feedback_path": prior_file,
                     "exploration_record_path": item_dir / item.exploration_record_path,
@@ -741,28 +735,18 @@ class CheckerAgent(BaseAgent):
                     raise ToolError(
                         f"Candidate #{cid} has outcome='revise'; route next_step to one of {allowed_revise_next!r}."
                     )
-            if verdict.outcome in ("mature", "reference"):
-                if not spec.is_baseline:
-                    cand_dir = pool.item_directory(cid, item.name)
-                    rep_file = cand_dir / EXPERIMENT_REPORT_FILENAME
-                    if rep_file.is_file():
-                        try:
-                            ExperimentReportSubmission.model_validate_json(
-                                rep_file.read_text(encoding="utf-8")
-                            )
-                        except (OSError, ValueError) as rep_err:
-                            raise ToolError(
-                                f"Cannot settle `#{cid}` as `{verdict.outcome}`: `{rep_file}` failed validation ({rep_err})."
-                            ) from rep_err
-                if active_req.conclusion_validator is not None:
-                    try:
-                        active_req.conclusion_validator(
-                            item,
-                            verdict.outcome,
-                            verdict.reason,
-                        )
-                    except ValueError as error:
-                        raise ToolError(str(error)) from error
+            if (
+                verdict.outcome in ("mature", "reference")
+                and active_req.conclusion_validator is not None
+            ):
+                try:
+                    active_req.conclusion_validator(
+                        item,
+                        verdict.outcome,
+                        verdict.reason,
+                    )
+                except ValueError as error:
+                    raise ToolError(str(error)) from error
             normalized_verdicts.append(verdict.model_copy(update={"exploration_item_id": cid}))
 
         rev = (
