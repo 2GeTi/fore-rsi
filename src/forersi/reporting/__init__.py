@@ -57,6 +57,7 @@ __all__ = [
     "comparison_key",
     "compute_ancestors_map",
     "evaluate_landmark_gaps",
+    "extract_unmatched_catalog_landmarks",
     "format_catalog_external_anchor_clauses",
     "format_catalog_metric_value",
     "format_catalog_unbeaten_streak",
@@ -157,7 +158,22 @@ def parse_catalog_entries(
             best_vs_target=_as_map(raw.get("best_vs_target")),
         )
         for raw in catalog
+        if "unmatched_external_landmarks" not in raw
     )
+
+
+def extract_unmatched_catalog_landmarks(
+    catalog: Sequence[Mapping[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    """Return active external landmarks from `catalog` that did not match a local metric series."""
+    out: list[Mapping[str, object]] = []
+    for raw in catalog:
+        entries = raw.get("unmatched_external_landmarks")
+        if isinstance(entries, Sequence) and not isinstance(entries, str | bytes):
+            for entry in entries:
+                if isinstance(entry, Mapping):
+                    out.append(entry)
+    return tuple(out)
 
 
 def resolve_catalog_leader_ids(

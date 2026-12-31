@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Routing small decode tensor-parallel or head-island collectives through multi-hop ring kernels pays tens of microseconds of barrier overhead, while oversubscribing cross-GPU P2P push blocks, starving batched RDMA doorbells, or running synchronous AllToAll expert dispatch stalls GPU matrix engines across dozens of layers per token step. Combining payload-routed P2P IPC collectives that cap cross-GPU non-temporal push CTAs separately from wide local cached reductions with non-cooperative single-pass dual-stream MoE overlap, immediate or warp-batched IBGDA doorbells, single-reader counter zero-fill, and tiered graph-pool lifetime management removes up to 80% of exposed multi-GPU communication time.
 
-## Motivation
+## Background and Motivation
 
 Multi-GPU LLM inference executes 60 to 120 tensor-parallel (TP), head-island, or expert-parallel (EP) communication steps inside every speculative decode cycle. Three physical bottlenecks govern communication latency and compute overlap once single-GPU kernels are tuned:
 

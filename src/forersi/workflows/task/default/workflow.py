@@ -639,7 +639,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def ensure_worker_pool_capacity(self) -> None:
         """Align `ExplorerSlot` and `Experimenter` worker coroutines with current authorized capacities."""
         self.explorers.ensure_slot_capacity(self.authorized_explorer_slots())
-        self.experiments.ensure_worker_capacity(self.authorized_experimenter_slots())
+        if self.experiments.ensure_worker_capacity(self.authorized_experimenter_slots()):
+            self.save_checkpoint()
 
     def should_stop_execution(self) -> bool:
         """Return `True` when shutdown, operator pause, or a terminal `TaskStop` has latched."""
@@ -1104,8 +1105,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         mature_conds.add(m.condition)
 
         ranked: list[tuple[tuple[int, int, int], dict[str, object]]] = []
+        unmatched_rows: list[dict[str, object]] = []
         mature_seen: dict[str, int] = {}
         for idx, entry in enumerate(catalog_rows):
+            if "unmatched_external_landmarks" in entry:
+                unmatched_rows.append(dict(entry))
+                continue
             best_val = entry.get("best_value")
             best_src = entry.get("best_source")
             if best_val is None:
@@ -1182,8 +1187,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         "exploration_map_path": str(self.exploration_map_path),
                     }
                 )
+                catalog.extend(unmatched_rows)
                 return catalog
-        return [r for _, r in ranked]
+        return [r for _, r in ranked] + unmatched_rows
 
     def active_workflow_source(self) -> str:
         """Return active workflow spec governing newly created nodes."""
@@ -1568,8 +1574,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.explorers._trim_idle_slots(self.authorized_explorer_slots())
         self.checkpoint.explorer_pool_agents = self.explorers.snapshot_agent_names()
         desired_workers = self.authorized_experimenter_slots()
-        if self.experiments._trim_unspawned_over_quota_saved_names(desired_workers):
+        trimmed = self.experiments._trim_unspawned_over_quota_saved_names(desired_workers)
+        scaled_up = self.experiments.ensure_saved_slot_names(desired_workers)
+        if trimmed or scaled_up:
             self.checkpoint.experimenter_pool_agents = list(self.experiments.saved_agent_names)
+            self.save_checkpoint()
 
     async def on_standby_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply external `TaskRevision` quota edits and trim idle saved pool seats in `standby`."""
@@ -2388,7 +2397,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "operator_intent_path": self.operator_intent_path,
             "operator_intent_exists": self.operator_intent_path.is_file(),
             "target_profile_path": self.target_profile_path,
+            "target_profile_exists": self.target_profile_path.is_file(),
             "reference_landmarks_path": self.reference_landmarks_path,
+            "reference_landmarks_exists": self.reference_landmarks_path.is_file(),
+            "knowledge_index_exists": self.knowledge_store.session_index_path.is_file(),
             "eval_directory": self.eval_directory,
             "eval_workers_directory": self.experiments.eval_workers_root(),
             "network_reachability": (

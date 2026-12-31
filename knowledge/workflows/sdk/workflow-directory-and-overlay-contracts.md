@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Structuring every candidate workflow directory as a self-contained Python package with block-inherited Jinja2 templates and `TaskDefaultWorkflow` hook overrides guarantees identical behavior across standalone CLI launches and live `WorkflowOverlay` hot-switches. Separating `WorkflowValidationError` submission rejections from unhandled runtime defects preserves sub-millisecond automatic rollback without interrupting active inner experiments.
 
-## Motivation
+## Background and Motivation
 
 At the Workflow layer (`--workflow rsi-default`), an outer optimization loop evolves a candidate workflow directory under an isolated workspace while an inner Task-layer session runs multi-minute experiments. Two packaging mistakes routinely break outer-loop evolution.
 

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Warm process reuse and in-process hot reloads cut evaluation startup latency by 5x to 10x, yet unguarded hot swaps silently corrupt scores through stale caches, leaked instrumentation wrappers, mutated process flags, or untested cold-only code paths. Pairing sub-second binding-radius classification with explicit multi-endpoint flush receipts, dual-state numerical checks, output workload conservation, and cumulative baseline diff audits makes warm-reused runs causally indistinguishable from cold restarts.
 
-## Motivation
+## Background and Motivation
 
 Evaluating candidates on stateful long-lived systems (such as distributed inference clusters, database engines, JIT compilers, or large training workers) faces a sharp tension between turnaround speed and causal cleanliness.
 

@@ -49,6 +49,7 @@ __all__ = [
     "comparison_key",
     "compute_ancestors_map",
     "evaluate_landmark_gaps",
+    "find_unmatched_active_landmarks",
     "format_improvement_percent",
     "format_landmark_number",
     "group_measurements",
@@ -528,6 +529,29 @@ def match_active_landmarks_for_key(
         landmark
         for landmark in _match_landmarks_for_key(key, landmarks)
         if not landmark.falsified_by_checker
+        and (
+            landmark.kind not in ("oss_floor", "official_reference")
+            or landmark.reproducible_in_env is not False
+        )
+    )
+
+
+def find_unmatched_active_landmarks(
+    keys: Sequence[ComparisonKey],
+    landmarks: Sequence[ReferenceLandmark],
+) -> tuple[ReferenceLandmark, ...]:
+    """Return active external landmarks not matched by any comparison series in `keys`."""
+    if not landmarks:
+        return ()
+    matched_ids: set[int] = set()
+    for key in keys:
+        for landmark in match_active_landmarks_for_key(key, landmarks):
+            matched_ids.add(id(landmark))
+    return tuple(
+        landmark
+        for landmark in landmarks
+        if id(landmark) not in matched_ids
+        and not landmark.falsified_by_checker
         and (
             landmark.kind not in ("oss_floor", "official_reference")
             or landmark.reproducible_in_env is not False

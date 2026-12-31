@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Fixed-shape speculative draft trees waste verification compute on low-probability branches when context is deterministic and overflow both Tensor-Core ridge budgets and sparse-MoE unique-expert HBM reads as active batch size $B$ rises. Ranking candidate tree nodes by cumulative path confidence, tapering verification width $W^\star(B)$ dynamically against both GEMM ridge tokens and MoE unique-expert touch amplification, coordinating lockstep DP/EP fallback across ranks, and running multi-branch residual rejection on device maximize net output tokens per second without altering target distributions.
 
-## Motivation
+## Background and Motivation
 
 Single-chain speculative drafting (1 candidate token per depth $d \in \{1, \dots, K\}$) aborts the entire suffix whenever step 1 misses a nearly tied lexical fork. Tree-structured drafting (SpecInfer [2], Medusa [3], and EAGLE-2 [1]) branches across top-$k$ alternatives at uncertain positions and packs the pruned tree of $W$ candidate nodes into one target forward pass using a packed causal tree attention mask [5].
 

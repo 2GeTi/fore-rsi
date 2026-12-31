@@ -11,6 +11,7 @@ from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
     format_synthesis_cadence_summary,
     is_multi_parent_synthesis,
     is_unprobed_draft_retirement,
+    resolve_top_level_root_map,
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
@@ -87,6 +88,7 @@ __all__ = [
     "parse_exploration_record",
     "record_markdown",
     "resolve_item_knowledge_refs",
+    "resolve_top_level_root_map",
     "summarize_evaluation_turnaround_telemetry",
     "summarize_execution_efficiency",
     "summarize_synthesis_cadence",

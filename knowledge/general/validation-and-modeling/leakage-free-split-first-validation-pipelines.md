@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Fitting scalers, imputers, target encoders, or feature selectors on the full dataset before splitting leaks validation labels and test distributions into training, manufacturing high validation accuracy even on pure random noise. Partitioning data first by causal entity groups or purged temporal horizons and fitting every learned transform strictly inside each training fold aligns offline validation scores with real out-of-sample deployment.
 
-## Motivation
+## Background and Motivation
 
 Data leakage is the single most common cause of irreproducible machine learning and quantitative modeling results. Kapoor and Narayanan [1] surveyed hundreds of published applied ML papers across 17 scientific fields and documented widespread validation inflation caused by running feature selection, oversampling, normalization, or temporal windowing across the combined dataset before train-test splitting [4].
 

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Programmatic explanatory animations degenerate into bare monochrome wireframes or garish neon collisions whenever authors bind geometric primitives to uncoordinated keyframes, linear zoom ramps, simultaneous equation cross-fades, and unverified label coordinates. Driving visual layers from a single analytical state kernel with multi-shade tonal fills, critically damped logarithmic camera staging, three-phase arc-lifted formula morphing, and bounding-box collision checks produces readable, visually rich frames across desktop and mobile viewports.
 
-## Motivation
+## Background and Motivation
 
 Code-driven animation engines such as Manim [1, 2], Motion Canvas [3], and React with Remotion [4] decouple vector geometry from manual timeline dragging, yet LLM-authored and first-draft programmatic videos routinely fail on four perceptual and spatial bottlenecks:
 

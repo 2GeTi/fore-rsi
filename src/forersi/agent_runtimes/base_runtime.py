@@ -269,6 +269,7 @@ class AgentRuntime(ABC):
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
         )
         self.skill_directories: tuple[Path, ...] = ()
+        self.extra_env_overrides: dict[str, str | None] = {}
         self.terminal_id: str | None = None
         self.agent_config = agent_config
         self.live_model_selection: tuple[str, str | None] | None = None
@@ -1400,13 +1401,16 @@ class AgentRuntime(ABC):
         ).mode
 
     def member_session_key_overrides(self) -> dict[str, str | None]:
-        """Return environment and slot-home overrides enforcing this member's session auth mode."""
-        return session_key_launch_overrides(
+        """Return environment and slot-home overrides enforcing this member's session auth and policy."""
+        overrides = session_key_launch_overrides(
             self.harness_name,
             self.workflow_directory,
             entry=self.resolve_member_api_key_entry(),
             auth_mode=self.session_auth_mode(),
         )
+        if self.extra_env_overrides:
+            return {**overrides, **self.extra_env_overrides}
+        return overrides
 
     async def _prepare_member_oauth_lease_and_quotas(self) -> None:
         """Schedule non-blocking quota probes and bind this member seat's OAuth lease off-loop.

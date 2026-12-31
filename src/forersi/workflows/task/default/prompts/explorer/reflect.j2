@@ -7,18 +7,17 @@ Reflection step (`REFLECT`, lock-free; task charter: `{{ operator_intent_path }}
 {% if active_item is defined and active_item %}{% if active_item.direction_committed %}- Active committed branch preserved across `REFLECT <-> WORK`: `#{{ active_item.exploration_id }}` ({{ active_item.name }}, workspace `{{ active_workspace_path or active_item.code_workspace_path }}`).
 {% else %}- Active pre-commit node `#{{ active_item.exploration_id }}` (`status={{ active_item.status }}`, workspace `{{ active_workspace_path or active_item.code_workspace_path }}`).
 {% endif %}{% endif %}{% if feedback is defined and feedback %}- Trigger / Checker feedback: {{ feedback }}
-{% endif %}- Global exploration map: `{{ exploration_map_path }}` | Knowledge store: `{{ knowledge_store.directory }}`.
-{% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
-{% endif %}
-
-`REFLECT` is a single-pass cognitive turn, NEVER a waiting room: never call `schedule` timers to idle-poll teammates or wait for another node to finish (every timer wakeup burns a full LLM turn; true `$0` passive waits exist only in `AWAIT_EXPERIMENT` and `BLIND_CHECK`).
-
+{% endif %}- Global exploration map: `{{ exploration_map_path }}`{% if knowledge_index_exists | default(false) %} | Knowledge index: `{{ knowledge_store.directory }}/index.md`{% endif %}.
+{% if lineage_concentration is defined and lineage_concentration %}- Lineage concentration: {{ lineage_concentration }}.
+{% endif %}{% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
+{% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores vs `#0` and landmarks: {{ comparison_catalog | human_catalog }}.
+{% endif %}{% include "principles/periodic_principles_refresh.j2" %}
 Pause briefly before coding or pitching the next branch (do not edit workspace files in this step):
-1. Compare what actually happened against what you originally expected by inspecting actual raw outputs, failed examples, and profiles under `explorations/<id>/artifacts/` (not just headline metrics): which assumption turned out false, incomplete, or untested before you committed to the branch?
-2. Distill what concrete shift in understanding or verification habit you will apply next (if you disproved a `knowledge/` card or uncovered a trap a teammate is about to hit, notify `knowledge/knowledge-1` or that teammate directly via `send_team_message(scope="member", ...)` right now).
-3. Call `complete_reflection(summary=..., next_step=...)` with a concise plain-language takeaway:
-{% if active_item is defined and active_item and active_item.direction_committed %}   - `next_step="work"`: return to `#{{ active_item.exploration_id }}` with a clear structural fix or submit it to `BLIND_CHECK`.
-   - `next_step="study"`: step into lock-free `STUDY` first to verify missing underlying principles or inspect primary sources.
-{% else %}   - `next_step="select_direction"`: move to `SELECT_DIRECTION` with updated judgment.
-   - `next_step="study"`: step into lock-free `STUDY` first to ground key assumptions before pitching the next direction.
+1. Reconcile reality against expectation from raw `artifacts/`, failed cases, and profiles (not just headline scores): which assumption proved false, incomplete, or untested?
+2. Diagnose repeated stalls constructively: if recent attempts or sibling branches keep failing to move the frontier while real headroom remains, step back from local tuning and ask whether the shared representation, formulation, or legacy trunk hit a ceiling. Do not retreat after retirements into pitching defensive "disproof" branches; use what failed to identify a genuinely constructive alternative path or deeper three-source `STUDY` angle.
+3. Choose the structural shift you will apply next (message `knowledge/knowledge-1` or an affected teammate via `send_team_message(scope="member", ...)` right now if you disproved a card or uncovered a shared trap), then call `complete_reflection(summary=..., next_step=...)`:
+{% if active_item is defined and active_item and active_item.direction_committed %}   - `next_step="work"`: return to `#{{ active_item.exploration_id }}` with a clear structural fix or settle it via `submit_for_check` if the branch mechanism is disproved.
+   - `next_step="study"`: enter lock-free `STUDY` first to survey alternative approaches, community discussions, and primary specs before pivoting or fixing.
+{% else %}   - `next_step="select_direction"`: move to `SELECT_DIRECTION` with updated judgment (preferring a distinct paradigm or clean-slate root when the current trunk is stalled or crowded).
+   - `next_step="study"`: enter lock-free `STUDY` first to survey multiple independent implementations, community discussions, and primary specs before pitching the next direction.
 {% endif %}

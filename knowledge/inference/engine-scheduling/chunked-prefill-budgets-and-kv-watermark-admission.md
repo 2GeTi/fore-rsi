@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Running newly arrived long prompts as monolithic prefill batches stalls active decode users for hundreds of milliseconds, while admitting new requests whenever a single KV page is free triggers mid-generation eviction storms and launching partial disaggregated prefill waves fragments full-bucket throughput. Piggybacking SLO-calibrated prefill chunks behind forward KV headroom watermarks and deferring partial disaggregated batches strictly while prior GPU waves remain in flight deliver smooth TPOT and high matrix-engine saturation with zero tail starvation.
 
-## Motivation
+## Background and Motivation
 
 Continuous-batching and disaggregated schedulers [1, 2, 3] face three coupled admission and batch-sizing pathologies under bursty traffic:
 

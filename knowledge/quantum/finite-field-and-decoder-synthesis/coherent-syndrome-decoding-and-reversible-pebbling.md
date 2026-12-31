@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Coherent reversible syndrome decoders for Decoded Quantum Interferometry (`DQI`) must uncompute error-locator polynomials and restore all $n$ input syndrome registers under steep $Q^\alpha \cdot C_{\text{gate}}$ spacetime costs and strict exact-decoding error bounds. Combining branchless shared-update Berlekamp-Massey or multi-step $t$-block transfer folding, descending key-equation high-syndrome zeroing to reclaim clean internal workspace wires without zero-pivot branches, and irreducible quadratic extension-field ($\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$) projective Chinese-Remainder evaluation eliminates both ancilla bloat and base-field root-collision failures.
 
-## Motivation
+## Background and Motivation
 
 In Decoded Quantum Interferometry (`DQI` [1, 2]), solving max-LINSAT or Optimal Polynomial Intersection reduces coherently to decoding up to $\ell = \lfloor n / 2 \rfloor$ errors from $n$ quantum syndrome registers $|S_0 \dots S_{n-1}\rangle$ over $\mathbb{F}_{2^b}$ so that error-value phase parities cancel quantum interference junk while returning $|S_0 \dots S_{n-1}\rangle$ intact and all scratch ancillae to $|0\rangle$. Direct reversible translations of classical Reed-Solomon decoders hit three structural cliffs:
 

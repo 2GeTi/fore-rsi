@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Advancing recurrent linear-attention states token by token during prefill underutilizes GPU matrix engines by over 20x, while snapshotting recurrent state matrices at every prefix token or materializing full per-step speculative states exhausts HBM capacity and bandwidth. Factoring prefill blocks through chunkwise WY matrix products, pairing three-term BF16 Ozaki residual contractions with native IEEE FP32 closed-form coupling and compact rank-1 post-verification commits during speculative decode, and checkpointing prefix states at strided radix boundaries scale hybrid serving across hardware architectures without state OOMs or long-horizon numerical drift.
 
-## Motivation
+## Background and Motivation
 
 Hybrid language models (Qwen3-Next, GLM-5, Kimi Linear, Jamba, Bamba, Minimax-01) interleave 1 full softmax or Multi-head Latent Attention (MLA) layer with 3 to 7 linear-attention or gated delta-rule recurrent layers [1, 2, 3]. During decode, recurrent layers update a fixed per-head state $S_t \in \mathbb{R}^{d_k \times d_v}$ (2 to 8 MiB per layer across heads) in $O(1)$ HBM reads rather than scanning $L_{\text{ctx}}$ KV tokens.
 

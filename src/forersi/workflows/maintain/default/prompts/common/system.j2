@@ -12,7 +12,7 @@ In this `forersi-maintain` Layer-3 session, roles maintain ForeRSI's core runtim
 {% if (role_name | default("")) != "Checker" %}Key paths on disk:
 - Session briefs: `{{ session_directory }}/` (`operator_intent.md`, `upstream_issues.md`).
 - Isolated candidate worktrees: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
-{% endif %}Run commands non-interactively without pop-up questionnaire tools. Pair plain-language causal reasoning in the same turn with your next tool call.
+{% endif %}Run commands non-interactively without pop-up questionnaire tools.
 
 {% include "principles/core_principles.j2" %}
 {% if reference_sessions is defined and reference_sessions %}

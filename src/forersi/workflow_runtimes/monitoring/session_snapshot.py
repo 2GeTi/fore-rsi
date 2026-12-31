@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
 import subprocess
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -43,6 +44,10 @@ from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import is_foreign_os_path, read_session_workflow_record
 from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.evaluation.metrics import (
+    ComparisonKey,
+    match_active_landmarks_for_key,
+)
 from forersi.workflow_runtimes.evaluation.report import (
     PRIVATE_EVAL_CONTAINER_NAME,
     resolve_existing_private_eval_directory,
@@ -57,6 +62,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     database_commit_token,
     is_unprobed_draft_retirement,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
 if TYPE_CHECKING:
@@ -86,6 +92,7 @@ __all__ = [
     "read_pool_items_safe",
     "resolve_cache_subdirs",
     "resolve_monitored_session_target",
+    "summarize_external_landmarks",
     "write_workflow_telemetry_summary",
 ]
 
@@ -133,6 +140,7 @@ class MemberSnapshot:
     model: str = ""
     effort: str = ""
     subworkflow: str = ""
+    harness: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +182,7 @@ class SessionSnapshot:
     active_workflow_dir: str | None = None
     active_workflow_error: str | None = None
     pool_read_error: str = ""
+    external_landmark_lines: tuple[str, ...] = ()
 
     @property
     def total_items(self) -> int:
@@ -416,6 +425,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
                 model=str(row.get("model") or "").strip(),
                 effort=str(row.get("effort") or "").strip(),
                 subworkflow=str(row.get("subworkflow") or "").strip(),
+                harness=str(row.get("harness") or "").strip(),
             )
         )
 
@@ -443,6 +453,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         and it.status in SETTLED_EXPLORATION_STATUSES
         and not is_unprobed_draft_retirement(it)
     )
+    landmark_lines, _ = summarize_external_landmarks(resolved, items=items)
     return SessionSnapshot(
         session_directory=resolved,
         session_name=resolved.name,
@@ -465,6 +476,190 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         active_workflow_dir=active_wf_dir,
         active_workflow_error=active_wf_err,
         pool_read_error=pool_error,
+        external_landmark_lines=landmark_lines,
+    )
+
+
+def summarize_external_landmarks(
+    session_directory: Path,
+    *,
+    items: Sequence[ExplorationItem] | None = None,
+) -> tuple[tuple[str, ...], bool]:
+    """Summarize active external landmarks (including unmatched axes) and whether any remain unbeaten."""
+    resolved = session_directory.expanduser().resolve()
+    active_landmarks = [
+        lm for lm in read_reference_landmarks(resolved) if not lm.falsified_by_checker
+    ]
+    if not active_landmarks:
+        return (), False
+
+    resolved_items = list(items) if items is not None else read_pool_items_safe(resolved)
+    best_by_key: dict[ComparisonKey, float] = {}
+    for item in resolved_items:
+        eid = (item.exploration_id or "").strip()
+        if eid != BASELINE_ID and item.status not in ("mature", "reference"):
+            continue
+        for meas in item.measurements:
+            if (
+                meas.status not in ("valid", "reference")
+                or meas.value is None
+                or not math.isfinite(meas.value)
+            ):
+                continue
+            key: ComparisonKey = (meas.condition, meas.metric, meas.unit, meas.direction)
+            val = float(meas.value)
+            prev = best_by_key.get(key)
+            if prev is None or (val > prev if meas.direction == "higher" else val < prev):
+                best_by_key[key] = val
+
+    kind_priority = {
+        "leaderboard_target": 0,
+        "paper_sota": 1,
+        "oss_floor": 2,
+        "theoretical_bound": 3,
+        "official_reference": 4,
+    }
+    scored_entries: list[tuple[tuple[int, int, int], str]] = []
+    has_unbeaten = False
+    for idx, lm in enumerate(active_landmarks):
+        axis = (
+            f"{lm.condition}/{lm.metric}"
+            if lm.condition and lm.metric
+            else (lm.metric or lm.condition or "metric")
+        )
+        unit_suffix = f" {lm.unit}" if lm.unit else ""
+        dir_part = f", {lm.direction}" if lm.direction else ""
+        matched_keys = [
+            key for key in best_by_key if lm in match_active_landmarks_for_key(key, (lm,))
+        ]
+        kp = kind_priority.get(lm.kind, 3)
+        if matched_keys:
+            direction = lm.direction or matched_keys[0][3]
+            best_val = (
+                max(best_by_key[k] for k in matched_keys)
+                if direction == "higher"
+                else min(best_by_key[k] for k in matched_keys)
+            )
+            beaten = (best_val >= lm.value) if direction == "higher" else (best_val <= lm.value)
+            if not beaten:
+                has_unbeaten = True
+            scored_entries.append(
+                (
+                    (1 if beaten else 0, kp, idx),
+                    f"{lm.label}={lm.value:g}{unit_suffix} ({axis}{dir_part}, {lm.kind}; "
+                    f"best={best_val:g}, {'beaten' if beaten else 'unbeaten'})",
+                )
+            )
+        else:
+            has_unbeaten = True
+            scored_entries.append(
+                (
+                    (0, kp, idx),
+                    f"{lm.label}={lm.value:g}{unit_suffix} ({axis}{dir_part}, {lm.kind}; unmatched)",
+                )
+            )
+    scored_entries.sort(key=lambda pair: pair[0])
+    return tuple(text for _, text in scored_entries), has_unbeaten
+
+
+def _top_level_root_id(
+    node_id: str,
+    parent_map: Mapping[str, tuple[str, ...]],
+) -> str:
+    """Resolve the top-level non-baseline root branch ancestor for `node_id`."""
+    cur = node_id
+    seen: set[str] = {cur}
+    while True:
+        parents = [p for p in parent_map.get(cur, ()) if p and p != BASELINE_ID]
+        if not parents:
+            return cur
+        nxt = parents[0]
+        if nxt in seen or nxt not in parent_map:
+            return cur
+        seen.add(nxt)
+        cur = nxt
+
+
+def _format_lineage_summary(nodes: Sequence[NodeSnapshot]) -> str:
+    """Render a compact single-line root-lineage concentration summary for non-baseline nodes."""
+    non_baseline = [
+        n
+        for n in nodes
+        if n.exploration_id != BASELINE_ID
+        and n.status != "rejected"
+        and not (n.status == "selecting" and not n.parent_ids)
+    ]
+    if not non_baseline:
+        return ""
+    parent_map = {n.exploration_id: n.parent_ids for n in nodes if n.status != "rejected"}
+    roots_by_id = {
+        n.exploration_id: _top_level_root_id(n.exploration_id, parent_map) for n in non_baseline
+    }
+
+    last_new_root_idx: int | None = None
+    for idx, node in enumerate(non_baseline):
+        if roots_by_id[node.exploration_id] == node.exploration_id:
+            last_new_root_idx = idx
+    since_last_root = (
+        len(non_baseline) - 1 - last_new_root_idx
+        if last_new_root_idx is not None
+        else len(non_baseline)
+    )
+
+    parts: list[str] = []
+    active = [n for n in non_baseline if n.status not in SETTLED_EXPLORATION_STATUSES]
+    if active:
+        active_counts = Counter(roots_by_id[n.exploration_id] for n in active)
+        top_root, top_count = active_counts.most_common(1)[0]
+        root_word = "root" if len(active_counts) == 1 else "roots"
+        parts.append(
+            f"active={top_count}/{len(active)} on root #{top_root} ({len(active_counts)} {root_word})"
+        )
+    recent_settled = [n for n in non_baseline if n.status in SETTLED_EXPLORATION_STATUSES][-10:]
+    if recent_settled:
+        settled_counts = Counter(roots_by_id[n.exploration_id] for n in recent_settled)
+        top_root, top_count = settled_counts.most_common(1)[0]
+        root_word = "root" if len(settled_counts) == 1 else "roots"
+        parts.append(
+            f"recent_settled={top_count}/{len(recent_settled)} on root #{top_root} "
+            f"({len(settled_counts)} {root_word})"
+        )
+    parts.append(f"nodes_since_last_new_root={since_last_root}")
+    return "Lineage: " + ", ".join(parts) + "."
+
+
+def _format_model_families_summary(members: Sequence[MemberSnapshot]) -> str:
+    """Render active builder vs Checker model families so Watchdog spots same-family fallback immediately."""
+    live = [m for m in members if m.state != "retired"]
+    builder_roles = ("Explorer", "Supervisor", "Maintainer")
+    builders = [m for m in live if m.role in builder_roles]
+    checkers = [m for m in live if m.role == "Checker"]
+    if not builders or not checkers:
+        return ""
+    from forersi.workflow_runtimes.agent_scheduler import infer_model_family
+
+    builder_label = "/".join(dict.fromkeys(m.role for m in builders))
+    builder_fams = sorted(
+        {
+            fam
+            for m in builders
+            if (fam := infer_model_family(m.harness, m.model)) and fam != "unknown"
+        }
+    )
+    checker_fams = sorted(
+        {
+            fam
+            for m in checkers
+            if (fam := infer_model_family(m.harness, m.model)) and fam != "unknown"
+        }
+    )
+    if not builder_fams or not checker_fams:
+        return ""
+    overlap = sorted(set(builder_fams) & set(checker_fams))
+    status = f"same-family overlap: {', '.join(overlap)}" if overlap else "cross-family"
+    return (
+        f"Model families: {builder_label}={','.join(builder_fams)}, "
+        f"Checker={','.join(checker_fams)} ({status})."
     )
 
 
@@ -491,6 +686,12 @@ def format_session_snapshot(
             f"Spend: {format_usd(total.cost_usd)} ({format_token_count(total.total_tokens)} tok, "
             f"active={round(snapshot.usage.active_seconds or 0.0)}s)."
         )
+    if lineage_line := _format_lineage_summary(snapshot.nodes):
+        lines.append(lineage_line)
+    if snapshot.external_landmark_lines:
+        lines.append("External landmarks: " + "; ".join(snapshot.external_landmark_lines[:8]) + ".")
+    if fam_line := _format_model_families_summary(snapshot.members):
+        lines.append(fam_line)
     if snapshot.pool_read_error:
         lines.append(f"SQLite pool warning: {snapshot.pool_read_error}")
     if snapshot.eval_workers_dir is not None:
@@ -527,8 +728,7 @@ def format_session_snapshot(
                     if text_view is not None and text_view.is_file():
                         text_stats = format_transcript_file_stats(text_view)
                         tx_clause = (
-                            f" text=`{text_view}` {text_stats} "
-                            f"full=`{full_raw}` {full_stats}"
+                            f" text=`{text_view}` {text_stats} full=`{full_raw}` {full_stats}"
                         )
                     else:
                         tx_clause = f" transcript=`{full_raw}` {full_stats}"

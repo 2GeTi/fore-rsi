@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Forcing a rigid two-pass `screen` then `full` evaluation funnel wastes scarce hardware whenever environment startup is expensive or the screen consumes more than half of a full sweep, while FIFO queue dispatch breaks resident warm clusters and runs degraded candidates to bitter completion. Choosing between two-pass ladders and single-pass progressive early-stopping sweeps from measured startup-to-sweep ratios, combined with off-device preflight bouncing and hot-affinity batch ordering, maximizes verified candidates per hardware hour.
 
-## Motivation
+## Background and Motivation
 
 Multi-agent optimization teams depend on an evaluation funnel to filter weak hypotheses quickly before spending full benchmark time on strong winners. Yet copying a default two-stage `screen -> full` template blindly across domains often backfires.
 

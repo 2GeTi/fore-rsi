@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Mastering an unfamiliar engineering or scientific domain requires building conservation-law mental shelves from official specifications first, abstracting bottlenecks into cross-disciplinary mathematical isomorphisms, and testing comprehension with high-severity sub-15-second probes. Triggering non-blocking external scouting whenever a dominant bottleneck lacks primary source coverage prevents local parameter grinding while respecting compute budgets.
 
-## Motivation
+## Background and Motivation
 
 Engineers and autonomous research agents frequently stall on unfamiliar domains for two opposite reasons. The first failure mode is closed-door trial and error: an execution worker reads one local diff hunk or error trace, guesses tweaks from pretraining memory, and spends ten iterations tuning peripheral constants while a 50% primary bottleneck remains untouched. Brendan Gregg [4] calls this the Streetlight Anti-Method, where investigators probe only familiar surface metrics instead of checking physical resource utilization and saturation systematically.
 

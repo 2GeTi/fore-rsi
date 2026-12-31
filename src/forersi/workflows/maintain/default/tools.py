@@ -44,9 +44,11 @@ from .worktree import (
     enforce_worktree_cleanliness,
     provision_candidate_git_worktree,
     prune_upstream_issue_lines,
+    remote_git_push_policy_env,
     require_maintenance_candidate_item,
     resolve_git_repository_root,
     slugify_candidate_name,
+    sync_remote_git_push_policy,
 )
 
 if TYPE_CHECKING:
@@ -149,6 +151,10 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         if allow_remote_pr_actions is not None:
             workflow.checkpoint.allow_remote_pr_actions = bool(allow_remote_pr_actions)
             workflow.save_checkpoint()
+        sync_remote_git_push_policy(
+            workflow.session_directory,
+            allow_remote_pr_actions=workflow.checkpoint.allow_remote_pr_actions,
+        )
         return {**result, "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions}
 
     async def authorize_remote_pr_actions(
@@ -157,6 +163,10 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         """Explicitly grant or revoke permission to run `git push` or GitHub PR mutations."""
         workflow.checkpoint.allow_remote_pr_actions = bool(authorized)
         workflow.save_checkpoint()
+        sync_remote_git_push_policy(
+            workflow.session_directory,
+            allow_remote_pr_actions=workflow.checkpoint.allow_remote_pr_actions,
+        )
         interpreted = (
             "User explicitly authorized remote Git push / GitHub PR actions."
             if authorized
@@ -206,6 +216,12 @@ class MaintainerAgent(BaseAgent):
             register_agent_tool(prune_upstream_issue, maintainer=self),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
+        self.agent_runtime.extra_env_overrides.update(
+            remote_git_push_policy_env(
+                workflow.session_directory,
+                allow_remote_pr_actions=workflow.checkpoint.allow_remote_pr_actions,
+            )
+        )
         self.refresh_system_prompt()
 
     def active_usage_node_ids(self) -> tuple[str, ...]:

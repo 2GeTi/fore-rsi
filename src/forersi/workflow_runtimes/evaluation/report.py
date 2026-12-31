@@ -125,11 +125,21 @@ class ExperimentResultRecord(BaseModel):
     )
     summary: str = Field(
         default="",
-        description="Objective factual observation, including early-stop reason if stopped early.",
+        description=(
+            "One short factual sentence summarizing this run (put detailed breakdowns in "
+            "`artifacts`), including early-stop reason if stopped early."
+        ),
     )
     elapsed_seconds: NonNegativeSeconds | None = Field(
         default=None,
         description="Optional measured wall-clock runtime in seconds.",
+    )
+    early_stopped: bool = Field(
+        default=False,
+        description=(
+            "Set `True` whenever this run was stopped early or aborted before completing the full "
+            "evaluation protocol so partial metrics record as `reference` rather than canonical `valid`."
+        ),
     )
     hidden_detail_paths: list[RequiredText] = Field(
         default_factory=list,
@@ -326,7 +336,8 @@ def format_explorer_result_block(record: ExperimentResultRecord) -> str:
     safe = record.for_viewer("explorer")
     all_checks_ok = all(safe.checks.values()) if safe.checks else True
     fallback_msg = "Evaluation completed." if all_checks_ok else "Evaluation checks failed."
-    lines = [f"[{safe.label}] {safe.summary.strip() or fallback_msg}"]
+    tag = f"[{safe.label} | early_stopped]" if safe.early_stopped else f"[{safe.label}]"
+    lines = [f"{tag} {safe.summary.strip() or fallback_msg}"]
     if safe.metrics:
         lines.append("- Metrics: " + ", ".join(f"{k}={v:g}" for k, v in safe.metrics.items()))
     if safe.checks:

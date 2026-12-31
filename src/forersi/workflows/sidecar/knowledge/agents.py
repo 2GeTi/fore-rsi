@@ -387,7 +387,8 @@ def collect_primary_node_coordinates(
                     conc = conc[:277].rstrip() + "..."
                 verdict_clause = f"; verified Checker conclusion: {conc}"
             disproof_clause = (
-                "; DISPROVED KNOWLEDGE CARD(S) TO REPAIR IN PLACE: "
+                "; author claimed disproved knowledge card(s) (verify firsthand in raw code and "
+                "artifacts before narrowing or repairing): "
                 + ", ".join(f"`{path}`" for path in disproved_cards)
                 if disproved_cards
                 else ""

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_item_execution_efficiency,
     format_seconds,
     format_synthesis_cadence_summary,
+    resolve_top_level_root_map,
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import resolve_exploration_cadence_policy
@@ -55,6 +56,7 @@ from . import (
     CatalogMetricEntry,
     compact_report_cell,
     compute_ancestors_map,
+    extract_unmatched_catalog_landmarks,
     format_catalog_external_anchor_clauses,
     format_catalog_metric_value,
     format_catalog_unbeaten_streak,
@@ -169,7 +171,9 @@ def write_exploration_map(
         else f"Exploration cadence policy: {cadence.format_summary(is_zh=False)}"
     )
 
-    catalog = parse_catalog_entries(pool.comparison_catalog())
+    raw_catalog = pool.comparison_catalog()
+    catalog = parse_catalog_entries(raw_catalog)
+    unmatched_landmarks = extract_unmatched_catalog_landmarks(raw_catalog)
     valid_leaders, ref_leaders = resolve_catalog_leader_ids(catalog)
     all_leaders = valid_leaders | ref_leaders
     ancestors = compute_ancestors_map(resolved)
@@ -239,7 +243,14 @@ def write_exploration_map(
             is_zh,
         )
         lines.extend(_render_hot_index(resolved, by_id, directory, is_zh))
-        lines.extend(_render_catalog(catalog, profile.catalog_limit, is_zh))
+        lines.extend(
+            _render_catalog(
+                catalog,
+                profile.catalog_limit,
+                is_zh,
+                unmatched_landmarks=unmatched_landmarks,
+            )
+        )
         if profile.causal_table_limit > 0:
             lines.extend(
                 _render_causal_table(
@@ -457,6 +468,68 @@ def _render_header(
     return lines
 
 
+def _format_lineage_diversity_line(
+    items: Sequence[ExplorationItem],
+    by_id: dict[str, ExplorationItem],
+    *,
+    is_zh: bool,
+) -> str | None:
+    """Summarize active and settled node counts per top-level root above unabsorbed stepping stones."""
+    root_map = resolve_top_level_root_map(items)
+    if not root_map:
+        return None
+    buckets: dict[str, list[int]] = {}
+    rooted_sequence: list[str] = []
+    for it in items:
+        eid = it.exploration_id
+        if not eid or eid not in root_map:
+            continue
+        rid = root_map[eid]
+        rooted_sequence.append(eid)
+        counts = buckets.setdefault(rid, [0, 0, 0, 0])
+        if it.status in ACTIVE_EXPLORATION_STATUSES:
+            counts[0] += 1
+        elif it.status == "mature":
+            counts[1] += 1
+        elif it.status == "reference":
+            counts[2] += 1
+        elif it.status == "retired":
+            counts[3] += 1
+    if not buckets:
+        return None
+    last_new_idx = max(
+        (idx for idx, eid in enumerate(rooted_sequence) if root_map.get(eid) == eid),
+        default=len(rooted_sequence) - 1,
+    )
+    since_new = max(0, len(rooted_sequence) - 1 - last_new_idx)
+    ranked = sorted(
+        buckets.items(),
+        key=lambda kv: (
+            -kv[1][0],
+            -(kv[1][1] + kv[1][2]),
+            -sum(kv[1]),
+            int(kv[0]) if kv[0].isdigit() else 10**9,
+            kv[0],
+        ),
+    )
+    parts: list[str] = []
+    for rid, (act, mat, ref, ret) in ranked[:6]:
+        r_item = by_id.get(rid)
+        r_name = compact_report_cell(r_item.name, max_chars=24) if r_item else ""
+        tag = f"`#{rid}` ({r_name})" if r_name else f"`#{rid}`"
+        if is_zh:
+            parts.append(f"{tag}: 在途 {act} / 成熟 {mat} / 参考 {ref} / 淘汰 {ret}")
+        else:
+            parts.append(f"{tag}: {act} active / {mat} mature / {ref} ref / {ret} retired")
+    if len(ranked) > 6:
+        om = len(ranked) - 6
+        parts.append(f"其余 {om} 条顶层分支" if is_zh else f"+{om} more root(s)")
+    sep = "；" if is_zh else "; "
+    if is_zh:
+        return f"- 谱系多样性（共 {len(ranked)} 条顶层分支，距上次新开顶层分支已过 {since_new} 个节点）：{sep.join(parts)}"
+    return f"- Lineage diversity ({len(ranked)} top-level roots, {since_new} nodes since last new root): {sep.join(parts)}"
+
+
 def _render_hot_index(
     items: Sequence[ExplorationItem],
     by_id: dict[str, ExplorationItem],
@@ -473,6 +546,8 @@ def _render_hot_index(
             if is_zh
             else f"- Top unclosed bottleneck (`{profile_rel}`): {top_sink}"
         )
+    if lineage_line := _format_lineage_diversity_line(items, by_id, is_zh=is_zh):
+        rows.append(lineage_line)
     unabs = find_unabsorbed_adoptable_nodes(items)
     if unabs.has_any:
         bits = [
@@ -499,8 +574,14 @@ def _render_hot_index(
     return (["## 当前要点" if is_zh else "## Current Snapshot", "", *rows, ""]) if rows else []
 
 
-def _render_catalog(entries: Sequence[CatalogMetricEntry], limit: int, is_zh: bool) -> list[str]:
-    if not entries:
+def _render_catalog(
+    entries: Sequence[CatalogMetricEntry],
+    limit: int,
+    is_zh: bool,
+    *,
+    unmatched_landmarks: Sequence[Mapping[str, object]] = (),
+) -> list[str]:
+    if not entries and not unmatched_landmarks:
         return []
     op, cp, sep = ("（", "）", "，") if is_zh else (" (", ")", ", ")
     shown = entries[:limit]
@@ -588,6 +669,25 @@ def _render_catalog(entries: Sequence[CatalogMetricEntry], limit: int, is_zh: bo
             f"- （其余 {om} 项指标已折叠，详见 `report.md`。）"
             if is_zh
             else f"- ({om} more metrics omitted; see `report.md`.)"
+        )
+    if unmatched_landmarks:
+        lm_parts: list[str] = []
+        for lm in unmatched_landmarks:
+            lbl = str(lm.get("label") or "").strip() or "external"
+            cond = str(lm.get("condition") or "default").strip() or "default"
+            met = str(lm.get("metric") or "").strip() or "metric"
+            val_txt = format_catalog_metric_value(lm.get("value"))
+            unit = str(lm.get("unit") or "").strip()
+            val_u = (
+                f"{val_txt}{unit}" if unit == "%" else (f"{val_txt} {unit}" if unit else val_txt)
+            )
+            kind = str(lm.get("kind") or "").strip()
+            kind_s = f", {kind}" if kind else ""
+            lm_parts.append(f"{lbl} (`{cond} / {met}`={val_u}{kind_s})")
+        lines.append(
+            f"- 外部参考锚点（未匹配本地拆分/指标名）：{'；'.join(lm_parts)}"
+            if is_zh
+            else f"- External landmarks (unmatched split/metric): {'; '.join(lm_parts)}"
         )
     lines.append("")
     return lines

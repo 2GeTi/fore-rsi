@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
+    resolve_top_level_root_map,
 )
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
@@ -43,6 +44,7 @@ __all__ = [
     "PendingCheckSubmission",
     "collect_peer_slot_activities",
     "compute_desired_active_explorers",
+    "summarize_lineage_concentration",
 ]
 
 
@@ -331,6 +333,103 @@ def compute_desired_active_explorers(
     )
 
 
+_PLACEHOLDER_DESCRIPTIONS: frozenset[str] = frozenset(
+    {
+        "Selecting exploration direction.",
+        "Preparing baseline #0.",
+    }
+)
+
+
+def _format_peer_item_activity(
+    label: str,
+    item: ExplorationItem,
+    *,
+    step_label: str,
+    root_id: str | None = None,
+    suggested_direction: str | None = None,
+    focus_snippet: str = "",
+) -> str:
+    """Format one active peer node with name, mechanism family, hypothesis, parents, root, and focus."""
+    fam = f", family `{item.mechanism_family}`" if item.mechanism_family else ""
+    parents = ", ".join(f"#{pid}" for pid in dict.fromkeys(item.parent_exploration_ids)) or (
+        "unset" if not item.direction_committed else "root"
+    )
+    root_part = f", root `#{root_id}`" if root_id else ""
+    raw_desc = " ".join((item.description or "").split())
+    hypothesis = raw_desc[:140] if (raw_desc and raw_desc not in _PLACEHOLDER_DESCRIPTIONS) else ""
+    if not hypothesis and suggested_direction and not item.direction_committed:
+        hypothesis = " ".join(suggested_direction.split())[:140]
+    hypothesis_part = f", hypothesis: {hypothesis}" if hypothesis else ""
+    focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
+    status_part = (
+        "selecting" if (item.status == "selecting" and not item.direction_committed) else ""
+    )
+    title_part = f"{item.name}{fam}, {status_part}" if status_part else f"{item.name}{fam}"
+    return (
+        f"`explorers/{label}` on `#{item.exploration_id}` ({title_part}, "
+        f"parents: {parents}{root_part}, step `{step_label}`{hypothesis_part}{focus_part})"
+    )
+
+
+def summarize_lineage_concentration(items: Sequence[ExplorationItem]) -> str:
+    """Return a compact 1-line summary of top-level root share across active seats and recent settled nodes."""
+    root_map = resolve_top_level_root_map(items)
+    if len(root_map) < 2:
+        return ""
+    by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    rooted_ids: list[str] = []
+    active_roots: list[str] = []
+    settled_roots: list[str] = []
+    for it in items:
+        eid = it.exploration_id
+        if not eid or eid not in root_map:
+            continue
+        rid = root_map[eid]
+        rooted_ids.append(eid)
+        if it.status in ACTIVE_EXPLORATION_STATUSES:
+            active_roots.append(rid)
+        elif it.status in ("mature", "reference", "retired"):
+            settled_roots.append(rid)
+    if not active_roots and not settled_roots:
+        return ""
+    recent_settled = settled_roots[-10:]
+    all_roots = sorted(set(root_map.values()))
+    top_root = max(
+        all_roots,
+        key=lambda rid: (
+            active_roots.count(rid),
+            recent_settled.count(rid),
+            settled_roots.count(rid),
+            -(int(rid) if rid.isdigit() else 10**9),
+        ),
+    )
+    root_item = by_id.get(top_root)
+    root_name = " ".join((root_item.name or "").split())[:32] if root_item else ""
+    root_tag = f"`#{top_root}` ({root_name})" if root_name else f"`#{top_root}`"
+    last_new_idx = max(
+        (idx for idx, eid in enumerate(rooted_ids) if root_map.get(eid) == eid),
+        default=len(rooted_ids) - 1,
+    )
+    last_new_root_id = rooted_ids[last_new_idx]
+    since_new = max(0, len(rooted_ids) - 1 - last_new_idx)
+    clauses: list[str] = []
+    if active_roots:
+        clauses.append(f"{active_roots.count(top_root)}/{len(active_roots)} active seats")
+    if recent_settled:
+        total_part = (
+            f" ({settled_roots.count(top_root)}/{len(settled_roots)} overall)"
+            if len(settled_roots) > len(recent_settled)
+            else ""
+        )
+        clauses.append(
+            f"{recent_settled.count(top_root)}/{len(recent_settled)} recent settled{total_part}"
+        )
+    clauses.append(f"{len(all_roots)} total root(s)")
+    clauses.append(f"{since_new} node(s) since last new root (`#{last_new_root_id}`)")
+    return f"top root {root_tag}: {', '.join(clauses)}"
+
+
 def collect_peer_slot_activities(
     slots: Sequence[ExplorerSlot],
     items: Sequence[ExplorationItem],
@@ -339,6 +438,14 @@ def collect_peer_slot_activities(
 ) -> list[str]:
     """List sibling Explorer seats and their current SQLite directions for direct coordination."""
     by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    root_map = resolve_top_level_root_map(items)
+    viewer_item_id = next(
+        (s.active_item_id for s in slots if s.slot_index == viewer_slot_index),
+        None,
+    )
+    seen_item_ids: set[str] = set()
+    if viewer_item_id:
+        seen_item_ids.add(viewer_item_id)
     activities: list[str] = []
     for peer in slots:
         if peer.slot_index == viewer_slot_index:
@@ -356,25 +463,17 @@ def collect_peer_slot_activities(
         if (active_it := by_id.get(peer.active_item_id or "")) is not None:
             if active_it.status not in ACTIVE_EXPLORATION_STATUSES:
                 continue
-            fam = f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
-            parents = (
-                ", ".join(f"#{pid}" for pid in dict.fromkeys(active_it.parent_exploration_ids))
-                or ("unset" if not active_it.direction_committed else "root")
-            )
-            focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
-            status_part = (
-                "selecting"
-                if (active_it.status == "selecting" and not active_it.direction_committed)
-                else ""
-            )
-            title_part = (
-                f"{active_it.name}{fam}, {status_part}"
-                if status_part
-                else f"{active_it.name}{fam}"
-            )
+            if peer.active_item_id:
+                seen_item_ids.add(peer.active_item_id)
             activities.append(
-                f"`explorers/{label}` on `#{peer.active_item_id}` ({title_part}, "
-                f"parents: {parents}, step `{peer.state}`{focus_part})"
+                _format_peer_item_activity(
+                    label,
+                    active_it,
+                    step_label=str(peer.state),
+                    root_id=root_map.get(active_it.exploration_id or ""),
+                    suggested_direction=peer.suggested_direction,
+                    focus_snippet=focus_snippet,
+                )
             )
         elif peer.state == ExplorerStep.STUDY and (peer.agent or peer.saved_agent_name):
             hint = f": {focus_snippet}" if focus_snippet else ""
@@ -382,10 +481,26 @@ def collect_peer_slot_activities(
         elif peer.state == ExplorerStep.REFLECT and (peer.agent or peer.saved_agent_name):
             hint = f": {focus_snippet}" if focus_snippet else ""
             activities.append(f"`explorers/{label}` in `reflect`{hint}")
-        elif (
-            peer.state == ExplorerStep.SELECT_DIRECTION
-            and (peer.agent or peer.suggested_direction)
+        elif peer.state == ExplorerStep.SELECT_DIRECTION and (
+            peer.agent or peer.suggested_direction
         ):
             hint = f": {peer.suggested_direction[:120]}" if peer.suggested_direction else ""
             activities.append(f"`explorers/{label}` selecting direction{hint}")
+    for it in items:
+        if (
+            not it.exploration_id
+            or it.exploration_id in seen_item_ids
+            or it.status not in ACTIVE_EXPLORATION_STATUSES
+        ):
+            continue
+        seen_item_ids.add(it.exploration_id)
+        label = it.explorer_name or "peer"
+        activities.append(
+            _format_peer_item_activity(
+                label,
+                it,
+                step_label=it.status,
+                root_id=root_map.get(it.exploration_id),
+            )
+        )
     return activities

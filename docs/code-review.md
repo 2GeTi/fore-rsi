@@ -71,6 +71,10 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 - Run `uv run --no-sync python scripts/verify_local.py` (see [docs/ci-cd.md](ci-cd.md)), read the raw output, and confirm no temporary build folders remain. Never treat green lint or exit codes alone as proof without verifying the full design and end-to-end journey directly.
 - For pull requests going to an independent reviewer or PR maintainer, Pass 0 through Pass 4 self-review plus `verify_local.py` is enough; do not spawn a duplicate blind-review subagent. Run one fresh read-only blind reviewer (with only the verbatim request, workspace path, base Git ref, and principle paths) only before delivering a major cross-module refactor directly without PR review.
 
+## Realistic blind behavioral checks for prompt and workflow edits
+
+When editing `.j2` templates, role principles, step routing, or oversight signals, verify the rendered prompts against realistic zero-context blind role-play (including multi-turn sunk-cost noise and post-compaction re-anchoring) using the per-role guides and 23 cross-domain check scenarios in [docs/role-expectations/](role-expectations/README.md).
+
 ## Pull request workflow
 
 ### Before opening or updating your PR

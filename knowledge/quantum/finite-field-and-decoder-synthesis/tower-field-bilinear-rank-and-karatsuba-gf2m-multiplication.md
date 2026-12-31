@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Characteristic-2 extension-field multiplication over $\mathbb{F}_{2^m}$ carries zero integer carry chains, reducing its non-Clifford cost strictly to the bilinear tensor rank or multiplicative `AND` complexity of polynomial multiplication modulo an irreducible modulus $m(x)$. Combining van Hoof's zero-extra-work-ancilla modular Karatsuba recursion with composite tower-field factorizations ($\mathbb{F}_{((2^3)^2)^2} \cong \mathbb{F}_{2^{12}}$ in $42$ Toffolis), two-sided batch bilinear lifting, and Itoh-Tsujii Frobenius inversion cuts non-Clifford gate volume by 3x to 4x without expanding workspace width.
 
-## Motivation
+## Background and Motivation
 
 Fault-tolerant binary elliptic-curve cryptanalysis [5, 7], Reed-Solomon and BCH coherent syndrome decoding [6], and Galois-field quantum oracles execute thousands of $\mathbb{F}_{2^m}$ multiplications and inversions under quadratic spacetime penalties $Q^2 \cdot C_{\text{gate}}$. Standard textbook compilers waste both qubits and Toffoli gates in three ways:
 

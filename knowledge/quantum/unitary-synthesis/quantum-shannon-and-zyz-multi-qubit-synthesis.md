@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Quantum Shannon Decomposition (QSD) factors any $n$-qubit operator in $U(2^n)$ recursively through Cosine-Sine Decomposition and unitary demultiplexing into four $(n-1)$-qubit unitaries interleaved with three uniformly controlled single-qubit rotations. Synthesizing each uniformly controlled rotation via reflected Gray-code CNOT schedules and terminating the recursion at Cartan KAK two-qubit leaves reduces 3-qubit and 4-qubit dense unitaries to 20 and 100 CNOTs analytically, while exposing the exponential $\Theta(4^n)$ ceiling that forbids blind resynthesis on wide sparse subblocks.
 
-## Motivation
+## Background and Motivation
 
 Quantum algorithms and peephole resynthesizers frequently specify 3-qubit, 4-qubit, or 5-qubit operations directly as dense $2^n \times 2^n$ unitary matrices or accumulate tangled multi-qubit subcircuits containing dozens of redundant Toffoli and controlled-phase gates. Naively expanding an $n$-qubit matrix through standard QR Givens rotations on two-level subspaces requires $O(n^2 4^n)$ CNOT gates, more than an order of magnitude above information-theoretic limits.
 

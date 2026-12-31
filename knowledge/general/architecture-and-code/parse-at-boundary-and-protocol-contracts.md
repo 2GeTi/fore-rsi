@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Passing raw untyped dictionaries, magic strings, or nullable option bags deep into core modules forces every interior function to re-check keys, guess default fallbacks, or catch broad exceptions that mask real data corruption. Parsing untrusted inputs once at the ingress boundary into immutable domain value objects and decoupling cross-layer dependencies through structural `typing.Protocol` interfaces keeps interior logic branch-free, loud on genuine faults, and immune to circular import tangles.
 
-## Motivation
+## Background and Motivation
 
 Two boundary failures repeatedly turn simple codebases brittle. First, defensive validation without type narrowing checks an input dictionary (`if "timeout" in cfg`) and then passes the same untyped dictionary forward. Downstream functions cannot tell whether upstream callers already validated the payload, so they either add redundant type checks and triple fallback chains on every line, or silently coerce malformed strings like `"false"` into truthy `True`.
 

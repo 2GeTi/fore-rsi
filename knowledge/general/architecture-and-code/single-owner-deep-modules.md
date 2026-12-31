@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Software complexity compounds whenever one logical entity is scattered across parallel mutable dictionaries, 1-line forwarding wrappers, and callers that reach into raw storage internals. Assigning each domain state invariant to a single deep module with a narrow, self-enforcing public contract (ordered top-down from exported types and orchestrators down to PEP 8 `_private` helpers [3]) eliminates desynchronization bugs while shrinking surface area for every caller.
 
-## Motivation
+## Background and Motivation
 
 Two structural anti-patterns degrade fast-growing codebases even when every function passes local lint and type checks. First, parallel state ownership tracks one lifecycle across three separate dictionaries or modules (such as `active_jobs[id]`, `lease_deadlines[id]`, and per-worker counters), requiring every caller and every exception handler to mutate all three structures in lockstep. The first timeout or partial cancellation path that updates two dictionaries while forgetting the third leaves ghost leases or leaked slots that stall the system hours later.
 

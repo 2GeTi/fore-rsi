@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Unfused normalization, multi-stream hyper-connection, and quantization chains bounce identical activation tensors back and forth across HBM, while exceeding half-CU shared-memory or register budgets and assigning output tiles statically across compute units trigger 2x wave serialization cliffs. Fusing memory-bound producer-consumer chains in registers without crossing shared-memory or VGPR occupancy thresholds and splitting fractional remainder work across persistent Stream-K workers saturate both HBM bandwidth and matrix engines smoothly across batch sizes.
 
-## Motivation
+## Background and Motivation
 
 Three distinct GPU utilization cliffs appear side by side in LLM serving profiles:
 

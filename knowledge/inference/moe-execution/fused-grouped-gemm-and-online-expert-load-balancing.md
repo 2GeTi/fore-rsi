@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Routing sparse Mixture-of-Experts (MoE) tokens onto static placements suffers from Tensor-Core tile-padding waste at low token density and hot-expert straggler stalls at high concurrency, while replicating experts indiscriminately in the weight-bandwidth-bound regime or skipping intermediate BF16 rounding in fused dynamic quantization degrades decode throughput and long-chain greedy accuracy. Combining density-switched Grouped GEMMs, Roofline-gated Expert Parallelism Load Balancing (`EPLB`), loop-hoisted router gating, and BF16-parity fused SwiGLU dynamic quantization maximizes MoE efficiency without numerical drift.
 
-## Motivation
+## Background and Motivation
 
 Modern frontier models such as DeepSeek-V3 [1], Qwen3-235B-A22B, GLM-5, and MiMo route each token to top-$k$ ($k = 8$) out of $E = 128$ to 288 fine-grained routed experts distributed across $R$ Expert-Parallel (EP) GPUs ($E_{\text{local}} = E / R$ experts per rank). Four coupled physical bottlenecks govern MoE efficiency and accuracy:
 

@@ -91,7 +91,7 @@ LOCAL_OVERLAY_SNAPSHOT_PREFIX = "@local/"
 _TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates").resolve()
 
 KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
-    "Motivation",
+    "Background and Motivation",
     "Applicability",
     "Principles and Analysis",
     "Method and Implementation",
@@ -102,7 +102,7 @@ KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
     "References",
 )
 KNOWLEDGE_SECTIONS_ZH: tuple[str, ...] = (
-    "动机",
+    "背景与动机",
     "适用场景",
     "原理与分析",
     "方法与实现",
@@ -151,8 +151,9 @@ _INLINE_REL_LINK_RE = re.compile(
 )
 _PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
     r"(?:"
-    r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/)"
+    r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/|/mnt/[A-Za-z0-9._-]+/|/data/[A-Za-z0-9._-]+/|/opt/[A-Za-z0-9._-]+/|/scratch/[A-Za-z0-9._-]+/)"
     r"|(?<![A-Za-z0-9_:])[A-Za-z]:(?:\\|/)(?!/)[A-Za-z0-9._-]+(?:\\|/)"
+    r"|(?<![A-Za-z0-9_.-])outputs/[A-Za-z0-9._-]+/"
     r"|(?<![A-Za-z0-9_.-])local/(?:knowledge|skills)/[a-z0-9_-]+/"
     r"|(?<![A-Za-z0-9_.-])cache/(?:repos|literature)/[A-Za-z0-9._-]+"
     r")"

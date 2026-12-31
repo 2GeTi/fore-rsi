@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Treating published papers, repository comments, and internal knowledge cards as conditional priors rather than universal truths prevents wasted engineering cycles on weak-baseline illusions and reopens historical dead ends once their blocking premise changes. Deflating claimed speedups against the local frontier baseline and running a sub-15-second discriminative probe filters out unapplicable mechanisms before full implementation begins.
 
-## Motivation
+## Background and Motivation
 
 Engineers and autonomous research agents draw hypotheses every day from peer-reviewed papers, upstream pull requests, profiler comments, and curated knowledge packages. Consuming those sources uncritically creates two opposite failure modes.
 

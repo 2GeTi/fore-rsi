@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Executing interleaved context-parallel prefill with sequence-order pack and unpack barriers, synchronous breakable-graph host staging, and arrival-time rank assignment wastes tens of gigabytes of HBM traffic per bucket and creates severe tail queueing skew across disaggregated decode ranks. Exploiting row-permutation equivariance across token-wise FFN and linear projections, gating post-replay write-after-read barriers on bucket saturation over double-buffered graph pools, and binding PCIe-root-affine RDMA transfers to island-interleaved decode slots at dispatch time cut prefill bucket latency and tail TTFT without sacrificing mid-concurrency batch coalescing.
 
-## Motivation
+## Background and Motivation
 
 Separating prefill and decode pools ([prefill-decode-separation-and-balanced-kv-handoff](../disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md)) removes cross-phase decode jitter, yet three intra-prefill and handoff bottlenecks still dominate Time to First Token (TTFT) and saturation throughput on long prompts:
 

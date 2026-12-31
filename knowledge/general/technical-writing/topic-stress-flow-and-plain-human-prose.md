@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Readers expect familiar context in a sentence's opening topic position and new, high-impact information in its closing stress position. Chaining sentences through Given-to-New handoffs with concrete subjects, ordinary active verbs, zero bold walls, and zero AI rhetorical crutches (`not A, but B`, trailing `-ing` puffery, or parenthetical number dumps) makes dense technical arguments effortless to read on the first pass.
 
-## Motivation
+## Background and Motivation
 
 Technical papers, commit messages, and knowledge cards written under default language-model habits exhibit an unmistakable, exhausting texture [4]. Every paragraph opens with throat-clearing hype ("Crucially, this framework plays a pivotal role..."), leans on fake binary contrasts ("It is not merely an optimization, but a foundational breakthrough"), tacks superficial participial tails onto the end of sentences ("...thereby ensuring effortless scalability and underscoring system robustness"), and buries real numbers inside 25-word mid-sentence parentheses or bolded bullet walls.
 

@@ -12,73 +12,66 @@ Run a zero-context blind review on session `{{ target_session_directory }}`. {{ 
 {% if all_zero_code_diff | default(false) %}
 ### Fast-Path Blind Verification (Host-Verified 0-Diff Candidate{% if candidate_entries | length > 1 %}s{% endif %})
 
-Host fingerprint and diff verification confirmed zero code changes against the primary parent (or an unpopulated workspace) for every candidate below, so no isolated source checkout was provisioned. Perform a genuine, concise 1-turn blind verification (zero hardcoded outcomes):
-1. Skip full-repository source module reads and `private_eval_dir`.
-2. Inspect each candidate's `artifacts/` inventory and raw files, recorded `ExperimentResultRecord` entries, and author plan/claims file, `record.md`, and prior Checker rounds (if any) directly.
-3. Confirm no hidden salvageable code, profiler, verifier, or reusable diagnostic script was overlooked in the workspace or `artifacts/`, and spot-check the core disproof evidence, profiling metrics, or failure trace firsthand.
-4. Settle in one concise turn via `{{ tool }}`: `retire` for confirmed dead ends or unpopulated shells with no reusable value, `reference` only when `artifacts/` contains genuine high-value profiling or verified disproof findings worth preserving, or `revise` if warranted (for example, when salvageable work or an incomplete check needs follow-up).
+Host diff verification confirmed zero code changes against the declared base snapshot (or an unpopulated workspace). Complete a concise fast-path check without reading untouched repo modules or `private_eval_dir`: inspect `artifacts/`, recorded `ExperimentResultRecord` entries, and the author claim/record files directly, confirm no hidden reusable asset was overlooked, and settle via `{{ tool }}` (`retire` for dead ends, disproof-only runs, and empty shells, `reference` only for genuine reusable profiling tooling/data assets, or `revise` if follow-up is needed).
 
 {{ snapshot_brief }}
-- Exploration map (for quick parent/sibling context if needed): `{{ exploration_map_path }}`
-{% if concurrent_reviews %}- Concurrent Checker reviews currently in flight (check for symmetric mutual-yield collisions and inspect `Checker verdict history dir` right before submitting): {{ concurrent_reviews | join("; ") }}
+- Exploration map: `{{ exploration_map_path }}`
+{% if concurrent_reviews %}- Concurrent Checker reviews in flight (inspect verdict history right before submitting): {{ concurrent_reviews | join("; ") }}
 {% endif %}{% for cand in candidate_entries %}
 
 #### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`
-- Review scope: {{ cand.review_kind_label }} (host-verified `0-diff` vs parent; no isolated checkout provisioned)
-- Workspace path: `{{ cand.checkout_path }}` ({{ cand.changed_files_summary }})
+- Scope: {{ cand.review_kind_label }} (host-verified `0-diff`; no isolated checkout provisioned)
+- Workspace: `{{ cand.checkout_path }}` ({{ cand.changed_files_summary }})
 {% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
-{% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
+{% endif %}{% if cand.structural_ledger %}- Structural ledger:
+{% for line in cand.structural_ledger %}  - {{ line }}
+{% endfor %}{% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
 {% for row in cand.experiment_result_lines %}  - {{ row }}
 {% endfor %}{% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
-- Author plan, expectations & claims: `{{ cand.claim_file_path }}` (node record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior Checker review rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
+- Author plan/claims: `{{ cand.claim_file_path }}` (record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
 {% endfor %}
 
 ### Submit Verdict
 
-Call `{{ tool }}` directly in this turn (at most 1-2 brief lead-in sentences in visible prose; do not repeat the full essay before the tool call) with four concise fields per candidate:
-- `next_step`: `select_direction` (settled cleanly -> open new branch), `reflect` (pause 1 lock-free turn to reconcile missed expectations or retired premises), `work` (only with `outcome="revise"` when actionable follow-up is needed), or `study` (recalibrate underlying understanding when study is shallow).
-- `outcome`: `retire` (confirmed dead end or empty shell with no reusable value), `reference` (high-value verified profiling or disproof findings worth preserving), or `revise`.
-- `feedback`: ~120-220 words of actionable guidance persisted for the Explorer (zero hidden holdout item/answer leakage).
-- `reason`: ~150-250 words — this node's sole official progress recap and objective conclusion written to `record.md` and `exploration_map.md` (what was checked firsthand, whether the original expectation held up, and any reusable disproof or profiling value).
+Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not duplicate the full essay before the tool call) with concise fields matching the 4-tier rules in your system prompt:
+- `outcome`: `retire`, `reference`, or `revise` | `next_step`: `select_direction`, `reflect`, `work` (only with `revise`), or `study`.
+- `feedback`: 1 short paragraph of actionable guidance (zero hidden holdout leakage).
+- `reason`: 1-2 short paragraphs summarizing firsthand evidence, expectation reconciliation, and any reusable value.
 {% else %}
-### Step 0: Establish Healthy Expectation First (In Turn 1 Alongside Initial Step-1 Reads)
+### Step 1: Healthy Expectation & Primary Evidence (Inspect Completely Before Step 2)
 
-In Turn 1, write 3-5 concise lines stating what healthy work (or genuine physical falsification, or full finish closure) must look like for this submission and whether noticeable stochastic or hardware variance applies, and emit your initial batched Step-1 read-only tool calls in that same turn (do not end Turn 1 with prose-only / zero tool calls).
-
-### Step 1: Primary Evidence & Checkouts (Inspect Completely From Start to Finish First)
+- In Turn 1, state your 2-3 line healthy expectation (per your system prompt) alongside your initial batched read-only tool calls.
 
 {{ snapshot_brief }}
-- Full global exploration tree & per-slice overview (freely inspect this map plus any sibling workspace, other node's `record.md`/`artifacts/`, `knowledge/`, prior Checker verdicts, or teammate transcript under `{{ target_session_directory }}` whenever global context helps judge variance, overlap, or merge value): `{{ exploration_map_path }}`
-{% if concurrent_reviews %}- Concurrent Checker reviews currently in flight (check for symmetric mutual-yield collisions and inspect `Checker verdict history dir` right before submitting): {{ concurrent_reviews | join("; ") }}
-{% endif %}{% if eval_workers_dir %}
-- Experimenter eval scripts/logs (inspect if scores or timings look anomalous): `{{ eval_workers_dir }}`
-{% endif %}{% if private_eval_dir %}
-- Private hidden holdout directory (restricted to Experimenter/Checker/Watchdog; inspect to catch hidden regression/cheating, never leak raw items, answers, or per-item logs into `feedback`): `{{ private_eval_dir }}`
+- Exploration map: `{{ exploration_map_path }}`
+{% if concurrent_reviews %}- Concurrent Checker reviews in flight (inspect verdict history right before submitting): {{ concurrent_reviews | join("; ") }}
+{% endif %}{% if eval_workers_dir %}- Experimenter eval scripts/logs: `{{ eval_workers_dir }}`
+{% endif %}{% if private_eval_dir %}- Private holdout dir (Checker/Watchdog only): `{{ private_eval_dir }}`
 {% endif %}{% for cand in candidate_entries %}
 
 #### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`
-- Review scope: {{ cand.review_kind_label }}{% if cand.is_zero_code_diff %} (host-verified `0-diff` vs parent; skip full-repo module reads for this candidate and inspect `artifacts/` and claims directly){% endif %}
-{% if cand.is_isolated_checkout %}- Isolated read-only verification checkout: `{{ cand.checkout_path }}`
-{% else %}- Read-only source checkout (put any temp probes in the OS temp directory): `{{ cand.checkout_path }}`
-{% endif %}{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
-{% endif %}{% if cand.changed_files_summary %}- Incremental diff vs parent ({{ cand.changed_files_summary }}):
+- Scope: {{ cand.review_kind_label }}{% if cand.is_zero_code_diff %} (host-verified `0-diff`; inspect `artifacts/` and claims directly){% endif %}
+- {% if cand.is_isolated_checkout %}Isolated read-only checkout{% else %}Read-only checkout (put temp probes in OS temp dir){% endif %}: `{{ cand.checkout_path }}`
+{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
+{% endif %}{% if cand.structural_ledger %}- Structural ledger:
+{% for line in cand.structural_ledger %}  - {{ line }}
+{% endfor %}{% endif %}{% if cand.changed_files_summary %}- Incremental diff vs parent ({{ cand.changed_files_summary }}):
 {% for row in cand.changed_file_coordinates %}  - {{ row }}
 {% endfor %}{% endif %}{% if cand.baseline_changed_files_summary %}- Cumulative `#0 -> #{{ cand.exploration_id }}` diff ({{ cand.baseline_changed_files_summary }}):
 {% for row in cand.baseline_changed_file_coordinates %}  - {{ row }}
 {% endfor %}{% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
 {% for row in cand.experiment_result_lines %}  - {{ row }}
-{% endfor %}{% endif %}- Raw `artifacts/` (read full logs from start to finish and per-slice/per-domain breakdowns, never only tail lines): `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
+{% endfor %}{% endif %}- Raw `artifacts/` (read full logs and per-slice breakdowns): `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
 {% endfor %}
 
-### Step 2: Author Plan, Expectations & Prior Checker Rounds (Open ONLY After Step 1)
-{% for cand in candidate_entries %}- Candidate #{{ cand.exploration_id }} author plan, expectations & claims checklist: `{{ cand.claim_file_path }}` (node record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior Checker review rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
+### Step 2: Author Plan, Expectations & Prior Rounds (Open Only After Step 1)
+{% for cand in candidate_entries %}- Candidate #{{ cand.exploration_id }} claims & plan: `{{ cand.claim_file_path }}` (record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
 {% endfor %}
 
-### Step 3: Write Official Conclusion & Submit Verdict
+### Step 3: Submit Verdict
 
-Apply the blind-review and 3-tier settlement rules in your system prompt (full post-edit module + full-log inspection, overfitting and noise-band skepticism, dual parent/`#0` reference, stepping-stone salvage and 1-round `revise` preference on first-review fixable target wins, and `stop_confirmation` on clean reproducible goal closure). Fast-retire triage: when primary official/holdout artifacts already prove clear regression or physical disproof and source review confirms zero salvageable or reusable value, settle `retire` directly without writing custom micro-benchmark probes. Call `{{ tool }}` directly (at most 1-2 brief lead-in sentences in visible prose; do not duplicate the full review essay before calling the tool) with four concise, high-signal fields per candidate:
-- `next_step`: `select_direction` (settled -> new branch), `reflect` (reconcile missed expectations or premises), `work` (`outcome="revise"` concrete fix/salvage scope), or `study` (recalibrate shallow understanding).
-- `outcome`: `mature`, `reference`, `retire`, or `revise`.
-- `feedback`: ~150-250 words of crisp, actionable guidance for the Explorer (zero hidden holdout item/answer leakage).
-- `reason`: ~200-350 words — the node's sole official progress recap, exact key numbers/deltas, causal attribution, expectation reconciliation, and reusable-asset summary written to `record.md` and `exploration_map.md`.
+Apply the 4-tier verdict rules in your system prompt (fast-retire cleanly when raw artifacts already prove clear regression or disproof with zero salvageable value). Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not repeat the full review before the tool call):
+- `outcome`: `mature`, `reference`, `revise`, or `retire` | `next_step`: `select_direction`, `reflect`, `work` (`revise` only), or `study` | optional `stop_confirmation` (only when all `stop_conditions` are jointly verified under one clean, self-contained, one-shot reproducible workspace).
+- `feedback`: 1-2 short paragraphs of crisp, actionable guidance (zero hidden holdout leakage).
+- `reason`: 1-2 short paragraphs recording firsthand findings, key deltas, expectation reconciliation, any bug-inflated ancestor or disproved `knowledge/` card paths, and any verified reusable asset paths for `record.md` and `exploration_map.md`.
 {% endif %}{% block extra_publication_verification_guidance %}{% endblock %}

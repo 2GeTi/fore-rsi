@@ -4,5 +4,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Read `{{ startup_task_file }}` in full and publish the maintenance task charter via `submit_task` in this same turn:
-- Preserve every user requirement verbatim across `goal` and `task_comments`, keeping `allow_remote_pr_actions=false` unless `{{ startup_task_file }}` explicitly authorizes `git push` or `gh pr`.
-- Allocate `Maintainer` (`quota: 1`) and cross-family `Checker` (`quota: 1` when available), omitting `effort` to inherit defaults. Explain your framing plainly, then call `submit_task`.
+- Preserve every user requirement verbatim across `goal` and `task_comments`, keeping USD dollar caps strictly in `constraints.cost_budget` and keeping `allow_remote_pr_actions=false` unless `{{ startup_task_file }}` explicitly authorizes `git push` or `gh pr` (indirect wording like "draft a PR summary" is not remote push authorization).
+- Role defaults: pass `agent_team.roles={}` to inherit the pre-filled cross-family skeleton (`Maintainer`, `Checker`, `Watchdog`) unless custom models or counts were explicitly requested; omit `effort` and keep `elastic_slots: null` / `auto_resume_on_quota_reset: null` unless requested. Explain your framing plainly, then call `submit_task`.

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Hardcoding animation frame numbers before speech synthesis or locking visual highlights to exact word onset causes voiceover truncation, late visual signaling behind ocular saccade latency, abrupt zero-hold scene cuts, and frozen slide-show videos masquerading as animations. Synthesizing narration first to map inline `[cue]` anchors via word-boundary timestamps with a 120 to 200 millisecond visual lead, reserving a 350 to 600 millisecond post-climax breathing window, and auditing three canonical frames per beat (15%, 70%, and 92%) for pixel evolution keeps audio-visual pacing tight and eliminates static fake videos.
 
-## Motivation
+## Background and Motivation
 
 Explanatory video pipelines and multi-agent lecture generators [6, 7] frequently pass code compilation and TTS synthesis checks while delivering exhausting or deceptive viewer experiences due to three temporal defects:
 

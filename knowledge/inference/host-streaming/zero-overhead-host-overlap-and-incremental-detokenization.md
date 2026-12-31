@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Waiting on `cudaStreamSynchronize()` after every decode step to read sampled token IDs before building the next batch inserts 2 to 4 milliseconds of dead GPU idle bubble per step, while decoding byte-level BPE tokens one by one corrupts multi-byte CJK and emoji codepoints split across token boundaries. Scheduling step $t + 1$ ahead of time against double-buffered device-resident `future_token_ids` placeholders and streaming UTF-8 bytes through a stateful prefix-window and stop-prefix buffer keep accelerators over 99% busy and emit clean text.
 
-## Motivation
+## Background and Motivation
 
 Once GPU kernels, device graphs, and low-latency collectives push pure accelerator decode step time $T_{\text{GPU}}$ down to 3.5 to 11 ms, Python host runtime overhead turns into a 25% to 55% wall-clock bottleneck [1]:
 

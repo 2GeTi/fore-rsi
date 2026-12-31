@@ -19,10 +19,10 @@ Distill durable 9-section knowledge from `--reference` session(s) {{ reference_s
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
 1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers FIRST alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.
-2. Apply write-time maintenance FIRST inside `{{ draft_knowledge_dir }}/` per your system prompt (coherent in-place merge/rewrite, single-topic sibling splits, overwrite `code_refs.md`, remove obsolete or disproved cards and fix relative links, and scope failure boundaries as conditioned hypotheses).
+2. Apply write-time maintenance FIRST inside `{{ draft_knowledge_dir }}/` per the standalone readability, descriptive causal framing, and cleanup contract in your system prompt.
 3. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
 {% if reference_knowledge_dirs or record_claim_lines %}
-Secondary narratives & session cards (unverified claims — inspect ONLY AFTER primary evidence above):
+Secondary narratives & session cards (unverified claims; inspect ONLY AFTER primary evidence above):
 {% if reference_knowledge_dirs %}- Reference `<ref>/knowledge/` trees: {{ reference_knowledge_dirs | human_list(code=true) }}
 {% endif %}{% for line in record_claim_lines %}{{ line }}
 {% endfor %}{% endif %}

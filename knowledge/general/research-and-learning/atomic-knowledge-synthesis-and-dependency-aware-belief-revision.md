@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Factoring empirical trajectories and external research into atomic, platform-parameterized mechanism cards prevents both chronological diary clutter and single-hardware over-narrowing. Adjudicating implicit and dependency-propagated contradictions in place at write time eliminates stale-memory coexistence without causing collateral deletion of compatible sibling cards.
 
-## Motivation
+## Background and Motivation
 
 Long-running engineering campaigns and autonomous agent teams suffer from three structural knowledge-base failures when curating discoveries across dozens of experiments.
 

@@ -16,10 +16,10 @@ Zero-history blind Workflow-layer review for task revision {{ revision }} (`{{ t
 {% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`
 {% endif %}{% if principle_paths is defined and principle_paths %}- Standards: {{ principle_paths | human_list(code=true) }}
 {% endif %}{% if proposed_measurements is defined and proposed_measurements %}- Proposed measurements: {{ proposed_measurements | human_metrics }}
-{% endif %}{% if stop_conditions is defined and stop_conditions %}- Stop conditions: {{ stop_conditions | human_list(code=true) }}{% if confirmed_stop_condition is defined and confirmed_stop_condition %} (claimed: `{{ confirmed_stop_condition }}`){% endif %}
+{% endif %}{% if stop_conditions is defined and stop_conditions %}- Stop conditions: {{ stop_conditions | human_list(code=true) }}
 {% endif %}
 
-1. Inspect firsthand candidate `.py`/`.j2`/`README.md` files alongside clean `v0` (`#0`) FIRST (`inspected_files`): verify superseded rules were deleted before rewriting, no patch tower or ban wall accumulated, no platform-bug workarounds leaked into workflow code, and syntax/templates load cleanly.
+1. In Turn 1, state 2 to 3 lines of healthy expectation alongside your initial batched read calls: inspect firsthand candidate `.py`/`.j2`/`README.md` files alongside clean `v0` (`#0`) FIRST (`inspected_files`) to verify superseded rules were deleted before rewriting, no patch tower or ban wall accumulated, no platform-bug workarounds leaked into workflow code, and syntax/templates load cleanly.
 2. Inspect `<inner>/explorations/exploration_map.md`, `<inner>/runtime/workflow/checkpoint.json`, raw inner trajectories (`<inner>/runtime/harnesses/`), `lineage.sqlite3`, `runtime/active_workflow.json`, `workflow_archive/history.jsonl`, and raw `artifacts/` directly to verify real behavioral change and proposed measurements (if any).
-{% if author_claim_path is defined and author_claim_path %}3. Only AFTER finishing Steps 1 and 2 above, open the author's unverified claim file at `{{ author_claim_path }}` and reconcile those claims against your firsthand evidence.
-4. Explain your independent findings plainly, then call `{{ tool | default("submit_workflow_check") }}` in this same turn.{% else %}3. Explain your independent findings plainly, then call `{{ tool | default("submit_workflow_check") }}` in this same turn.{% endif %}
+{% if author_claim_path is defined and author_claim_path %}3. Keep Turn 1 strictly to Steps 1 and 2 above (do not open `{{ author_claim_path }}` in your first tool batch); only in a later turn AFTER finishing firsthand inspection, open `{{ author_claim_path }}` to reconcile author claims against your evidence.
+4. Explain your independent findings plainly, then call `{{ tool | default("submit_workflow_check") }}`.{% else %}3. Explain your independent findings plainly, then call `{{ tool | default("submit_workflow_check") }}`.{% endif %}

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Converting a degree-$\ell$ polynomial over $\mathbb{F}_{2^b}$ into the Lin-Chung-Han subspace-vanishing basis evaluates all $2^r$ points of every affine coset ($2^r \le \ell + 1$) simultaneously in place using pure `CX` butterflies with zero Toffoli gates and zero extra registers. Combining windowed coset additive FFTs with Frobenius cyclotomic-orbit `CX` transformations and rank-$n$ classical Vandermonde syndrome-mask projection confines non-Clifford gate cost strictly to the $m - n$ per-point zero-detection and error-parity cells.
 
-## Motivation
+## Background and Motivation
 
 Coherent algebraic error-correction decoders (BCH, Reed-Solomon, and Goppa decoders [4, 5]) finish by scanning $m \le 2^b - 1$ field positions to locate roots of an error-locator polynomial $\sigma(x)$ ($\deg \sigma \le \ell$) and kick back classical-mask phase parities $(-1)^{\sum_j \mathrm{popcount}(e_j \wedge M_j)}$ via Forney's formula. Naive quantum multipoint evaluation strategies fail at opposite extremes of the spacetime trade-off:
 

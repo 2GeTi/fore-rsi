@@ -499,8 +499,11 @@ class ExplorerAgent(BaseAgent):
     async def set_parents(
         self,
         parent_exploration_ids: list[str],
+        name: ExplorationNameInput | None = None,
+        description: str | None = None,
+        mechanism_family: str | None = None,
     ) -> dict[str, object]:
-        """Update parent metadata on the slot's active non-settled `#N` without copying or cloning files."""
+        """Update parent metadata (and optional `name`, `description`, `mechanism_family`) atomically without copying files."""
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
             raise ToolError("No active exploration node is bound to this slot yet.")
@@ -538,6 +541,39 @@ class ExplorerAgent(BaseAgent):
             if eid in parents:
                 raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
 
+        old_parents = {
+            p.strip().lstrip("#") for p in item.parent_exploration_ids if p and p.strip()
+        }
+        new_parents = set(parents)
+        if (
+            item.direction_committed
+            and old_parents
+            and not (old_parents & new_parents)
+            and (name is None or description is None)
+        ):
+            raise ToolError(
+                f"Pivoting committed node `#{eid}` from parents {sorted(old_parents)} to "
+                f"disjoint parents {parents} requires passing both updated `name` and "
+                "`description` so `exploration_map.md` never retains stale lineage titles."
+            )
+
+        updates: dict[str, Any] = {
+            "parent_exploration_ids": parents,
+            "provisioned_from_parent_id": chosen_primary,
+        }
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise ToolError("`name` must be non-empty when provided to `set_parents`.")
+            updates["name"] = clean_name
+        if description is not None:
+            clean_description = description.strip()
+            if not clean_description:
+                raise ToolError("`description` must be non-empty when provided to `set_parents`.")
+            updates["description"] = clean_description
+        if mechanism_family is not None:
+            updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
+
         if parents:
             pool_items_now = self.workflow.exploration_pool.list()
             items_by_id = {
@@ -557,18 +593,22 @@ class ExplorerAgent(BaseAgent):
                     check_cadence_limits=not was_merge,
                 )
         try:
-            updated = self.workflow.exploration_pool.update(
-                eid,
-                parent_exploration_ids=parents,
-                provisioned_from_parent_id=chosen_primary,
-            )
+            updated = self.workflow.exploration_pool.update(eid, updates)
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
         return {
             "exploration_id": eid,
+            "name": updated.name,
+            "description": updated.description,
+            "mechanism_family": updated.mechanism_family,
             "parent_exploration_ids": list(updated.parent_exploration_ids),
             "provisioned_from_parent_id": updated.provisioned_from_parent_id,
             "code_workspace_path": updated.code_workspace_path,
+            "metadata_only": True,
+            "note": (
+                "Metadata updated only; workspace files were not modified. Re-run "
+                "`submit_experiment` after updating workspace code."
+            ),
         }
 
     async def submit_exploration_item(
@@ -1504,6 +1544,8 @@ class ExperimenterAgent(BaseAgent):
         """Submit one or a batch of pure objective `ExperimentResultRecord` entries and wake Explorers immediately.
 
         Pass either `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
+        Keep each `summary` to one short factual sentence (longer logs or breakdowns belong in
+        `artifacts`).
         Use `label` to distinguish protocol slices or faster harnesses (re-running `#0` under the
         same `label` when needed for fair comparison). Never decides promotion; every submitted
         candidate wakes its Explorer immediately.
@@ -1541,8 +1583,9 @@ class ExperimenterAgent(BaseAgent):
         estimated_seconds_by_candidate: dict[str, int] | None = None,
         watch_pids: list[int] | None = None,
         watch_paths: list[str] | None = None,
+        watch_done_paths: list[str] | None = None,
     ) -> dict[str, object]:
-        """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_paths` exit wakeups and ETA updates."""
+        """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_done_paths` completion wakeups and ETA updates."""
         self.require_tool_submission("schedule_checkin", allow_multiple=True)
         result = self.workflow.experiments.schedule_checkin(
             self.agent_name,
@@ -1552,6 +1595,7 @@ class ExperimenterAgent(BaseAgent):
             estimated_seconds_by_candidate=estimated_seconds_by_candidate,
             watch_pids=watch_pids,
             watch_paths=watch_paths,
+            watch_done_paths=watch_done_paths,
         )
         for cid in self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name):
             self._record_turn_candidate_id(cid)

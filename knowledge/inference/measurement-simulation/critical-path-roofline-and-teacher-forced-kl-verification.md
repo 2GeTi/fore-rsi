@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Comparing free-running greedy token strings overreacts to benign floating-point tie flips at a single bifurcating token while missing probability-mass corruption on non-argmax logits, and gating solely on average `mean_kl` lets single-token `max_kl` spikes or unaccepted speculative draft tokens slip past benchmarks. Evaluating both cold-flushed and warm-cached teacher-forced forward KL divergence with joint `(mean_kl, p99_kl, max_kl)` gates, stage-separated Roofline attribution, and accepted-token conservation certifies both numerical fidelity and authentic serving throughput.
 
-## Motivation
+## Background and Motivation
 
 Inference optimization campaigns iterate rapidly across low-bit quantization, custom attention schedules, speculative verification, and disaggregated collectives. Three faulty verification habits repeatedly either block valid kernels or let defective shortcuts pass as throughput wins:
 

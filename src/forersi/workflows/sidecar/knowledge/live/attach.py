@@ -42,6 +42,7 @@ from forersi.workflow_runtimes.subworkflows import (
 from ..agents import KnowledgeAgent
 from .workflow import (
     DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
+    DEFAULT_TEAM_MESSAGE_DEBOUNCE_SECONDS,
     SidecarKnowledgeLiveWorkflow,
     evaluate_live_wake,
     has_settled_baseline,
@@ -181,7 +182,6 @@ class AttachedKnowledgeLiveSidecar:
             if (
                 self._periodic_wait_interval_seconds is not None
                 and self.subworkflow is not None
-                and self.subworkflow.checkpoint.opening_pioneer_done
                 and self.subworkflow.checkpoint.last_turn_epoch > 0.0
             ):
                 elapsed = time.time() - self.subworkflow.checkpoint.last_turn_epoch
@@ -381,6 +381,7 @@ class AttachedKnowledgeLiveSidecar:
                 explorer_slots=explorer_slots,
                 allow_proactive_scouting=allow_proactive_scouting,
             )
+            baseline_settled = has_settled_baseline(items)
             wake_eval = evaluate_live_wake(
                 items,
                 last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
@@ -390,18 +391,23 @@ class AttachedKnowledgeLiveSidecar:
                 interval_seconds=eff_interval,
                 retired_cooldown_seconds=eff_retired_cooldown,
                 kb_interval=kb_interval,
-                require_interval_for_positive_when_unbounded=False,
+                require_interval_for_positive_when_unbounded=True,
                 allow_proactive_scouting=eff_proactive,
             )
             has_new_settled = wake_eval.settled_delta > 0
-            has_message = sub_wf.has_pending_lead_wakeup() or bool(
-                sub_wf.checkpoint.pending_focuses
+            msg_debounce = (
+                min(DEFAULT_TEAM_MESSAGE_DEBOUNCE_SECONDS, eff_interval)
+                if allow_proactive_scouting
+                else 0.0
+            )
+            has_message, msg_wait_interval = sub_wf.classify_pending_live_messages(
+                debounce_seconds=msg_debounce,
             )
             opening_due = (
                 periodic_enabled
                 and allow_proactive_scouting
                 and not sub_wf.checkpoint.opening_pioneer_done
-                and has_settled_baseline(items)
+                and baseline_settled
             )
             periodic_due = wake_eval.periodic_due
             resumed_draft_due = sub_wf.has_unfinished_draft()
@@ -416,8 +422,11 @@ class AttachedKnowledgeLiveSidecar:
                 or periodic_due
                 or closeout_due
             ):
-                # Arm timer only when waiting for time alone will satisfy either the positive or retired-only gate.
-                self._periodic_wait_interval_seconds = wake_eval.wait_interval_seconds
+                # Arm timer when waiting for time alone will satisfy periodic curation or debounced chat.
+                candidates = [
+                    w for w in (wake_eval.wait_interval_seconds, msg_wait_interval) if w is not None
+                ]
+                self._periodic_wait_interval_seconds = min(candidates) if candidates else None
                 return False
             if (
                 not allow_proactive_scouting
@@ -451,10 +460,16 @@ class AttachedKnowledgeLiveSidecar:
                 positive_settled_count=wake_eval.positive_settled_count,
                 is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
                 network_reachability=net_state,
+                baseline_settled=baseline_settled,
             )
-            # Re-wake immediately if a teammate or Watchdog messaged mid-turn.
-            if sub_wf.has_pending_lead_wakeup() or sub_wf.checkpoint.pending_focuses:
+            # Re-wake immediately on urgent Watchdog/Coordinator steers, or arm debounce for routine chat.
+            post_msg_ready, post_msg_wait = sub_wf.classify_pending_live_messages(
+                debounce_seconds=msg_debounce,
+            )
+            if post_msg_ready:
                 self.wake_event.set()
+            elif post_msg_wait is not None:
+                self._periodic_wait_interval_seconds = post_msg_wait
             return outcome.published
 
     def resolve_parent_prompts(self) -> tuple[Path, ...]:

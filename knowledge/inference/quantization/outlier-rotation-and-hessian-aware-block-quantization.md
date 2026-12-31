@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Uniform 4-bit and 8-bit quantization collapses when systematic activation channels carry magnitudes 20 to 100 times larger than the tensor RMS, forcing block scales to waste dynamic range on rare spikes. Rotating residual streams by normalized Walsh-Hadamard matrices absorbs channel outliers into weights offline while damped Cholesky-Hessian column updates and 128-element micro-block scaling preserve logit KL fidelity down to 4-bit weights and 8-bit activations.
 
-## Motivation
+## Background and Motivation
 
 Transformer hidden states develop extreme channel-aligned activation outliers once model scale exceeds roughly 6 billion parameters [5]. Specific feature dimensions fire consistently at magnitudes $\|X_{:, j^*}\|_\infty \ge 50 \cdot \mathrm{RMS}(X)$ across tokens and prompts. When a linear layer quantizes activations $X \in \mathbb{R}^{M \times d}$ and weights $W \in \mathbb{R}^{d_{\text{out}} \times d}$ under a shared per-token or per-block scale $\Delta_X = \|x\|_\infty / Q_{\max}$, a single outlier coordinate stretches $\Delta_X$ by $50\times$ and crushes normal coordinates into two or three discrete quantization levels near zero [1].
 

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -53,15 +54,61 @@ __all__ = [
     "enforce_worktree_cleanliness",
     "provision_candidate_git_worktree",
     "prune_upstream_issue_lines",
+    "remote_git_push_policy_env",
     "require_maintenance_candidate_item",
     "reset_maintenance_worktree_to_base",
     "resolve_git_repository_root",
     "resolve_parent_worktree_path",
     "resolve_worktree_base_revision",
     "slugify_candidate_name",
+    "sync_remote_git_push_policy",
 ]
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+_GIT_PUSH_POLICY_FILENAME = "maintain_git_policy.gitconfig"
+_BLOCKED_GIT_PUSH_CONFIG = (
+    "# Managed by ForeRSI (`allow_remote_pr_actions=False`): block remote `git push` without\n"
+    "# mutating the repository's `.git/config`, while keeping `git fetch`/`pull`/`clone` intact.\n"
+    '[url "forersi-remote-push-disabled://"]\n'
+    "\tpushInsteadOf = https://\n"
+    "\tpushInsteadOf = http://\n"
+    "\tpushInsteadOf = ssh://\n"
+    "\tpushInsteadOf = git://\n"
+    "\tpushInsteadOf = git@\n"
+)
+_ALLOWED_GIT_PUSH_CONFIG = (
+    "# Managed by ForeRSI (`allow_remote_pr_actions=True`): remote `git push` authorized.\n"
+)
+
+
+def sync_remote_git_push_policy(
+    session_directory: Path, *, allow_remote_pr_actions: bool
+) -> Path:
+    """Atomically write the session-local Git include policy enforcing `allow_remote_pr_actions`."""
+    policy_path = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / _GIT_PUSH_POLICY_FILENAME
+    )
+    write_private_text(
+        policy_path,
+        _ALLOWED_GIT_PUSH_CONFIG if allow_remote_pr_actions else _BLOCKED_GIT_PUSH_CONFIG,
+    )
+    return policy_path
+
+
+def remote_git_push_policy_env(
+    session_directory: Path, *, allow_remote_pr_actions: bool
+) -> dict[str, str]:
+    """Return `GIT_CONFIG_*` env vars binding Maintainer git calls to the live session push policy."""
+    policy_path = sync_remote_git_push_policy(
+        session_directory, allow_remote_pr_actions=allow_remote_pr_actions
+    )
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "include.path",
+        "GIT_CONFIG_VALUE_0": str(policy_path),
+    }
 
 
 def _run_git(

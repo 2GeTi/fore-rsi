@@ -621,17 +621,24 @@ async def _run_blind_checker(
     )
     author_claim_path: Path | None = None
     cleaned_author_summary = (decision.analysis_summary or "").strip()
-    if cleaned_author_summary:
+    cleaned_stop_claim = (decision.confirmed_stop_condition or "").strip()
+    if cleaned_author_summary or cleaned_stop_claim:
         claim_dir = workflow.workflow_runtime_directory / "checker_claims"
         claim_slug = f"candidate_{cid}" if cid else "finish_signoff"
         author_claim_path = (claim_dir / f"{claim_slug}.md").resolve()
-        claim_body = (
-            f"# Author Unverified Claims ({claim_slug})\n\n"
+        claim_sections = [
+            f"# Author Unverified Claims ({claim_slug})",
+            "",
             "Inspect firsthand candidate code, `v0` baseline, and raw inner session evidence "
-            "BEFORE opening this file.\n\n"
-            f"{cleaned_author_summary}\n"
+            "BEFORE opening this file.",
+        ]
+        if cleaned_stop_claim:
+            claim_sections.extend(["", f"Claimed stop condition: `{cleaned_stop_claim}`"])
+        if cleaned_author_summary:
+            claim_sections.extend(["", cleaned_author_summary])
+        await asyncio.to_thread(
+            write_private_text, author_claim_path, "\n".join(claim_sections) + "\n"
         )
-        await asyncio.to_thread(write_private_text, author_claim_path, claim_body)
 
     async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
         checker.clear_pending_inbox()
@@ -660,7 +667,6 @@ async def _run_blind_checker(
                     "proposed_measurements": list(decision.measurements),
                     "author_claim_path": author_claim_path,
                     "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
-                    "confirmed_stop_condition": decision.confirmed_stop_condition,
                     "tool": WorkflowCheckDecision.tool_name,
                 },
             )

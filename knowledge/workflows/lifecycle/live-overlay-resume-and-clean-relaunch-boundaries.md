@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Choosing among zero-downtime `.workflow-switch` overlays, stop-and-resume reloads, and clean `--reference` relaunches by checking node 0 baseline integrity and hook delegation depth avoids redundant cold-start waste and prevents corrupted leaderboard comparisons. A sub-second SQLite lineage and hook-diff probe selects the lightest sound deployment mode before touching an active inner session.
 
-## Motivation
+## Background and Motivation
 
 Outer-loop workflow evolution (`--workflow rsi-default`) operates under tight wall-clock and compute budgets, often affording only two or three inner evaluation waves per session. Treating every candidate workflow deployment identically causes one of two opposite losses.
 

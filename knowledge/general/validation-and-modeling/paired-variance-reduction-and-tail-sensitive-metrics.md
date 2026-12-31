@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Comparing system or model candidates on independent random request draws buries real 2% to 5% improvements beneath cross-input difficulty variance, while averaging ratios or ignoring P99 tail latency promotes batching tricks that degrade user-visible SLOs. Locking Common Random Numbers across paired evaluations, subtracting optimal zero-mean Control Variates, and matching summary statistics to physical conservation laws shrinks required sample counts by 5x to 25x while surfacing mean-versus-tail inversions upfront.
 
-## Motivation
+## Background and Motivation
 
 Two statistical mistakes corrupt noisy systems and algorithm benchmarks:
 

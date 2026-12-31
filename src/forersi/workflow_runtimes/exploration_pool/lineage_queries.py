@@ -25,6 +25,7 @@ from forersi.workflow_runtimes.evaluation.metrics import (
     comparison_baseline,
     compute_ancestors_map,
     evaluate_landmark_gaps,
+    find_unmatched_active_landmarks,
     format_improvement_percent,
     group_measurements,
     improvement_percent,
@@ -51,9 +52,52 @@ __all__ = [
     "format_synthesis_cadence_summary",
     "is_multi_parent_synthesis",
     "is_unprobed_draft_retirement",
+    "resolve_top_level_root_map",
     "summarize_synthesis_cadence",
     "validate_and_select_parent_anchors",
 ]
+
+
+def resolve_top_level_root_map(items: Sequence[ExplorationItem]) -> dict[str, str]:
+    """Map each rooted non-`#0` node ID to its top-level root ancestor (first non-`#0` ancestor or self)."""
+    by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    roots: dict[str, str] = {}
+
+    def _primary_non_baseline_parent(node: ExplorationItem) -> str | None:
+        raw_parents = [
+            p.strip().lstrip("#")
+            for p in node.parent_exploration_ids
+            if p and p.strip().lstrip("#") != BASELINE_ID
+        ]
+        if not raw_parents:
+            return None
+        prov = (node.provisioned_from_parent_id or "").strip().lstrip("#")
+        if prov and prov in raw_parents:
+            return prov
+        return raw_parents[0]
+
+    for eid, item in by_id.items():
+        if eid == BASELINE_ID or item.status == "rejected":
+            continue
+        if (
+            item.status == "selecting"
+            and not item.direction_committed
+            and not item.parent_exploration_ids
+        ):
+            continue
+        cur_id = eid
+        visited: set[str] = {cur_id}
+        while True:
+            cur_item = by_id.get(cur_id)
+            if cur_item is None:
+                break
+            parent_id = _primary_non_baseline_parent(cur_item)
+            if parent_id is None or parent_id in visited or parent_id not in by_id:
+                break
+            visited.add(parent_id)
+            cur_id = parent_id
+        roots[eid] = cur_id
+    return roots
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,6 +471,12 @@ def build_comparison_catalog(
                 "best_vs_target": (
                     gap_summary.vs_target.to_dict() if gap_summary.vs_target is not None else None
                 ),
+            }
+        )
+    if unmatched := find_unmatched_active_landmarks(ordered_keys, landmarks):
+        catalog.append(
+            {
+                "unmatched_external_landmarks": [lm.to_dict() for lm in unmatched],
             }
         )
     return tuple(catalog)
@@ -884,9 +934,7 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         if not mature_valid:
             continue
         best_val = (
-            max(
-                float(o.measurement.value) for o in mature_valid if o.measurement.value is not None
-            )
+            max(float(o.measurement.value) for o in mature_valid if o.measurement.value is not None)
             if direction == "higher"
             else min(
                 float(o.measurement.value) for o in mature_valid if o.measurement.value is not None

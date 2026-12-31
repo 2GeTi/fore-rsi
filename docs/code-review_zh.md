@@ -69,6 +69,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 - 运行 `uv run --no-sync python scripts/verify_local.py`（见 [docs/ci-cd_zh.md](ci-cd_zh.md)），查看原始输出并确认没有残留临时构建目录。自动检查绿灯只是底线，不能替代对全文结构、模块调用链与完整体验路径的一手核查。
 - 通过 PR 提交并由独立评审人或常驻 PR 维护会话审查的改动，作者完成第 0 轮至第 4 轮自查与 `verify_local.py` 即可，不再额外拉起审查子代理；仅在跳过独立 PR 评审、直接交付跨模块重大重构前，拉起一次全新只读审查（只传原始需求、工作树路径、Git 基线与原则路径）。
 
+## 提示词与工作流改动的逼真盲演行为校验
+
+修改 `.j2` 提示词、角色原则、步骤流转或监督信号时，对照按角色拆分的预期工作基线与 23 类跨领域逼真盲演场景（含长上下文沉没成本噪声与压缩后重锚定）进行零上下文验证，见 [docs/role-expectations/](role-expectations/README_zh.md)。
+
 ## Pull Request 流程
 
 ### 提交或更新 PR 前

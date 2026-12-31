@@ -669,6 +669,29 @@ def format_human_catalog_summary(value: object) -> str:
             ).strip()
             summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
             continue
+        if isinstance(
+            raw_unmatched := entry.get("unmatched_external_landmarks"), Sequence
+        ) and not isinstance(raw_unmatched, str | bytes):
+            lm_parts: list[str] = []
+            for lm in raw_unmatched:
+                if not isinstance(lm, Mapping):
+                    continue
+                lbl = str(lm.get("label") or "external").strip()
+                cond = str(lm.get("condition") or "default").strip() or "default"
+                met = str(lm.get("metric") or "metric").strip() or "metric"
+                val_v = lm.get("value")
+                u = str(lm.get("unit") or "").strip()
+                u_s = f" {u}" if u else ""
+                direction = str(lm.get("direction") or "").strip()
+                dir_s = f", {direction} is better" if direction else ""
+                kind = str(lm.get("kind") or "").strip()
+                kind_s = f", {kind}" if kind else ""
+                lm_parts.append(f"{lbl} (`{cond} / {met}`={val_v}{u_s}{dir_s}{kind_s})")
+            if lm_parts:
+                summaries.append(
+                    f"External landmarks (unmatched condition/metric): {'; '.join(lm_parts)}"
+                )
+            continue
         cond = entry.get("condition", "default")
         metric = entry.get("metric", "metric")
         unit = str(entry.get("unit") or "").strip()
@@ -676,27 +699,42 @@ def format_human_catalog_summary(value: object) -> str:
         direction = entry.get("direction", "higher")
         base_v = entry.get("baseline_value")
         best_v = entry.get("best_value")
-        best_id = entry.get("best_item_id", "?")
+        raw_best_source = entry.get("best_source") or entry.get("best_item_id")
+        if raw_best_source:
+            src_s = str(raw_best_source).strip()
+            best_source_label = src_s if src_s.startswith("#") else f"#{src_s}"
+        else:
+            best_source_label = "#?"
         if base_v is not None:
             base_clause = f"#0 baseline {base_v}{unit_s}"
         elif entry.get("baseline_settled"):
             base_clause = "not measured on #0"
         else:
             base_clause = "pending #0"
-        best_clause = f"current best {best_v}{unit_s} on #{best_id}"
+        best_clause = f"current best {best_v}{unit_s} on {best_source_label}"
         extras: list[str] = []
         floor = entry.get("strongest_floor")
         if isinstance(floor, Mapping):
             fl_label = floor.get("label", "external floor")
             fl_val = floor.get("value")
-            fl_gap = entry.get("best_vs_floor_pct")
+            fl_cmp = entry.get("best_vs_floor")
+            fl_gap = (
+                fl_cmp.get("relative_vs_anchor_pct")
+                if isinstance(fl_cmp, Mapping)
+                else entry.get("best_vs_floor_pct")
+            )
             gap_s = f" ({fl_gap:+.1f}% vs floor)" if isinstance(fl_gap, (int, float)) else ""
             extras.append(f"external floor {fl_label}={fl_val}{unit_s}{gap_s}")
         target = entry.get("strongest_target")
         if isinstance(target, Mapping):
             tg_label = target.get("label", "target")
             tg_val = target.get("value")
-            tg_gap = entry.get("best_vs_target_pct")
+            tg_cmp = entry.get("best_vs_target")
+            tg_gap = (
+                tg_cmp.get("relative_vs_anchor_pct")
+                if isinstance(tg_cmp, Mapping)
+                else entry.get("best_vs_target_pct")
+            )
             gap_s = f" ({tg_gap:+.1f}% vs target)" if isinstance(tg_gap, (int, float)) else ""
             extras.append(f"target {tg_label}={tg_val}{unit_s}{gap_s}")
         tail = f"; {', '.join(extras)}" if extras else ""

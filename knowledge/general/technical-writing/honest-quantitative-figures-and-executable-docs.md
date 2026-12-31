@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Truncated bar-chart baselines, dual-axis scale manipulation, detached eight-color legends, and hand-typed configuration snippets mislead readers visually and rot silently as code evolves. Encoding quantitative comparisons along Cleveland-McGill aligned position scales [1] with zero-anchored bar baselines and direct series labels, while validating every documented CLI flag and config snippet against live code, keeps visual claims honest and documentation permanently runnable.
 
-## Motivation
+## Background and Motivation
 
 Technical reports and project docs regularly undermine strong engineering work through two avoidable presentation defects:
 

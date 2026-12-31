@@ -59,6 +59,7 @@ from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
+    build_default_healthy_role_skeleton,
     commit_coordinator_task_submission,
     format_operator_steering_directive,
     record_operator_intent,
@@ -3067,7 +3068,7 @@ async def submit_lead_checker_task(
         submission_file,
         session_directory=workflow.session_directory,
     )
-    roles = resolved_submission.agent_team.roles
+    roles = dict(resolved_submission.agent_team.roles)
     coordinator_role = workflow.coordinator_role_cls.role_name
     lead_role = workflow.lead_role_cls.role_name
     checker_role = workflow.checker_role_cls.role_name
@@ -3087,6 +3088,46 @@ async def submit_lead_checker_task(
                 f"Task declaration was not accepted: Unknown agent role {role_name!r}. "
                 f"Available roles in `{workflow.workflow_name}`: {available} {role_guidance}"
             )
+
+    prior_task = workflow.task.current_task
+    prior_roles = prior_task.task_submission.agent_team.roles if prior_task is not None else {}
+    if not roles or (
+        set(roles) <= workflow.companion_role_names
+        and lead_role not in roles
+        and checker_role not in roles
+    ):
+        if prior_roles:
+            inherited_roles = {
+                role_name: [alloc.model_copy() for alloc in role_allocs]
+                for role_name, role_allocs in prior_roles.items()
+            }
+        else:
+            default_quotas: list[tuple[str, int]] = [(lead_role, 1)]
+            if checker_role != lead_role:
+                default_quotas.append((checker_role, 1))
+            if "Watchdog" in workflow.companion_role_names:
+                default_quotas.append(("Watchdog", 1))
+            inherited_roles = build_default_healthy_role_skeleton(
+                workflow,
+                role_quotas=default_quotas,
+            )
+        roles = {**inherited_roles, **roles}
+        resolved_submission = resolved_submission.model_copy(
+            update={
+                "agent_team": resolved_submission.agent_team.model_copy(update={"roles": roles})
+            }
+        )
+    elif (
+        checker_role != lead_role
+        and checker_role not in roles
+        and (prior_checker := prior_roles.get(checker_role))
+    ):
+        roles[checker_role] = [alloc.model_copy() for alloc in prior_checker]
+        resolved_submission = resolved_submission.model_copy(
+            update={
+                "agent_team": resolved_submission.agent_team.model_copy(update={"roles": roles})
+            }
+        )
 
     has_any_lead = any(
         any(item.quota != 0 for item in roles.get(role_name, ()))

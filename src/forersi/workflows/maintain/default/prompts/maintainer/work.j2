@@ -16,6 +16,4 @@ Feedback:
 {{ feedback }}
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
-1. Read any `upstream_issues.md` entries, `{{ task_file }}`, complete target source modules + callers, and `git log -S/-L` firsthand. Prune confirmed-fixed or falsified bullets from writable `upstream_issues.md` via `prune_upstream_issue`.
-2. Allocate or continue an isolated Git worktree via `{{ create_tool }}` (unless already active), implement the Pass-0 net-subtractive fix cleanly (zero new isolated unit tests or mocks in `tests/`), remove temporary `./tmp/` probes and build artifacts, and run `uv run --no-sync python scripts/verify_local.py`.
-3. Never run `git push` or `gh pr` while `allow_remote_pr_actions` is disabled. Explain your firsthand verification plainly, then call `{{ tool }}` (`promote_candidate`, `retire_candidate`, `continue_iteration`, or `finish`) with `commands_executed`.
+Follow the operating principles in your system prompt: inspect `{{ task_file }}` and target modules firsthand, work inside an isolated worktree via `{{ create_tool }}` (unless already active), run `uv run --no-sync python scripts/verify_local.py`, explain your verification plainly, and call `{{ tool }}` (`promote_candidate`, `retire_candidate`, `continue_iteration`, or `finish`) with `commands_executed`.

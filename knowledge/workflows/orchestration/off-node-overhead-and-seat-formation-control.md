@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Long-running multi-agent optimization loops lose substantial compute when orchestration overhead, cold-start boot tax, evaluation queue starvation, and redundant multi-parent merge storms crowd out frontier exploration. Decomposing wall clock and spend explicitly while enforcing a single-anchor majority formation with a strict active-synthesis cap keeps scarce evaluation hardware saturated with non-redundant hypotheses.
 
-## Motivation
+## Background and Motivation
 
 Autonomous research and systems optimization workflows routinely scale exploration seats faster than they scale evaluation hardware. When eight to twelve parallel agents share one exclusive benchmark cluster, four compounding losses degrade progress per unit cost.
 

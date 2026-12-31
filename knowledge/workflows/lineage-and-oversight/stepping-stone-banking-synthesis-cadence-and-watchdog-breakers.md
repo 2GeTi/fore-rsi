@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Parallel optimization teams discard verified orthogonal breakthroughs whenever strict global-best gating retires winning branches anchored on slightly older parents, yet indiscriminate multi-parent mega-merges destroy causal attribution and propagate silent defects across the lineage. Banking orthogonal wins as `status="reference"` stepping-stone nodes (with workspaces and `git_lineage` preserved), merging them through bounded-fan-in syntheses, and patrolling primary artifacts with deterministic Watchdog circuit breakers compounds gains safely across long campaigns.
 
-## Motivation
+## Background and Motivation
 
 In any parallel optimization graph where multiple branches advance asynchronously, two opposing failure modes erode cumulative progress.
 

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Running symbolic ZX-calculus simplification with phase-gadget pivoting and teleporting fused angles back onto the original circuit reduces non-Clifford $T$ and $R_z(\alpha)$ gate counts by up to 71% without adding ancillae or altering any two-qubit CNOT gate. Preserving the exact non-phase gate skeleton keeps pre-routed hardware qubit connectivity and two-qubit error budgets completely intact.
 
-## Motivation
+## Background and Motivation
 
 In fault-tolerant quantum computing on surface codes, define the single-qubit $Z$-rotation spider $Z_\alpha = \mathrm{diag}(1, e^{i\alpha})$ for phase angle $\alpha \in [0, 2\pi)$. Non-Clifford gates such as $T = Z_{\pi/4}$ and continuous rotations $Z_\alpha$ ($\alpha \notin \frac{\pi}{2}\mathbb{Z}$) require magic-state distillation, consuming an order of magnitude more qubit-cycles than Clifford gates ($\mathrm{CNOT}$, $H$, and $S = Z_{\pi/2}$). Minimizing non-Clifford gate count (T-count) without blowing up two-qubit CNOT count is therefore a central objective in quantum circuit compilation and leaderboard synthesis.
 
