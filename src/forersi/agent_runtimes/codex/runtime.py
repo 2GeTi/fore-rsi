@@ -376,13 +376,23 @@ class CodexAgentRuntime(AgentRuntime):
         member_home_root = (
             self.harness_dir(self.workflow_directory) / "homes" / self.get_agent_file_path("").name
         )
-        isolated_home = stage_merged_codex_home(
-            profile_home,
-            member_home_root,
-            self.skill_directories,
-            isolate_skills=True,
-            cwd=self.agent_working_directory,
+        # Removing stale plugins can block other members' listener handshakes on slow disks.
+        staging = asyncio.create_task(
+            asyncio.to_thread(
+                stage_merged_codex_home,
+                profile_home,
+                member_home_root,
+                self.skill_directories,
+                isolate_skills=True,
+                cwd=self.agent_working_directory,
+            )
         )
+        try:
+            isolated_home = await asyncio.shield(staging)
+        except asyncio.CancelledError:
+            # Keep lifecycle ownership until the worker stops writing to this member's home.
+            await staging
+            raise
         resolved_profile_home = profile_home.resolve()
         self.last_profile_home = resolved_profile_home
         self._prepare_cross_workspace_resume_if_needed(
