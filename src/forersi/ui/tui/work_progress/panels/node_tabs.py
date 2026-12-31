@@ -940,8 +940,17 @@ def _render_measurements(details: ProgressDetails, item: ExplorationItem) -> lis
     )
     if not me:
         return [mh]
-    bar = render_header_bar(
-        mh, build_measurement_color_legend(tr, max_width=max(16, aw - mh.cell_len - 2)), width=aw
+    sub_b = max(16, aw - 2)
+    rem_w = aw - mh.cell_len - 2
+    legend = build_measurement_color_legend(tr, max_width=rem_w if rem_w > 0 else sub_b)
+    inline_legend = rem_w > 0 and mh.cell_len + 2 + legend.cell_len <= aw
+    header_blocks: list[RenderableType] = (
+        [render_header_bar(mh, legend, width=aw)]
+        if inline_legend
+        else [
+            mh,
+            Text.assemble("  ", build_measurement_color_legend(tr, max_width=sub_b), no_wrap=True),
+        ]
     )
     hdrs = [
         _t(tr("Metric"), "bold dim"),
@@ -984,7 +993,7 @@ def _render_measurements(details: ProgressDetails, item: ExplorationItem) -> lis
             else []
         )
         groups.append((hd, rows))
-    blocks: list[RenderableType] = [bar, *_aligned_comparison_tables(hdrs, groups, aw)]
+    blocks: list[RenderableType] = [*header_blocks, *_aligned_comparison_tables(hdrs, groups, aw)]
     if ctrls:
         blocks.extend((Text(""), *_collapsible_controls(details, ctrls)))
     return blocks

@@ -192,7 +192,7 @@ def calibrate_golden_reference(
 
     flush_engine_cache(engine, base_url)
 
-    def run_batched_case(item_idx: int) -> list[float]:
+    def run_batched_case(item_idx: int) -> tuple[list[float], list[float]]:
         case = cases[item_idx % len(cases)]
         lps = score_teacher_forced_logprobs(
             engine=engine,
@@ -201,23 +201,33 @@ def calibrate_golden_reference(
             prompt_ids=case["prompt_ids"],
             target_ids=case["golden_output_ids"],
         )
-        return [math.exp(max(-60.0, min(0.0, lp))) for lp in lps]
+        return ([math.exp(max(-60.0, min(0.0, lp))) for lp in lps], lps)
 
     batch_n = max(2, calibration_batch)
     with concurrent.futures.ThreadPoolExecutor(max_workers=batch_n) as pool:
         batched_results = list(pool.map(run_batched_case, range(batch_n)))
 
     deltas: list[float] = []
-    for item_idx, batch_probs in enumerate(batched_results):
-        ref_probs = single_tf_probs[item_idx % len(cases)]
+    cal_k3_terms: list[float] = []
+    for item_idx, (batch_probs, batch_lps) in enumerate(batched_results):
+        case_idx = item_idx % len(cases)
+        ref_probs = single_tf_probs[case_idx]
+        ref_lps = cases[case_idx]["golden_tf_logprobs"]
         for p_ref, p_bat in zip(ref_probs, batch_probs, strict=True):
             deltas.append(abs(p_ref - p_bat))
+        for lp_ref, lp_bat in zip(ref_lps, batch_lps, strict=True):
+            logr = max(-20.0, min(20.0, float(lp_bat) - float(lp_ref)))
+            cal_k3_terms.append(max(0.0, math.exp(logr) - 1.0 - logr))
 
     deltas_sorted = sorted(deltas) if deltas else [0.0]
     raw_mean = sum(deltas_sorted) / len(deltas_sorted)
     raw_p95 = percentile_sorted(deltas_sorted, 0.95)
     eps_mean = max(min_floor, round(raw_mean * 2.5, 6))
     eps_p95 = max(min_floor * 2.5, round(raw_p95 * 2.5, 6))
+    raw_k3_mean = (sum(cal_k3_terms) / len(cal_k3_terms)) if cal_k3_terms else 0.0
+    raw_k3_max = max(cal_k3_terms) if cal_k3_terms else 0.0
+    eps_k3_mean = max(1e-2, round(raw_k3_mean * 3.0, 6))
+    eps_k3_max = max(0.5, round(raw_k3_max * 3.0, 6))
 
     bundle = {
         "engine": engine,
@@ -227,6 +237,8 @@ def calibrate_golden_reference(
         "calibrated_same_binary_p95_dp": round(raw_p95, 7),
         "eps_mean_dp": eps_mean,
         "eps_p95_dp": eps_p95,
+        "eps_k3_kl_mean": eps_k3_mean,
+        "eps_k3_kl_max": eps_k3_max,
         "cases": cases,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -237,6 +249,8 @@ def calibrate_golden_reference(
         "cases": len(cases),
         "eps_mean_dp": eps_mean,
         "eps_p95_dp": eps_p95,
+        "eps_k3_kl_mean": eps_k3_mean,
+        "eps_k3_kl_max": eps_k3_max,
     }
 
 
@@ -248,6 +262,8 @@ def verify_candidate_fidelity(
     mode: str = "kernel",
     cache_mode: str = "flush",
     model_name: str = "",
+    max_k3_kl_mean: float | None = None,
+    max_k3_kl_max: float | None = None,
 ) -> dict[str, Any]:
     """Run two-stage lossless / KL numerical verification against `golden_path`.
 
@@ -260,9 +276,16 @@ def verify_candidate_fidelity(
     gen_tokens = int(bundle["gen_tokens"])
     eps_mean = float(bundle["eps_mean_dp"])
     eps_p95 = float(bundle["eps_p95_dp"])
+    eps_k3_mean = float(
+        max_k3_kl_mean if max_k3_kl_mean is not None else bundle.get("eps_k3_kl_mean", 1e-2)
+    )
+    eps_k3_max = float(
+        max_k3_kl_max if max_k3_kl_max is not None else bundle.get("eps_k3_kl_max", 0.5)
+    )
     cases = list(bundle["cases"])
+    strict_flush = cache_mode == "flush"
 
-    flush_engine_cache(engine, base_url)
+    flush_engine_cache(engine, base_url, strict=strict_flush)
     mismatched_cases: list[int] = []
     for case in cases:
         if cache_mode == "prefill_hit":
@@ -313,7 +336,7 @@ def verify_candidate_fidelity(
             "reason": "Host/scheduler/cache edits require strict byte-exact greedy token parity.",
         }
 
-    flush_engine_cache(engine, base_url)
+    flush_engine_cache(engine, base_url, strict=strict_flush)
     all_dp: list[float] = []
     k3_kl_terms: list[float] = []
     nll_terms: list[float] = []
@@ -356,7 +379,12 @@ def verify_candidate_fidelity(
     k3_mean = round(sum(k3_kl_terms) / len(k3_kl_terms), 7)
     k3_max = round(max(k3_kl_terms), 7)
     mean_kl_proxy = round(sum(nll_terms) / len(nll_terms), 7)
-    passed = mean_dp <= eps_mean and p95_dp <= eps_p95
+    passed = (
+        mean_dp <= eps_mean
+        and p95_dp <= eps_p95
+        and k3_mean <= eps_k3_mean
+        and k3_max <= eps_k3_max
+    )
     return {
         "ok": passed,
         "tier": "teacher_forced",
@@ -368,6 +396,8 @@ def verify_candidate_fidelity(
         "eps_p95_dp": eps_p95,
         "k3_kl_mean": k3_mean,
         "k3_kl_max": k3_max,
+        "eps_k3_kl_mean": eps_k3_mean,
+        "eps_k3_kl_max": eps_k3_max,
         "ref_weighted_nll_drift": mean_kl_proxy,
     }
 
@@ -453,6 +483,8 @@ def main(argv: list[str] | None = None) -> int:
         help="flush: clean no-cache check; prefill_hit: warm prefix first to catch cache/state restore bugs",
     )
     p_ver.add_argument("--model-name", default="")
+    p_ver.add_argument("--max-k3-kl-mean", type=float, default=None)
+    p_ver.add_argument("--max-k3-kl-max", type=float, default=None)
 
     p_cs = sub.add_parser(
         "check-stream", help="Run anytime-valid early-stop check on paired block metrics"
@@ -489,6 +521,8 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             cache_mode=args.cache_mode,
             model_name=args.model_name,
+            max_k3_kl_mean=args.max_k3_kl_mean,
+            max_k3_kl_max=args.max_k3_kl_max,
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
@@ -522,13 +556,20 @@ def http_post_json(url: str, payload: dict[str, Any] | None = None, timeout: flo
         return json.loads(raw) if raw.strip() else {}
 
 
-def flush_engine_cache(engine: str, base_url: str) -> None:
+def flush_engine_cache(engine: str, base_url: str, *, strict: bool = True) -> None:
     """Reset prefix/KV caches between verification stages (`/flush_cache` or `/reset_prefix_cache`)."""
     endpoint = "/flush_cache" if engine == "sglang" else "/reset_prefix_cache"
     try:
         http_post_json(f"{base_url.rstrip('/')}{endpoint}", {}, timeout=20.0)
-    except urllib.error.HTTPError:
-        return
+    except urllib.error.HTTPError as err:
+        if not strict:
+            return
+        detail = err.read().decode("utf-8", errors="replace").strip()[:300]
+        suffix = f" ({detail})" if detail else ""
+        raise RuntimeError(
+            f"Cache flush {endpoint} failed with HTTP {err.code}{suffix}; "
+            "cannot guarantee a clean flushed state."
+        ) from err
 
 
 def resolve_served_model(engine: str, base_url: str, model_path: Path | None) -> str:

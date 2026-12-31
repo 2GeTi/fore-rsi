@@ -182,7 +182,7 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
           --> deduplicate against `.quota-auto-resume.json` matching `workflow.json` signature
           --> spawn detached `python -m forersi.workflow_runtimes.handoffs.quota_recovery` & write lock file
     """
-    if os.environ.get("FORERSI_SANDBOX_ID") and os.environ.get("FORERSI_TEST_QUOTA_WATCHER") != "1":
+    if os.environ.get("FORERSI_TEST_SANDBOX_ID"):
         return False
     # Internal `<parent>/subworkflows/<name>` sidecars are owned in-process by their parent session,
     # and local `--ssh` mirror directories delegate quota recovery to the remote host.
@@ -247,7 +247,7 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
           --> deduplicate against `.host-guardian.json` matching `(pid, process_created_at)`
           --> spawn detached `python -m forersi.workflow_runtimes.handoffs.quota_recovery --guard-host ...`
     """
-    if os.environ.get("FORERSI_SANDBOX_ID") and os.environ.get("FORERSI_TEST_HOST_GUARDIAN") != "1":
+    if os.environ.get("FORERSI_TEST_SANDBOX_ID"):
         return False
     resolved_directory = session_directory.resolve()
     if resolved_directory.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:

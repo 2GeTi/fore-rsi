@@ -690,35 +690,32 @@ class SidecarCheckerWorkflow(
                     return _record_seat_claim(chosen)
 
                 raw_cap = self.agent_scheduler.max_concurrent_role(CheckerAgent)
-                if raw_cap == "unlimited":
-                    can_spawn = max_parallel_cap is None or (
-                        sum(
-                            1
-                            for m in group.members_of_role(CheckerAgent)
-                            if not m.agent_runtime.closed and not m.state.is_terminal
-                        )
-                        + self._spawning_checkers
-                        < max_parallel_cap
-                    )
-                else:
-                    eff_cap = max(0, int(raw_cap))
-                    if max_parallel_cap is not None:
-                        eff_cap = min(max_parallel_cap, eff_cap)
-                    live_count = (
-                        sum(
-                            1
-                            for m in group.members_of_role(CheckerAgent)
-                            if not m.agent_runtime.closed and not m.state.is_terminal
-                        )
-                        + self._spawning_checkers
-                    )
-                    can_spawn = live_count < eff_cap
-
                 live_members = [
                     m
                     for m in group.members_of_role(CheckerAgent)
                     if not m.agent_runtime.closed and not m.state.is_terminal
                 ]
+                has_zero_cap = raw_cap != "unlimited" and int(raw_cap) <= 0
+                if raw_cap == "unlimited":
+                    can_spawn = (
+                        max_parallel_cap is None
+                        or len(live_members) + self._spawning_checkers < max_parallel_cap
+                    )
+                else:
+                    eff_cap = max(0, int(raw_cap))
+                    if max_parallel_cap is not None:
+                        eff_cap = min(max_parallel_cap, eff_cap)
+                    can_spawn = len(live_members) + self._spawning_checkers < eff_cap
+
+                def _raise_if_checker_quota_starved(*, zero_cap: bool) -> None:
+                    if self._busy_checkers or self._spawning_checkers > 0:
+                        return
+                    if zero_cap or not self.agent_scheduler.has_healthy_role_quota(CheckerAgent):
+                        raise AgentQuotaExhaustedError(
+                            "No healthy Checker quota available while acquiring a Checker seat.",
+                            quota_reported=True,
+                        )
+
                 if eff_author_family is not None:
                     sched = self.agent_scheduler
                     has_cross_slot = sched.has_healthy_cross_family_slot(
@@ -732,7 +729,8 @@ class SidecarCheckerWorkflow(
                         self._spawning_checkers += 1
                     else:
                         has_live_cross = any(
-                            infer_model_family(
+                            (m in self._busy_checkers or m.state.is_dispatchable_idle)
+                            and infer_model_family(
                                 canonical_harness_name(m.agent_runtime.agent_config.harness),
                                 m.agent_runtime.agent_config.model,
                             )
@@ -748,6 +746,7 @@ class SidecarCheckerWorkflow(
                         elif idle:
                             return _record_seat_claim(idle[0])
                         elif not can_spawn:
+                            _raise_if_checker_quota_starved(zero_cap=has_zero_cap)
                             await self._pool_condition.wait()
                             continue
                         else:
@@ -756,6 +755,7 @@ class SidecarCheckerWorkflow(
                     if not can_spawn:
                         if idle:
                             return _record_seat_claim(idle[0])
+                        _raise_if_checker_quota_starved(zero_cap=has_zero_cap)
                         await self._pool_condition.wait()
                         continue
                     self._spawning_checkers += 1

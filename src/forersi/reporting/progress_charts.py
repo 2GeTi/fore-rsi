@@ -318,51 +318,102 @@ class _PersistentChartWorker:
         ).start()
         self._proc = proc
         self._responses = resp_queue
+        self._cold_start = True
         return proc, resp_queue
 
-    def render_job(self, job: Mapping[str, object], *, timeout_seconds: float) -> bool:
+    def render_job_status(
+        self, job: Mapping[str, object], *, timeout_seconds: float
+    ) -> Literal["ok", "job_error", "worker_crash"]:
         line = (json.dumps({"jobs": [job]}, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
             try:
                 proc, resp_queue = self._ensure_started_locked()
+                effective_timeout = (
+                    max(timeout_seconds, 60.0)
+                    if getattr(self, "_cold_start", False)
+                    else timeout_seconds
+                )
                 assert proc.stdin is not None
                 proc.stdin.write(line)
                 proc.stdin.flush()
             except OSError as error:
                 logger.warning("Failed writing to persistent chart worker: {}", error)
                 self._terminate_locked()
-                return False
+                return "worker_crash"
             try:
-                reply = resp_queue.get(timeout=timeout_seconds)
+                reply = resp_queue.get(timeout=effective_timeout)
             except queue.Empty:
                 logger.warning(
                     "Off-process chart worker timed out after {:.0f}s on job {!r}; restarting worker.",
-                    timeout_seconds,
+                    effective_timeout,
                     job.get("output_png"),
                 )
                 self._terminate_locked()
-                return False
+                return "worker_crash"
+            self._cold_start = False
             if reply is None:
-                logger.warning("Persistent chart worker exited unexpectedly; restarting on next job.")
+                logger.warning(
+                    "Persistent chart worker exited unexpectedly; restarting on next job."
+                )
                 self._terminate_locked()
-                return False
+                return "worker_crash"
             try:
                 parsed = json.loads(reply.decode("utf-8", errors="replace"))
             except ValueError:
                 self._terminate_locked()
-                return False
+                return "worker_crash"
             if not isinstance(parsed, dict) or not parsed.get("ok"):
                 logger.warning(
                     "Off-process chart worker failed on {!r}: {}",
                     job.get("output_png"),
                     parsed.get("error") if isinstance(parsed, dict) else reply[:200],
                 )
-                return False
-            return True
+                return "job_error"
+            return "ok"
+
+    def render_job(self, job: Mapping[str, object], *, timeout_seconds: float) -> bool:
+        return self.render_job_status(job, timeout_seconds=timeout_seconds) == "ok"
 
 
 _PERSISTENT_CHART_WORKER = _PersistentChartWorker()
 atexit.register(_PERSISTENT_CHART_WORKER.close)
+
+_MAX_CONSECUTIVE_WORKER_CRASHES = 2
+
+
+def _render_chart_jobs_with_results(
+    jobs: Sequence[Mapping[str, object]],
+    *,
+    timeout_seconds: float = CHART_WORKER_TIMEOUT_SECONDS,
+) -> tuple[bool, set[str]]:
+    """Run jobs on the persistent worker, recording succeeded paths and bailing after 2 consecutive crashes."""
+    if not jobs:
+        return True, set()
+    all_ok = True
+    succeeded: set[str] = set()
+    consecutive_crashes = 0
+    for idx, job in enumerate(jobs):
+        status = _PERSISTENT_CHART_WORKER.render_job_status(job, timeout_seconds=timeout_seconds)
+        if status == "ok":
+            consecutive_crashes = 0
+            if out_png := job.get("output_png"):
+                succeeded.add(str(out_png))
+        else:
+            all_ok = False
+            if status == "worker_crash":
+                consecutive_crashes += 1
+                if consecutive_crashes >= _MAX_CONSECUTIVE_WORKER_CRASHES:
+                    remaining = len(jobs) - idx - 1
+                    if remaining > 0:
+                        logger.warning(
+                            "Bailing out of remaining {} chart job(s) after {} consecutive worker crashes.",
+                            remaining,
+                            consecutive_crashes,
+                        )
+                    break
+            else:
+                consecutive_crashes = 0
+    return all_ok, succeeded
 
 
 def render_chart_jobs_in_subprocess(
@@ -373,14 +424,10 @@ def render_chart_jobs_in_subprocess(
     """Execute chart jobs sequentially on a persistent off-process `_chart_worker --serve` daemon.
 
     Timeout or worker crash terminates/reaps the child and returns `False` cleanly without ever
-    importing `matplotlib` into the main host/TUI process (#59/#69).
+    importing `matplotlib` into the main host/TUI process (#59/#69). Bails out after 2 consecutive
+    worker crashes to avoid multi-minute respawn storms.
     """
-    if not jobs:
-        return True
-    all_ok = True
-    for job in jobs:
-        if not _PERSISTENT_CHART_WORKER.render_job(job, timeout_seconds=timeout_seconds):
-            all_ok = False
+    all_ok, _ = _render_chart_jobs_with_results(jobs, timeout_seconds=timeout_seconds)
     return all_ok
 
 
@@ -443,9 +490,19 @@ def _render_pair_via_worker(
         viewport_aspect=viewport_aspect,
         cache_directory=cache_directory,
     )
-    ok = render_chart_jobs_in_subprocess(jobs) if jobs else True
-    if ok and digests:
-        record_disk_chart_digests(directory, cache_directory or directory, digests)
+    pending_names = {Path(str(job["output_png"])).name for job in jobs}
+    if jobs:
+        _, succeeded_paths = _render_chart_jobs_with_results(jobs)
+        succeeded_names = {Path(path).name for path in succeeded_paths}
+    else:
+        succeeded_names = set()
+    ready_digests = {
+        name: dig
+        for name, dig in digests.items()
+        if (name not in pending_names or name in succeeded_names) and (directory / name).is_file()
+    }
+    if ready_digests:
+        record_disk_chart_digests(directory, cache_directory or directory, ready_digests)
     return milestones_name, search_name
 
 
@@ -554,8 +611,16 @@ def _pair_digests(
         if (q_sec is not None and meta.active_seconds != q_sec)
         else meta
     )
-    disqualified_ids = tuple(
-        sorted({e.exploration_id for e in meta.resource_ledger if e.is_disqualified})
+    obs_ids = {o.exploration_id for o in observations}
+    series_disqualified_ids = tuple(
+        sorted(
+            {
+                e.exploration_id
+                for e in meta.resource_ledger
+                if e.is_disqualified and e.exploration_id in obs_ids
+            }
+            | {o.exploration_id for o in observations if getattr(o, "is_disqualified", False)}
+        )
     )
     obs_sig = tuple(
         (
@@ -573,7 +638,7 @@ def _pair_digests(
         for o in observations
     )
     base_sig = (
-        "v32",
+        "v33",
         title,
         direction,
         y_mode,
@@ -584,10 +649,9 @@ def _pair_digests(
         meta.unit,
         meta.is_zh,
         meta.dark_theme,
-        meta.total_explorations,
         meta.baseline_name,
         meta.reference_lines,
-        disqualified_ids,
+        series_disqualified_ids,
         write_svg,
         dpi,
         wide_layout,
@@ -596,12 +660,14 @@ def _pair_digests(
     )
     m_axis_sig = _axis_resource_signature(milestones_axis, meta)
     s_axis_sig = _axis_resource_signature(search_axis, meta)
+    m_q_sec = None if milestones_axis == "step" else q_sec
+    s_q_sec = None if search_axis == "step" else q_sec
     m_dig = hashlib.blake2b(
-        repr(("m", milestones_axis, q_sec, m_axis_sig, base_sig)).encode("utf-8"),
+        repr(("m", milestones_axis, m_q_sec, m_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     s_dig = hashlib.blake2b(
-        repr(("s", search_axis, q_sec, s_axis_sig, base_sig)).encode("utf-8"),
+        repr(("s", search_axis, s_q_sec, s_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     return render_meta, m_dig, s_dig
@@ -716,10 +782,17 @@ def _build_worker_job(
         )
         jump_ids = {j.exploration_id for j in jumps if not j.is_baseline}
         trials = [
-            [x_by_row[id(r)], scale.transform(r.measurement.value)]
+            [
+                x_by_row[id(r)],
+                ty,
+                bool(getattr(r, "is_disqualified", False)) or r.exploration_id in disqualified_ids,
+            ]
             for r in (*valid_rows, *ref_rows)
-            if (r.exploration_id != BASELINE_ID and r.exploration_id not in jump_ids)
-            or r.measurement.status == "reference"
+            if (
+                (r.exploration_id != BASELINE_ID and r.exploration_id not in jump_ids)
+                or r.measurement.status == "reference"
+            )
+            and (ty := scale.transform(r.measurement.value)) is not None
         ]
         common.update(
             {
@@ -729,7 +802,7 @@ def _build_worker_job(
                 "end_x": end_x,
                 "step_xs": step_xs,
                 "step_ys": step_ys,
-                "trials": [[tx, ty] for tx, ty in trials if ty is not None],
+                "trials": trials,
                 "jumps": [
                     {
                         "x": j.x,

@@ -593,13 +593,18 @@ def append_working_register_reminder(
         existing_tail = prompt[heading_pos:]
         if not needs_full or _FULL_WORKING_REGISTER_SECTION_MARKER in existing_tail:
             return prompt
-        base_prompt = prompt[:heading_pos].rstrip()
+        from forersi.agent_runtimes.usage.transcript_heritage import FORERSI_INJECTED_START
+
+        prefix = prompt[:heading_pos].rstrip()
+        if prefix.endswith(FORERSI_INJECTED_START):
+            prefix = prefix[: -len(FORERSI_INJECTED_START)].rstrip()
+        base_prompt = prefix
         if not effective_dynamic:
             effective_dynamic = _extract_persisted_dynamic_sections(reg_file)
 
     header_stale = False
     if reg_file.is_file():
-        expected_step = f"step={active_step}" if active_step else ""
+        expected_step = f"step=`{active_step}`" if active_step else ""
         expected_comp = f"compactions={compaction_events}"
         with suppress(OSError):
             first_lines = "\n".join(
@@ -679,13 +684,18 @@ def append_working_register_reminder(
             ]
         )
 
+    # `periodic_principles_refresh.j2` already owns post-compaction principles re-anchoring;
+    # only append matched standards here when explicit file touches or planned paths triggered them.
     reminder = format_working_register_reminder(
         tail_body,
         reanchor_paths=reanchor_paths,
-        require_self_read=bool(compaction_reanchor_due or touched_paths or planned_paths),
+        require_self_read=bool(touched_paths or planned_paths),
         compacted=compaction_reanchor_due,
         compaction_events=compaction_events,
     )
     if not reminder:
         return base_prompt
-    return f"{base_prompt.rstrip()}\n\n{reminder}" if base_prompt.strip() else reminder
+    from forersi.agent_runtimes.usage.transcript_heritage import wrap_injected_prompt_block
+
+    wrapped = wrap_injected_prompt_block(reminder)
+    return f"{base_prompt.rstrip()}\n\n{wrapped}" if base_prompt.strip() else wrapped

@@ -72,6 +72,7 @@ from forersi.ui.tui.work_progress.panels.overview_tab import (
     render_overview_view,
 )
 from forersi.ui.tui.work_progress.session.node_timing import provisional_timing_signature
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge.shared_docs import MESSAGE_HEADER_RE
 from forersi.workflow_runtimes.knowledge.store import HTML_COMMENT_RE
@@ -99,6 +100,8 @@ _LIVE_PROGRESS_STATUSES = frozenset(
     {"selecting", "exploring", "queued_for_experiment", "pending_confirmation"}
 )
 _WORKSPACE_PROGRESS_TTL_SECONDS = 5.0
+_MAX_FILE_CACHE = 128
+_MAX_WORKSPACE_PROGRESS_CACHE = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +124,9 @@ def _probe_live_workspace_progress(ws_path: Path) -> LiveWorkspaceProgress | Non
             ["git", "-C", str(ws_path), "status", "--porcelain=v1", "--untracked-files=normal"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=BACKGROUND_PROCESS_FLAGS,
             timeout=1.5,
             check=False,
         )
@@ -130,6 +136,9 @@ def _probe_live_workspace_progress(ws_path: Path) -> LiveWorkspaceProgress | Non
             ["git", "-C", str(ws_path), "diff", "--numstat", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=BACKGROUND_PROCESS_FLAGS,
             timeout=1.5,
             check=False,
         )
@@ -240,8 +249,12 @@ class ProgressDetails(Vertical):
         self.expanded_knowledge_asset_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
-        self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
-        self.workspace_progress_cache: dict[Path, tuple[float, LiveWorkspaceProgress | None]] = {}
+        self.file_cache: OrderedDict[Path, tuple[int, int, str, RenderableType | None]] = (
+            OrderedDict()
+        )
+        self.workspace_progress_cache: OrderedDict[
+            Path, tuple[float, LiveWorkspaceProgress | None]
+        ] = OrderedDict()
         self.markdown_cache: OrderedDict[str, Markdown] = OrderedDict()
         self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
         self.pane_signatures: dict[str, object] = {}
@@ -444,7 +457,8 @@ class ProgressDetails(Vertical):
                 app.session_progress,
                 tuple(active_prenode_activities(self)),
                 app.active_nodes_timing_signature(include_minutes=True),
-                tuple(app.items),
+                app.pool_version,
+                len(app.items),
                 app.root_inner_sessions if app.is_root_view else (),
                 getattr(app, "inner_experiment_pulse", None) if app.is_root_view else None,
                 getattr(app, "resource_telemetry", None),
@@ -1009,6 +1023,7 @@ class ProgressDetails(Vertical):
         matches = list(MESSAGE_HEADER_RE.finditer(src))
         if not matches:
             return self.cached_markdown(src) if src else Text(fallback, style="dim")
+        lead_notice = src[: matches[0].start()].strip()
         msgs = []
         for i, m in enumerate(matches):
             body = src[
@@ -1016,7 +1031,10 @@ class ProgressDetails(Vertical):
             ].strip()
             hd = f"#### {_msg_endpoint(m.group(3), self.app.language, self.app.tr)} → {_msg_endpoint(m.group(4), self.app.language, self.app.tr)}   {m.group(2).strip()}"
             msgs.append(f"{hd}\n\n{body}" if body else hd)
-        comb = "\n\n---\n\n".join(reversed(msgs)).strip()
+        ordered = list(reversed(msgs))
+        if lead_notice.startswith("*… ("):
+            ordered.append(lead_notice)
+        comb = "\n\n---\n\n".join(ordered).strip()
         return self.cached_markdown(comb) if comb else Text(fallback, style="dim")
 
     def render_disclosed_document(
@@ -1221,6 +1239,8 @@ class ProgressDetails(Vertical):
             if outcome == "missing" or sig is None:
                 return (self.file_cache.pop(path, None) is not None, "")
             if outcome == "unchanged":
+                if path in self.file_cache:
+                    self.file_cache.move_to_end(path)
                 return (False, "")
             if pre is not None:
                 self.markdown_cache[pre[0]] = pre[1]
@@ -1228,6 +1248,9 @@ class ProgressDetails(Vertical):
                 while len(self.markdown_cache) > 256:
                     self.markdown_cache.popitem(last=False)
             self.file_cache[path] = (sig[0], sig[1], txt, doc)
+            self.file_cache.move_to_end(path)
+            while len(self.file_cache) > _MAX_FILE_CACHE:
+                self.file_cache.popitem(last=False)
             return (True, "")
         except (OSError, UnicodeError) as exc:
             self.file_cache.pop(path, None)
@@ -1283,7 +1306,10 @@ class ProgressDetails(Vertical):
             return None
         ws_path = Path(item.code_workspace_path).expanduser()
         entry = self.workspace_progress_cache.get(ws_path)
-        return entry[1] if entry is not None else None
+        if entry is None:
+            return None
+        self.workspace_progress_cache.move_to_end(ws_path)
+        return entry[1]
 
     async def cache_workspace_progress(self, ws_path: Path) -> bool:
         """Refresh `workspace_progress_cache[ws_path]` off-thread with a short TTL."""
@@ -1291,9 +1317,13 @@ class ProgressDetails(Vertical):
         now = time.monotonic()
         prev = self.workspace_progress_cache.get(resolved)
         if prev is not None and (now - prev[0]) < _WORKSPACE_PROGRESS_TTL_SECONDS:
+            self.workspace_progress_cache.move_to_end(resolved)
             return False
         latest = await asyncio.to_thread(_probe_live_workspace_progress, resolved)
         self.workspace_progress_cache[resolved] = (now, latest)
+        self.workspace_progress_cache.move_to_end(resolved)
+        while len(self.workspace_progress_cache) > _MAX_WORKSPACE_PROGRESS_CACHE:
+            self.workspace_progress_cache.popitem(last=False)
         return prev is None or prev[1] != latest
 
 

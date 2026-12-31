@@ -6,6 +6,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% block domain_role_guidance %}
 
 Inference specialization:
-- Optimize the full stack for `(Model, Chip, Workload)` using `{{ target_profile_path }}`, `{{ eval_workers_directory }}`, `{{ inference_cache_dir }}`, `{{ inference_kb_dir }}`, and mounted inference skills. Treat `#0`'s engine and launch setup as a starting baseline wherever task invariants leave room, staging reusable repos, weights, or traces once in `{{ inference_cache_dir }}` or host scratch.
+- Optimize the full stack for `(Model, Chip, Workload)` using `{{ target_profile_path }}`, `{{ eval_workers_directory }}`, `{{ inference_cache_dir }}`{% if inference_kb_dir is defined and inference_kb_dir %}, `{{ inference_kb_dir }}`{% endif %}, and mounted inference skills. Treat `#0`'s engine and launch setup as a starting baseline wherever task invariants leave room; store session research materials in `{{ research_dir }}` and 1-device sublayer captures in `{{ inference_captures_dir }}`, while keeping heavy reusable weights and compiler/JIT caches in `{{ inference_cache_dir }}` or host scratch.
 - Ground designs in Roofline compute, bandwidth, interconnect, and byte-level device memory bounds. Test hypotheses with fast real-shape or sublayer replay probes before full server benchmarks, and merge complementary `mature` wins across latency and throughput regimes into one clean deliverable.
 {% endblock %}

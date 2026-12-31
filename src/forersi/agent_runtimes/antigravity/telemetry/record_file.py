@@ -27,6 +27,7 @@ from forersi.utils.paths import (
     link_directory,
     read_unique_lines,
     remove_directory_tree,
+    replace_path,
     unlink_link_or_junction,
     write_private_text,
 )
@@ -352,12 +353,21 @@ def prune_oversized_agy_step_outputs(
         payload = head + notice + tail
         if len(payload) >= original_size:
             continue
-        tmp_path = candidate.with_name(f".{candidate.name}.prune-{os.getpid()}-{time.time_ns()}.tmp")
+        tmp_path = candidate.with_name(
+            f".{candidate.name}.prune-{os.getpid()}-{time.time_ns()}.tmp"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         try:
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as out_handle:
+            fd = os.open(tmp_path, flags, 0o600)
+            try:
+                out_handle = os.fdopen(fd, "wb")
+            except BaseException:
+                with suppress(OSError):
+                    os.close(fd)
+                raise
+            with out_handle:
                 out_handle.write(payload)
-            os.replace(tmp_path, candidate)
+            replace_path(tmp_path, candidate)
         except OSError:
             with suppress(OSError):
                 tmp_path.unlink(missing_ok=True)

@@ -254,6 +254,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self._last_dag_render_sig: object = None
         self._last_team_render_sig: object = None
         self._last_tab_labels_sig: MastheadTabLabelsSig | None = None
+        self._last_overview_tick_sig: object = None
         self.last_data_signature: object = None
         self.reset_viewed_session_state()
 
@@ -266,6 +267,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.auto_resumed_child_quota_sigs: set[tuple[str, tuple[int, int]]] = set()
         self.last_pause_toast_at = 0.0
         self.resuming_session = False
+        self._opening_budget_modal = False
         self.stopping_mode: Literal["pause", "finish"] | None = None
         self.root_stopping_mode: Literal["pause", "finish"] | None = None
         self.ssh_disconnect_error: str | None = None
@@ -285,11 +287,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pointer_button_down = self.pointer_dragged = False
         self.pointer_down_at = 0.0
         self.deferred_refresh_after_drag = False
-        self.viewer_active, self.ssh_pty_viewer_active, self.presence_poll_tick = True, False, 0
+        self.viewer_active, self.ssh_pty_viewer_active, self.presence_poll_tick = (
+            not inside_forersi_pane(),
+            False,
+            0,
+        )
 
     @property
     def pool(self) -> ExplorationPool | None:
         return self.read_model.pool
+
+    @property
+    def pool_version(self) -> int:
+        return self._pool_version
 
     @property
     def watchdog_reports(self) -> WatchdogReports | None:
@@ -696,6 +706,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.selected: GraphNode | None = None
         self.last_data_signature = self._last_dag_render_sig = self._last_team_render_sig = None
         self._last_tab_labels_sig = None
+        self._last_overview_tick_sig = None
         self._last_pool_revision = -1
         self._pool_version += 1
 
@@ -725,6 +736,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.graph.initial_viewport_centered = False
             if hasattr(self, "charts_view"):
                 self.charts_view.reset_for_session()
+            self.details.file_cache.clear()
+            self.details.workspace_progress_cache.clear()
             self.details.pane_signatures.clear()
             self.details.pane_render_history.clear()
             self.details.disclosed_lines_cache.clear()
@@ -738,8 +751,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             else None
         )
         self.redraw(selection=target_item)
-        if focus_graph and self.graph.display:
-            self.graph.focus()
+        if focus_graph:
+            self._focus_active_upper_graph()
 
     async def action_open_inner_session(self, session_name: str, from_node_id: str = "") -> None:
         res = await asyncio.to_thread(
@@ -950,7 +963,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.stopping_mode == "finish"
             and (
                 (self.root_task_stop is not None and not self.root_task_stop.is_budget_limit)
-                or self.root_workflow_state == WorkflowState.COMPLETED
+                or self.root_workflow_state in (WorkflowState.COMPLETED, WorkflowState.FAILED)
+                or (
+                    self.root_workflow_state != WorkflowState.RUNNING
+                    and not self.root_standby_live
+                    and self.root_stopping_mode is None
+                )
             )
         ):
             self.stopping_mode = None
@@ -1027,6 +1045,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if not ticked:
             return False
         if tab == "overview-tab":
+            tsig = (
+                self._pool_version,
+                round(self.usage_summary.active_seconds or 0.0) // 60,
+                self.active_nodes_timing_signature(include_minutes=True, now_epoch=now),
+            )
+            if tsig == self._last_overview_tick_sig:
+                return False
+            self._last_overview_tick_sig = tsig
             return True
         if tab not in ("proposal-tab", "experiment"):
             return False
@@ -1706,22 +1732,26 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             )
 
     async def action_open_budget_settings(self, target_dir: Path | None = None) -> None:
-        if isinstance(self.screen, BudgetHarnessModal):
+        if self._opening_budget_modal or isinstance(self.screen, BudgetHarnessModal):
             return
-        modal = await build_budget_settings_modal(
-            active_target=target_dir or self.session_directory,
-            viewed_session_directory=self.session_directory,
-            root_session_directory=self.root_session_directory,
-            root_inner_sessions=self.root_inner_sessions,
-            language=self.language,
-            viewed_usage_summary=self.usage_summary,
-            viewed_workflow_state=self.workflow_state,
-            viewed_pause_diag=self.pause_diagnostic,
-            viewed_live_progress=self.show_live_progress,
-            team_snapshot=self.team_snapshot,
-            root_auto_resume=self.root_auto_resume,
-        )
-        self.push_screen(modal, self.on_budget_modal_closed)
+        self._opening_budget_modal = True
+        try:
+            modal = await build_budget_settings_modal(
+                active_target=target_dir or self.session_directory,
+                viewed_session_directory=self.session_directory,
+                root_session_directory=self.root_session_directory,
+                root_inner_sessions=self.root_inner_sessions,
+                language=self.language,
+                viewed_usage_summary=self.usage_summary,
+                viewed_workflow_state=self.workflow_state,
+                viewed_pause_diag=self.pause_diagnostic,
+                viewed_live_progress=self.show_live_progress,
+                team_snapshot=self.team_snapshot,
+                root_auto_resume=self.root_auto_resume,
+            )
+            self.push_screen(modal, self.on_budget_modal_closed)
+        finally:
+            self._opening_budget_modal = False
 
     async def on_budget_modal_closed(self, outcome: BudgetModalOutcome | None) -> None:
         if outcome is None:
@@ -2110,7 +2140,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.graph.cancel_active_pan()
         if hasattr(self, "team_graph"):
             self.team_graph.cancel_active_pan()
-        self.set_viewer_active(False)
+        if inside_forersi_pane():
+            self.set_viewer_active(False)
 
     def release_stale_pointer_drag(self) -> None:
         self.pointer_button_down = self.pointer_dragged = False
@@ -2236,6 +2267,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         glyph = "▴" if self.details_visible else "▸"
         return Text(f"[{glyph} {self.tr('Collapse' if self.details_visible else 'Expand')}]")
 
+    def _focus_active_upper_graph(self) -> None:
+        for widget in (self.graph, self.team_graph, self.charts_view):
+            if widget.display:
+                widget.focus()
+                return
+
     @on(Button.Pressed, "#toggle-details")
     async def action_toggle_details(self) -> None:
         self.details_visible = not self.details_visible
@@ -2245,7 +2282,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.details_visible:
             await self.details.refresh_file()
         else:
-            self.graph.focus()
+            self._focus_active_upper_graph()
 
     def active_pan_canvas(self) -> CanvasPanScrollView | None:
         if self.active_graph_mode == "team" and self.team_graph.display:

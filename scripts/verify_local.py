@@ -846,6 +846,7 @@ def build_remote_verification_script(
     skip_wheel_e2e: bool,
     include_terminal_hooks: bool,
     remote_cargo_jobs: str,
+    manifest_path: str | None = None,
 ) -> str:
     """Build a compact remote bash runner executing `verify_local.py --local` under per-slug `flock`."""
     cache_home = f"{normalized_root}/.cache_home"
@@ -856,6 +857,52 @@ def build_remote_verification_script(
     if include_terminal_hooks:
         flags.append("--full-terminal")
     quoted_flags = " ".join(shlex.quote(flag) for flag in flags)
+    prune_block = ""
+    if manifest_path is not None:
+        prune_script = (
+            "import os\n"
+            "from pathlib import Path\n"
+            "root = Path(os.environ['FORERSI_REMOTE_WS'])\n"
+            "manifest = Path(os.environ['FORERSI_REMOTE_MANIFEST'])\n"
+            "if manifest.is_file():\n"
+            "    expected = {\n"
+            "        p.decode('utf-8', errors='surrogateescape')\n"
+            "        for p in manifest.read_bytes().split(b'\\0')\n"
+            "        if p\n"
+            "    }\n"
+            "    if expected:\n"
+            "        preserve_top = {'.git', '.venv'}\n"
+            "        all_dirs = []\n"
+            "        for dp, dnames, fnames in os.walk(root, topdown=True, followlinks=False):\n"
+            "            cur = Path(dp)\n"
+            "            if cur == root:\n"
+            "                dnames[:] = [d for d in dnames if d not in preserve_top]\n"
+            "            kept = []\n"
+            "            for dn in dnames:\n"
+            "                p = cur / dn\n"
+            "                if p.is_symlink():\n"
+            "                    if p.relative_to(root).as_posix() not in expected:\n"
+            "                        p.unlink(missing_ok=True)\n"
+            "                else:\n"
+            "                    kept.append(dn)\n"
+            "                    all_dirs.append(p)\n"
+            "            dnames[:] = kept\n"
+            "            for fn in fnames:\n"
+            "                p = cur / fn\n"
+            "                if p.relative_to(root).as_posix() not in expected:\n"
+            "                    p.unlink(missing_ok=True)\n"
+            "        for d in reversed(all_dirs):\n"
+            "            try:\n"
+            "                d.rmdir()\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "    manifest.unlink(missing_ok=True)\n"
+        )
+        prune_block = (
+            f"FORERSI_REMOTE_WS={shlex.quote(remote_workspace)} "
+            f"FORERSI_REMOTE_MANIFEST={shlex.quote(manifest_path)} "
+            f"python3 -c {shlex.quote(prune_script)}\n"
+        )
     return f"""set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
 export {VERIFY_REMOTE_ACTIVE_ENV_VAR}=1
@@ -863,7 +910,7 @@ export FORERSI_VERIFY_LOCAL_ONLY=1
 export FORERSI_VERIFY_TERMINAL={"1" if include_terminal_hooks else "0"}
 export CARGO_BUILD_JOBS={shlex.quote(remote_cargo_jobs)}
 export CARGO_TARGET_DIR={shlex.quote(build_cache + "/cargo-target")}
-export ZIG_LOCAL_CACHE_DIR="/dev/shm/forersi-zig-local-cache-$(id -u)"
+export ZIG_LOCAL_CACHE_DIR="/dev/shm/forersi-zig-local-cache-$(id -u)-{slug}"
 export ZIG_GLOBAL_CACHE_DIR="/dev/shm/forersi-zig-global-cache-$(id -u)"
 export FORERSI_TERMINAL_CACHE_DIR={shlex.quote(cache_home + "/forersi/terminal-bin")}
 export PRE_COMMIT_HOME={shlex.quote(cache_home + "/pre-commit")}
@@ -884,7 +931,7 @@ if [ ! -d .git ]; then
   git config user.email "verify@forersi.local"
   git config user.name "ForeRSI Verify"
 fi
-git add -A
+{prune_block}git add -A
 git commit -q --allow-empty -m "verify-sync"
 uv sync --frozen --no-install-project --quiet
 .venv/bin/python scripts/verify_local.py {quoted_flags}
@@ -926,12 +973,14 @@ def run_remote_verification(
             if (resolved_root / ".git").exists() and shutil.which("git") is not None
             else None
         )
+        remote_manifest_path: str | None = None
         if git_files is not None:
             live_files = [
                 rel
                 for rel in git_files
                 if (resolved_root / rel).exists() or (resolved_root / rel).is_symlink()
             ]
+            remote_manifest_path = f"{remote_workspace}.manifest.nul"
             sync_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
             sync_tmp_parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -954,6 +1003,18 @@ def run_remote_verification(
                         check=False,
                         creationflags=subprocess_background_flags(),
                     )
+                    if synced.returncode == 0:
+                        synced = subprocess.run(
+                            [
+                                "rsync",
+                                "-az",
+                                str(list_path),
+                                f"{target.host}:{remote_manifest_path}",
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            check=False,
+                            creationflags=subprocess_background_flags(),
+                        )
             finally:
                 prune_empty_local_tmp_root(sync_tmp_parent, resolved_root)
         else:
@@ -985,13 +1046,27 @@ def run_remote_verification(
             skip_wheel_e2e=skip_wheel_e2e,
             include_terminal_hooks=include_terminal_hooks,
             remote_cargo_jobs=remote_cargo_jobs,
+            manifest_path=remote_manifest_path,
         )
         encoded_payload = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
         bash_payload = f'eval "$(printf %s {shlex.quote(encoded_payload)} | base64 -d)"'
         remote_command = (
-            f"exec 7<&0; if command -v setsid >/dev/null 2>&1; then "
-            f"setsid bash -c {shlex.quote(bash_payload)} </dev/null; "
-            f"else bash -c {shlex.quote(bash_payload)} </dev/null; fi"
+            f"exec 7<&0; "
+            f"if command -v setsid >/dev/null 2>&1; then "
+            f"setsid bash -c {shlex.quote(bash_payload)} </dev/null 7<&- & "
+            f"else bash -c {shlex.quote(bash_payload)} </dev/null 7<&- & fi; "
+            f"pgid=$!; "
+            f"( trap '' HUP; while IFS= read -r _ <&7; do :; done; "
+            f'if kill -0 "$pgid" 2>/dev/null; then '
+            f'kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true; '
+            f"sleep 2; "
+            f'kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true; '
+            f"fi ) >/dev/null 2>&1 & "
+            f"wd=$!; exec 7<&-; rc=0; "
+            f'wait "$pgid" || rc=$?; '
+            f'kill -TERM "$wd" 2>/dev/null || true; '
+            f'wait "$wd" 2>/dev/null || true; '
+            f'exit "$rc"'
         )
         sys.stdout.write(
             f"==> [verify-remote] Executing parallel verification on `{target.host}` "
@@ -1166,10 +1241,12 @@ def build_verification_env(
         env.setdefault("FORERSI_TERMINAL_CACHE_DIR", str(cache_root / "terminal-bin"))
         env.setdefault("CARGO_BUILD_JOBS", DEFAULT_LOCAL_CARGO_JOBS)
     shm_zig_local = _resolve_linux_shm_zig_local_cache()
-    if shm_zig_local is not None:
+    if shm_zig_local is not None and not env.get("ZIG_LOCAL_CACHE_DIR", "").startswith("/dev/shm/"):
         env["ZIG_LOCAL_CACHE_DIR"] = str(shm_zig_local)
     shm_zig_global = _resolve_linux_shm_zig_global_cache()
-    if shm_zig_global is not None:
+    if shm_zig_global is not None and not env.get("ZIG_GLOBAL_CACHE_DIR", "").startswith(
+        "/dev/shm/"
+    ):
         env["ZIG_GLOBAL_CACHE_DIR"] = str(shm_zig_global)
     if not include_terminal_hooks:
         existing_skip = [item.strip() for item in env.get("SKIP", "").split(",") if item.strip()]

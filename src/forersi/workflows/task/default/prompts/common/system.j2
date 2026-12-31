@@ -15,7 +15,7 @@ In this session, roles coordinate through files on disk and execute one focused 
 - Living briefs: `{{ session_directory }}/{operator_intent.md, target_profile.md, reference_landmarks.json, report.md}` and `{{ pool_directory }}/exploration_map.md`.
 - Experimenter workspaces: `{{ eval_workers_directory }}/<seat>/` (isolated writes per seat, readable across Experimenters).
 - Knowledge: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
-- Checkouts: `{{ workspaces_directory }}/` | Node records and `artifacts/`: `{{ pool_directory }}/` | Shared cache: `{{ shared_cache.root }}/` (`repos/`, `literature/`, `envs/`).
+- Checkouts: `{{ workspaces_directory }}/` | Node records and `artifacts/`: `{{ pool_directory }}/` | Session research scratch: `{{ research_dir }}/` (`repos/`, `literature/`) | Host infra cache: `{{ shared_cache.root }}/` (`envs/`, weights, build caches).
 {% endif %}Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Redirect verbose build or profiler output to `./tmp/` or `artifacts/` logs and inspect concise summaries.
 
 {% include "principles/core_principles.j2" %}

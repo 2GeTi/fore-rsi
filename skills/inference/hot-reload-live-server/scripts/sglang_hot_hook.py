@@ -37,7 +37,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from ast_hot_rebind import (
+from ast_hot_rebind import (  # noqa: E402
     ColdRestartRequiredError,
     HotRebindTransaction,
     ProcessStateGuard,
@@ -261,11 +261,12 @@ def patch_scheduler_module(module: ModuleType) -> None:
 
 def execute_worker_command(scheduler: Any, recv_req: Any, cmd_file: Path) -> Any:
     """Execute a broadcast control command on the current TP rank and write rank-0 status JSON."""
-    payload = json.loads(cmd_file.read_text(encoding="utf-8"))
-    action = str(payload.get("action", "ping"))
-    status_path = payload.get("status_file")
+    status_path: Any = None
     result: dict[str, Any]
     try:
+        payload = json.loads(cmd_file.read_text(encoding="utf-8"))
+        action = str(payload.get("action", "ping"))
+        status_path = payload.get("status_file")
         if action in ("ping", "stats"):
             result = collect_worker_stats(scheduler)
         elif action == "reset_counts":
@@ -297,7 +298,10 @@ def execute_worker_command(scheduler: Any, recv_req: Any, cmd_file: Path) -> Any
         }
 
     if status_path and getattr(scheduler, "tp_rank", 0) == 0:
-        Path(str(status_path)).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        with contextlib.suppress(OSError):
+            Path(str(status_path)).write_text(
+                json.dumps(result, ensure_ascii=False), encoding="utf-8"
+            )
     return make_state_response(recv_req, ok=bool(result.get("ok")), info=result)
 
 
@@ -921,7 +925,7 @@ def send_sglang_command(
     headers = {"Content-Type": "application/json"}
     if admin_api_key:
         headers["Authorization"] = f"Bearer {admin_api_key}"
-    body = json.dumps({"server_args": {CONTROL_KEY: nonce}}).encode("utf-8")
+    body = json.dumps({"server_args": {CONTROL_KEY: str(cmd_file)}}).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/set_internal_state",
         data=body,
@@ -964,7 +968,15 @@ def send_sglang_command(
                 ),
             }
         )
-        if isinstance(http_reply, list) and (not http_reply or not all(http_reply)):
+        if isinstance(http_reply, list):
+            if not http_reply or not all(
+                bool(r.get("ok", r.get("updated", True))) if isinstance(r, dict) else bool(r)
+                for r in http_reply
+            ):
+                status["ok"] = False
+        elif isinstance(http_reply, dict) and not bool(
+            http_reply.get("ok", http_reply.get("updated", True))
+        ):
             status["ok"] = False
         status["http_reply"] = http_reply
         return status

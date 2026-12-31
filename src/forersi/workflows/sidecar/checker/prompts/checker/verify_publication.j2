@@ -37,6 +37,7 @@ Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not duplicate the fu
 - `outcome`: `retire`, `reference`, or `revise` | `next_step`: `select_direction`, `reflect`, `work` (only with `revise`), or `study`.
 - `feedback`: 1 short paragraph of actionable guidance (zero hidden holdout leakage).
 - `reason`: 1-2 short paragraphs summarizing firsthand evidence, expectation reconciliation, and any reusable value.
+- Optional flags: pass `recalibration_targets` (bug-inflated ancestor IDs for urgent `Watchdog` recalibration) and `falsified_landmark_labels` (disproved `reference_landmarks.json` labels) when verified firsthand.
 {% else %}
 ### Step 1: Healthy Expectation & Primary Evidence (Inspect Completely Before Step 2)
 
@@ -74,4 +75,5 @@ Apply the 4-tier verdict rules in your system prompt (fast-retire cleanly when r
 - `outcome`: `mature`, `reference`, `revise`, or `retire` | `next_step`: `select_direction`, `reflect`, `work` (`revise` only), or `study` | optional `stop_confirmation` (only when all `stop_conditions` are jointly verified under one clean, self-contained, one-shot reproducible workspace).
 - `feedback`: 1-2 short paragraphs of crisp, actionable guidance (zero hidden holdout leakage).
 - `reason`: 1-2 short paragraphs recording firsthand findings, key deltas, expectation reconciliation, any bug-inflated ancestor or disproved `knowledge/` card paths, and any verified reusable asset paths for `record.md` and `exploration_map.md`.
+- Optional flags: pass `recalibration_targets` (bug-inflated ancestor IDs for urgent `Watchdog` recalibration) and `falsified_landmark_labels` (disproved `reference_landmarks.json` labels) when verified firsthand.
 {% endif %}{% block extra_publication_verification_guidance %}{% endblock %}

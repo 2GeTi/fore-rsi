@@ -6,7 +6,7 @@
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
@@ -20,6 +20,68 @@ __all__ = [
 
 SessionActionLiteral = Literal["run", "resume", "check", "list", "stop", "delete"]
 SESSION_ACTIONS: frozenset[str] = frozenset({"run", "resume", "check", "list", "stop", "delete"})
+_NO_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--version",
+        "--detach",
+        "--static-only",
+        "--allow-risk",
+        "--elastic-slots",
+        "--no-elastic-slots",
+        "--auto-resume-on-quota-reset",
+        "--no-auto-resume-on-quota-reset",
+    }
+)
+_PAIRED_WORKFLOW_BOOL_FLAGS: dict[str, tuple[str, bool]] = {
+    "--elastic-slots": ("elastic_slots", True),
+    "--no-elastic-slots": ("elastic_slots", False),
+    "--auto-resume-on-quota-reset": ("auto_resume_on_quota_reset", True),
+    "--no-auto-resume-on-quota-reset": ("auto_resume_on_quota_reset", False),
+}
+
+
+def _forersi_version() -> str:
+    """Return the installed `forersi` package version, or `'unknown'` when metadata is absent."""
+    try:
+        return version("forersi")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def _prepare_tyro_arguments(
+    arguments: list[str],
+) -> tuple[list[str], dict[str, bool]]:
+    """Strip `--[no-]elastic-slots` / `--[no-]auto-resume-on-quota-reset` and hoist trailing subcommands before Tyro."""
+    passthrough_cutoff = arguments.index("--") if "--" in arguments else len(arguments)
+    if any(token in ("-h", "--help") for token in arguments[:passthrough_cutoff]):
+        return arguments, {}
+    filtered: list[str] = []
+    overrides: dict[str, bool] = {}
+    hoisted_action: str | None = None
+    for idx, token in enumerate(arguments):
+        if idx >= passthrough_cutoff:
+            filtered.append(token)
+            continue
+        if "=" not in token:
+            matched = _PAIRED_WORKFLOW_BOOL_FLAGS.get(token.replace("_", "-"))
+            if matched is not None:
+                attr, value = matched
+                overrides[attr] = value
+                continue
+        if hoisted_action is None and not token.startswith("-") and token in SESSION_ACTIONS:
+            prev = arguments[idx - 1] if idx > 0 else ""
+            if (
+                idx == 0
+                or not prev.startswith("-")
+                or "=" in prev
+                or prev.replace("_", "-") in _NO_VALUE_FLAGS
+            ):
+                hoisted_action = token
+                continue
+        filtered.append(token)
+    if hoisted_action is not None:
+        filtered.insert(0, hoisted_action)
+    return filtered, overrides
 
 
 def parse_args(args: Sequence[str] | None = None) -> Config:
@@ -36,11 +98,13 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     arguments = coalesce_repeated_option(arguments, "--knowledge")
     arguments = coalesce_repeated_option(arguments, "--account-profile", join_separator=";")
     if arguments == ["--version"]:
-        print(f"forersi {version('forersi')}")
+        print(f"forersi {_forersi_version()}")
         raise SystemExit(0)
     if (fast_options := try_fast_parse_args(arguments)) is not None:
         validate_config(fast_options, arguments)
         return fast_options
+
+    tyro_arguments, workflow_bool_overrides = _prepare_tyro_arguments(arguments)
 
     import tyro
 
@@ -61,13 +125,15 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
         CommandLineOptions,
         prog="forersi",
         description="Run agent teams with feedback-driven workflows.",
-        args=arguments,
+        args=tyro_arguments,
         config=(tyro.conf.DisallowNone, tyro.conf.FlagCreatePairsOff),
     )
     if command_line.version:
-        print(f"forersi {version('forersi')}")
+        print(f"forersi {_forersi_version()}")
         raise SystemExit(0)
 
+    for attr, value in workflow_bool_overrides.items():
+        setattr(command_line.options.workflow, attr, value)
     validate_config(command_line.options, arguments)
     return command_line.options
 
@@ -171,6 +237,8 @@ def coalesce_repeated_option(
         return arguments
     normalized_target = option_name.replace("_", "-")
     groups: list[tuple[int, int, list[str]]] = []
+    needs_rewrite = False
+    action_seen = False
     index = 0
     limit = len(arguments)
     while index < limit:
@@ -181,11 +249,23 @@ def coalesce_repeated_option(
         start = index
         index += 1
         if option.replace("_", "-") != normalized_target:
+            if not token.startswith("-") and token in SESSION_ACTIONS:
+                prev = arguments[start - 1] if start > 0 else ""
+                if (
+                    start == 0
+                    or not prev.startswith("-")
+                    or "=" in prev
+                    or prev.replace("_", "-") in _NO_VALUE_FLAGS
+                ):
+                    action_seen = True
             continue
         if separator:
             values = [inline_value]
         else:
             while index < limit and not arguments[index].startswith("-"):
+                if index > start + 1 and not action_seen and arguments[index] in SESSION_ACTIONS:
+                    needs_rewrite = True
+                    break
                 index += 1
             values = arguments[start + 1 : index]
         if not any(part.strip() for value in values for part in value.split(",")):
@@ -194,7 +274,7 @@ def coalesce_repeated_option(
             raise SystemExit(2)
         groups.append((start, index, values))
 
-    if len(groups) <= 1:
+    if len(groups) <= 1 and not needs_rewrite:
         return arguments
 
     merged_values = [value for _, _, values in groups for value in values]

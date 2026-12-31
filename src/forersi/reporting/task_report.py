@@ -37,8 +37,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_item_execution_efficiency,
     format_minute_duration,
     format_seconds,
+    resolve_item_knowledge_refs,
     summarize_execution_efficiency,
 )
+from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
 from forersi.workflow_runtimes.exploration_pool.task import TaskBudgets
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmark,
@@ -116,6 +118,7 @@ def write_task_report(
     usage: SessionUsageSummary | None = None,
     knowledge_store: KnowledgeStore | None = None,
     write_brief: bool = True,
+    is_live_refresh: bool = False,
 ) -> Path:
     """Render `report.md` directly from SQLite `pool` and dispatch stale charts to `_chart_worker`."""
     directory = pool.directory.parent
@@ -145,6 +148,8 @@ def write_task_report(
             pool, goal, outcome=outcome, items=items, usage=usage, knowledge_store=kb
         )
 
+    reference_landmarks = read_reference_landmarks(directory)
+    disproved_kb_by_card = _collect_disproved_knowledge_cards(items)
     assets_dir = directory / REPORT_ASSETS_DIRECTORY
     if groups:
         assets_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -162,15 +167,19 @@ def write_task_report(
                 total_explorations=len(items),
                 usage=usage,
                 baseline_name=baseline_name,
-                reference_landmarks=read_reference_landmarks(directory),
+                reference_landmarks=reference_landmarks,
                 cache_directory=assets_dir,
                 session_directory=directory,
-                write_svg=True,
+                write_svg=not is_live_refresh,
+                dpi=150 if is_live_refresh else 240,
             )
             if staging is not None and groups
             else ([], True)
         )
-        catalog = parse_catalog_entries(pool.comparison_catalog())
+        # Reuse the already-snapshotted `items` rather than re-reading SQLite on a newer commit.
+        catalog = parse_catalog_entries(
+            build_comparison_catalog(items, landmarks=reference_landmarks)
+        )
         valid_leaders, ref_leaders = resolve_catalog_leader_ids(catalog)
         leader_ids = set(valid_leaders | ref_leaders)
         displayed = _select_bounded_explorations(explorations, items, leader_ids)
@@ -206,6 +215,7 @@ def write_task_report(
             usage=usage,
             canonical_catalog=[e for e in catalog if e.is_canonical_series],
             operator_blocker=operator_blocker,
+            disproved_kb_by_card=disproved_kb_by_card,
             is_zh=is_zh,
         )
         contents = render_prompt(
@@ -226,7 +236,12 @@ def write_task_report(
                 "efficiency_cost": efficiency,
                 "explorations": displayed,
                 "total_explorations_count": len(explorations),
-                "knowledge_entries": _format_knowledge_entries(directory, list(kb.list_session())),
+                "knowledge_entries": _format_knowledge_entries(
+                    directory,
+                    list(kb.list_session()),
+                    disproved_kb_by_card=disproved_kb_by_card,
+                    is_zh=is_zh,
+                ),
                 "mounted_knowledge_summary": _format_mounted_kb_summary(
                     list(kb.list_packages()), is_zh
                 ),
@@ -270,6 +285,11 @@ def format_report_metric_value(value: object) -> str:
     if isinstance(value, bool):
         return str(value)
     if isinstance(value, int):
+        if abs(value) >= 1_000_000_000:
+            try:
+                return f"{float(value):.4g}"
+            except OverflowError:
+                return str(value)
         return f"{value:,}"
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -277,6 +297,8 @@ def format_report_metric_value(value: object) -> str:
         if value == 0.0:
             return "0"
         av = abs(value)
+        if av >= 1e9:
+            return f"{value:.4g}"
         if av >= 1000.0:
             return f"{value:,.2f}".rstrip("0").rstrip(".")
         if av >= 1.0:
@@ -332,6 +354,7 @@ def _render_comparisons(
     cache_directory: Path,
     session_directory: Path,
     write_svg: bool = True,
+    dpi: int = 240,
 ) -> tuple[list[dict[str, object]], bool]:
     """Prepare all comparison rows and batch all stale chart jobs into ONE off-process worker call."""
     stems = comparison_asset_stems(list(groups))
@@ -447,7 +470,7 @@ def _render_comparisons(
                 baseline=baseline,
                 meta=chart_meta,
                 write_svg=write_svg,
-                dpi=240,
+                dpi=dpi,
                 wide_layout=False,
                 viewport_aspect=None,
                 cache_directory=cache_directory,
@@ -885,6 +908,45 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
         return f"{item.experiment_summary}{suf}"
     if item.measurements:
         return ("见下方测量表" if is_zh else "See measurements") + suf
+    if item.experiment_results:
+        parts: list[str] = []
+        for rec in item.experiment_results[-3:]:
+            tag = f"{rec.label}|early_stopped" if rec.early_stopped else rec.label
+            detail_bits: list[str] = []
+            if rec.checks:
+                passed = sum(1 for ok in rec.checks.values() if ok)
+                total = len(rec.checks)
+                failed_names = [k for k, ok in rec.checks.items() if not ok]
+                if failed_names:
+                    f_str = ", ".join(failed_names[:2])
+                    detail_bits.append(
+                        f"{passed}/{total} 项通过（失败: {f_str}）"
+                        if is_zh
+                        else f"{passed}/{total} checks passed (failed: {f_str})"
+                    )
+                else:
+                    detail_bits.append(
+                        f"{passed}/{total} 项检查通过"
+                        if is_zh
+                        else f"{passed}/{total} checks passed"
+                    )
+            if rec.metrics and not rec.checks:
+                detail_bits.append(
+                    ", ".join(
+                        f"{k}={format_report_metric_value(v)}"
+                        for k, v in list(rec.metrics.items())[:2]
+                    )
+                )
+            if rec.summary:
+                detail_bits.append(rec.summary)
+            elif not detail_bits:
+                detail_bits.append(
+                    ("提前停止" if is_zh else "early stopped")
+                    if rec.early_stopped
+                    else ("已完成" if is_zh else "completed")
+                )
+            parts.append(f"[{tag}] {'; '.join(detail_bits)}")
+        return ("; ".join(parts)) + suf
     if item.experiment_result:
         return ("见探索记录" if is_zh else "See exploration record") + suf
     prev = ""
@@ -944,8 +1006,28 @@ def _format_mounted_kb_summary(entries: Sequence[KnowledgeEntry], is_zh: bool) -
     )
 
 
+def _collect_disproved_knowledge_cards(
+    items: Sequence[ExplorationItem],
+) -> dict[str, list[str]]:
+    disproved: dict[str, list[str]] = {}
+    for it in items:
+        eid = it.exploration_id
+        if not eid:
+            continue
+        for card_path, is_disproved in resolve_item_knowledge_refs(it):
+            if is_disproved:
+                nodes = disproved.setdefault(card_path, [])
+                if eid not in nodes:
+                    nodes.append(eid)
+    return disproved
+
+
 def _format_knowledge_entries(
-    session_dir: Path, entries: list[KnowledgeEntry]
+    session_dir: Path,
+    entries: list[KnowledgeEntry],
+    *,
+    disproved_kb_by_card: Mapping[str, Sequence[str]] = {},
+    is_zh: bool = False,
 ) -> list[dict[str, str]]:
     res_s = session_dir.resolve()
     rows: list[dict[str, str]] = []
@@ -955,12 +1037,20 @@ def _format_knowledge_entries(
             rel = res_e.relative_to(res_s).as_posix()
         except ValueError:
             rel = Path(os.path.relpath(res_e, res_s)).as_posix()
+        summary_txt = compact_report_cell(e.summary, max_chars=220)
+        if disproved_by := disproved_kb_by_card.get(rel):
+            tag = (
+                f"[已被 {', '.join(f'#{eid}' for eid in disproved_by[:3])} 证伪] "
+                if is_zh
+                else f"[disproved by {', '.join(f'#{eid}' for eid in disproved_by[:3])}] "
+            )
+            summary_txt = f"{tag}{summary_txt}" if summary_txt else tag.strip()
         rows.append(
             {
                 "title": e.title,
                 "category_title": e.category_title,
                 "package_name": e.package_name if e.source == "builtin" else "",
-                "summary": compact_report_cell(e.summary, max_chars=220),
+                "summary": summary_txt,
                 "url": quote(rel),
             }
         )
@@ -973,6 +1063,7 @@ def _build_review_snapshot(
     usage: SessionUsageSummary,
     canonical_catalog: Sequence[CatalogMetricEntry],
     operator_blocker: str | None,
+    disproved_kb_by_card: Mapping[str, Sequence[str]] = {},
     is_zh: bool,
 ) -> list[str]:
     """Build a 10-second objective review summary for `$50` pause checks (Option A, #139)."""
@@ -1053,10 +1144,33 @@ def _build_review_snapshot(
         )
         gain_parts: list[str] = []
         for entry in canonical_catalog:
-            if entry.best_source and entry.best_source != "#0" and entry.best_vs_baseline:
-                gain_parts.append(
-                    f"{entry.condition}/{entry.metric} {entry.best_vs_baseline} ({entry.best_source})"
-                )
+            if entry.best_source and entry.best_source != "#0":
+                if entry.best_vs_baseline:
+                    gain_parts.append(
+                        f"{entry.condition}/{entry.metric} {entry.best_vs_baseline} ({entry.best_source})"
+                    )
+                elif entry.best_value is not None:
+                    unit_s = f" {entry.unit}" if entry.unit else ""
+                    if (
+                        entry.baseline_value is not None
+                        and isinstance(entry.baseline_value, int | float)
+                        and isinstance(entry.best_value, int | float)
+                        and (
+                            (float(entry.best_value) > float(entry.baseline_value))
+                            if entry.direction == "higher"
+                            else (float(entry.best_value) < float(entry.baseline_value))
+                        )
+                    ):
+                        gain_parts.append(
+                            f"{entry.condition}/{entry.metric} "
+                            f"{format_report_metric_value(entry.baseline_value)} -> "
+                            f"{format_report_metric_value(entry.best_value)}{unit_s} ({entry.best_source})"
+                        )
+                    elif entry.baseline_value is None:
+                        gain_parts.append(
+                            f"{entry.condition}/{entry.metric}="
+                            f"{format_report_metric_value(entry.best_value)}{unit_s} ({entry.best_source})"
+                        )
             if len(gain_parts) >= 3:
                 break
         if gain_parts:
@@ -1065,6 +1179,12 @@ def _build_review_snapshot(
                 f"前沿净增：新增成熟 {mature_non_base} 个{ref_part}（共 {len(items)} 个节点）；{sep.join(gain_parts)}"
                 if is_zh
                 else f"Frontier net gain: {mature_non_base} mature beyond #0{ref_part} ({len(items)} total); {sep.join(gain_parts)}"
+            )
+        elif not canonical_catalog and mature_non_base > 0:
+            bullets.append(
+                f"前沿净增：新增成熟 {mature_non_base} 个{ref_part}（共 {len(items)} 个节点）；非标量检查型推进（详见探索进展）"
+                if is_zh
+                else f"Frontier net gain: {mature_non_base} mature beyond #0{ref_part} ({len(items)} total); non-scalar check-based progress (see Explorations)"
             )
         else:
             bullets.append(
@@ -1081,7 +1201,12 @@ def _build_review_snapshot(
             if it.branch_stop_reason
         )
         stopped_n = sum(stopped_reasons.values())
-        failed_meas = sum(1 for it in items for m in it.measurements if m.status == "failed")
+        failed_meas = sum(1 for it in items for m in it.measurements if m.status == "failed") + sum(
+            1
+            for it in items
+            for rec in it.experiment_results
+            if rec.early_stopped or any(not ok for ok in rec.checks.values())
+        )
         pending_cleanup = sum(1 for it in items if it.cleanup_pending)
         dist_parts: list[str] = []
         if retired_n or rejected_n:
@@ -1122,6 +1247,21 @@ def _build_review_snapshot(
                 if is_zh
                 else "Stalls and failures: none recorded"
             )
+    if disproved_kb_by_card:
+        card_bits = [
+            (
+                f"`{card}`（由 {', '.join(f'#{eid}' for eid in eids[:4])} 证伪）"
+                if is_zh
+                else f"`{card}` (disproved by {', '.join(f'#{eid}' for eid in eids[:4])})"
+            )
+            for card, eids in list(disproved_kb_by_card.items())[:8]
+        ]
+        sep = "；" if is_zh else "; "
+        bullets.append(
+            f"已证伪知识卡片：{sep.join(card_bits)}"
+            if is_zh
+            else f"Disproved knowledge cards: {sep.join(card_bits)}"
+        )
     return bullets
 
 

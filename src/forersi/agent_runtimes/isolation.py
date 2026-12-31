@@ -80,6 +80,11 @@ _CLAUDE_OAUTH_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_OAUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
 )
+_CLAUDE_CLOUD_PROVIDER_ENV_VARS: tuple[str, ...] = (
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
 CLAUDE_SECRET_ENV_KEYS: frozenset[str] = frozenset(
     {
         "ANTHROPIC_API_KEY",
@@ -150,6 +155,15 @@ _HARNESS_OWN_BASE_URL_VARS: dict[str, frozenset[str]] = {
     "pi": frozenset(BASE_URL_OVERRIDE_ENV_VARS),
 }
 _VALID_ENV_MODES: frozenset[str] = frozenset({"oauth", "default", "quota_probe", "api_key"})
+_PROXY_ENV_VARS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+_LOOPBACK_NO_PROXY_ENTRIES: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 _PLURAL_TO_SINGULAR_KEY_ENV: dict[str, str] = {
     "GEMINI_API_KEYS": "GEMINI_API_KEY",
     "OPENAI_API_KEYS": "OPENAI_API_KEY",
@@ -176,11 +190,6 @@ _DEFAULT_BASE_URL_ENV_BY_HARNESS: dict[str, str] = {
     "antigravity": "GEMINI_API_BASE_URL",
     "codex": "OPENAI_BASE_URL",
     "claude": "ANTHROPIC_BASE_URL",
-}
-_BASE_URL_ALIASES_BY_PRIMARY: dict[str, frozenset[str]] = {
-    "OPENAI_BASE_URL": frozenset({"OPENAI_BASE_URL", "OPENAI_API_BASE"}),
-    "GEMINI_API_BASE_URL": frozenset({"GEMINI_API_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}),
-    "GOOGLE_GEMINI_BASE_URL": frozenset({"GEMINI_API_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}),
 }
 _HARNESS_CLI_ISOLATION_FLAGS: dict[str, tuple[str, ...]] = {
     "claude": ("--strict-mcp-config", "--setting-sources", ""),
@@ -236,6 +245,7 @@ _CODEX_HOST_CONFIG_BLOCKED_NAMES: frozenset[str] = frozenset(
     {
         "AGENTS.md",
         "AGENTS.override.md",
+        "hooks.json",
         "rules",
         "plugins",
         "packages",
@@ -290,6 +300,28 @@ def _normalize_harness(harness: str) -> str:
 # -------------------------------------------------------------------------
 
 
+def _ensure_loopback_no_proxy(env: dict[str, str]) -> None:
+    """Ensure loopback hosts bypass configured HTTP(S)/ALL proxies in both `NO_PROXY` and `no_proxy`."""
+    if not any((env.get(var) or "").strip() for var in _PROXY_ENV_VARS):
+        return
+    merged: list[str] = []
+    seen_lower: set[str] = set()
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = env.get(key) or ""
+        for token in raw.split(","):
+            cleaned = token.strip()
+            if cleaned and cleaned.lower() not in seen_lower:
+                seen_lower.add(cleaned.lower())
+                merged.append(cleaned)
+    for host in _LOOPBACK_NO_PROXY_ENTRIES:
+        if host.lower() not in seen_lower:
+            seen_lower.add(host.lower())
+            merged.append(host)
+    value = ",".join(merged)
+    env["NO_PROXY"] = value
+    env["no_proxy"] = value
+
+
 def build_isolated_harness_env(
     harness: str,
     *,
@@ -338,6 +370,8 @@ def build_isolated_harness_env(
             if key.startswith(("ANTIGRAVITY_", "FORERSI_AGY_")):
                 env.pop(key, None)
 
+    _ensure_loopback_no_proxy(env)
+
     if clean_mode != "api_key":
         return env
 
@@ -375,13 +409,6 @@ def build_isolated_harness_env(
             env.pop(var, None)
         if (clean_base_url := base_url.strip()) and target_base_url_env:
             env[target_base_url_env] = clean_base_url
-    elif normalized == "pi" and target_base_url_env:
-        allowed_urls = _BASE_URL_ALIASES_BY_PRIMARY.get(
-            target_base_url_env, frozenset({target_base_url_env})
-        )
-        for var in BASE_URL_OVERRIDE_ENV_VARS:
-            if var not in allowed_urls:
-                env.pop(var, None)
 
     return env
 
@@ -394,8 +421,10 @@ def isolated_harness_env_unsets(
 ) -> dict[str, str | None]:
     """Return a `{var: None}` unset map aligned with `build_isolated_harness_env(mode=...)`.
 
-    - `oauth` / `quota_probe`: unset ALL `PAYG_API_KEY_ENV_VARS` & `BASE_URL_OVERRIDE_ENV_VARS`.
-    - `api_key`: unset ALL `PAYG_API_KEY_ENV_VARS` & foreign `BASE_URL_OVERRIDE_ENV_VARS`.
+    - `oauth` / `quota_probe`: unset ALL `PAYG_API_KEY_ENV_VARS` & `BASE_URL_OVERRIDE_ENV_VARS`
+      (plus Claude Bedrock/Vertex/Foundry cloud flags on `claude`).
+    - `api_key`: unset ALL `PAYG_API_KEY_ENV_VARS`, foreign `BASE_URL_OVERRIDE_ENV_VARS`
+      (and ALL ambient `BASE_URL_OVERRIDE_ENV_VARS` on `pi`), plus Claude cloud flags on `claude`.
     - `default`: unset only foreign `PAYG_API_KEY_ENV_VARS` & foreign `BASE_URL_OVERRIDE_ENV_VARS`
       so single ambient API keys and custom gateways stay functional on the `default` profile.
     """
@@ -415,10 +444,16 @@ def isolated_harness_env_unsets(
     elif clean_mode == "api_key":
         vars_to_unset = [
             *PAYG_API_KEY_ENV_VARS,
-            *(v for v in BASE_URL_OVERRIDE_ENV_VARS if v not in own_urls),
+            *(
+                BASE_URL_OVERRIDE_ENV_VARS
+                if normalized == "pi"
+                else (v for v in BASE_URL_OVERRIDE_ENV_VARS if v not in own_urls)
+            ),
         ]
     else:
         vars_to_unset = [*PAYG_API_KEY_ENV_VARS, *BASE_URL_OVERRIDE_ENV_VARS]
+    if normalized == "claude" and clean_mode != "default":
+        vars_to_unset.extend(_CLAUDE_CLOUD_PROVIDER_ENV_VARS)
     if include_oauth_tokens and normalized == "claude":
         vars_to_unset.extend(_CLAUDE_OAUTH_ENV_VARS)
     return dict.fromkeys(vars_to_unset)

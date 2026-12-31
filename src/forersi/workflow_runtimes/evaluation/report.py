@@ -220,10 +220,6 @@ class MetricTarget(BaseModel):
         default=None,
         description="Optional pre-run predicted metric outcome on the target condition.",
     )
-    rung_id: SingleLineText | None = Field(
-        default=None,
-        description="Optional legacy evaluation tier tag preserved for saved session compatibility.",
-    )
     scope: SingleLineText | None = Field(
         default=None,
         description="Optional applicability scope (`'global'` or a sub-problem slice).",
@@ -259,7 +255,6 @@ class ExperimentMetricResult(BaseModel):
     value: FiniteFloat | None = None
     evidence: RequiredText
     parents: list[ParentMetricValue] = Field(default_factory=list)
-    rung_id: SingleLineText | None = None
     scope: SingleLineText | None = None
 
     @model_validator(mode="after")
@@ -377,10 +372,15 @@ def strip_evidence_locator(reference: str) -> str:
 # ------------------------------------------------------------------
 
 
-def _is_private_eval_path(raw_path: str) -> bool:
-    """Return True when `raw_path` references ForeRSI's isolated `.private_eval/` or legacy `runtime/private_eval/` directory."""
-    normalized = posixpath.normpath(strip_evidence_locator(raw_path).replace("\\", "/"))
+def _path_has_private_eval_segment(raw_path: str) -> bool:
+    normalized = posixpath.normpath(raw_path.strip().replace("\\", "/"))
     parts = [segment.lower() for segment in normalized.split("/") if segment and segment != "."]
+    if parts and len(parts[0]) >= 2 and parts[0][1] == ":" and parts[0][0].isalpha():
+        drive_tail = parts[0][2:]
+        if drive_tail:
+            parts[0] = drive_tail
+        else:
+            parts.pop(0)
     while parts and parts[0] == "..":
         parts.pop(0)
     if not parts:
@@ -393,13 +393,37 @@ def _is_private_eval_path(raw_path: str) -> bool:
     )
 
 
+def _is_private_eval_path(raw_path: str) -> bool:
+    """Return True when `raw_path` (or its resolved symlink target) references `.private_eval/` or `runtime/private_eval/`."""
+    stripped = strip_evidence_locator(raw_path).strip()
+    if not stripped:
+        return False
+    if _path_has_private_eval_segment(stripped):
+        return True
+    try:
+        candidate = Path(stripped).expanduser()
+        resolved = str(candidate.resolve())
+        if _path_has_private_eval_segment(resolved):
+            return True
+    except (OSError, RuntimeError, ValueError):
+        try:
+            for parent in Path(stripped).expanduser().parents:
+                if parent.is_symlink() or parent.exists():
+                    if _path_has_private_eval_segment(str(parent.resolve())):
+                        return True
+                    break
+        except (OSError, RuntimeError, ValueError):
+            return False
+    return False
+
+
 def _coerce_ordered_metrics(value: object) -> object:
     """Convert ordered `[{'name', 'value'}]` or `[[name, value]]` arrays into an ordered `dict`."""
     if isinstance(value, Mapping):
         return value
     if not isinstance(value, list):
         return value
-    ordered: dict[object, object] = {}
+    ordered: dict[str, object] = {}
     for index, entry in enumerate(value):
         if isinstance(entry, Mapping):
             extra_keys = set(entry) - {"name", "value"}
@@ -414,6 +438,8 @@ def _coerce_ordered_metrics(value: object) -> object:
             name, metric_val = entry
         else:
             raise ValueError(f"metrics[{index}] must be an object {{'name': str, 'value': number}}")
+        if not isinstance(name, str):
+            raise ValueError(f"metrics[{index}].name must be a string, got {type(name).__name__}")
         if name in ordered:
             raise ValueError(f"Duplicate metric name {name!r} in metrics")
         ordered[name] = metric_val

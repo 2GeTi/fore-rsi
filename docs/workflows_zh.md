@@ -196,8 +196,8 @@ super().__init__(
 `BaseWorkflow` 提供三个清理周期不同的目录：
 
 - `self.session_directory`：面向用户的报告和最终产物，位于 `<output-dir>/<session>/`。
-- `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`。
-- `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话与隔离工作目录，保留 `self.shared_cache`。
+- `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`（同级会话隔离的 `self.research_directory` 位于 `<session>/runtime/research/{literature,repos}`，存放本场下载的外部论文原文与克隆代码仓，随会话删除自动清理）。
+- `self.shared_cache`：跨会话复用的重型宿主机基建缓存（`SharedCache.envs_dir` 虚拟环境、模型权重、数据集、`SharedCache.workflow_dir(name)` 编译/JIT 缓存，以及断网模式可选预置目录）。运行 `forersi delete` 只删除会话与隔离工作目录，保留 `self.shared_cache`。
 
 默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文，而 `self.working_directory` 保留宿主启动目录。只有工作流本身用于维护启动仓库并继承其规则时（如 `forersi-maintain`），才设置 `binds_launch_repository_cwd = True`。
 

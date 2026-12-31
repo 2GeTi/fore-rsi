@@ -1,19 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Deterministic zero-LLM transcript heritage extraction and standard-read tracking across harnesses.
+"""Deterministic zero-LLM transcript heritage parsing, filtered text views, and standard-read tracking.
 
 Reuses `saved_transcript` streaming-message coalescing and `antigravity` argument decoding to strip
 ~90% ephemeral tool outputs, tool argument blobs, and thinking drafts from saved JSONL transcripts
-(`agy`, `claude`, `codex`, `pi`) into lossless Turn-1 handoff payloads:
-  1. Human-conversational roles (`extract_human_dialogue_heritage`): coalesces rapid-fire consecutive
-     human messages into natural turns, returning the chronological verbatim human input spine plus
-     recent completed Q&A exchanges and any unanswered trailing user burst right before handoff.
-  2. Autonomous state-machine / event roles (`extract_settled_step_heritage`): extracts recent
-     settled turns' final visible conclusions, structured MCP step submissions, and peer notices
-     (never called for blind `Checker` or directional `kick` respawns).
-  3. Principle self-read verification (`inspect_transcript_principle_reads`): counts explicit
-     compaction boundaries and tracks which primary standard paths were read since last compaction.
+(`agy`, `claude`, `codex`, `pi`) into lossless filtered text views (`render_transcript_text_view`,
+`materialize_transcript_text_view`) with exact `[Lstart-Lend]` pointers into the complete raw JSONL,
+plus post-compaction principle self-read verification (`inspect_transcript_principle_reads`).
 """
 
 from __future__ import annotations
@@ -21,6 +15,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -31,9 +27,9 @@ from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.utils.paths import write_private_text
 
 __all__ = [
+    "FORERSI_INJECTED_END",
+    "FORERSI_INJECTED_START",
     "TranscriptTurnRecord",
-    "extract_human_dialogue_heritage",
-    "extract_settled_step_heritage",
     "format_transcript_file_stats",
     "inspect_transcript_principle_reads",
     "is_synthetic_api_error_record",
@@ -43,29 +39,57 @@ __all__ = [
     "resolve_full_transcript_path",
     "resolve_heritage_transcript_paths",
     "resolve_logical_seat_identity",
+    "strip_codex_synthetic_user_boilerplate",
     "strip_injected_prompt_wrappers",
+    "wrap_injected_prompt_block",
 ]
 
+FORERSI_INJECTED_START = "<!-- forersi:injected:start -->"
+FORERSI_INJECTED_END = "<!-- forersi:injected:end -->"
+_INJECTED_HTML_BLOCK_RE = re.compile(
+    rf"{re.escape(FORERSI_INJECTED_START)}"
+    rf"(?:[^<]++|<(?!{re.escape(FORERSI_INJECTED_END[1:])}|{re.escape(FORERSI_INJECTED_START[1:])}))*+"
+    rf"{re.escape(FORERSI_INJECTED_END)}",
+    flags=re.DOTALL,
+)
+_FOCUS_PREFIX_RE = re.compile(r"^\[Focus:[^\]]*\]\s*")
 SYSTEM_REMINDER_BLOCK_RE = re.compile(
-    r"<system-reminder>.*?</system-reminder>",
+    r"<system-reminder>(?:[^<]++|<(?!/system-reminder>|system-reminder>))*+</system-reminder>",
     flags=re.DOTALL | re.IGNORECASE,
 )
+_CLAUDE_LOCAL_COMMAND_TAG = (
+    r"(?:local-command-caveat|local-command-stdout|command-name|command-message|command-args)"
+)
 CLAUDE_LOCAL_COMMAND_TAG_RE = re.compile(
-    r"<(?:local-command-caveat|local-command-stdout|command-name|command-message|command-args)>.*?"
-    r"</(?:local-command-caveat|local-command-stdout|command-name|command-message|command-args)>",
+    rf"<{_CLAUDE_LOCAL_COMMAND_TAG}>"
+    rf"(?:[^<]++|<(?!(?:/{_CLAUDE_LOCAL_COMMAND_TAG}|{_CLAUDE_LOCAL_COMMAND_TAG})>))*+"
+    rf"</{_CLAUDE_LOCAL_COMMAND_TAG}>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_CODEX_AGENTS_MD_BLOCK_RE = re.compile(
+    r"# AGENTS\.md instructions for [^\n]++\n++<INSTRUCTIONS>"
+    r"(?:[^<]++|<(?!/INSTRUCTIONS>|INSTRUCTIONS>))*+</INSTRUCTIONS>",
+    flags=re.DOTALL,
+)
+_CODEX_ENV_CONTEXT_RE = re.compile(
+    r"<environment_context>(?:[^<]++|<(?!/environment_context>|environment_context>))*+</environment_context>",
     flags=re.DOTALL | re.IGNORECASE,
 )
 _INJECTED_TURN1_OR_COMPACTION_PREFIXES = (
     "Clean-boundary conversation rotation (",
+    "Clean-boundary shift handoff (",
     "Context overflow reset:",
     "Fresh restart after a mid-turn reset (",
     "Your earlier conversation context was just compacted.",
+    "Your conversation just compacted at the 512K limit",
 )
 _INJECTED_HANDOFF_END_MARKERS = (
     "Turn-1 mandatory reread (`operator_intent.md` + session reference files on disk):",
     "Re-read `operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
     "Mandatory post-compaction re-anchor rule:",
     "Session reference files on disk (open as needed):",
+    "Reference files on disk:",
+    "- Earlier shifts raw directory index:",
 )
 _INJECTED_PROMPT_TAIL_MARKERS = (
     "\n# Live Working Register",
@@ -79,6 +103,8 @@ FAST_SKIP_LINE_MARKERS = (
     '"type": "SYSTEM_MESSAGE"',
     '"type":"file-history-snapshot"',
     '"type": "file-history-snapshot"',
+    '"type":"tool_result"',
+    '"type": "tool_result"',
     '"function_call_output"',
     '"custom_tool_call_output"',
     '"role":"toolResult"',
@@ -206,6 +232,9 @@ READ_PATH_KEYS = ("Path", "file_path", "path", "target_file")
 
 _SAFE_VIEW_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SOURCE_LINE_KEY = "_frsi_source_line"
+_FILE_STATS_CACHE_LOCK = threading.Lock()
+_FILE_STATS_CACHE: OrderedDict[tuple[Path, int, int], str] = OrderedDict()
+_MAX_FILE_STATS_CACHE_ENTRIES = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,12 +250,34 @@ class TranscriptTurnRecord:
     end_line: int = 0
 
 
+def wrap_injected_prompt_block(block: str) -> str:
+    """Wrap a runtime-injected prompt block in canonical delimiters for lossless transcript stripping."""
+    cleaned = block.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(FORERSI_INJECTED_START) and cleaned.endswith(FORERSI_INJECTED_END):
+        return cleaned
+    return f"{FORERSI_INJECTED_START}\n{cleaned}\n{FORERSI_INJECTED_END}"
+
+
+def strip_codex_synthetic_user_boilerplate(raw_text: str) -> str:
+    """Strip Codex CLI's synthetic `AGENTS.md` `<INSTRUCTIONS>` and `<environment_context>` user blocks."""
+    without_agents = _CODEX_AGENTS_MD_BLOCK_RE.sub("", raw_text)
+    return _CODEX_ENV_CONTEXT_RE.sub("", without_agents).strip()
+
+
 def strip_injected_prompt_wrappers(raw_text: str) -> str:
-    """Remove `<USER_REQUEST>`, `<system-reminder>`, Turn-1 handoff headers, and tail registers."""
+    """Remove `<USER_REQUEST>`, `<system-reminder>`, Codex synthetic boilerplate, and injected blocks."""
     unwrapped = extract_user_request(raw_text)
     without_reminders = SYSTEM_REMINDER_BLOCK_RE.sub("", unwrapped)
-    cleaned = CLAUDE_LOCAL_COMMAND_TAG_RE.sub("", without_reminders).strip()
-    while cleaned.startswith(_INJECTED_TURN1_OR_COMPACTION_PREFIXES):
+    without_tags = CLAUDE_LOCAL_COMMAND_TAG_RE.sub("", without_reminders)
+    without_codex = strip_codex_synthetic_user_boilerplate(without_tags)
+    cleaned = _INJECTED_HTML_BLOCK_RE.sub("", without_codex).strip()
+    while True:
+        probe = _FOCUS_PREFIX_RE.sub("", cleaned, count=1)
+        if not probe.startswith(_INJECTED_TURN1_OR_COMPACTION_PREFIXES):
+            break
+        cleaned = probe
         cut_after = -1
         for marker in _INJECTED_HANDOFF_END_MARKERS:
             pos = cleaned.find(marker)
@@ -271,122 +322,6 @@ def resolve_logical_seat_identity(
     seat_base = f"{prefix}-{seat_num}" if seat_num > 0 else clean_agent
     qualified = f"{clean_wg}/{seat_base}" if clean_wg else seat_base
     return seat_base, qualified, max(1, generation)
-
-
-def extract_human_dialogue_heritage(
-    transcript_paths: Sequence[Path],
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Extract 100% uncapped chronological human inputs plus autonomous Coordinator turns at zero tokens.
-
-    Preserves both human user remarks (in the verbatim user input spine and Q&A log) and
-    autonomous `Coordinator` turns executed during quiet non-human periods (bootstrap task
-    submissions, checkpoint/escalation arbitrations, and direction steers) while stripping injected
-    working-register / operator-intent blocks so handoffs never duplicate prompt wrappers.
-    """
-    turns: list[TranscriptTurnRecord] = []
-    for path in resolve_heritage_transcript_paths(transcript_paths):
-        turns.extend(parse_transcript_turn_records(path))
-
-    def _clean_human_prompt(raw: str) -> str:
-        cleaned = raw.strip()
-        for marker in (
-            "\n# Live Working Register",
-            "\n# Active Task Requirements",
-            "\n# Task Requirements Update",
-        ):
-            if marker in cleaned:
-                cleaned = cleaned.split(marker, 1)[0].strip()
-        return cleaned
-
-    human_turns = [
-        turn
-        for turn in turns
-        if turn.user_text
-        and not turn.is_automated_bootstrap
-        and not looks_like_machine_wakeup_payload(turn.user_text)
-    ]
-    spine_lines = tuple(
-        f"User turn {idx}: {_clean_human_prompt(turn.user_text)}"
-        for idx, turn in enumerate(human_turns, start=1)
-        if _clean_human_prompt(turn.user_text)
-    )
-
-    qa_entries: list[str] = []
-    trailing_unanswered: list[tuple[int, str]] = []
-    turn_counter = 0
-    for turn in turns:
-        is_auto = (
-            not turn.user_text
-            or turn.is_automated_bootstrap
-            or looks_like_machine_wakeup_payload(turn.user_text)
-        )
-        has_assistant_work = bool(
-            turn.assistant_visible_text.strip() or turn.structured_submissions
-        )
-        if is_auto and not has_assistant_work:
-            continue
-        turn_counter += 1
-        if is_auto:
-            parts = [f"Turn {turn_counter} (Autonomous Coordinator):"]
-            if turn.peer_notices:
-                parts.extend(f"- Trigger notice: {notice}" for notice in turn.peer_notices)
-            if turn.structured_submissions:
-                parts.extend(f"- Action: {sub}" for sub in turn.structured_submissions)
-            if turn.assistant_visible_text.strip():
-                parts.append(
-                    f"Turn {turn_counter} (Assistant):\n{turn.assistant_visible_text.strip()}"
-                )
-            qa_entries.append("\n".join(parts))
-            continue
-
-        cleaned_user = _clean_human_prompt(turn.user_text) or turn.user_text.strip()
-        if has_assistant_work:
-            trailing_unanswered.clear()
-            parts = [f"Turn {turn_counter} (User):\n{cleaned_user}"]
-            if turn.structured_submissions:
-                parts.extend(f"- Action: {sub}" for sub in turn.structured_submissions)
-            if turn.assistant_visible_text.strip():
-                parts.append(
-                    f"Turn {turn_counter} (Assistant):\n{turn.assistant_visible_text.strip()}"
-                )
-            qa_entries.append("\n".join(parts))
-        else:
-            trailing_unanswered.append((turn_counter, cleaned_user))
-
-    if trailing_unanswered:
-        pending_text = "\n\n".join(
-            f"Turn {turn_no} (User):\n{u_text}" for turn_no, u_text in trailing_unanswered
-        )
-        qa_entries.append(
-            f"Latest user message still awaiting a prose reply before handoff:\n{pending_text}"
-        )
-    if not spine_lines and not qa_entries:
-        return (), ()
-    return spine_lines, tuple(qa_entries)
-
-
-def extract_settled_step_heritage(
-    transcript_paths: Sequence[Path],
-) -> tuple[str, ...]:
-    """Extract 100% uncapped settled step conclusions, structured submissions, and peer notices.
-
-    Strips raw tool stdout/stderr payloads and internal thinking blocks at zero tokens.
-    """
-    turns: list[TranscriptTurnRecord] = []
-    for path in resolve_heritage_transcript_paths(transcript_paths):
-        turns.extend(parse_transcript_turn_records(path))
-
-    settled: list[str] = []
-    for idx, turn in enumerate(turns, start=1):
-        if not (turn.assistant_visible_text or turn.structured_submissions or turn.peer_notices):
-            continue
-        lines = [f"Settled step {idx}:"]
-        lines.extend(f"- Incoming notice: {notice}" for notice in turn.peer_notices)
-        lines.extend(f"- Submitted: {sub}" for sub in turn.structured_submissions)
-        if turn.assistant_visible_text:
-            lines.append(f"- Final conclusion: {turn.assistant_visible_text}")
-        settled.append("\n".join(lines))
-    return tuple(settled)
 
 
 def inspect_transcript_principle_reads(
@@ -454,7 +389,11 @@ def _streaming_coalesce_key(entry: Mapping[str, object]) -> str | None:
         return None
     role = raw_message.get("role") or rtype
     message_id = str(raw_message.get("id") or entry.get("id") or "").strip()
-    if role in ("assistant", "agent") and message_id and isinstance(raw_message.get("content"), list):
+    if (
+        role in ("assistant", "agent")
+        and message_id
+        and isinstance(raw_message.get("content"), list)
+    ):
         return f"msg:{message_id}"
     return None
 
@@ -463,7 +402,8 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
     """Parse one `agy`, `claude`, `codex`, or `pi` JSONL transcript into coalesced turns."""
     from forersi.agent_runtimes.usage.saved_transcript import coalesce_streaming_message_entries
 
-    loaded_records, total_lines = _load_non_tool_output_records_with_lines(path)
+    parse_source = resolve_full_transcript_path(path)
+    loaded_records, total_lines = _load_non_tool_output_records_with_lines(parse_source)
     raw_records = [rec for rec in loaded_records if not is_subagent_record(rec)]
     if not raw_records:
         return []
@@ -487,6 +427,7 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
         rec.get("type") == "response_item"
         and isinstance(p := rec.get("payload"), Mapping)
         and p.get("type") == "message"
+        and p.get("role") in ("user", "assistant", "agent")
         for rec in entries
     )
 
@@ -597,6 +538,8 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             ptype = payload.get("type")
             if ptype == "message":
                 role = payload.get("role")
+                if role not in ("user", "assistant", "agent"):
+                    continue
                 text = extract_visible_prose_blocks(payload.get("content"))
                 if role == "user" and text:
                     push_user(text, start_ln, end_ln)
@@ -628,6 +571,7 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
         msg = raw_msg if isinstance(raw_msg := rec.get("message"), Mapping) else rec
         role = msg.get("role") or rtype
         if role in (
+            "developer",
             "toolResult",
             "system",
             "session",
@@ -708,15 +652,37 @@ def resolve_full_transcript_path(path: Path) -> Path:
 
 
 def format_transcript_file_stats(path: Path) -> str:
-    """Return concise `(NL, XKB)` size stats for a transcript or text-view file."""
-    size_bytes = 0
+    """Return concise `(NL, XKB)` size stats using streaming chunk counts cached by `(path, mtime_ns, size)`."""
+    try:
+        resolved = path.expanduser().resolve()
+        st = resolved.stat()
+    except OSError:
+        return "(0L, 0B)"
+
+    size_bytes = st.st_size
+    cache_key = (resolved, st.st_mtime_ns, size_bytes)
+    with _FILE_STATS_CACHE_LOCK:
+        if (cached := _FILE_STATS_CACHE.get(cache_key)) is not None:
+            _FILE_STATS_CACHE.move_to_end(cache_key)
+            return cached
+
     line_count = 0
-    with suppress(OSError):
-        raw = path.read_bytes()
-        size_bytes = len(raw)
-        line_count = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+    if size_bytes > 0:
+        with suppress(OSError), resolved.open("rb") as handle:
+            last_byte = b""
+            while chunk := handle.read(65_536):
+                line_count += chunk.count(b"\n")
+                last_byte = chunk[-1:]
+            if last_byte and last_byte != b"\n":
+                line_count += 1
     size_label = f"{round(size_bytes / 1_024):,}KB" if size_bytes >= 1_024 else f"{size_bytes:,}B"
-    return f"({line_count}L, {size_label})"
+    formatted = f"({line_count}L, {size_label})"
+    with _FILE_STATS_CACHE_LOCK:
+        _FILE_STATS_CACHE[cache_key] = formatted
+        _FILE_STATS_CACHE.move_to_end(cache_key)
+        while len(_FILE_STATS_CACHE) > _MAX_FILE_STATS_CACHE_ENTRIES:
+            _FILE_STATS_CACHE.popitem(last=False)
+    return formatted
 
 
 def render_transcript_text_view(
@@ -725,12 +691,13 @@ def render_transcript_text_view(
     full_source_path: Path | None = None,
 ) -> str:
     """Render a deterministic, zero-LLM text-only Markdown view with raw `[Lstart-Lend]` pointers."""
-    parse_source = transcript_path.expanduser().resolve()
+    resolved = transcript_path.expanduser().resolve()
     full_target = (
         full_source_path.expanduser().resolve()
         if full_source_path is not None
-        else resolve_full_transcript_path(parse_source)
+        else resolve_full_transcript_path(resolved)
     )
+    parse_source = full_target if full_target.is_file() else resolved
     turns = parse_transcript_turn_records(parse_source)
     full_stats = format_transcript_file_stats(full_target)
     lines: list[str] = [
@@ -779,19 +746,28 @@ def materialize_transcript_text_view(
     """Create or refresh a cached filtered text view under `output_dir`, returning `(text_view, full_raw)`."""
     resolved = transcript_path.expanduser().resolve()
     full_target = resolve_full_transcript_path(resolved)
-    parse_source = resolved
-    if resolved.name == "transcript_full.jsonl":
-        compact_sibling = resolved.with_name("transcript.jsonl")
-        if compact_sibling.is_file():
-            parse_source = compact_sibling.resolve()
+    parse_source = full_target if full_target.is_file() else resolved
     if not parse_source.is_file():
         return None, full_target
 
     safe_hint = _SAFE_VIEW_TOKEN_RE.sub("--", stem_hint.strip().strip("/")).strip("-")
     if not safe_hint:
         safe_hint = _SAFE_VIEW_TOKEN_RE.sub("--", parse_source.stem).strip("-") or "transcript"
-    digest = hashlib.sha1(str(full_target).encode("utf-8")).hexdigest()[:8]
-    target_view = output_dir.expanduser().resolve() / f"{safe_hint}_{digest}_text.md"
+    digest = hashlib.sha1(str(full_target).encode("utf-8")).hexdigest()[:12]
+    resolved_output_dir = output_dir.expanduser().resolve()
+    target_view = resolved_output_dir / f"{safe_hint}_{digest}_text.md"
+    if not target_view.is_file() and resolved_output_dir.is_dir():
+        with suppress(OSError):
+            existing_match = next(
+                (
+                    cand
+                    for cand in sorted(resolved_output_dir.glob(f"*_{digest}_text.md"))
+                    if cand.is_file()
+                ),
+                None,
+            )
+            if existing_match is not None:
+                target_view = existing_match
 
     with suppress(OSError):
         src_mtime = parse_source.stat().st_mtime_ns
@@ -809,19 +785,14 @@ def materialize_transcript_text_view(
 
 
 def resolve_heritage_transcript_paths(paths: Iterable[Path]) -> list[Path]:
-    """Deduplicate existing JSONL paths while preserving compact `transcript.jsonl` over `_full`."""
+    """Deduplicate existing JSONL paths while preserving lossless `transcript_full.jsonl` over `transcript.jsonl`."""
     result: list[Path] = []
     seen: set[Path] = set()
     for candidate in paths:
         if not candidate.is_file():
             continue
-        target = candidate
-        if candidate.name == "transcript_full.jsonl":
-            compact_sibling = candidate.with_name("transcript.jsonl")
-            if compact_sibling.is_file():
-                target = compact_sibling
-        resolved = target.resolve()
-        if resolved not in seen:
+        resolved = resolve_full_transcript_path(candidate)
+        if resolved.is_file() and resolved not in seen:
             seen.add(resolved)
             result.append(resolved)
     return result
@@ -961,21 +932,6 @@ def decode_json_argument_object(raw_args: object) -> Mapping[str, object] | None
                 if isinstance(loaded, Mapping):
                     return loaded
     return None
-
-
-def looks_like_machine_wakeup_payload(user_text: str) -> bool:
-    """Filter background daemon wakeup JSON blobs out of the human operator input spine."""
-    stripped = user_text.strip()
-    if stripped.startswith("{") and stripped.endswith("}"):
-        with suppress(ValueError):
-            parsed = json.loads(stripped)
-            if isinstance(parsed, Mapping) and (
-                "wakeReasons" in parsed
-                or "managerContextHealth" in parsed
-                or "actionableWorkers" in parsed
-            ):
-                return True
-    return False
 
 
 def is_subagent_record(rec: Mapping[str, object]) -> bool:

@@ -26,9 +26,10 @@ import re
 import shutil
 import signal
 import sys
+import threading
 import time
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,7 +42,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import AllocationProfileTuple, ModelSettings
@@ -51,6 +52,7 @@ from forersi.workflow_runtimes.evaluation.report import (
     ExperimentResultRecord,
     format_explorer_result_block,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
     VerifiedFact,
@@ -58,6 +60,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     build_default_boundary_briefing,
     check_boundary_rotation_due,
     finalize_quota_failover_handoff,
+    has_pending_turn1_briefing,
     prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
 )
@@ -65,6 +68,7 @@ from forersi.workflow_runtimes.handoffs.register import append_working_register_
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
     AgentTurnError,
     MemberTurnFaultGuard,
     is_closed_runtime_turn_race,
@@ -110,24 +114,147 @@ _LOWER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
         "mae",
         "mse",
         "rmse",
+        "rmsle",
+        "smape",
+        "mape",
+        "bpb",
         "err",
         "error",
         "ms",
         "sec",
         "seconds",
         "hours",
+        "wall_s",
         "latency",
         "runtime",
+        "makespan",
         "cost",
+        "ttft",
+        "tpot",
+        "itl",
+        "e2el",
+        "vram",
+        "rss",
+        "kl",
+        "brier",
+        "perplexity",
+        "ppl",
+        "wer",
+        "cer",
+        "overhead",
+        "bytes",
+        "kb",
+        "mb",
+        "gb",
+        "cnot",
+        "gate",
+        "gates",
+        "t_count",
+        "toffoli",
+        "toffolis",
+        "qubit",
+        "qubits",
+        "depth",
+        "energy",
+        "mha",
+        "tour_length",
+        "hpwl",
+        "wirelength",
+        "infidelity",
+        "ber",
+        "fer",
+        "penalty",
+        "gap",
+        "regret",
+        "cycles",
+        "flops",
+        "p50",
+        "p95",
+        "p99",
+    }
+)
+_LOWER_MULTI_TOKEN_SUFFIXES: tuple[tuple[str, ...], ...] = tuple(
+    tuple(tok.split("_")) for tok in _LOWER_IS_BETTER_TOKENS if "_" in tok
+)
+_HIGHER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
+    {
+        "throughput",
+        "tps",
+        "qps",
+        "fps",
+        "acc",
+        "accuracy",
+        "f1",
+        "auc",
+        "r2",
+        "score",
+        "rate",
+        "ratio",
+        "pass",
+        "success",
+        "speedup",
+        "hit",
+        "recall",
+        "precision",
+        "fidelity",
+    }
+)
+_LOWER_COMPOUND_TRIGGERS: frozenset[str] = frozenset(
+    {
+        "ttft",
+        "tpot",
+        "itl",
+        "e2el",
+        "latency",
+        "vram",
+        "rss",
+        "kl",
+        "compile",
+        "cnot",
+        "gate",
+        "brier",
+        "perplexity",
+        "toffoli",
+        "toffolis",
+        "qubit",
+        "qubits",
+        "rmsle",
+        "smape",
+        "mape",
+        "bpb",
+        "makespan",
+        "hpwl",
+        "wirelength",
+        "infidelity",
+        "regret",
+        "p50",
+        "p95",
+        "p99",
     }
 )
 _DIAGNOSTIC_LABEL_PREFIXES: tuple[str, ...] = (
     "fast_early_stop",
+    "fast_screen",
+    "fast",
+    "kl_verify",
     "early_stop",
     "smoke",
     "diag",
     "debug",
+    "probe",
+    "screen",
 )
+
+
+def _is_diagnostic_or_early_stop_label(label: str) -> bool:
+    """Return True when `label` names a diagnostic, smoke, fast-screen, or early-stop slice."""
+    lowered = label.strip().lower()
+    if any(lowered.startswith(prefix) for prefix in _DIAGNOSTIC_LABEL_PREFIXES):
+        return True
+    tokens = set(re.split(r"[^a-z0-9]+", lowered))
+    return (
+        "early_stop" in lowered or ({"early", "stop"} <= tokens) or ({"early", "stopped"} <= tokens)
+    )
 
 
 def _infer_metric_direction(name: str) -> Literal["higher", "lower"]:
@@ -135,7 +262,31 @@ def _infer_metric_direction(name: str) -> Literal["higher", "lower"]:
     tokens = [tok for tok in re.split(r"[^a-z0-9]+", name.strip().lower()) if tok]
     if not tokens:
         return "higher"
-    if tokens[-1] in _LOWER_IS_BETTER_TOKENS or tuple(tokens[-3:]) == ("ms", "per", "step"):
+    if (
+        tokens[-1] in _LOWER_IS_BETTER_TOKENS
+        or tuple(tokens[-3:]) == ("ms", "per", "step")
+        or any(
+            len(tokens) >= len(suffix) and tuple(tokens[-len(suffix) :]) == suffix
+            for suffix in _LOWER_MULTI_TOKEN_SUFFIXES
+        )
+    ):
+        return "lower"
+    if tokens[-1] in _HIGHER_IS_BETTER_TOKENS:
+        return "higher"
+    token_set = set(tokens)
+    if token_set & _LOWER_COMPOUND_TRIGGERS:
+        return "lower"
+    if any(
+        any(
+            tuple(tokens[idx : idx + len(suffix)]) == suffix
+            for idx in range(len(tokens) - len(suffix) + 1)
+        )
+        for suffix in _LOWER_MULTI_TOKEN_SUFFIXES
+    ):
+        return "lower"
+    if (token_set & {"time", "size", "mem", "memory", "duration", "delay"}) and not (
+        token_set & _HIGHER_IS_BETTER_TOKENS
+    ):
         return "lower"
     return "higher"
 
@@ -149,12 +300,14 @@ class ExperimenterSlot:
     agent: ExperimenterAgent | None = None
     task: asyncio.Task[None] | None = None
     wake_event: asyncio.Event = field(default_factory=asyncio.Event)
+    wake_epoch: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     running: bool = False
     turn_active: bool = False
     observed_epoch: int = 0
     claimed_ids: set[str] = field(default_factory=set)
     turn_claimed_ids: set[str] = field(default_factory=set)
+    keep_queued_ids: set[str] = field(default_factory=set)
     explicit_checkin_ids: set[str] | None = None
     preferred_settings: tuple[ModelSettings, AllocationProfileTuple] | None = None
 
@@ -191,33 +344,47 @@ def _path_sentinel_sig_or_none(path: Path) -> tuple[int, int, int] | None:
     return None
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return `True` when `pid` refers to a live, non-zombie OS process."""
+    if pid <= 1:
+        return False
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.Error:
+        return True
+
+
+def _done_path_triggered(path: Path, initial_sig: tuple[int, int, int] | None) -> str | None:
+    """Return a wakeup reason when completion sentinel `path` appeared or changed vs `initial_sig`."""
+    current_sig = _path_sentinel_sig_or_none(path)
+    if current_sig is None:
+        return None
+    if initial_sig is None:
+        return f"Watched completion sentinel appeared: {path}."
+    init_ino, init_mtime_ns, init_size = initial_sig
+    cur_ino, cur_mtime_ns, cur_size = current_sig
+    if init_ino and cur_ino:
+        if cur_ino != init_ino:
+            return f"Watched completion sentinel replaced: {path}."
+        if cur_mtime_ns > init_mtime_ns or cur_size != init_size:
+            return f"Watched completion sentinel updated: {path}."
+    elif cur_mtime_ns > init_mtime_ns or cur_size != init_size:
+        return f"Watched completion sentinel updated: {path}."
+    return None
+
+
 def _check_timer_watch_triggered(timer: _CheckinTimer) -> str | None:
     """Return a wakeup reason at $0 tokens when any watched PID exits, path updates, or done sentinel appears/replaces."""
     for pid in timer.watch_pids:
         if pid <= 1:
             continue
-        try:
-            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
-                return f"Watched background process PID {pid} exited."
-        except psutil.NoSuchProcess:
+        if not _is_pid_alive(pid):
             return f"Watched background process PID {pid} exited."
-        except psutil.Error:
-            continue
     for path, initial_sig in timer.watch_done_paths:
-        current_sig = _path_sentinel_sig_or_none(path)
-        if current_sig is None:
-            continue
-        if initial_sig is None:
-            return f"Watched completion sentinel appeared: {path}."
-        init_ino, init_mtime_ns, init_size = initial_sig
-        cur_ino, cur_mtime_ns, cur_size = current_sig
-        if init_ino and cur_ino:
-            if cur_ino != init_ino:
-                return f"Watched completion sentinel replaced: {path}."
-            if init_size == 0 and cur_size == 0 and cur_mtime_ns > init_mtime_ns:
-                return f"Watched completion sentinel updated: {path}."
-        elif cur_mtime_ns > init_mtime_ns:
-            return f"Watched completion sentinel updated: {path}."
+        if (reason := _done_path_triggered(path, initial_sig)) is not None:
+            return reason
     for path, initial_mtime in timer.watch_paths:
         current_mtime = _path_mtime_or_none(path)
         if current_mtime is None:
@@ -441,27 +608,80 @@ class ExperimenterDriver:
         self.fifo_queue: deque[str] = deque()
         self.queued_modes: dict[str, EvaluationMode] = {}
         self.item_events: dict[str, asyncio.Event] = {}
+        self._item_event_epochs: dict[str, int] = {}
         self.env_ready: bool = False
         self.study_in_progress: bool = False
         self._queue_epoch: int = 0
         self._checkin_timers: dict[str, _CheckinTimer] = {}
         self._slots: dict[int, ExperimenterSlot] = {}
         self._experiment_started_at_elapsed: dict[str, float] = {}
+        self._returned_reasons: dict[str, str] = {}
+        self._state_lock = threading.RLock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _capture_loop(self) -> asyncio.AbstractEventLoop | None:
+        with suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            if not loop.is_closed():
+                self._loop = loop
+                return loop
+        return self._loop
+
+    def _run_on_loop_threadsafe(self, callback: Callable[[], object]) -> None:
+        running: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            running = asyncio.get_running_loop()
+        if running is not None:
+            if not running.is_closed():
+                self._loop = running
+            callback()
+            return
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(callback)
+            return
+        callback()
+
+    def _signal_item_event(self, exploration_id: str) -> None:
+        eid = exploration_id.strip().lstrip("#")
+        if not eid:
+            return
+
+        def _do_signal() -> None:
+            with self._state_lock:
+                self._item_event_epochs[eid] = self._item_event_epochs.get(eid, 0) + 1
+                prior = self.item_events.get(eid)
+                self.item_events[eid] = asyncio.Event()
+            if prior is not None:
+                prior.set()
+
+        self._run_on_loop_threadsafe(_do_signal)
+
+    def pop_returned_reason(self, exploration_id: str) -> str | None:
+        """Consume and return any crash/return reason recorded by `return_experiment` for `exploration_id`."""
+        eid = exploration_id.strip().lstrip("#")
+        if not eid:
+            return None
+        with self._state_lock:
+            return self._returned_reasons.pop(eid, None)
 
     def _slot(self, worker_index: int) -> ExperimenterSlot:
         """Return or initialize the single-owner `ExperimenterSlot` for `worker_index`."""
-        return self._slots.setdefault(worker_index, ExperimenterSlot(worker_index=worker_index))
+        with self._state_lock:
+            return self._slots.setdefault(worker_index, ExperimenterSlot(worker_index=worker_index))
 
     @property
     def saved_agent_names(self) -> list[str]:
         """Return ordered saved seat names across slots with trailing empty slots trimmed."""
-        if not self._slots:
-            return []
-        max_idx = max(self._slots)
-        names = [
-            self._slots[idx].saved_agent_name if idx in self._slots else ""
-            for idx in range(max_idx + 1)
-        ]
+        with self._state_lock:
+            if not self._slots:
+                return []
+            max_idx = max(self._slots)
+            names = [
+                self._slots[idx].saved_agent_name if idx in self._slots else ""
+                for idx in range(max_idx + 1)
+            ]
         while names and not names[-1]:
             names.pop()
         return names
@@ -509,24 +729,33 @@ class ExperimenterDriver:
     # Open queue, self-scheduled timers, and pure objective result recording
     # ------------------------------------------------------------------
 
-    def _worker_wake_event(self, worker_index: int) -> asyncio.Event:
-        """Return the dedicated wakeup event for `worker_index`."""
-        return self._slot(worker_index).wake_event
-
     def notify_queue(
         self,
         *,
         worker_index: int | None = None,
         force_recheck: bool = False,
     ) -> None:
-        """Wake sleeping Experimenter seat(s) without cross-seat wakeup swallowing."""
-        if force_recheck:
-            self._queue_epoch += 1
-        if worker_index is not None:
-            self._slot(worker_index).wake_event.set()
-            return
-        for slot in tuple(self._slots.values()):
-            slot.wake_event.set()
+        """Wake sleeping Experimenter seat(s) safely across threads without lost wakeups."""
+
+        def _do_notify() -> None:
+            to_set: list[asyncio.Event] = []
+            with self._state_lock:
+                if force_recheck:
+                    self._queue_epoch += 1
+                targets = (
+                    (self._slot(worker_index),)
+                    if worker_index is not None
+                    else tuple(self._slots.values())
+                )
+                for slot in targets:
+                    slot.wake_epoch += 1
+                    prior = slot.wake_event
+                    slot.wake_event = asyncio.Event()
+                    to_set.append(prior)
+            for ev in to_set:
+                ev.set()
+
+        self._run_on_loop_threadsafe(_do_notify)
 
     def enqueue_experiment(
         self,
@@ -537,87 +766,122 @@ class ExperimenterDriver:
         """Add `exploration_id` to the open evaluation queue and wake Experimenters."""
         if not (eid := exploration_id.strip().lstrip("#")):
             return
-        self.queued_modes[eid] = (evaluation_mode or "full").strip() or "full"
-        if eid not in self.fifo_queue:
-            (self.fifo_queue.appendleft if eid == BASELINE_ID else self.fifo_queue.append)(eid)
-        self.item_events.setdefault(eid, asyncio.Event()).clear()
-        self._queue_epoch += 1
+        with self._state_lock:
+            self._returned_reasons.pop(eid, None)
+            self.queued_modes[eid] = (evaluation_mode or "full").strip() or "full"
+            if eid not in self.fifo_queue:
+                (self.fifo_queue.appendleft if eid == BASELINE_ID else self.fifo_queue.append)(eid)
+            self._queue_epoch += 1
+        self._signal_item_event(eid)
         self.workflow.save_checkpoint()
         self.notify_queue()
 
     def remove_from_queue(self, exploration_id: str) -> None:
-        """Remove `exploration_id` from the pending queue, clear claims, and wake any waiting Explorer."""
+        """Remove `exploration_id` from the pending queue, clear claims, and wake waiting workers."""
         eid = exploration_id.strip().lstrip("#")
-        if eid in self.fifo_queue:
-            self.fifo_queue.remove(eid)
-        self.queued_modes.pop(eid, None)
-        self._experiment_started_at_elapsed.pop(eid, None)
-        for slot in self._slots.values():
-            slot.claimed_ids.discard(eid)
-            slot.turn_claimed_ids.discard(eid)
-            if slot.explicit_checkin_ids is not None:
-                slot.explicit_checkin_ids.discard(eid)
-        if ev := self.item_events.get(eid):
-            ev.set()
+        with self._state_lock:
+            removed = False
+            if eid in self.fifo_queue:
+                self.fifo_queue.remove(eid)
+                removed = True
+            self.queued_modes.pop(eid, None)
+            self._experiment_started_at_elapsed.pop(eid, None)
+            for slot in self._slots.values():
+                had_claim = (
+                    eid in slot.claimed_ids
+                    or eid in slot.turn_claimed_ids
+                    or eid in slot.keep_queued_ids
+                )
+                slot.claimed_ids.discard(eid)
+                slot.turn_claimed_ids.discard(eid)
+                slot.keep_queued_ids.discard(eid)
+                if slot.explicit_checkin_ids is not None:
+                    slot.explicit_checkin_ids.discard(eid)
+                if (
+                    had_claim
+                    and not slot.claimed_ids
+                    and not slot.keep_queued_ids
+                    and not slot.explicit_checkin_ids
+                ):
+                    logical = _logical_seat_name(slot.seat_name)
+                    self._checkin_timers.pop(logical, None)
+                    self.workflow.checkpoint.experimenter_checkins.pop(logical, None)
+                removed = removed or had_claim
+            if removed:
+                self._queue_epoch += 1
+        self._signal_item_event(eid)
+        if removed:
+            self.notify_queue()
 
     def _worker_index_for_seat(self, seat_name: str) -> int | None:
         logical = _logical_seat_name(seat_name)
-        for w_idx, slot in self._slots.items():
-            if slot.agent is not None and _logical_seat_name(slot.agent.agent_name) == logical:
-                return w_idx
-        max_slots = max(
-            (max(self._slots) + 1) if self._slots else 0,
-            self.workflow.authorized_experimenter_slots(),
-        )
-        for w_idx in range(max_slots):
-            if _logical_seat_name(self._seat_name(w_idx)) == logical:
-                return w_idx
+        with self._state_lock:
+            for w_idx, slot in self._slots.items():
+                if slot.agent is not None and _logical_seat_name(slot.agent.agent_name) == logical:
+                    return w_idx
+            max_slots = max(
+                (max(self._slots) + 1) if self._slots else 0,
+                self.workflow.authorized_experimenter_slots(),
+            )
+            for w_idx in range(max_slots):
+                if _logical_seat_name(self._seat_name(w_idx)) == logical:
+                    return w_idx
         _, seat_num, _ = parse_member_seat_and_generation(seat_name)
         return seat_num - 1 if seat_num >= 1 else None
 
     def _has_idle_peer_worker(self, worker_index: int, desired: int) -> bool:
         """Return `True` when another authorized Experimenter seat is idle (no active turn, no timer)."""
-        for other_idx in range(desired):
-            if other_idx == worker_index:
-                continue
-            other = self._slots.get(other_idx)
-            if other is None or not other.running or other.turn_active:
-                continue
-            if other_idx > 0 and (not self.env_ready or self.study_in_progress):
-                continue
-            if _logical_seat_name(other.seat_name) in self._checkin_timers:
-                continue
-            return True
+        with self._state_lock:
+            for other_idx in range(desired):
+                if other_idx == worker_index:
+                    continue
+                other = self._slots.get(other_idx)
+                if other is None or not other.running or other.turn_active:
+                    continue
+                if other_idx > 0 and (not self.env_ready or self.study_in_progress):
+                    continue
+                if _logical_seat_name(other.seat_name) in self._checkin_timers:
+                    continue
+                return True
         return False
 
     def _worker_has_active_claim(self, worker_index: int) -> bool:
-        slot = self._slots.get(worker_index)
-        if slot is None:
-            return False
-        if slot.turn_active:
-            return True
-        return _logical_seat_name(slot.seat_name) in self._checkin_timers
+        with self._state_lock:
+            slot = self._slots.get(worker_index)
+            if slot is None:
+                return False
+            desired = self.workflow.authorized_experimenter_slots()
+            if worker_index >= desired and not slot.turn_active:
+                return False
+            if slot.turn_active:
+                return True
+            if slot.keep_queued_ids and (slot.keep_queued_ids & set(self.fifo_queue)):
+                return True
+            return _logical_seat_name(slot.seat_name) in self._checkin_timers
 
     def _sync_queue_experimenting_statuses_db(self) -> bool:
-        """Synchronize `ExplorationPool` `experimenting`/`queued_for_experiment` statuses off-loop."""
-        claimed_owners: dict[str, str] = {}
-        for slot in tuple(self._slots.values()):
-            if not self._worker_has_active_claim(slot.worker_index):
-                continue
-            owner = slot.seat_name
-            for cid in (*slot.claimed_ids, *slot.turn_claimed_ids):
-                claimed_owners.setdefault(cid, owner)
+        """Synchronize `ExplorationPool` `experimenting`/`queued_for_experiment` statuses safely."""
+        now_elapsed = float(self.workflow.task.elapsed_seconds)
+        with self._state_lock:
+            claimed_owners: dict[str, str] = {}
+            for slot in tuple(self._slots.values()):
+                if not self._worker_has_active_claim(slot.worker_index):
+                    continue
+                owner = slot.seat_name
+                for cid in (*slot.claimed_ids, *slot.turn_claimed_ids, *slot.keep_queued_ids):
+                    claimed_owners.setdefault(cid, owner)
+
+            fifo_snapshot = list(self.fifo_queue)
+            active_fifo = set(fifo_snapshot)
+            for eid in list(self._experiment_started_at_elapsed):
+                if eid not in active_fifo or eid not in claimed_owners:
+                    self._experiment_started_at_elapsed.pop(eid, None)
+            for cid in claimed_owners:
+                if cid in active_fifo:
+                    self._experiment_started_at_elapsed.setdefault(cid, now_elapsed)
 
         changed = False
-        now_elapsed = float(self.workflow.task.elapsed_seconds)
-        active_fifo = set(self.fifo_queue)
-        for eid in list(self._experiment_started_at_elapsed):
-            if eid not in active_fifo or eid not in claimed_owners:
-                self._experiment_started_at_elapsed.pop(eid, None)
-        for cid in claimed_owners:
-            if cid in active_fifo:
-                self._experiment_started_at_elapsed.setdefault(cid, now_elapsed)
-        for cid in list(self.fifo_queue):
+        for cid in fifo_snapshot:
             try:
                 item = self.workflow.exploration_pool.get(cid)
             except FileNotFoundError:
@@ -633,7 +897,9 @@ class ExperimenterDriver:
                 )
                 changed = True
             elif owner is None:
-                self._experiment_started_at_elapsed.pop(cid, None)
+                with self._state_lock:
+                    if not self._claim_owner_for_candidate(cid):
+                        self._experiment_started_at_elapsed.pop(cid, None)
                 if item.status == "experimenting":
                     self.workflow.exploration_pool.update(
                         cid,
@@ -649,49 +915,53 @@ class ExperimenterDriver:
 
     def _claimed_by_other_workers(self, worker_index: int) -> set[str]:
         claimed: set[str] = set()
-        for other_idx, slot in tuple(self._slots.items()):
-            if other_idx == worker_index:
-                continue
-            if slot.claimed_ids:
-                if self._worker_has_active_claim(other_idx):
-                    claimed.update(slot.claimed_ids)
-                else:
-                    slot.claimed_ids.clear()
-            if slot.turn_claimed_ids:
-                if slot.turn_active:
-                    claimed.update(slot.turn_claimed_ids)
-                else:
-                    slot.turn_claimed_ids.clear()
+        with self._state_lock:
+            for other_idx, slot in tuple(self._slots.items()):
+                if other_idx == worker_index:
+                    continue
+                if slot.claimed_ids:
+                    if self._worker_has_active_claim(other_idx):
+                        claimed.update(slot.claimed_ids)
+                    else:
+                        slot.claimed_ids.clear()
+                if slot.turn_claimed_ids:
+                    if slot.turn_active:
+                        claimed.update(slot.turn_claimed_ids)
+                    else:
+                        slot.turn_claimed_ids.clear()
         return claimed
 
     def _has_unclaimed_queued_items(self) -> bool:
-        claimed: set[str] = set()
-        for slot in tuple(self._slots.values()):
-            if slot.claimed_ids and self._worker_has_active_claim(slot.worker_index):
-                claimed.update(slot.claimed_ids)
-            if slot.turn_claimed_ids and slot.turn_active:
-                claimed.update(slot.turn_claimed_ids)
-        return any(cid not in claimed for cid in self.fifo_queue)
+        with self._state_lock:
+            claimed: set[str] = set()
+            for slot in tuple(self._slots.values()):
+                if slot.claimed_ids and self._worker_has_active_claim(slot.worker_index):
+                    claimed.update(slot.claimed_ids)
+                if slot.turn_claimed_ids and slot.turn_active:
+                    claimed.update(slot.turn_claimed_ids)
+            return any(cid not in claimed for cid in self.fifo_queue)
 
     def _claim_owner_for_candidate(self, candidate_id: str) -> str:
-        for slot in tuple(self._slots.values()):
-            if candidate_id in slot.claimed_ids and self._worker_has_active_claim(
-                slot.worker_index
-            ):
-                return _logical_seat_name(slot.seat_name)
-            if candidate_id in slot.turn_claimed_ids and slot.turn_active:
-                return _logical_seat_name(slot.seat_name)
+        with self._state_lock:
+            for slot in tuple(self._slots.values()):
+                if candidate_id in slot.claimed_ids and self._worker_has_active_claim(
+                    slot.worker_index
+                ):
+                    return _logical_seat_name(slot.seat_name)
+                if candidate_id in slot.turn_claimed_ids and slot.turn_active:
+                    return _logical_seat_name(slot.seat_name)
         return ""
 
     def snapshot_claims(self) -> dict[str, list[str]]:
         """Return `{logical_seat: sorted_candidate_ids}` for persisted Experimenter claims."""
-        active_fifo = set(self.fifo_queue)
-        claims: dict[str, list[str]] = {}
-        for _w_idx, slot in sorted(self._slots.items()):
-            live_cids = sorted(cid for cid in slot.claimed_ids if cid in active_fifo)
-            if not live_cids:
-                continue
-            claims[_logical_seat_name(slot.seat_name)] = live_cids
+        with self._state_lock:
+            active_fifo = set(self.fifo_queue)
+            claims: dict[str, list[str]] = {}
+            for _w_idx, slot in sorted(self._slots.items()):
+                live_cids = sorted(cid for cid in slot.claimed_ids if cid in active_fifo)
+                if not live_cids:
+                    continue
+                claims[_logical_seat_name(slot.seat_name)] = live_cids
         return claims
 
     def claim_candidates(
@@ -709,27 +979,28 @@ class ExperimenterDriver:
                 "already_claimed_by": {},
                 "not_queued": [str(raw).strip().lstrip("#") for raw in candidate_ids],
             }
-        slot = self._slot(w_idx)
-        active_fifo = set(self.fifo_queue)
         claimed: list[str] = []
         already_claimed_by: dict[str, str] = {}
         not_queued: list[str] = []
         seen: set[str] = set()
-        for raw in candidate_ids:
-            cid = str(raw).strip().lstrip("#")
-            if not cid or cid in seen:
-                continue
-            seen.add(cid)
-            if cid not in active_fifo:
-                not_queued.append(cid)
-                continue
-            owner = self._claim_owner_for_candidate(cid)
-            if owner and owner != logical_seat:
-                already_claimed_by[cid] = owner
-                continue
-            slot.claimed_ids.add(cid)
-            slot.turn_claimed_ids.add(cid)
-            claimed.append(cid)
+        with self._state_lock:
+            slot = self._slot(w_idx)
+            active_fifo = set(self.fifo_queue)
+            for raw in candidate_ids:
+                cid = str(raw).strip().lstrip("#")
+                if not cid or cid in seen:
+                    continue
+                seen.add(cid)
+                if cid not in active_fifo:
+                    not_queued.append(cid)
+                    continue
+                owner = self._claim_owner_for_candidate(cid)
+                if owner and owner != logical_seat:
+                    already_claimed_by[cid] = owner
+                    continue
+                slot.claimed_ids.add(cid)
+                slot.turn_claimed_ids.add(cid)
+                claimed.append(cid)
         if claimed:
             self._sync_queue_experimenting_statuses()
             self.workflow.save_checkpoint()
@@ -743,59 +1014,106 @@ class ExperimenterDriver:
     def claimed_candidate_ids_for_seat(self, seat_name: str) -> tuple[str, ...]:
         """Return candidate IDs currently claimed or monitored by `seat_name`'s worker slot."""
         w_idx = self._worker_index_for_seat(seat_name)
-        if w_idx is None or (slot := self._slots.get(w_idx)) is None:
-            return ()
-        combined = slot.claimed_ids | slot.turn_claimed_ids
-        return tuple(sorted(cid for cid in combined if cid in self.fifo_queue))
+        with self._state_lock:
+            if w_idx is None or (slot := self._slots.get(w_idx)) is None:
+                return ()
+            combined = slot.claimed_ids | slot.turn_claimed_ids
+            active_fifo = set(self.fifo_queue)
+            return tuple(sorted(cid for cid in combined if cid in active_fifo))
 
     def first_unclaimed_candidate_id(self, seat_name: str) -> str | None:
         """Return the first queued candidate not claimed by another Experimenter seat."""
         w_idx = self._worker_index_for_seat(seat_name)
-        claimed_by_others = self._claimed_by_other_workers(w_idx) if w_idx is not None else set()
-        return next((cid for cid in self.fifo_queue if cid not in claimed_by_others), None)
+        with self._state_lock:
+            claimed_by_others = (
+                self._claimed_by_other_workers(w_idx) if w_idx is not None else set()
+            )
+            return next((cid for cid in self.fifo_queue if cid not in claimed_by_others), None)
 
     async def wait_until_measured(self, exploration_id: str) -> None:
         """Zero-token wait until `exploration_id` leaves `queued_for_experiment`/`experimenting`."""
+        self._capture_loop()
         eid = exploration_id.strip().lstrip("#")
-        event = self.item_events.setdefault(eid, asyncio.Event())
         while not self.workflow.should_stop_execution():
+            with self._state_lock:
+                epoch_before = self._item_event_epochs.get(eid, 0)
+                event = self.item_events.get(eid)
+                if event is None:
+                    event = asyncio.Event()
+                    self.item_events[eid] = event
             try:
-                if self.workflow.exploration_pool.get(eid).status not in _ACTIVE_EVAL_STATUSES:
+                status = await asyncio.to_thread(
+                    lambda: self.workflow.exploration_pool.get(eid).status
+                )
+                if status not in _ACTIVE_EVAL_STATUSES:
                     return
             except FileNotFoundError:
                 return
-            event.clear()
+            with self._state_lock:
+                if self._item_event_epochs.get(eid, 0) != epoch_before:
+                    continue
+                wait_event = self.item_events.get(eid, event)
             await self.workflow.wait_for_first_signal(
-                event.wait(),
+                wait_event.wait(),
                 self.workflow.stop_requested.wait(),
                 self.workflow.task.wait_for_stop(),
+                asyncio.sleep(5.0),
             )
 
-    def list_queue(self, *, observer_seat: str | None = None) -> list[dict[str, object]]:
-        """Return full queue view across all queued and in-progress candidates."""
-        if observer_seat is not None and (
-            (w_idx := self._worker_index_for_seat(observer_seat)) is not None
-        ):
-            self._slot(w_idx).observed_epoch = self._queue_epoch
-        items = self.workflow.exploration_pool.list()
+    def _build_queue_entries(
+        self,
+        items: Sequence[Any],
+        *,
+        observer_seat: str | None = None,
+        epoch_before: int | None = None,
+    ) -> list[dict[str, object]]:
         by_id = {it.exploration_id: it for it in items if it.exploration_id}
-        self.fifo_queue = deque(
-            eid
-            for eid in self.fifo_queue
-            if eid in by_id and by_id[eid].status in _ACTIVE_EVAL_STATUSES
-        )
-        ordered = list(self.fifo_queue) + [
-            it.exploration_id
-            for it in items
-            if it.exploration_id
-            and it.status in _ACTIVE_EVAL_STATUSES
-            and it.exploration_id not in self.fifo_queue
-        ]
+        with self._state_lock:
+            if observer_seat is not None and (
+                (w_idx := self._worker_index_for_seat(observer_seat)) is not None
+            ):
+                self._slot(w_idx).observed_epoch = self._queue_epoch
+            if epoch_before is None or self._queue_epoch == epoch_before:
+                # Reconcile in-place only when no concurrent enqueue/remove raced with pool.list().
+                stale = [
+                    eid
+                    for eid in self.fifo_queue
+                    if eid not in by_id or by_id[eid].status not in _ACTIVE_EVAL_STATUSES
+                ]
+                for eid in stale:
+                    with suppress(ValueError):
+                        self.fifo_queue.remove(eid)
+            fifo_snapshot = [
+                eid
+                for eid in self.fifo_queue
+                if eid in by_id and by_id[eid].status in _ACTIVE_EVAL_STATUSES
+            ]
+            ordered = fifo_snapshot + [
+                it.exploration_id
+                for it in items
+                if it.exploration_id
+                and it.status in _ACTIVE_EVAL_STATUSES
+                and it.exploration_id not in fifo_snapshot
+            ]
+            modes_snapshot = dict(self.queued_modes)
+            started_snapshot = dict(self._experiment_started_at_elapsed)
+            owners_snapshot = {eid: self._claim_owner_for_candidate(eid) for eid in ordered}
+
         entries: list[dict[str, object]] = []
         now_elapsed = float(self.workflow.task.elapsed_seconds)
         baseline_duration_sec: int | None = None
         if (base_item := by_id.get(BASELINE_ID)) is not None:
-            if (
+            full_base_runs = [
+                round(r.elapsed_seconds)
+                for r in base_item.experiment_results
+                if r.elapsed_seconds is not None
+                and r.elapsed_seconds > 0
+                and not r.early_stopped
+                and not _is_diagnostic_or_early_stop_label(r.label)
+            ]
+            if full_base_runs:
+                baseline_duration_sec = max(full_base_runs)
+            elif (
                 base_item.experiment_duration_seconds is not None
                 and base_item.experiment_duration_seconds > 0
             ):
@@ -829,9 +1147,7 @@ class ExperimenterDriver:
                 )
             else:
                 est_sec = declared_est
-            started_at = self._experiment_started_at_elapsed.get(eid)
-            if started_at is None and item.active_work_started_at_seconds is not None:
-                started_at = float(item.active_work_started_at_seconds)
+            started_at = started_snapshot.get(eid)
             elapsed_sec = (
                 max(0, round(now_elapsed - float(started_at))) if started_at is not None else None
             )
@@ -840,8 +1156,8 @@ class ExperimenterDriver:
                     "candidate_id": eid,
                     "name": item.name,
                     "status": item.status,
-                    "claimed_by": self._claim_owner_for_candidate(eid),
-                    "requested_label": self.queued_modes.get(eid, "full"),
+                    "claimed_by": owners_snapshot.get(eid, ""),
+                    "requested_label": modes_snapshot.get(eid, "full"),
                     "estimated_seconds": est_sec,
                     "elapsed_seconds": elapsed_sec,
                     "overdue": bool(
@@ -858,9 +1174,41 @@ class ExperimenterDriver:
                     "record_path": str((item_dir / item.exploration_record_path).resolve()),
                     "experiment_spec": item.experiment_spec or "",
                     "target_metrics": [tm.model_dump(mode="json") for tm in item.target_metrics],
+                    "submitted_results": [
+                        {
+                            "label": rec.label,
+                            "metrics": dict(rec.metrics),
+                            "checks": dict(rec.checks),
+                            "early_stopped": rec.early_stopped,
+                            "elapsed_seconds": rec.elapsed_seconds,
+                            "summary": rec.summary,
+                            "submitted_by": rec.submitted_by,
+                        }
+                        for rec in item.results_for_viewer("experimenter")
+                    ],
                 }
             )
         return entries
+
+    def list_queue(self, *, observer_seat: str | None = None) -> list[dict[str, object]]:
+        """Return full queue view across all queued and in-progress candidates."""
+        with self._state_lock:
+            epoch_before = self._queue_epoch
+        items = self.workflow.exploration_pool.list()
+        return self._build_queue_entries(
+            items, observer_seat=observer_seat, epoch_before=epoch_before
+        )
+
+    async def _list_queue_async(
+        self, *, observer_seat: str | None = None
+    ) -> list[dict[str, object]]:
+        """Read SQLite pool off-loop and reconcile `fifo_queue` safely on the event loop."""
+        with self._state_lock:
+            epoch_before = self._queue_epoch
+        items = await asyncio.to_thread(self.workflow.exploration_pool.list)
+        return self._build_queue_entries(
+            items, observer_seat=observer_seat, epoch_before=epoch_before
+        )
 
     def record_result(
         self,
@@ -868,8 +1216,9 @@ class ExperimenterDriver:
         *,
         experimenter_name: str,
         experimenter_model: str | None = None,
+        keep_queued: bool = False,
     ) -> dict[str, object]:
-        """Persist pure objective `ExperimentResultRecord` via `ExplorationPool` and wake Explorer immediately."""
+        """Persist pure objective `ExperimentResultRecord` via `ExplorationPool` and optionally wake Explorer."""
         cid = record.candidate_id.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(cid, viewer="experimenter")
         (self.workflow.exploration_pool.item_directory(cid) / "artifacts").mkdir(
@@ -926,19 +1275,84 @@ class ExperimenterDriver:
         )
         if cleaned_hidden:
             private_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with (private_root / "results.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(normalized_record.model_dump_json() + "\n")
+            results_path = private_root / "results.jsonl"
+            encoded = (normalized_record.model_dump_json() + "\n").encode("utf-8")
+            with exclusive_file_lock(results_path.with_suffix(".jsonl.lock")):
+                fd = os.open(results_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "ab") as fh:
+                    fh.write(encoded)
+                    fh.flush()
 
         # Stage 2: Merge metrics and Explorer-safe multi-label summaries inside ONE atomic
         # SQLite transaction so concurrent multi-seat writes to distinct labels never clobber.
-        baseline_cond_meta: dict[tuple[str, str], tuple[str, Any]] = {}
-        baseline_name_meta: dict[str, tuple[str, Any]] = {}
+        # Lookup precedence (lowest -> highest):
+        #   reference_landmarks.json -> #0.measurements -> #0.target_metrics -> item.target_metrics.
+        base_cond_unit: dict[tuple[str, str], str] = {}
+        base_name_unit: dict[str, str] = {}
+        base_cond_dir: dict[tuple[str, str], Literal["higher", "lower"]] = {}
+        base_name_dir: dict[str, Literal["higher", "lower"]] = {}
+
+        def _register_metric_meta(
+            cond_unit: dict[tuple[str, str], str],
+            name_unit: dict[str, str],
+            cond_dir: dict[tuple[str, str], Literal["higher", "lower"]],
+            name_dir: dict[str, Literal["higher", "lower"]],
+            *,
+            condition: str,
+            metric: str,
+            unit: str,
+            direction: Literal["higher", "lower"] | None,
+        ) -> None:
+            m_low = metric.strip().lower()
+            if not m_low:
+                return
+            c_low = condition.strip().lower()
+            u_clean = unit.strip()
+            if u_clean:
+                name_unit[m_low] = u_clean
+                if c_low:
+                    cond_unit[c_low, m_low] = u_clean
+            if direction in ("higher", "lower"):
+                name_dir[m_low] = direction
+                if c_low:
+                    cond_dir[c_low, m_low] = direction
+
+        with suppress(OSError, ValueError):
+            for lm in read_reference_landmarks(self.workflow.session_directory):
+                _register_metric_meta(
+                    base_cond_unit,
+                    base_name_unit,
+                    base_cond_dir,
+                    base_name_dir,
+                    condition=lm.condition,
+                    metric=lm.metric,
+                    unit=lm.unit,
+                    direction=lm.direction,
+                )
         with suppress(FileNotFoundError):
-            for tm in self.workflow.exploration_pool.get(BASELINE_ID).target_metrics:
-                meta = (tm.unit, tm.direction)
-                baseline_name_meta[tm.metric] = meta
-                if tm.condition:
-                    baseline_cond_meta[tm.condition.strip().lower(), tm.metric] = meta
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            for bm in sorted(base_item.measurements, key=lambda m: m.status == "valid"):
+                _register_metric_meta(
+                    base_cond_unit,
+                    base_name_unit,
+                    base_cond_dir,
+                    base_name_dir,
+                    condition=bm.condition,
+                    metric=bm.metric,
+                    unit=bm.unit,
+                    direction=bm.direction,
+                )
+            for tm in base_item.target_metrics:
+                _register_metric_meta(
+                    base_cond_unit,
+                    base_name_unit,
+                    base_cond_dir,
+                    base_name_dir,
+                    condition=tm.condition,
+                    metric=tm.metric,
+                    unit=tm.unit,
+                    direction=tm.direction,
+                )
 
         all_checks_ok = all(normalized_record.checks.values()) if normalized_record.checks else True
         public_artifacts = [p.strip() for p in normalized_record.artifacts if p.strip()]
@@ -962,18 +1376,24 @@ class ExperimenterDriver:
             current_item: Any,
             all_records: list[ExperimentResultRecord],
         ) -> dict[str, Any]:
-            cond_meta = dict(baseline_cond_meta)
-            name_meta = dict(baseline_name_meta)
+            cond_unit = dict(base_cond_unit)
+            name_unit = dict(base_name_unit)
+            cond_dir = dict(base_cond_dir)
+            name_dir = dict(base_name_dir)
             for tm in current_item.target_metrics:
-                meta = (tm.unit, tm.direction)
-                name_meta[tm.metric] = meta
-                if tm.condition:
-                    cond_meta[tm.condition.strip().lower(), tm.metric] = meta
+                _register_metric_meta(
+                    cond_unit,
+                    name_unit,
+                    cond_dir,
+                    name_dir,
+                    condition=tm.condition,
+                    metric=tm.metric,
+                    unit=tm.unit,
+                    direction=tm.direction,
+                )
             merged = {(m.condition, m.metric): m for m in current_item.measurements}
             label_lower = normalized_record.label.strip().lower()
-            is_diagnostic_label = any(
-                label_lower.startswith(prefix) for prefix in _DIAGNOSTIC_LABEL_PREFIXES
-            )
+            is_diagnostic_label = _is_diagnostic_or_early_stop_label(normalized_record.label)
             metric_status: Literal["valid", "reference"] = (
                 "valid"
                 if (
@@ -983,12 +1403,28 @@ class ExperimenterDriver:
                 )
                 else "reference"
             )
+            if not all_checks_ok and not is_diagnostic_label:
+                for m_key, existing_m in list(merged.items()):
+                    if m_key[0] == normalized_record.label and existing_m.status == "valid":
+                        merged[m_key] = existing_m.model_copy(
+                            update={"status": "reference", "evidence": evidence}
+                        )
             for name, val in normalized_record.metrics.items():
-                meta_hit = cond_meta.get((label_lower, name)) or name_meta.get(name)
-                if meta_hit is not None:
-                    unit, direction = meta_hit
-                else:
-                    unit, direction = ("score", _infer_metric_direction(name))
+                name_low = name.strip().lower()
+                unit = cond_unit.get((label_lower, name_low)) or name_unit.get(name_low) or ""
+                direction = (
+                    cond_dir.get((label_lower, name_low))
+                    or name_dir.get(name_low)
+                    or _infer_metric_direction(name)
+                )
+                existing_m = merged.get((normalized_record.label, name))
+                if (
+                    all_checks_ok
+                    and existing_m is not None
+                    and existing_m.status == "valid"
+                    and metric_status != "valid"
+                ):
+                    continue
                 merged[normalized_record.label, name] = ExperimentMetricResult(
                     condition=normalized_record.label,
                     metric=name,
@@ -1007,37 +1443,64 @@ class ExperimenterDriver:
                 "experimenter_model": experimenter_model,
                 "measured_at_seconds": elapsed_snapshot,
             }
-            if (
-                normalized_record.elapsed_seconds is not None
-                and normalized_record.elapsed_seconds >= 0
-            ):
-                updates["experiment_duration_seconds"] = max(
-                    1, round(normalized_record.elapsed_seconds)
-                )
-            elif (
-                started_at := self._experiment_started_at_elapsed.get(cid)
-            ) is not None and elapsed_snapshot >= started_at:
-                updates["experiment_duration_seconds"] = max(
-                    1, round(elapsed_snapshot - started_at)
-                )
-            if workspace_fingerprint is not None:
+            should_update_duration = not (
+                cid == BASELINE_ID and (is_diagnostic_label or normalized_record.early_stopped)
+            )
+            if should_update_duration:
+                if (
+                    normalized_record.elapsed_seconds is not None
+                    and normalized_record.elapsed_seconds >= 0
+                ):
+                    updates["experiment_duration_seconds"] = max(
+                        1, round(normalized_record.elapsed_seconds)
+                    )
+                elif (
+                    started_at := self._experiment_started_at_elapsed.get(cid)
+                ) is not None and elapsed_snapshot >= started_at:
+                    updates["experiment_duration_seconds"] = max(
+                        1, round(elapsed_snapshot - started_at)
+                    )
+            if not all_checks_ok:
+                updates["verified_workspace_fingerprint"] = None
+            elif workspace_fingerprint is not None and not normalized_record.early_stopped:
                 updates["verified_workspace_fingerprint"] = workspace_fingerprint
-            if current_item.status in _ACTIVE_EVAL_STATUSES:
+            if keep_queued:
+                updates["estimated_seconds"] = None
+            elif current_item.status in _ACTIVE_EVAL_STATUSES:
                 updates["status"] = "exploring" if current_item.direction_committed else "selecting"
             return updates
 
         self.workflow.exploration_pool.append_experiment_results(
             normalized_record,
-            transition_to_exploring=True,
+            transition_to_exploring=not keep_queued,
             extra_updates_fn=_merge_in_transaction,
         )
-        self.remove_from_queue(cid)
+        if not keep_queued:
+            with self._state_lock:
+                self._returned_reasons.pop(cid, None)
+            self.remove_from_queue(cid)
+        else:
+            with self._state_lock:
+                if cid in self.fifo_queue:
+                    self._experiment_started_at_elapsed[cid] = float(
+                        self.workflow.task.elapsed_seconds
+                    )
+                    w_idx = self._worker_index_for_seat(submitted_by)
+                    if w_idx is not None:
+                        owner = self._claim_owner_for_candidate(cid)
+                        logical_submitter = _logical_seat_name(submitted_by)
+                        if not owner or owner == logical_submitter:
+                            submitter_slot = self._slot(w_idx)
+                            submitter_slot.keep_queued_ids.add(cid)
+                            submitter_slot.claimed_ids.add(cid)
+                            submitter_slot.turn_claimed_ids.add(cid)
         self.workflow.request_report_refresh()
         self.workflow.save_checkpoint()
         self.workflow.explorers.wake_all()
         return {
             "candidate_id": cid,
             "label": normalized_record.label,
+            "keep_queued": keep_queued,
             "metrics_recorded": len(normalized_record.metrics),
             "checks_recorded": len(normalized_record.checks),
             "hidden_details_stored": len(cleaned_hidden),
@@ -1058,11 +1521,21 @@ class ExperimenterDriver:
         if item.status not in _ACTIVE_EVAL_STATUSES:
             raise ValueError(f"Candidate `#{eid}` is `{item.status}`, not awaiting evaluation.")
         restore_status = "exploring" if item.direction_committed else "selecting"
+        preserved_result = (
+            "\n\n".join(format_explorer_result_block(r) for r in item.experiment_results)
+            if item.experiment_results
+            else None
+        )
+        with self._state_lock:
+            self._returned_reasons[eid] = cleaned
+        returned_summary = (
+            cleaned if cleaned.lower().startswith("returned:") else f"Returned: {cleaned}"
+        )
         self.workflow.exploration_pool.update(
             eid,
             status=restore_status,
-            experiment_result=None,
-            experiment_summary=cleaned[:240],
+            experiment_result=preserved_result,
+            experiment_summary=returned_summary[:240],
             experimenter_name=experimenter_name,
         )
         self.remove_from_queue(eid)
@@ -1082,15 +1555,16 @@ class ExperimenterDriver:
         watch_paths: Sequence[str] | None = None,
         watch_done_paths: Sequence[str] | None = None,
     ) -> dict[str, object]:
-        """Schedule (or clear when `<= 0`) this logical seat's simple periodic check-in timer."""
+        """Schedule (or clear when `<= 0`) this logical seat's periodic check-in timer, preserving active sibling watches/claims."""
         logical_seat = _logical_seat_name(seat_name)
         w_idx = self._worker_index_for_seat(seat_name)
         updated_estimates: dict[str, int] = {}
         if estimated_seconds_by_candidate:
-            active_fifo = set(self.fifo_queue)
+            with self._state_lock:
+                active_fifo_est = set(self.fifo_queue)
             for raw_cid, raw_sec in estimated_seconds_by_candidate.items():
                 cid = str(raw_cid).strip().lstrip("#")
-                if not cid or cid not in active_fifo or isinstance(raw_sec, bool):
+                if not cid or cid not in active_fifo_est or isinstance(raw_sec, bool):
                     continue
                 try:
                     sec = int(raw_sec)
@@ -1101,19 +1575,24 @@ class ExperimenterDriver:
                         self.workflow.exploration_pool.update(cid, estimated_seconds=sec)
                         updated_estimates[cid] = sec
         if wake_after_seconds <= 0:
-            self._checkin_timers.pop(logical_seat, None)
-            self.workflow.checkpoint.experimenter_checkins.pop(logical_seat, None)
-            if w_idx is not None and (slot := self._slots.get(w_idx)) is not None:
-                slot.explicit_checkin_ids = None
+            with self._state_lock:
+                self._checkin_timers.pop(logical_seat, None)
+                self.workflow.checkpoint.experimenter_checkins.pop(logical_seat, None)
+                if w_idx is not None and (slot := self._slots.get(w_idx)) is not None:
+                    slot.explicit_checkin_ids = None
+                    slot.keep_queued_ids.clear()
+                claimed_by_others = (
+                    self._claimed_by_other_workers(w_idx) if w_idx is not None else set()
+                )
+                unclaimed = [cid for cid in self.fifo_queue if cid not in claimed_by_others]
             self._sync_queue_experimenting_statuses()
             self.workflow.save_checkpoint()
-            return {"seat": logical_seat, "scheduled": False}
+            out_idle: dict[str, object] = {"seat": logical_seat, "scheduled": False}
+            if unclaimed:
+                out_idle["unclaimed_queued_ids"] = unclaimed
+            return out_idle
+
         seconds, cleaned = max(1.0, float(wake_after_seconds)), note.strip()
-        observed_epoch = (
-            self._slots[w_idx].observed_epoch
-            if (w_idx is not None and w_idx in self._slots)
-            else self._queue_epoch
-        )
         clean_pids = tuple(
             dict.fromkeys(
                 int(p)
@@ -1141,67 +1620,163 @@ class ExperimenterDriver:
                 cand.resolve() if cand.is_absolute() else (worker_root / cand).resolve()
             )
         clean_done_path_objs = tuple(dict.fromkeys(resolved_done_paths))
-        clean_done_paths = tuple((p, _path_sentinel_sig_or_none(p)) for p in clean_done_path_objs)
-        now_mono = time.monotonic()
-        self._checkin_timers[logical_seat] = _CheckinTimer(
-            now_mono + seconds,
-            cleaned,
-            observed_epoch,
-            scheduled_at_monotonic=now_mono,
-            watch_pids=clean_pids,
-            watch_paths=clean_paths,
-            watch_done_paths=clean_done_paths,
-        )
-        if w_idx is not None:
-            slot = self._slot(w_idx)
-            active_fifo = set(self.fifo_queue)
-            claimed_by_others = self._claimed_by_other_workers(w_idx)
-            if candidate_ids is not None:
-                explicit_ids = {
-                    clean
-                    for raw in candidate_ids
-                    if (clean := str(raw).strip().lstrip("#")) in active_fifo
-                    and clean not in claimed_by_others
-                }
-                slot.explicit_checkin_ids = explicit_ids
-                slot.claimed_ids = set(explicit_ids)
+        already_done_paths: list[Path] = []
+        clean_done_entries: list[tuple[Path, tuple[int, int, int] | None]] = []
+        for path in clean_done_path_objs:
+            if _path_sentinel_sig_or_none(path) is not None:
+                already_done_paths.append(path)
+                # Keep initial_sig=None so fast-finishing jobs trigger immediate wakeup.
+                clean_done_entries.append((path, None))
             else:
-                slot.explicit_checkin_ids = None
-                inferred = {
-                    cid
-                    for cid in re.findall(r"#([A-Za-z0-9_-]+)", cleaned)
-                    if cid in active_fifo and cid not in claimed_by_others
+                clean_done_entries.append((path, None))
+        now_mono = time.monotonic()
+        already_exited_pids = [pid for pid in clean_pids if not _is_pid_alive(pid)]
+
+        with self._state_lock:
+            existing_timer = self._checkin_timers.get(logical_seat)
+            observed_epoch = (
+                self._slots[w_idx].observed_epoch
+                if (w_idx is not None and w_idx in self._slots)
+                else self._queue_epoch
+            )
+            carried_pids: list[int] = []
+            carried_paths: list[tuple[Path, float | None]] = []
+            carried_done_paths: list[tuple[Path, tuple[int, int, int] | None]] = []
+            if existing_timer is not None:
+                new_pid_set = set(clean_pids)
+                for old_pid in existing_timer.watch_pids:
+                    if old_pid not in new_pid_set and _is_pid_alive(old_pid):
+                        carried_pids.append(old_pid)
+                new_path_set = set(clean_path_objs)
+                for old_path, old_mtime in existing_timer.watch_paths:
+                    if old_path in new_path_set:
+                        continue
+                    cur_mtime = _path_mtime_or_none(old_path)
+                    if cur_mtime is None or (old_mtime is not None and cur_mtime <= old_mtime):
+                        carried_paths.append((old_path, old_mtime))
+                new_done_set = set(clean_done_path_objs)
+                for old_done_path, old_sig in existing_timer.watch_done_paths:
+                    if old_done_path in new_done_set:
+                        continue
+                    if _done_path_triggered(old_done_path, old_sig) is None:
+                        carried_done_paths.append((old_done_path, old_sig))
+
+            merged_pids = tuple(dict.fromkeys((*carried_pids, *clean_pids)))
+            merged_paths = tuple((*carried_paths, *clean_paths))
+            merged_done_paths = tuple((*carried_done_paths, *clean_done_entries))
+
+            has_sibling_claims = False
+            if w_idx is not None:
+                slot = self._slot(w_idx)
+                active_fifo = set(self.fifo_queue)
+                claimed_by_others = self._claimed_by_other_workers(w_idx)
+                live_existing_claims = {
+                    c for c in slot.claimed_ids if c in active_fifo and c not in claimed_by_others
                 }
-                if inferred:
-                    slot.claimed_ids.update(inferred)
+                if candidate_ids is not None:
+                    explicit_ids = {
+                        clean
+                        for raw in candidate_ids
+                        if (clean := str(raw).strip().lstrip("#")) in active_fifo
+                        and clean not in claimed_by_others
+                    }
+                    has_sibling_claims = bool(live_existing_claims - explicit_ids)
+                    merged_ids = live_existing_claims | explicit_ids
+                    slot.explicit_checkin_ids = (slot.explicit_checkin_ids or set()) | merged_ids
+                    slot.claimed_ids = set(merged_ids)
+                else:
+                    inferred = {
+                        cid
+                        for cid in re.findall(r"#([A-Za-z0-9_-]+)", cleaned)
+                        if cid in active_fifo and cid not in claimed_by_others
+                    }
+                    has_sibling_claims = bool(live_existing_claims - inferred)
+                    if inferred:
+                        slot.claimed_ids.update(inferred)
+                        if slot.explicit_checkin_ids is not None:
+                            slot.explicit_checkin_ids.update(inferred)
+
+            has_carried_siblings = bool(
+                carried_pids or carried_paths or carried_done_paths or has_sibling_claims
+            )
+            if already_exited_pids or already_done_paths:
+                wake_at = now_mono
+            else:
+                wake_at = now_mono + seconds
+                if (
+                    existing_timer is not None
+                    and has_carried_siblings
+                    and existing_timer.wake_at_monotonic > now_mono
+                ):
+                    wake_at = min(wake_at, existing_timer.wake_at_monotonic)
+
+            merged_note = cleaned
+            if (
+                existing_timer is not None
+                and has_carried_siblings
+                and existing_timer.note
+                and existing_timer.note not in cleaned
+            ):
+                merged_note = (
+                    f"{existing_timer.note}; {cleaned}" if cleaned else existing_timer.note
+                )
+
+            self._checkin_timers[logical_seat] = _CheckinTimer(
+                wake_at,
+                merged_note,
+                observed_epoch,
+                scheduled_at_monotonic=now_mono,
+                watch_pids=merged_pids,
+                watch_paths=merged_paths,
+                watch_done_paths=merged_done_paths,
+            )
+            self.workflow.checkpoint.experimenter_checkins[logical_seat] = (
+                merged_note or "background run"
+            )
+
+        if w_idx is not None:
             self._sync_queue_experimenting_statuses()
-        self.workflow.checkpoint.experimenter_checkins[logical_seat] = cleaned or "background run"
         self.workflow.save_checkpoint()
         result: dict[str, object] = {
             "seat": logical_seat,
             "scheduled": True,
-            "wake_after_seconds": round(seconds, 1),
-            "note": cleaned,
+            "wake_after_seconds": round(max(0.0, wake_at - now_mono), 1),
+            "note": merged_note,
         }
         if updated_estimates:
             result["updated_estimates"] = updated_estimates
-        if clean_pids:
-            result["watch_pids"] = list(clean_pids)
-        if clean_path_objs:
-            result["watch_paths"] = [str(p) for p in clean_path_objs]
-        if clean_done_path_objs:
-            result["watch_done_paths"] = [str(p) for p in clean_done_path_objs]
+        if merged_pids:
+            result["watch_pids"] = list(merged_pids)
+        if merged_paths:
+            result["watch_paths"] = [str(p) for p, _ in merged_paths]
+        if merged_done_paths:
+            result["watch_done_paths"] = [str(p) for p, _ in merged_done_paths]
+        if already_exited_pids:
+            result["already_exited_pids"] = already_exited_pids
+        if already_done_paths:
+            result["already_done_paths"] = [str(p) for p in already_done_paths]
         return result
+
+    def _adaptive_new_queue_debounce_seconds(self) -> float:
+        """Scale new-queue wakeup debounce gently to `#0` eval latency (5s..60s) instead of flat 60s."""
+        with suppress(FileNotFoundError, OSError):
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            dur = base_item.experiment_duration_seconds
+            if dur is not None and dur > 0:
+                return max(5.0, min(_NEW_QUEUE_DEBOUNCE_SECONDS, float(dur) * 0.25))
+        return 15.0
 
     def has_pending_checkin(self, seat_name: str) -> bool:
         """Return `True` when `seat_name`'s logical seat has an active background check-in timer."""
-        return _logical_seat_name(seat_name) in self._checkin_timers
+        with self._state_lock:
+            return _logical_seat_name(seat_name) in self._checkin_timers
 
     def checkin_note(self, seat_name: str) -> str:
         """Return any active background check-in note for `seat_name`'s logical seat."""
         logical = _logical_seat_name(seat_name)
-        if (timer := self._checkin_timers.get(logical)) is not None:
-            return timer.note or "background run"
+        with self._state_lock:
+            if (timer := self._checkin_timers.get(logical)) is not None:
+                return timer.note or "background run"
         return self.workflow.checkpoint.experimenter_checkins.get(logical, "")
 
     # ------------------------------------------------------------------
@@ -1259,93 +1834,97 @@ class ExperimenterDriver:
 
     def snapshot_queue(self) -> list[tuple[str, EvaluationMode]]:
         """Serialize queued `(candidate_id, label)` pairs for `checkpoint.json`."""
-        return [(eid, self.queued_modes.get(eid, "full")) for eid in self.fifo_queue]
+        with self._state_lock:
+            return [(eid, self.queued_modes.get(eid, "full")) for eid in self.fifo_queue]
 
     def snapshot_checkins(self) -> dict[str, str]:
         """Serialize active background check-in notes for pause/resume continuity."""
-        notes = dict(self.workflow.checkpoint.experimenter_checkins)
-        for seat, timer in self._checkin_timers.items():
-            notes[seat] = timer.note or "background run"
+        with self._state_lock:
+            notes = dict(self.workflow.checkpoint.experimenter_checkins)
+            for seat, timer in self._checkin_timers.items():
+                notes[seat] = timer.note or "background run"
         return notes
 
     def restore_from_checkpoint(self) -> None:
         """Restore saved seat names, pending queue items, and any paused check-in notes."""
         ckpt = self.workflow.checkpoint
-        for slot in self._slots.values():
-            slot.saved_agent_name = ""
-            slot.claimed_ids.clear()
-            slot.turn_claimed_ids.clear()
-            slot.explicit_checkin_ids = None
-        for idx, name in enumerate(ckpt.experimenter_pool_agents):
-            if name:
-                self._slot(idx).saved_agent_name = name
-        self.fifo_queue.clear()
-        self.queued_modes.clear()
         pool_items = self.workflow.exploration_pool.list()
-        active_ids = {
-            it.exploration_id
-            for it in pool_items
-            if it.exploration_id and it.status in _ACTIVE_EVAL_STATUSES
-        }
-        for eid, mode in ckpt.queued_experiments:
-            if eid in active_ids and eid not in self.fifo_queue:
-                self.fifo_queue.append(eid)
-                self.queued_modes[eid] = mode or "full"
-                self.item_events.setdefault(eid, asyncio.Event())
-        for eid in sorted(active_ids - set(self.fifo_queue)):
-            self.fifo_queue.append(eid)
-            self.queued_modes.setdefault(eid, "full")
-            self.item_events.setdefault(eid, asyncio.Event())
-        env_ready = bool(ckpt.experimenter_env_ready)
-        if not env_ready:
-            has_eval_history = bool(ckpt.baseline_settled) or any(
-                it.status == "experimenting"
-                or bool(it.experiment_results)
-                or bool(it.measurements)
-                or bool(it.experiment_result)
+        with self._state_lock:
+            for slot in self._slots.values():
+                slot.saved_agent_name = ""
+                slot.claimed_ids.clear()
+                slot.turn_claimed_ids.clear()
+                slot.keep_queued_ids.clear()
+                slot.explicit_checkin_ids = None
+            for idx, name in enumerate(ckpt.experimenter_pool_agents):
+                if name:
+                    self._slot(idx).saved_agent_name = name
+            self.fifo_queue.clear()
+            self.queued_modes.clear()
+            active_ids = {
+                it.exploration_id
                 for it in pool_items
-            )
-            workers_root = self.eval_workers_root()
-            has_worker_files = workers_root.is_dir() and any(
-                child.is_file()
-                for seat_dir in workers_root.iterdir()
-                if seat_dir.is_dir()
-                for child in seat_dir.iterdir()
-            )
-            if has_eval_history or has_worker_files:
-                env_ready = True
-                ckpt.experimenter_env_ready = True
-        self.env_ready = env_ready
-        normalized_checkins: dict[str, str] = {}
-        for seat, note in ckpt.experimenter_checkins.items():
-            if seat:
+                if it.exploration_id and it.status in _ACTIVE_EVAL_STATUSES
+            }
+            for eid, mode in ckpt.queued_experiments:
+                if eid in active_ids and eid not in self.fifo_queue:
+                    self.fifo_queue.append(eid)
+                    self.queued_modes[eid] = mode or "full"
+                    self.item_events.setdefault(eid, asyncio.Event())
+            for eid in sorted(active_ids - set(self.fifo_queue)):
+                self.fifo_queue.append(eid)
+                self.queued_modes.setdefault(eid, "full")
+                self.item_events.setdefault(eid, asyncio.Event())
+            env_ready = bool(ckpt.experimenter_env_ready)
+            if not env_ready:
+                has_eval_history = bool(ckpt.baseline_settled) or any(
+                    it.status == "experimenting"
+                    or bool(it.experiment_results)
+                    or bool(it.measurements)
+                    or bool(it.experiment_result)
+                    for it in pool_items
+                )
+                workers_root = self.eval_workers_root()
+                has_worker_files = workers_root.is_dir() and any(
+                    child.is_file()
+                    for seat_dir in workers_root.iterdir()
+                    if seat_dir.is_dir()
+                    for child in seat_dir.iterdir()
+                )
+                if has_eval_history or has_worker_files:
+                    env_ready = True
+                    ckpt.experimenter_env_ready = True
+            self.env_ready = env_ready
+            normalized_checkins: dict[str, str] = {}
+            for seat, note in ckpt.experimenter_checkins.items():
+                if seat:
+                    logical = _logical_seat_name(seat)
+                    normalized_checkins[logical] = note
+                    self._checkin_timers[logical] = _CheckinTimer(
+                        time.monotonic(), note, self._queue_epoch
+                    )
+            ckpt.experimenter_checkins = normalized_checkins
+            active_fifo = set(self.fifo_queue)
+            normalized_claims: dict[str, list[str]] = {}
+            for seat, raw_cids in (ckpt.experimenter_claims or {}).items():
+                if not seat or not raw_cids:
+                    continue
                 logical = _logical_seat_name(seat)
-                normalized_checkins[logical] = note
-                self._checkin_timers[logical] = _CheckinTimer(
-                    time.monotonic(), note, self._queue_epoch
-                )
-        ckpt.experimenter_checkins = normalized_checkins
-        active_fifo = set(self.fifo_queue)
-        normalized_claims: dict[str, list[str]] = {}
-        for seat, raw_cids in (ckpt.experimenter_claims or {}).items():
-            if not seat or not raw_cids:
-                continue
-            logical = _logical_seat_name(seat)
-            w_idx = self._worker_index_for_seat(logical)
-            if w_idx is None:
-                continue
-            valid = sorted({str(c).strip().lstrip("#") for c in raw_cids} & active_fifo)
-            if not valid:
-                continue
-            self._slot(w_idx).claimed_ids = set(valid)
-            normalized_claims[logical] = valid
-            if logical not in self._checkin_timers:
-                note = f"Resumed with claimed candidate(s): {', '.join('#' + c for c in valid)}"
-                self._checkin_timers[logical] = _CheckinTimer(
-                    time.monotonic(), note, self._queue_epoch
-                )
-                ckpt.experimenter_checkins[logical] = note
-        ckpt.experimenter_claims = normalized_claims
+                w_idx = self._worker_index_for_seat(logical)
+                if w_idx is None:
+                    continue
+                valid = sorted({str(c).strip().lstrip("#") for c in raw_cids} & active_fifo)
+                if not valid:
+                    continue
+                self._slot(w_idx).claimed_ids = set(valid)
+                normalized_claims[logical] = valid
+                if logical not in self._checkin_timers:
+                    note = f"Resumed with claimed candidate(s): {', '.join('#' + c for c in valid)}"
+                    self._checkin_timers[logical] = _CheckinTimer(
+                        time.monotonic(), note, self._queue_epoch
+                    )
+                    ckpt.experimenter_checkins[logical] = note
+            ckpt.experimenter_claims = normalized_claims
 
     async def run_experimenter_worker(self, worker_index: int, workspace_id: str) -> None:
         """Drive one `Experimenter` seat across `STUDY_ENVIRONMENT -> AWAIT_QUEUE <-> RUN_EXPERIMENT`."""
@@ -1358,7 +1937,6 @@ class ExperimenterDriver:
         agent: ExperimenterAgent | None = None
         fault_guard = MemberTurnFaultGuard()
         pending_checkin_note = ""
-        suppressed_idle_signature: tuple[tuple[str, ...], int] | None = None
         slot.running = True
         try:
             await self._drive_experimenter_worker(
@@ -1368,7 +1946,6 @@ class ExperimenterDriver:
                 agent=agent,
                 fault_guard=fault_guard,
                 pending_checkin_note=pending_checkin_note,
-                suppressed_idle_signature=suppressed_idle_signature,
             )
         finally:
             slot.running = False
@@ -1382,13 +1959,16 @@ class ExperimenterDriver:
         agent: ExperimenterAgent | None,
         fault_guard: MemberTurnFaultGuard,
         pending_checkin_note: str,
-        suppressed_idle_signature: tuple[tuple[str, ...], int] | None,
     ) -> None:
+        self._capture_loop()
         worker_index = slot.worker_index
         state = initial_state
         fired_checkin: tuple[str, _CheckinTimer, str] | None = None
+        idle_recheck_backoff: tuple[tuple[str, ...], int, float] | None = None
+        idle_recheck_streak = 0
         while not self.workflow.should_stop_execution():
-            slot.wake_event.clear()
+            with self._state_lock:
+                seen_wake_epoch = slot.wake_epoch
             agent = slot.agent if slot.agent is not None else agent
             if agent is not None and (agent.agent_runtime.closed or agent.state.is_terminal):
                 if slot.agent is agent:
@@ -1398,13 +1978,38 @@ class ExperimenterDriver:
             desired = self.workflow.authorized_experimenter_slots()
             seat_name = agent.agent_name if agent is not None else slot.seat_name
             if worker_index >= desired and state != ExperimenterStep.STUDY_ENVIRONMENT:
+                logical_seat = _logical_seat_name(seat_name)
+                released_claims = False
+                with self._state_lock:
+                    if (
+                        slot.claimed_ids
+                        or slot.turn_claimed_ids
+                        or slot.keep_queued_ids
+                        or slot.explicit_checkin_ids
+                        or logical_seat in self._checkin_timers
+                    ):
+                        slot.claimed_ids.clear()
+                        slot.turn_claimed_ids.clear()
+                        slot.keep_queued_ids.clear()
+                        slot.explicit_checkin_ids = None
+                        self._checkin_timers.pop(logical_seat, None)
+                        self.workflow.checkpoint.experimenter_checkins.pop(logical_seat, None)
+                        self._queue_epoch += 1
+                        released_claims = True
+                if released_claims:
+                    if await asyncio.to_thread(self._sync_queue_experimenting_statuses_db):
+                        self.workflow.request_report_refresh()
+                    self.workflow.save_checkpoint()
+                    self.notify_queue()
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
                     async with slot.lock:
                         if await self._retire_worker_if_over_quota(
                             worker_index, agent, preserve_seat=False
                         ):
                             agent = None
-                await self._sleep_until_wake(worker_index, timeout=None)
+                await self._sleep_until_wake(
+                    worker_index, timeout=None, seen_wake_epoch=seen_wake_epoch
+                )
                 continue
 
             if state == ExperimenterStep.STUDY_ENVIRONMENT:
@@ -1455,12 +2060,14 @@ class ExperimenterDriver:
 
             if state == ExperimenterStep.AWAIT_QUEUE:
                 if worker_index > 0 and (not self.env_ready or self.study_in_progress):
-                    await self._sleep_until_wake(worker_index, timeout=None)
+                    await self._sleep_until_wake(
+                        worker_index, timeout=None, seen_wake_epoch=seen_wake_epoch
+                    )
                     continue
                 if agent is not None and agent.needs_boundary_seat_account_switch():
                     await agent.apply_pending_seat_account_switch()
 
-                queue_now = await asyncio.to_thread(self.list_queue)
+                queue_now = await self._list_queue_async()
                 group = self.workflow.workgroups.workgroups_by_name.get(
                     EXPERIMENTERS_WORKGROUP_NAME
                 )
@@ -1477,7 +2084,10 @@ class ExperimenterDriver:
                     )
                 )
                 logical_seat = _logical_seat_name(seat_name)
-                timer, now = self._checkin_timers.get(logical_seat), time.monotonic()
+                with self._state_lock:
+                    timer = self._checkin_timers.get(logical_seat)
+                    queue_epoch_now = self._queue_epoch
+                now = time.monotonic()
                 watch_reason = (
                     await asyncio.to_thread(_check_timer_watch_triggered, timer)
                     if timer is not None
@@ -1492,23 +2102,46 @@ class ExperimenterDriver:
                     for entry in queue_now
                     if str(entry["candidate_id"]) not in claimed_by_others
                 ]
-                unclaimed_for_timer = [cid for cid in unclaimed_ids if cid not in slot.claimed_ids]
+                with self._state_lock:
+                    unclaimed_for_timer = [
+                        cid for cid in unclaimed_ids if cid not in slot.claimed_ids
+                    ]
+                    has_own_claims = bool(slot.claimed_ids)
                 has_idle_peer = desired > 1 and self._has_idle_peer_worker(worker_index, desired)
                 new_queue_debounce_rem: float | None = None
+                idle_recheck_rem: float | None = None
+                idle_recheck_due = False
+                has_pending_kick = agent is not None and has_pending_turn1_briefing(agent)
                 if timer is None:
-                    new_queue = bool(unclaimed_ids) and (
-                        suppressed_idle_signature != (tuple(unclaimed_ids), self._queue_epoch)
-                    )
+                    if not unclaimed_ids:
+                        new_queue = False
+                        idle_recheck_backoff = None
+                        idle_recheck_streak = 0
+                    elif (
+                        idle_recheck_backoff is not None
+                        and idle_recheck_backoff[0] == tuple(unclaimed_ids)
+                        and idle_recheck_backoff[1] == queue_epoch_now
+                        and now < idle_recheck_backoff[2]
+                    ):
+                        new_queue = False
+                        idle_recheck_rem = max(0.5, idle_recheck_backoff[2] - now)
+                    else:
+                        idle_recheck_due = (
+                            idle_recheck_backoff is not None
+                            and idle_recheck_backoff[0] == tuple(unclaimed_ids)
+                            and idle_recheck_backoff[1] == queue_epoch_now
+                        )
+                        idle_recheck_backoff = None
+                        new_queue = True
                 else:
                     raw_new_queue = (
                         not has_idle_peer
                         and bool(unclaimed_for_timer)
-                        and self._queue_epoch > timer.queue_epoch_at_schedule
+                        and queue_epoch_now > timer.queue_epoch_at_schedule
                     )
-                    if raw_new_queue and slot.claimed_ids:
-                        debounce_rem = (
-                            timer.scheduled_at_monotonic + _NEW_QUEUE_DEBOUNCE_SECONDS
-                        ) - now
+                    if raw_new_queue and has_own_claims:
+                        debounce_sec = self._adaptive_new_queue_debounce_seconds()
+                        debounce_rem = (timer.scheduled_at_monotonic + debounce_sec) - now
                         if debounce_rem > 0:
                             new_queue = False
                             new_queue_debounce_rem = debounce_rem
@@ -1516,7 +2149,7 @@ class ExperimenterDriver:
                             new_queue = True
                     else:
                         new_queue = raw_new_queue
-                if timer_due or has_inbox or new_queue:
+                if timer_due or has_inbox or new_queue or has_pending_kick:
                     pending_checkin_note = ""
                     fired_checkin = None
                     if timer_due and timer is not None:
@@ -1532,13 +2165,24 @@ class ExperimenterDriver:
                         # `_run_turn` completes with `ok=True` so faults, kicks, quota failover,
                         # or pause/resume never wipe running background claims.
                         fired_checkin = (logical_seat, timer, saved_note)
+                    elif idle_recheck_due and unclaimed_ids:
+                        ids_text = ", ".join(f"#{cid}" for cid in unclaimed_ids)
+                        pending_checkin_note = (
+                            f"Unclaimed queued candidate(s) remain awaiting evaluation ({ids_text}); "
+                            "claim and run them (or return unrunnable items) instead of calling schedule_checkin(0)."
+                        )
                     claim_pool = unclaimed_for_timer if timer is not None else unclaimed_ids
-                    if claim_pool and (new_queue or (timer is None and not has_idle_peer)):
-                        to_claim = claim_pool[:1] if desired > 1 else claim_pool
-                        slot.turn_claimed_ids = set(to_claim)
-                    else:
-                        slot.turn_claimed_ids.clear()
-                    slot.turn_active = True
+                    wake_peers = False
+                    with self._state_lock:
+                        if claim_pool and (new_queue or (timer is None and not has_idle_peer)):
+                            to_claim = claim_pool[:1] if desired > 1 else claim_pool
+                            slot.turn_claimed_ids = set(to_claim)
+                            wake_peers = len(claim_pool) > len(to_claim)
+                        else:
+                            slot.turn_claimed_ids.clear()
+                        slot.turn_active = True
+                    if wake_peers:
+                        self.notify_queue()
                     if await asyncio.to_thread(self._sync_queue_experimenting_statuses_db):
                         self.workflow.request_report_refresh()
                     EXPERIMENTER_STATE_GRAPH.validate_transition(
@@ -1563,21 +2207,29 @@ class ExperimenterDriver:
                         timer.watch_pids or timer.watch_paths or timer.watch_done_paths
                     )
                     sleep_timeout = min(5.0, rem) if has_watches else rem
-                await self._sleep_until_wake(worker_index, timeout=sleep_timeout)
+                elif idle_recheck_rem is not None:
+                    sleep_timeout = idle_recheck_rem
+                await self._sleep_until_wake(
+                    worker_index, timeout=sleep_timeout, seen_wake_epoch=seen_wake_epoch
+                )
                 continue
 
-            slot.turn_active = True
-            slot.explicit_checkin_ids = None
+            with self._state_lock:
+                slot.turn_active = True
+                slot.explicit_checkin_ids = None
+                prior_claimed_snapshot = set(slot.claimed_ids)
             turn_succeeded = False
             try:
                 agent = await self._ensure_worker_agent(worker_index, workspace_id, agent)
-                turn_epoch = self._queue_epoch
-                slot.observed_epoch = turn_epoch
-                queue_snapshot = await asyncio.to_thread(self.list_queue)
+                with self._state_lock:
+                    turn_epoch = self._queue_epoch
+                    slot.observed_epoch = turn_epoch
+                queue_snapshot = await self._list_queue_async()
                 active_queue_ids = {str(e["candidate_id"]) for e in queue_snapshot}
-                claimed_for_turn = sorted(
-                    (slot.claimed_ids | slot.turn_claimed_ids) & active_queue_ids
-                )
+                with self._state_lock:
+                    claimed_for_turn = sorted(
+                        (slot.claimed_ids | slot.turn_claimed_ids) & active_queue_ids
+                    )
                 first_unclaimed = next(
                     (
                         str(e["candidate_id"])
@@ -1619,73 +2271,114 @@ class ExperimenterDriver:
                     agent.agent_name if agent is not None else slot.seat_name
                 )
                 if ok:
-                    if fired_checkin is not None:
-                        fired_seat, fired_timer, _ = fired_checkin
-                        if self._checkin_timers.get(fired_seat) is fired_timer:
-                            self._checkin_timers.pop(fired_seat, None)
-                            self.workflow.checkpoint.experimenter_checkins.pop(fired_seat, None)
-                            self.workflow.save_checkpoint()
-                    active_timer = self._checkin_timers.get(active_seat)
-                    if (
-                        active_timer is not None
-                        and active_timer.queue_epoch_at_schedule < slot.observed_epoch
-                    ):
-                        active_timer.queue_epoch_at_schedule = slot.observed_epoch
+                    should_save_fired = False
+                    with self._state_lock:
+                        if fired_checkin is not None:
+                            fired_seat, fired_timer, _ = fired_checkin
+                            if self._checkin_timers.get(fired_seat) is fired_timer:
+                                self._checkin_timers.pop(fired_seat, None)
+                                self.workflow.checkpoint.experimenter_checkins.pop(fired_seat, None)
+                                should_save_fired = True
+                        active_timer = self._checkin_timers.get(active_seat)
+                        if (
+                            active_timer is not None
+                            and active_timer.queue_epoch_at_schedule < slot.observed_epoch
+                        ):
+                            active_timer.queue_epoch_at_schedule = slot.observed_epoch
+                    if should_save_fired:
+                        self.workflow.save_checkpoint()
                     if (
                         active_timer is None
                         and agent is not None
                         and not agent.made_progress_in_turn
                     ):
                         rem_others = self._claimed_by_other_workers(worker_index)
-                        rem_queue = await asyncio.to_thread(self.list_queue)
+                        rem_queue = await self._list_queue_async()
                         rem_unclaimed = tuple(
                             str(e["candidate_id"])
                             for e in rem_queue
                             if str(e["candidate_id"]) not in rem_others
                         )
-                        suppressed_idle_signature = (
-                            (rem_unclaimed, self._queue_epoch) if rem_unclaimed else None
-                        )
+                        if rem_unclaimed:
+                            backoff_sec = min(60.0, 15.0 * (2 ** min(idle_recheck_streak, 2)))
+                            idle_recheck_streak += 1
+                            with self._state_lock:
+                                cur_epoch = self._queue_epoch
+                            idle_recheck_backoff = (
+                                rem_unclaimed,
+                                cur_epoch,
+                                time.monotonic() + backoff_sec,
+                            )
+                        else:
+                            idle_recheck_backoff = None
+                            idle_recheck_streak = 0
                     else:
-                        suppressed_idle_signature = None
+                        idle_recheck_backoff = None
+                        idle_recheck_streak = 0
                     if agent is not None:
                         agent = await self._rotate_worker_if_needed(worker_index, agent)
                 else:
-                    suppressed_idle_signature = None
+                    idle_recheck_backoff = None
+                    idle_recheck_streak = 0
             finally:
-                slot.turn_active = False
-                turn_claimed = set(slot.turn_claimed_ids)
-                slot.turn_claimed_ids.clear()
-                explicit_checkin = slot.explicit_checkin_ids
-                slot.explicit_checkin_ids = None
-                cur_seat = _logical_seat_name(
-                    agent.agent_name if agent is not None else slot.seat_name
-                )
-                if not turn_succeeded and fired_checkin is not None:
-                    fired_seat, fired_timer, fired_note = fired_checkin
-                    restore_seat = cur_seat or fired_seat
-                    if restore_seat not in self._checkin_timers:
-                        self._checkin_timers[restore_seat] = fired_timer
-                        self.workflow.checkpoint.experimenter_checkins[restore_seat] = fired_note
-                fired_checkin = None
-                if cur_seat not in self._checkin_timers:
-                    slot.claimed_ids.clear()
-                else:
+                with self._state_lock:
+                    slot.turn_active = False
+                    turn_claimed = set(slot.turn_claimed_ids)
+                    slot.turn_claimed_ids.clear()
+                    explicit_checkin = slot.explicit_checkin_ids
+                    slot.explicit_checkin_ids = None
+                    cur_seat = _logical_seat_name(
+                        agent.agent_name if agent is not None else slot.seat_name
+                    )
+                    if not turn_succeeded and fired_checkin is not None:
+                        fired_seat, fired_timer, fired_note = fired_checkin
+                        restore_seat = cur_seat or fired_seat
+                        if restore_seat not in self._checkin_timers:
+                            self._checkin_timers[restore_seat] = fired_timer
+                            self.workflow.checkpoint.experimenter_checkins[restore_seat] = (
+                                fired_note
+                            )
+                    fired_checkin = None
                     active_fifo = set(self.fifo_queue)
-                    existing_bg = slot.claimed_ids & active_fifo
-                    if explicit_checkin is not None:
-                        slot.claimed_ids = explicit_checkin & active_fifo
-                    elif turn_succeeded:
-                        slot.claimed_ids = (existing_bg | turn_claimed) & active_fifo
+                    slot.keep_queued_ids &= active_fifo
+                    held_before = (
+                        prior_claimed_snapshot | slot.claimed_ids | turn_claimed
+                    ) & active_fifo
+                    if cur_seat not in self._checkin_timers:
+                        if slot.keep_queued_ids:
+                            slot.claimed_ids = set(slot.keep_queued_ids)
+                        else:
+                            slot.claimed_ids.clear()
                     else:
-                        slot.claimed_ids = existing_bg
+                        existing_bg = slot.claimed_ids & active_fifo
+                        if explicit_checkin is not None:
+                            slot.claimed_ids = (
+                                explicit_checkin | slot.keep_queued_ids
+                            ) & active_fifo
+                        elif turn_succeeded:
+                            slot.claimed_ids = (
+                                existing_bg | turn_claimed | slot.keep_queued_ids
+                            ) & active_fifo
+                        else:
+                            slot.claimed_ids = (existing_bg | slot.keep_queued_ids) & active_fifo
+                    released_ids = held_before - slot.claimed_ids
+                    if released_ids:
+                        self._queue_epoch += 1
+                    should_notify = bool(
+                        released_ids
+                        or (
+                            self.fifo_queue
+                            and (
+                                cur_seat not in self._checkin_timers
+                                or self._has_unclaimed_queued_items()
+                            )
+                        )
+                    )
                 if await asyncio.to_thread(self._sync_queue_experimenting_statuses_db):
                     self.workflow.request_report_refresh()
                 if agent is not None:
                     agent.reset_turn_tracking()
-                if self.fifo_queue and (
-                    cur_seat not in self._checkin_timers or self._has_unclaimed_queued_items()
-                ):
+                if should_notify:
                     self.notify_queue()
             EXPERIMENTER_STATE_GRAPH.validate_transition(state, ExperimenterStep.AWAIT_QUEUE)
             state = ExperimenterStep.AWAIT_QUEUE
@@ -1804,9 +2497,21 @@ class ExperimenterDriver:
             default_topics=("eval", "oversight", "code_style", "ui_copy"),
         )
 
-    async def _sleep_until_wake(self, worker_index: int, *, timeout: float | None) -> None:
-        waiters = [
-            self._worker_wake_event(worker_index).wait(),
+    async def _sleep_until_wake(
+        self,
+        worker_index: int,
+        *,
+        timeout: float | None,
+        seen_wake_epoch: int | None = None,
+    ) -> None:
+        self._capture_loop()
+        slot = self._slot(worker_index)
+        with self._state_lock:
+            if seen_wake_epoch is not None and slot.wake_epoch != seen_wake_epoch:
+                return
+            wait_event = slot.wake_event
+        waiters: list[Coroutine[Any, Any, Any]] = [
+            wait_event.wait(),
             self.workflow.stop_requested.wait(),
             self.workflow.task.wait_for_stop(),
         ]
@@ -1827,12 +2532,29 @@ class ExperimenterDriver:
         expected = EXPERIMENTER_STATE_GRAPH.get(step).expected_tool_calls()
         try:
             submitted = await agent.request_submission(prompt, expected, retry_prompt=retry_prompt)
+            if not submitted:
+                if (
+                    self.workflow.should_stop_execution()
+                    or agent.agent_runtime.closed
+                    or agent.state.is_terminal
+                ):
+                    return False, None
+                if (post_err := agent.post_submission_quota_error) is not None:
+                    agent.post_submission_quota_error = None
+                    await self._handle_quota_failover(worker_index, agent, post_err)
+                    return False, None
+                raise AgentStepSubmissionError(
+                    f"{agent.get_full_name()} did not call {sorted(expected.tools)} in `{step}`.",
+                    agent=agent,
+                    step=str(step),
+                    expected_tools=tuple(sorted(expected.tools)),
+                )
             fault_guard.reset()
             if (post_err := agent.post_submission_quota_error) is not None:
                 agent.post_submission_quota_error = None
                 await self._handle_quota_failover(worker_index, agent, post_err)
-                return bool(submitted), None
-            return bool(submitted), agent
+                return True, None
+            return True, agent
         except AgentKickedTurnError:
             fault_guard.reset()
             slot = self._slot(worker_index)
@@ -1846,12 +2568,22 @@ class ExperimenterDriver:
             await self._handle_quota_failover(worker_index, agent, quota_err)
             return False, None
         except AgentTurnError as err:
-            if (
-                is_conversation_local_turn_fault(err, include_exhausted_transient=True)
-                and fault_guard.record_local_fault(str(step)) < 3
-            ):
-                await isolate_local_worker_fault(agent, reason=f"{step}: {err}")
-                return False, agent
+            if is_conversation_local_turn_fault(err, include_exhausted_transient=True):
+                streak = fault_guard.record_local_fault(str(step))
+                if streak < 3:
+                    await isolate_local_worker_fault(agent, reason=f"{step}: {err}")
+                    if not self.workflow.should_stop_execution():
+                        await self.workflow.wait_for_first_signal(
+                            asyncio.sleep(min(15.0, 2.0 * streak)),
+                            self.workflow.stop_requested.wait(),
+                            self.workflow.task.wait_for_stop(),
+                        )
+                    return False, agent
+                self.workflow.request_watchdog_review(
+                    f"experimenter_turn_fault_exhausted(seat={agent.agent_name},step={step})",
+                    urgent=True,
+                )
+                self.workflow.save_checkpoint()
             raise
         except RuntimeError as rt_err:
             if is_closed_runtime_turn_race(
@@ -1956,13 +2688,32 @@ class ExperimenterDriver:
             return False
         prior = agent.agent_name
         slot = self._slot(worker_index)
-        slot.agent = None
-        slot.preferred_settings = None
-        if slot.saved_agent_name == prior:
-            slot.saved_agent_name = ""
         logical = _logical_seat_name(prior)
-        self._checkin_timers.pop(logical, None)
-        self.workflow.checkpoint.experimenter_checkins.pop(logical, None)
+        released_claims = False
+        with self._state_lock:
+            slot.agent = None
+            slot.preferred_settings = None
+            if (
+                slot.claimed_ids
+                or slot.turn_claimed_ids
+                or slot.keep_queued_ids
+                or slot.explicit_checkin_ids
+                or logical in self._checkin_timers
+            ):
+                slot.claimed_ids.clear()
+                slot.turn_claimed_ids.clear()
+                slot.keep_queued_ids.clear()
+                slot.explicit_checkin_ids = None
+                self._checkin_timers.pop(logical, None)
+                self.workflow.checkpoint.experimenter_checkins.pop(logical, None)
+                self._queue_epoch += 1
+                released_claims = True
+            if slot.saved_agent_name == prior:
+                slot.saved_agent_name = ""
+        if released_claims:
+            if await asyncio.to_thread(self._sync_queue_experimenting_statuses_db):
+                self.workflow.request_report_refresh()
+            self.notify_queue()
         return True
 
     async def _rotate_worker_if_needed(

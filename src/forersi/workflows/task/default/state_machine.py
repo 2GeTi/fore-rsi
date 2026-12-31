@@ -8,9 +8,9 @@ for `Explorer` and `Experimenter` live in `EXPLORER_STATE_GRAPH` and `EXPERIMENT
 
 Explorer nonlinear 6-step graph:
     STUDY <--> REFLECT <--> SELECT_DIRECTION <--> WORK <--> AWAIT_EXPERIMENT
-      ^          ^                                  |
-      |          +----------------------------------+
-      |          +-------- BLIND_CHECK <------------+
+      ^          ^   |                             |          ^
+      |          |   +-----------------------------+----------+
+      |          +-------- BLIND_CHECK <-----------+
       +-------------------------|
                                 +--> SELECT_DIRECTION (accepted cleanly)
                                 +--> REFLECT          (Checker-routed expectation/assumption check)
@@ -83,7 +83,14 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                 "pre-commit profiling or disproof checks, and update target_profile.md or landmarks."
             ),
             template="explorer/study.j2",
-            exit_tools=frozenset({"complete_study", "submit_experiment", "submit_for_check"}),
+            exit_tools=frozenset(
+                {
+                    "complete_study",
+                    "submit_exploration_item",
+                    "submit_experiment",
+                    "submit_for_check",
+                }
+            ),
             allowed_next=frozenset(
                 {
                     ExplorerStep.STUDY,
@@ -99,15 +106,24 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             purpose=(
                 "Lock-free focused reflection (on-demand via Explorer or routed by Checker): "
                 "reconcile expectation vs reality, update assumptions, notify peers or "
-                "knowledge-1 if useful, then route to SELECT_DIRECTION, WORK, or STUDY."
+                "knowledge-1 if useful, then route to SELECT_DIRECTION, WORK, STUDY, "
+                "AWAIT_EXPERIMENT (via submit_exploration_item), or BLIND_CHECK (via submit_for_check)."
             ),
             template="explorer/reflect.j2",
-            exit_tools=frozenset({"complete_reflection"}),
+            exit_tools=frozenset(
+                {
+                    "complete_reflection",
+                    "submit_exploration_item",
+                    "submit_for_check",
+                }
+            ),
             allowed_next=frozenset(
                 {
                     ExplorerStep.SELECT_DIRECTION,
                     ExplorerStep.WORK,
                     ExplorerStep.STUDY,
+                    ExplorerStep.AWAIT_EXPERIMENT,
+                    ExplorerStep.BLIND_CHECK,
                 }
             ),
         ),

@@ -330,6 +330,7 @@ def collect_session_usage(
                     merged_members = [
                         replace(sub_member, workgroup=prefixed_wg)
                         if (m.workgroup, m.agent, m.harness) == sub_key
+                        and sub_member.usage.total_tokens >= m.usage.total_tokens
                         else m
                         for m in merged_members
                     ]

@@ -97,8 +97,20 @@ class ForersiMaintainWorkflow(
                 dirs.append(repo)
         return prune_covered_directories(dirs)
 
+    def _sync_maintainer_active_candidate_ids(self) -> None:
+        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if group is None:
+            return
+        for member in tuple(group.agents.values()):
+            if (
+                isinstance(member, MaintainerAgent)
+                and member.active_candidate_id != self.checkpoint.active_candidate_id
+            ):
+                member.active_candidate_id = self.checkpoint.active_candidate_id
+
     def extra_retire_cleanup(self) -> None:
         self.checkpoint.active_candidate_id = self.checkpoint.blind_check_candidate_id = None
+        self._sync_maintainer_active_candidate_ids()
 
     async def execute_watchdog_kick(
         self,
@@ -129,7 +141,18 @@ class ForersiMaintainWorkflow(
             cid = (
                 member.active_candidate_id if member else None
             ) or self.checkpoint.active_candidate_id
-            if cid:
+            in_blind_check = bool(
+                cid
+                and (
+                    self.checkpoint.blind_check_candidate_id == cid
+                    or (
+                        member is not None
+                        and member.awaiting_blind_check
+                        and member.blind_check_candidate_id == cid
+                    )
+                )
+            )
+            if cid and not in_blind_check:
                 await archive_and_retire_candidate(
                     self, cid, reason=f"Watchdog `{sender}` reset: {reason}", maintainer=member
                 )
@@ -146,10 +169,12 @@ class ForersiMaintainWorkflow(
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         reason: str,
     ) -> dict[str, object]:
-        return await self._execute_lead_watchdog_pool_repair(
+        result = await self._execute_lead_watchdog_pool_repair(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             role_quotas=role_quotas,
             reason=reason,
             active_id_attr="active_candidate_id",
         )
+        self._sync_maintainer_active_candidate_ids()
+        return result

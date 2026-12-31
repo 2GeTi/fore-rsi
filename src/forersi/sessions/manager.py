@@ -10,6 +10,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
+import threading
 from collections.abc import Generator
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
@@ -59,6 +60,7 @@ class SessionLockedError(RuntimeError):
 EXPECTED_SESSIONS_COLUMNS = frozenset({"session_name", "output_dir"})
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 INITIALIZED_SESSION_INDEXES: set[Path] = set()
+_SESSION_INDEX_INIT_LOCK = threading.Lock()
 
 
 def _collect_local_sessions(
@@ -189,7 +191,8 @@ def _resolve_delete_target(
     owns_terminal = not is_relocated_session_directory(session_dir) and (
         honor_binding or not bound_exists or matches_binding
     )
-    return output_dir, session_dir, bound_dir, matches_binding, owns_terminal, session_dir.exists()
+    has_session_record = WorkflowRunner.session_record_path(output_dir, name).exists()
+    return output_dir, session_dir, bound_dir, matches_binding, owns_terminal, has_session_record
 
 
 async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = True) -> None:
@@ -200,25 +203,21 @@ async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = T
         bound_dir,
         matches_binding,
         owns_terminal,
-        session_dir_exists,
+        has_session_record,
     ) = await asyncio.to_thread(
         _resolve_delete_target, name, output_dir, honor_binding=honor_binding
     )
     session = await find_terminal_session(name) if owns_terminal else None
-    workflow_state = await stop_workflow_and_terminal(name, output_dir, session, best_effort=True)
-    if (
-        session is None
-        and workflow_state is None
-        and not (honor_binding and bound_dir is not None)
-        and not matches_binding
-        and not session_dir_exists
-    ):
+    has_binding = (honor_binding and bound_dir is not None) or matches_binding
+    if not (has_session_record or has_binding or session is not None):
         raise ValueError(f"Session {name!r} was not found.")
+    await stop_workflow_and_terminal(name, output_dir, session, best_effort=True)
     if session is not None:
         await run_terminal(["session", "delete", "--", name], capture_output=True)
 
-    await asyncio.to_thread(cleanup_session_agent_working_directories, session_dir)
-    await WorkflowRunner.delete_workflow_session(name, output_dir)
+    if has_session_record or has_binding:
+        await asyncio.to_thread(cleanup_session_agent_working_directories, session_dir)
+        await WorkflowRunner.delete_workflow_session(name, output_dir)
     if bound_dir is not None and (honor_binding or matches_binding):
         await asyncio.to_thread(unbind_session_storage, name, bound_dir)
     print(f"deleted session {name}")
@@ -295,6 +294,11 @@ def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
         ) as select_cursor:
             row = select_cursor.fetchone()
         existing_dir = Path(row[0])
+        if resolve_project_path(existing_dir).resolve() != resolved_output.resolve():
+            raise RuntimeError(
+                f"Session {name!r} was bound to {row[0]!r} by another startup. "
+                "Run the command again to use that location."
+            )
         if not existing_dir.is_absolute():
             with closing(
                 index.execute(
@@ -303,12 +307,6 @@ def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
                 )
             ):
                 pass
-            existing_dir = resolved_output
-        if resolve_project_path(existing_dir).resolve() != resolved_output.resolve():
-            raise RuntimeError(
-                f"Session {name!r} was bound to {row[0]!r} by another startup. "
-                "Run the command again to use that location."
-            )
         return was_inserted
 
 
@@ -352,33 +350,38 @@ def open_session_index(*, write: bool = False) -> Generator[sqlite3.Connection]:
     index_path = session_index_path()
     index_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_index = index_path.resolve()
-    needs_init = resolved_index not in INITIALIZED_SESSION_INDEXES or not resolved_index.is_file()
+    with _SESSION_INDEX_INIT_LOCK:
+        file_missing = not resolved_index.is_file()
+        needs_init = resolved_index not in INITIALIZED_SESSION_INDEXES or file_missing
     with closing(sqlite3.connect(resolved_index, timeout=30.0, isolation_level=None)) as index:
         for pragma_sql in (
-            "PRAGMA journal_mode=WAL",
-            "PRAGMA synchronous=NORMAL",
             f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}",
+            "PRAGMA synchronous=NORMAL",
             "PRAGMA foreign_keys=ON",
         ):
             with closing(index.execute(pragma_sql)):
                 pass
         if needs_init:
-            with immediate_sqlite_transaction(index):
-                with closing(
-                    index.execute(
-                        "CREATE TABLE IF NOT EXISTS sessions ("
-                        "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
-                    )
-                ):
-                    pass
-                with closing(index.execute("PRAGMA table_info(sessions)")) as cursor:
-                    columns = {row[1] for row in cursor.fetchall()}
-                if columns != EXPECTED_SESSIONS_COLUMNS:
-                    raise RuntimeError(
-                        f"Session index at {index_path} uses an incompatible schema; "
-                        f"remove {index_path} and retry."
-                    )
-            INITIALIZED_SESSION_INDEXES.add(resolved_index)
+            with _SESSION_INDEX_INIT_LOCK:
+                if resolved_index not in INITIALIZED_SESSION_INDEXES or file_missing:
+                    with closing(index.execute("PRAGMA journal_mode=WAL")):
+                        pass
+                    with immediate_sqlite_transaction(index):
+                        with closing(
+                            index.execute(
+                                "CREATE TABLE IF NOT EXISTS sessions ("
+                                "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
+                            )
+                        ):
+                            pass
+                        with closing(index.execute("PRAGMA table_info(sessions)")) as cursor:
+                            columns = {row[1] for row in cursor.fetchall()}
+                        if columns != EXPECTED_SESSIONS_COLUMNS:
+                            raise RuntimeError(
+                                f"Session index at {index_path} uses an incompatible schema; "
+                                f"remove {index_path} and retry."
+                            )
+                    INITIALIZED_SESSION_INDEXES.add(resolved_index)
         if write:
             with immediate_sqlite_transaction(index):
                 yield index

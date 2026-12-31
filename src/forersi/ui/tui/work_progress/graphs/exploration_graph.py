@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -116,6 +116,8 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationItem, format_m
 __all__ = ["ExplorationGraph"]
 
 _NARROW_W = 86
+_MAX_BAKED_CACHE = 512
+_MAX_BODY_CACHE = 1024
 _WD_ACTIONS = {
     "repair_pool": ("!", "Pool repair", COLOR_ROSE),
     "invalidate": ("!", "Pool repair", COLOR_ROSE),
@@ -165,8 +167,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self._last_sidecar_w = -1
         self._last_prov_cap: int | None = None
         self._last_prov_keys: frozenset[str] = frozenset()
-        self._body_cache: dict[tuple[object, ...], tuple[Text, ...]] = {}
-        self._baked_cache: dict[tuple[object, ...], BakedCometBox] = {}
+        self._body_cache: OrderedDict[tuple[object, ...], tuple[Text, ...]] = OrderedDict()
+        self._baked_cache: OrderedDict[tuple[object, ...], BakedCometBox] = OrderedDict()
 
     def _add_card(self, card: RenderedCard) -> None:
         self.cards.append(card)
@@ -233,10 +235,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         by_id = self.app.items_by_id or {
             it.exploration_id: it for it in items if it.exploration_id is not None
         }
-        if len(self._body_cache) > 4096:
-            self._body_cache.clear()
-        if len(self._baked_cache) > 2048:
-            self._baked_cache.clear()
 
         vis = {k: self.app.node_visual(it) for k, it in by_id.items()}
         statuses = {k: v.status for k, v in vis.items()}
@@ -1495,6 +1493,10 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             if (b := self._baked_cache.get(k)) is None:
                 b = bake_node_card(card)
                 self._baked_cache[k] = b
+                while len(self._baked_cache) > _MAX_BAKED_CACHE:
+                    self._baked_cache.popitem(last=False)
+            else:
+                self._baked_cache.move_to_end(k)
             card.baked = b
         tick = self.anim_tick if card.working else None
         card.painted_tick = tick
@@ -1735,6 +1737,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             len(self.app.items) if item.exploration_id == BASELINE_ID else 0,
         )
         if (hit := self._body_cache.get(ck)) is not None:
+            self._body_cache.move_to_end(ck)
             return hit
         rows: list[Text] = []
         if sess:
@@ -1746,6 +1749,8 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         rows.extend(layout_card_rows(self._metric_or_stage_rows(item, st, lang), inner_width=iw))
         res = tuple(rows)
         self._body_cache[ck] = res
+        while len(self._body_cache) > _MAX_BODY_CACHE:
+            self._body_cache.popitem(last=False)
         return res
 
     def _metric_row(
@@ -1824,9 +1829,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 it.exploration_id: it for it in self.app.items if it.exploration_id is not None
             }
             conds = {k[0].strip().lower() for k in bases if k[0].strip()} | {
-                m.condition.strip().lower()
-                for m in item.measurements
-                if m.condition.strip()
+                m.condition.strip().lower() for m in item.measurements if m.condition.strip()
             }
             multi_c = len(conds - {""}) > 1
             c_rk: dict[str, int] = {}
@@ -1873,15 +1876,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 seq += 1
             if ref and len(entries) < MAX_CARD_METRIC_ROWS:
                 vc = {m.condition.strip().lower() for m in val}
-                cr = (
-                    [
-                        m
-                        for m in ref
-                        if m.condition.strip().lower() not in vc
-                    ]
-                    if val
-                    else ref
-                )
+                cr = [m for m in ref if m.condition.strip().lower() not in vc] if val else ref
                 rb = MAX_CARD_METRIC_ROWS - len(entries)
                 if cr and rb > 0:
                     for m in select_card_measurements(cr, bases, max_rows=rb):

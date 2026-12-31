@@ -13,7 +13,9 @@ Resolves API-equivalent USD rates across four priority tiers:
 from __future__ import annotations
 
 import json
+import math
 import re
+import threading
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -38,6 +40,9 @@ __all__ = [
 ]
 
 EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|minimal|max)$")
+AT_EFFORT_SUFFIX_RE = re.compile(r"@(?:xhigh|high|medium|low|minimal|max)$")
+ISO_DATE_SUFFIX_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+CLAUDE_LEGACY_DOT_VERSION_RE = re.compile(r"^(claude-\d+)\.(\d+)-")
 JSON_COMMENT_OR_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/')
 SHORTHAND_MODEL_ALIASES: dict[str, str] = {
     "opus": "claude-opus-4-6",
@@ -45,7 +50,10 @@ SHORTHAND_MODEL_ALIASES: dict[str, str] = {
     "sonnet": "claude-sonnet-4",
     "haiku": "claude-haiku-4-5",
 }
+# Preview/subscription-only models that must not be shadowed by a parent paid model prefix.
+UNPRICED_MODEL_PREFIXES: tuple[str, ...] = ("gpt-5.3-codex-spark",)
 
+PRICING_CACHE_LOCK = threading.Lock()
 PRICING_FILE_CACHE: dict[Path, tuple[int, dict[str, ModelPricing]]] = {}
 PI_CATALOG_CACHE: dict[Path, tuple[int, dict[str, ModelPricing]]] = {}
 
@@ -106,7 +114,12 @@ def estimate_call_cost(
     `provider_cost_usd` directly when reported by the harness; otherwise resolves per-1M-token
     USD rates for `model` and applies any long-context tier matching this call's prompt size.
     """
-    if provider_cost_usd is not None and provider_cost_usd > 0.0:
+    if (
+        provider_cost_usd is not None
+        and not isinstance(provider_cost_usd, bool)
+        and math.isfinite(provider_cost_usd)
+        and provider_cost_usd >= 0.0
+    ):
         return (float(provider_cost_usd), True)
     total_input = input_tokens + cache_read_tokens + cache_write_tokens
     if total_input + output_tokens <= 0:
@@ -138,14 +151,20 @@ def resolve_model_pricing(
     for candidate in candidates:
         if candidate in overrides:
             return overrides[candidate]
+    ordered_overrides = sorted(overrides.items(), key=lambda item: len(item[0]), reverse=True)
     for candidate in candidates:
-        for prefix, override in overrides.items():
+        for prefix, override in ordered_overrides:
             if candidate.startswith((f"{prefix}-", f"{prefix}.")):
                 return override
-    for candidate in candidates:
-        for prefix, pricing in MODEL_PRICING:
-            if candidate == prefix or candidate.startswith((f"{prefix}-", f"{prefix}.")):
-                return pricing
+    if not any(
+        candidate == prefix or candidate.startswith((f"{prefix}-", f"{prefix}."))
+        for candidate in candidates
+        for prefix in UNPRICED_MODEL_PREFIXES
+    ):
+        for candidate in candidates:
+            for prefix, pricing in MODEL_PRICING:
+                if candidate == prefix or candidate.startswith((f"{prefix}-", f"{prefix}.")):
+                    return pricing
     pi_catalog = load_pi_catalog_pricing()
     for candidate in candidates:
         if candidate in pi_catalog:
@@ -171,11 +190,13 @@ def load_pricing_overrides() -> dict[str, ModelPricing]:
     try:
         mtime_ns = path.stat().st_mtime_ns
     except OSError:
-        PRICING_FILE_CACHE.pop(path, None)
+        with PRICING_CACHE_LOCK:
+            PRICING_FILE_CACHE.pop(path, None)
         return {}
-    cached = PRICING_FILE_CACHE.get(path)
-    if cached is not None and cached[0] == mtime_ns:
-        return cached[1]
+    with PRICING_CACHE_LOCK:
+        cached = PRICING_FILE_CACHE.get(path)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
@@ -190,7 +211,8 @@ def load_pricing_overrides() -> dict[str, ModelPricing]:
             if pricing is not None:
                 for slug in pricing_slug_candidates(key):
                     parsed[slug] = pricing
-    PRICING_FILE_CACHE[path] = (mtime_ns, parsed)
+    with PRICING_CACHE_LOCK:
+        PRICING_FILE_CACHE[path] = (mtime_ns, parsed)
     return parsed
 
 
@@ -204,12 +226,14 @@ def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
         try:
             mtime_ns = path.stat().st_mtime_ns
         except OSError:
-            PI_CATALOG_CACHE.pop(path, None)
+            with PRICING_CACHE_LOCK:
+                PI_CATALOG_CACHE.pop(path, None)
             continue
-        cached = PI_CATALOG_CACHE.get(path)
-        if cached is not None and cached[0] == mtime_ns:
-            merged.update(cached[1])
-            continue
+        with PRICING_CACHE_LOCK:
+            cached = PI_CATALOG_CACHE.get(path)
+            if cached is not None and cached[0] == mtime_ns:
+                merged.update(cached[1])
+                continue
         parsed_file: dict[str, ModelPricing] = {}
         try:
             text = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
@@ -243,82 +267,126 @@ def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
                         and (slug := normalize_model_slug(model_id))
                     ):
                         parsed_file[slug] = pricing
-        PI_CATALOG_CACHE[path] = (mtime_ns, parsed_file)
+        with PRICING_CACHE_LOCK:
+            PI_CATALOG_CACHE[path] = (mtime_ns, parsed_file)
         merged.update(parsed_file)
     return merged
 
 
 def pricing_slug_candidates(model: str) -> tuple[str, ...]:
-    """Return normalized slug candidates for `model`, including effort-stripped, display-name, and CLI aliases."""
+    """Return normalized slug candidates for `model`, including effort-stripped, date-stripped, display-name, and CLI aliases."""
     from forersi.agent_runtimes.antigravity.customizations import canonicalize_agy_model_slug
 
-    base = normalize_model_slug(model)
+    raw_no_at_effort = AT_EFFORT_SUFFIX_RE.sub("", model.strip())
+    base = normalize_model_slug(raw_no_at_effort)
     if not base:
         return ()
     ordered: list[str] = [base]
-    canonical_agy, _ = canonicalize_agy_model_slug(model, include_cached=False)
+    if (legacy_hyphen := CLAUDE_LEGACY_DOT_VERSION_RE.sub(r"\1-\2-", base)) != base:
+        ordered.append(legacy_hyphen)
+    canonical_agy, _ = canonicalize_agy_model_slug(raw_no_at_effort, include_cached=False)
     if canonical_agy and canonical_agy not in ordered:
         ordered.append(canonical_agy)
-    stripped = EFFORT_SUFFIX_RE.sub("", base)
-    if stripped and stripped != base:
-        ordered.append(stripped)
-    if alias := SHORTHAND_MODEL_ALIASES.get(stripped or base):
-        ordered.append(alias)
+    for slug in list(ordered):
+        stripped = EFFORT_SUFFIX_RE.sub("", slug)
+        if stripped and stripped not in ordered:
+            ordered.append(stripped)
+        date_stripped = ISO_DATE_SUFFIX_RE.sub("", stripped or slug)
+        if date_stripped and date_stripped not in ordered:
+            ordered.append(date_stripped)
+        effort_after_date = EFFORT_SUFFIX_RE.sub("", date_stripped)
+        if effort_after_date and effort_after_date not in ordered:
+            ordered.append(effort_after_date)
+    for slug in list(ordered):
+        if (alias := SHORTHAND_MODEL_ALIASES.get(slug)) and alias not in ordered:
+            ordered.append(alias)
     return tuple(dict.fromkeys(ordered))
 
 
 def int_field(mapping: Mapping[str, object], key: str, default: int = 0) -> int:
-    """Read an integer value from `mapping[key]`, returning `default` on missing or boolean types."""
+    """Read an integer value from `mapping[key]`, returning `default` on missing, boolean, or non-finite values."""
     val = mapping.get(key)
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
         return default
     return int(val)
 
 
 def float_field(mapping: Mapping[str, object], key: str, default: float = 0.0) -> float:
-    """Read a float value from `mapping[key]`, returning `default` on missing or boolean types."""
+    """Read a finite float value from `mapping[key]`, returning `default` on missing, boolean, or non-finite values."""
     val = mapping.get(key)
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return default
-    return float(val)
+    parsed = float(val)
+    return parsed if math.isfinite(parsed) else default
+
+
+def _non_negative_finite_float(value: object) -> float | None:
+    """Return `float(value)` when non-bool, finite, and `>= 0.0`, else `None`."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _optional_non_negative_float(
+    mapping: Mapping[str, object],
+    primary_key: str,
+    fallback_key: str,
+) -> tuple[float, bool]:
+    """Read an optional non-negative finite float from `mapping`, returning `(value, is_valid)`."""
+    if primary_key in mapping:
+        raw = mapping[primary_key]
+    elif fallback_key in mapping:
+        raw = mapping[fallback_key]
+    else:
+        return (0.0, True)
+    if raw is None:
+        return (0.0, True)
+    parsed = _non_negative_finite_float(raw)
+    return (parsed, True) if parsed is not None else (0.0, False)
 
 
 def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
-    """Parse a TOML or Pi JSON pricing mapping into `ModelPricing`, or `None` if missing input/output."""
-    if not isinstance(entry.get("input"), (int, float)) or not isinstance(
-        entry.get("output"), (int, float)
-    ):
+    """Parse a TOML or Pi JSON pricing mapping into `ModelPricing`, rejecting bools, negatives, and non-finite values."""
+    inp_val = _non_negative_finite_float(entry.get("input"))
+    out_val = _non_negative_finite_float(entry.get("output"))
+    if inp_val is None or out_val is None:
         return None
-    cache_read = float_field(entry, "cache_read", float_field(entry, "cacheRead"))
-    cache_write = float_field(entry, "cache_write", float_field(entry, "cacheWrite"))
+    cache_read, cr_ok = _optional_non_negative_float(entry, "cache_read", "cacheRead")
+    cache_write, cw_ok = _optional_non_negative_float(entry, "cache_write", "cacheWrite")
+    if not cr_ok or not cw_ok:
+        return None
     tiers: list[PricingTier] = []
     if isinstance(raw_tiers := entry.get("tiers"), list):
         for item in raw_tiers:
             if not isinstance(item, Mapping):
                 continue
             above = int_field(item, "input_tokens_above", int_field(item, "inputTokensAbove", -1))
+            tier_in = _non_negative_finite_float(item.get("input"))
+            tier_out = _non_negative_finite_float(item.get("output"))
+            tier_cr, tier_cr_ok = _optional_non_negative_float(item, "cache_read", "cacheRead")
+            tier_cw, tier_cw_ok = _optional_non_negative_float(item, "cache_write", "cacheWrite")
             if (
                 above >= 0
-                and isinstance(item.get("input"), (int, float))
-                and isinstance(item.get("output"), (int, float))
+                and tier_in is not None
+                and tier_out is not None
+                and tier_cr_ok
+                and tier_cw_ok
             ):
                 tiers.append(
                     PricingTier(
                         input_tokens_above=above,
-                        input=float(item["input"]),
-                        output=float(item["output"]),
-                        cache_read=float_field(item, "cache_read", float_field(item, "cacheRead")),
-                        cache_write=float_field(
-                            item, "cache_write", float_field(item, "cacheWrite")
-                        ),
+                        input=tier_in,
+                        output=tier_out,
+                        cache_read=tier_cr,
+                        cache_write=tier_cw,
                     )
                 )
-    inp_val = entry.get("input")
-    out_val = entry.get("output")
-    assert isinstance(inp_val, int | float) and isinstance(out_val, int | float)
     return ModelPricing(
-        input=float(inp_val),
-        output=float(out_val),
+        input=inp_val,
+        output=out_val,
         cache_read=cache_read,
         cache_write=cache_write,
         tiers=tuple(tiers),
@@ -408,6 +476,7 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ("o3", ModelPricing(2.0, 8.0, 0.5)),
     ("o4-mini", ModelPricing(1.1, 4.4, 0.275)),
     ("o1-pro", ModelPricing(150.0, 600.0)),
+    ("o1-mini", ModelPricing(1.1, 4.4, 0.55)),
     ("o1", ModelPricing(15.0, 60.0, 7.5)),
     ("codex-mini", ModelPricing(1.5, 6.0, 0.375)),
     ("gpt-oss-120b", ModelPricing(0.25, 0.69)),
@@ -435,7 +504,11 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ),
     ("claude-haiku-4-5", ModelPricing(1.0, 5.0, 0.1, 1.25)),
     ("claude-haiku-3-5", ModelPricing(0.8, 4.0, 0.08, 1.0)),
+    ("claude-3-7-sonnet", ModelPricing(3.0, 15.0, 0.3, 3.75)),
+    ("claude-3-5-sonnet", ModelPricing(3.0, 15.0, 0.3, 3.75)),
+    ("claude-3-5-haiku", ModelPricing(0.8, 4.0, 0.08, 1.0)),
     # Google Gemini & Gemma
+    ("gemini-pro-orchestrator-neon", ModelPricing(3.0, 15.0, 0.15)),
     ("gemini-pro-orchestrator", ModelPricing(4.0, 20.0, 0.2)),
     ("gemini-4-carbon", ModelPricing(4.0, 20.0, 0.2)),
     ("gemini-4-argon", ModelPricing(4.0, 20.0, 0.2)),

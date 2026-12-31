@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -1002,6 +1003,10 @@ def find_managed_inner_usage(
     return label, _merge_usage_summaries(summaries)
 
 
+_OUTER_SUPERVISOR_NEGATIVE_CACHE: dict[Path, float] = {}
+_OUTER_SUPERVISOR_NEGATIVE_TTL_SECONDS = 60.0
+
+
 def find_outer_supervisor_directory(
     inner_session_dir: Path,
     *,
@@ -1016,7 +1021,16 @@ def find_outer_supervisor_directory(
 
     pointer_outer = read_parent_outer_session_dir(inner_resolved)
     if pointer_outer is not None:
+        _OUTER_SUPERVISOR_NEGATIVE_CACHE.pop(inner_resolved, None)
         return pointer_outer
+
+    now_mono = time.monotonic()
+    cached_miss_at = _OUTER_SUPERVISOR_NEGATIVE_CACHE.get(inner_resolved)
+    if (
+        cached_miss_at is not None
+        and (now_mono - cached_miss_at) < _OUTER_SUPERVISOR_NEGATIVE_TTL_SECONDS
+    ):
+        return None
 
     search_roots: list[Path] = []
     if inner_resolved.parent.is_dir():
@@ -1056,7 +1070,9 @@ def find_outer_supervisor_directory(
                         return candidate.resolve()
                     target_dir = _resolve_session_reference_directory(candidate.parent, ref)
                     if target_dir is not None and target_dir == inner_resolved:
+                        _OUTER_SUPERVISOR_NEGATIVE_CACHE.pop(inner_resolved, None)
                         return candidate.resolve()
+    _OUTER_SUPERVISOR_NEGATIVE_CACHE[inner_resolved] = now_mono
     return None
 
 

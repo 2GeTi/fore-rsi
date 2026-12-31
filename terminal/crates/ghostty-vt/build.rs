@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 
 const ZIG_VERSION: &str = "0.16.0";
 
-fn zig_target(target: &str) -> &str {
-    match target {
+fn zig_target(target: &str) -> String {
+    let base = match target {
         "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu",
         "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu",
         "x86_64-unknown-linux-musl" => "x86_64-linux-musl",
@@ -24,7 +24,17 @@ fn zig_target(target: &str) -> &str {
         "x86_64-pc-windows-gnu" => "x86_64-windows-gnu",
         "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
         other => panic!("unsupported target for libghostty-vt build: {other}"),
+    };
+    if target.ends_with("-apple-darwin") {
+        println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+        if let Ok(raw) = env::var("MACOSX_DEPLOYMENT_TARGET") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return format!("{base}.{trimmed}");
+            }
+        }
     }
+    base.to_string()
 }
 
 fn env_bool(name: &str) -> Option<bool> {

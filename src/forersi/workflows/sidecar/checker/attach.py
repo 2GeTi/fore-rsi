@@ -60,6 +60,7 @@ from .workflow import SidecarCheckerWorkflow
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
@@ -96,6 +97,10 @@ class AttachedCheckerSidecar:
         self.synced_revision_number = -1
         self.synced_checker_allocations: tuple[AgentAllocation, ...] = ()
         self.synced_prompts_dirs: tuple[Path, ...] = ()
+        self._synced_exhaustion_signature: (
+            tuple[frozenset[tuple[str, str | None]], tuple[tuple[str, str], ...]] | None
+        ) = None
+        self._initial_sync_done = False
         self.verification_seq = 0
         self.fast_decision_streak = 0
         self._active_reviews = 0
@@ -287,14 +292,13 @@ class AttachedCheckerSidecar:
                 )
 
         sub_wf = await self.ensure_started()
-        await self.sync_with_parent(self.parent.task.current_task)
 
         provisioned_dirs: list[Path] = []
         enriched_specs: list[PublicationCandidateSpec] = []
         pool = self.parent.exploration_pool
         try:
+            spec_items: list[tuple[PublicationCandidateSpec, ExplorationItem, bool]] = []
             for spec in specs:
-                verify_ws: Path | None = None
                 item = pool.get(spec.exploration_id)
                 zero_diff = await asyncio.to_thread(
                     is_verified_zero_code_diff_candidate,
@@ -302,40 +306,50 @@ class AttachedCheckerSidecar:
                     item,
                     is_baseline=spec.is_baseline,
                 )
-                if (
-                    not zero_diff
-                    and item.code_workspace_path
-                    and Path(item.code_workspace_path).is_dir()
-                ):
-                    self.verification_seq += 1
-                    verify_ws = await asyncio.to_thread(
-                        provision_verification_workspace,
-                        sub_wf.workspaces_directory,
-                        Path(item.code_workspace_path),
-                        sequence_number=self.verification_seq,
-                        exploration_id=spec.exploration_id,
-                    )
-                    if verify_ws is not None:
-                        provisioned_dirs.append(verify_ws)
-                enriched_specs.append(
-                    replace(
-                        spec,
-                        verification_workspace=verify_ws,
-                        is_zero_code_diff=zero_diff,
-                    )
+                spec_items.append((spec, item, zero_diff))
+
+            async def _run_with_deferred_provision(c: CheckerAgent) -> PublicationCheck:
+                if not enriched_specs:
+                    prepared: list[PublicationCandidateSpec] = []
+                    for spec, item, zero_diff in spec_items:
+                        verify_ws: Path | None = None
+                        if (
+                            not zero_diff
+                            and item.code_workspace_path
+                            and Path(item.code_workspace_path).is_dir()
+                        ):
+                            self.verification_seq += 1
+                            verify_ws = await asyncio.to_thread(
+                                provision_verification_workspace,
+                                sub_wf.workspaces_directory,
+                                Path(item.code_workspace_path),
+                                sequence_number=self.verification_seq,
+                                exploration_id=spec.exploration_id,
+                            )
+                            if verify_ws is not None:
+                                provisioned_dirs.append(verify_ws)
+                        prepared.append(
+                            replace(
+                                spec,
+                                verification_workspace=verify_ws,
+                                is_zero_code_diff=zero_diff,
+                            )
+                        )
+                    enriched_specs[:] = prepared
+                return await c.verify_publication_batch(
+                    enriched_specs,
+                    validate_conclusion_fn=self.validate_conclusion_fn,
                 )
 
             queue_started_clock = self.parent.sample_active_work_clock()
             checker, check, active_review_s, queue_wait_s = await self.execute_with_failover_timed(
                 author=author,
                 queue_started_clock=queue_started_clock,
-                candidate_ids=tuple(s.exploration_id for s in enriched_specs),
-                is_baseline=any(s.is_baseline for s in enriched_specs),
-                run_fn=lambda c: c.verify_publication_batch(
-                    enriched_specs,
-                    validate_conclusion_fn=self.validate_conclusion_fn,
-                ),
+                candidate_ids=tuple(s.exploration_id for s in specs),
+                is_baseline=any(s.is_baseline for s in specs),
+                run_fn=_run_with_deferred_provision,
                 acquired_sink=acquired_sink,
+                sync_parent=False,
             )
             self.record_review_duration(
                 checker,
@@ -382,6 +396,8 @@ class AttachedCheckerSidecar:
             self.synced_revision_number = -1
             self.synced_checker_allocations = ()
             self.synced_prompts_dirs = ()
+            self._synced_exhaustion_signature = None
+            self._initial_sync_done = False
             return True
 
     async def close(self, *, completed: bool = False) -> None:
@@ -457,11 +473,14 @@ class AttachedCheckerSidecar:
             self.synced_revision_number = -1
             self.synced_checker_allocations = ()
             self.synced_prompts_dirs = ()
+            self._synced_exhaustion_signature = None
+            self._initial_sync_done = False
 
     async def ensure_started(
         self,
         *,
         allow_natural_completion: bool = False,
+        sync_parent: bool = True,
     ) -> SidecarCheckerWorkflow:
         """Start or reuse `<session>/subworkflows/sidecar-checker/` at 0 idle LLM tokens."""
         async with self.start_lock:
@@ -478,7 +497,8 @@ class AttachedCheckerSidecar:
                 and not self.runner_task.done()
                 and not self.subworkflow.shutting_down
             ):
-                await self.sync_with_parent(revision)
+                if sync_parent:
+                    await self.sync_with_parent(revision)
                 await self._flush_pending_watchdog_notes(self.subworkflow)
                 return self.subworkflow
 
@@ -541,12 +561,15 @@ class AttachedCheckerSidecar:
             sub_wf = self.subworkflow
             if sub_wf is None or sub_wf.shutting_down or self.closing:
                 return
+            prompts_changed = False
+            submission_changed = False
             active_rev = revision or self.parent.task.current_task
             if active_rev is not None:
                 prompts_dirs = self.resolve_parent_prompts()
                 if prompts_dirs != self.synced_prompts_dirs:
                     sub_wf.parent_prompts_dirs = prompts_dirs
                     self.synced_prompts_dirs = prompts_dirs
+                    prompts_changed = True
                 new_sub = build_checker_sidecar_submission(self.parent, active_rev)
                 next_checker_allocs = tuple(
                     new_sub.agent_team.roles.get(CheckerAgent.role_name, ())
@@ -564,12 +587,31 @@ class AttachedCheckerSidecar:
                     )
                     self.synced_revision_number = active_rev.revision_number
                     self.synced_checker_allocations = next_checker_allocs
-                    async with sub_wf._pool_condition:
-                        sub_wf._pool_condition.notify_all()
-            await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
-            await sub_wf.retire_over_quota_idle_checkers(sync_tools=True)
+                    submission_changed = True
+            exhaustion_changed = await sub_wf.agent_scheduler.sync_exhaustion_from(
+                self.parent.agent_scheduler
+            )
+            exhaustion_sig = (
+                frozenset(sub_wf.agent_scheduler.exhausted_models),
+                tuple(sorted(sub_wf.agent_scheduler.exhausted_harnesses.items())),
+            )
+            exhaustion_updated = exhaustion_changed or (
+                exhaustion_sig != self._synced_exhaustion_signature
+            )
+            if (
+                not prompts_changed
+                and not submission_changed
+                and not exhaustion_updated
+                and self._initial_sync_done
+            ):
+                return
+            self._synced_exhaustion_signature = exhaustion_sig
+            retired = await sub_wf.retire_over_quota_idle_checkers(sync_tools=True)
+            if submission_changed or exhaustion_updated or retired:
+                await sub_wf.notify_checker_pool_waiters()
             sub_wf.publish_agent_states()
             await sync_workflow_sidebar_panes(sub_wf)
+            self._initial_sync_done = True
 
     async def acquire_checker(
         self,
@@ -577,9 +619,13 @@ class AttachedCheckerSidecar:
         author: BaseAgent | None = None,
         allow_natural_completion: bool = False,
         is_baseline: bool = False,
+        sync_parent: bool = True,
     ) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` from `SidecarCheckerWorkflow`'s single-owner pool."""
-        sub_wf = await self.ensure_started(allow_natural_completion=allow_natural_completion)
+        sub_wf = await self.ensure_started(
+            allow_natural_completion=allow_natural_completion,
+            sync_parent=sync_parent,
+        )
         author_family = (
             infer_model_family(
                 canonical_harness_name(author.agent_runtime.agent_config.harness),
@@ -619,9 +665,13 @@ class AttachedCheckerSidecar:
         allow_natural_completion: bool = False,
         is_baseline: bool = False,
         acquired_sink: list[CheckerAgent] | None = None,
+        sync_parent: bool = True,
     ) -> tuple[CheckerAgent, T, float, float]:
         """Run `run_fn(checker)` while tracking queue wait separately from active review time."""
-        sub_wf = await self.ensure_started(allow_natural_completion=allow_natural_completion)
+        sub_wf = await self.ensure_started(
+            allow_natural_completion=allow_natural_completion,
+            sync_parent=sync_parent,
+        )
         credited_queue_s = 0.0
         wait_cursor = queue_started_clock
         active_review_s = 0.0
@@ -655,6 +705,7 @@ class AttachedCheckerSidecar:
                 author=author,
                 allow_natural_completion=allow_natural_completion,
                 is_baseline=is_baseline,
+                sync_parent=False,
             ),
             release_checker=self.release_checker,
             retire_faulted_checker=lambda c, _reason: sub_wf.retire_faulted_checker_seat(c),

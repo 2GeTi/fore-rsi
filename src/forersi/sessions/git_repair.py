@@ -375,7 +375,14 @@ def _materialize_standalone_git_workspace(
                 )
             run_git(
                 workspace_dir,
-                ["commit", "-qm", "Materialize portable workspace snapshot", "--allow-empty"],
+                [
+                    "commit",
+                    "-qm",
+                    "Materialize portable workspace snapshot",
+                    "--allow-empty",
+                    "--no-gpg-sign",
+                    "--no-verify",
+                ],
                 git_flags=("-c", "user.name=ForeRSI", "-c", "user.email=forersi@localhost"),
                 timeout=30,
                 check=True,

@@ -196,8 +196,8 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 `BaseWorkflow` exposes three directories with distinct cleanup lifetimes:
 
 - `self.session_directory`: User-facing deliverables and reports under `<output-dir>/<session>/`.
-- `self.workflow_runtime_directory`: Internal workflow checkpoints under `<session>/runtime/workflow/`.
-- `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session and isolated working directories while keeping `self.shared_cache`.
+- `self.workflow_runtime_directory`: Internal workflow checkpoints under `<session>/runtime/workflow/` (paired with session-scoped `self.research_directory` under `<session>/runtime/research/{literature,repos}` for ephemeral downloaded papers and cloned reference repos, cleaned up automatically with the session).
+- `self.shared_cache`: Heavy cross-session host infrastructure (`SharedCache.envs_dir`, model weights, datasets, and `SharedCache.workflow_dir(name)` compiler/JIT caches, plus optional offline pre-staged `repos/` or `literature/`). Running `forersi delete` removes the session and isolated working directories while keeping `self.shared_cache`.
 
 Agent panes start in an isolated `self.agent_working_directory` inside the ForeRSI state directory so parent repositories' `AGENTS.md` or `CLAUDE.md` rules do not leak into task runs, while `self.working_directory` stays at the host launch directory.
 

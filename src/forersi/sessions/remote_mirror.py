@@ -40,7 +40,12 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
 from forersi.sessions.host import MAX_HYDRATED_MEMBER_PANES
 from forersi.sessions.location import discover_managed_inner_session_dirs, session_logical_name
-from forersi.sessions.manager import unbind_session_storage
+from forersi.sessions.manager import (
+    SessionLockedError,
+    read_session_bindings,
+    session_startup,
+    unbind_session_storage,
+)
 from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.sessions.remote_responder import (
     HEARTBEAT_INTERVAL_SECONDS,
@@ -50,6 +55,7 @@ from forersi.sessions.remote_responder import (
 )
 from forersi.utils.paths import (
     exclusive_file_lock,
+    read_json_object,
     remove_directory_tree,
     replace_path,
     write_private_bytes,
@@ -83,6 +89,7 @@ __all__ = [
 ]
 
 _HOST_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_TERMINAL_SESSION_NAME_BYTES = 64
 _REMOTE_RESPONDER_FILE = Path(__file__).with_name("remote_responder.py")
 _HOST_RESOURCES_FILE = Path(__file__).resolve().parents[1] / "utils" / "host_resources.py"
 MAX_CACHED_REMOTE_MIRRORS = 16
@@ -94,6 +101,7 @@ REMOTE_CONTROL_HANDSHAKE_TIMEOUT_SECONDS = 135.0
 REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS = HEARTBEAT_INTERVAL_SECONDS * 3.0
 REMOTE_STDIN_DRAIN_TIMEOUT_SECONDS = 15.0
 REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS = 1.0
+_MAX_STDERR_TAIL_BYTES = 16_384
 _REMOTE_PYTHON_TOO_OLD_EXIT_CODE = 97
 _REMOTE_PYTHON_MISSING_MARKERS: tuple[str, ...] = (
     "command not found",
@@ -130,6 +138,58 @@ class _RemoteStreamClosedError(RuntimeError):
         self.stderr = stderr
 
 
+class _StderrTailDrain:
+    """Continuously drain a subprocess `stderr` pipe into a bounded tail buffer to prevent pipe deadlock."""
+
+    def __init__(
+        self,
+        stream: asyncio.StreamReader | None,
+        *,
+        max_bytes: int = _MAX_STDERR_TAIL_BYTES,
+    ) -> None:
+        self._max_bytes = max_bytes
+        self._tail = bytearray()
+        self._task: asyncio.Task[None] | None = (
+            asyncio.create_task(self._drain(stream)) if stream is not None else None
+        )
+
+    async def _drain(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while chunk := await stream.read(4096):
+                if len(chunk) >= self._max_bytes:
+                    self._tail = bytearray(chunk[-self._max_bytes :])
+                else:
+                    self._tail.extend(chunk)
+                    overflow = len(self._tail) - self._max_bytes
+                    if overflow > 0:
+                        del self._tail[:overflow]
+        except (OSError, RuntimeError):
+            pass
+
+    async def collect(self, *, timeout_seconds: float = 1.0) -> str:
+        """Wait briefly for the drain task to observe EOF, then return the decoded tail."""
+        if self._task is not None and not self._task.done():
+            with suppress(TimeoutError, OSError, RuntimeError):
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout_seconds)
+        return bytes(self._tail).decode("utf-8", errors="replace").strip()
+
+    async def close(self) -> None:
+        """Cancel and await the background `stderr` drain task cleanly."""
+        task, self._task = self._task, None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        current = asyncio.current_task()
+        try:
+            await task
+        except asyncio.CancelledError:
+            if current is not None and current.cancelling() > 0:
+                raise
+        except (OSError, RuntimeError):
+            pass
+
+
 class RemoteSessionMirror:
     """Manage one persistent SSH stdio delta stream into a local mirror session directory.
 
@@ -160,6 +220,7 @@ class RemoteSessionMirror:
         )
         self.mirror_directory = (self.mirror_output_dir / self.local_session_name).resolve()
         self.process: asyncio.subprocess.Process | None = None
+        self._stderr_drain: _StderrTailDrain | None = None
         self.synced_task_files: dict[str, tuple[str, int] | None] = {}
         self.synced_preferences: dict[str, tuple[bool | None, str | None, str | None]] = {}
         self.synced_operator_pause: dict[str, bytes | None] = {}
@@ -173,6 +234,10 @@ class RemoteSessionMirror:
         self.pending_batch_appends: list[tuple[str, str]] = []
         self.pending_batch_removed: set[str] = set()
         self.batch_in_progress = False
+        self._mirrored_append_offsets: dict[str, int] = {}
+        self._resync_required = False
+        self._has_synced_once = False
+        self._pending_reconnect_commands: list[dict[str, object]] = []
         self.pane_sync_task: asyncio.Task[None] | None = None
         self.pane_focus_task: asyncio.Task[None] | None = None
         self.pane_sync_pending = False
@@ -205,6 +270,7 @@ class RemoteSessionMirror:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            self._stderr_drain = _StderrTailDrain(self.process.stderr)
             try:
                 assert self.process.stdin is not None
                 await _write_stdin_with_timeout(
@@ -218,6 +284,7 @@ class RemoteSessionMirror:
                     self.process,
                     ssh_target=self.ssh_target,
                     timeout_seconds=handshake_timeout,
+                    stderr_drain=self._stderr_drain,
                 )
                 break
             except _RemoteStreamClosedError as error:
@@ -242,6 +309,11 @@ class RemoteSessionMirror:
                 if current_frame.get("type") != "delta":
                     raise RuntimeError(f"Unexpected remote sync handshake from {self.ssh_target}.")
                 await asyncio.to_thread(self.apply_delta_frame, current_frame, initial=True)
+                if self._resync_required:
+                    self._resync_required = False
+                    raise OSError(
+                        f"Mirror append verification failed during initial sync from {self.ssh_target}."
+                    )
                 if bool(current_frame.get("batch_complete", True)):
                     break
                 assert self.process is not None
@@ -249,10 +321,12 @@ class RemoteSessionMirror:
                     self.process,
                     ssh_target=self.ssh_target,
                     timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+                    stderr_drain=self._stderr_drain,
                 )
         except BaseException:
             await self._reset_failed_handshake()
             raise
+        self._has_synced_once = True
         self._ssh_error_marker.unlink(missing_ok=True)
         return self.remote_session_is_live()
 
@@ -352,6 +426,10 @@ class RemoteSessionMirror:
         self.pending_initial_paths = None
 
         if completed_initial:
+            if self._has_synced_once:
+                self._capture_unsent_reconnect_commands()
+            self._mirrored_append_offsets.clear()
+            self._resync_required = False
             self.synced_task_files.clear()
             self.synced_preferences.clear()
             self.synced_operator_pause.clear()
@@ -361,6 +439,7 @@ class RemoteSessionMirror:
         touched_roots: set[Path] = {self.mirror_directory} if completed_initial else set()
         for rel in staged_removed:
             self.synced_task_files.pop(rel, None)
+            self._mirrored_append_offsets.pop(rel, None)
             if (resolved := self.resolve_mirror_entry(rel)) is None:
                 continue
             root_dir, _, _, local_rel, target = resolved
@@ -403,6 +482,7 @@ class RemoteSessionMirror:
                         else None
                     )
                 write_private_bytes(target, raw_bytes)
+                self._mirrored_append_offsets[rel] = len(raw_bytes)
             changed_paths.add(rel)
 
         for rel, blob in staged_appends:
@@ -410,9 +490,55 @@ class RemoteSessionMirror:
                 continue
             root_dir, _, _, _, target = resolved
             raw_bytes = zlib.decompress(base64.b64decode(blob))
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with suppress(OSError), target.open("ab") as handle:
-                handle.write(raw_bytes)
+            expected_offset = self._mirrored_append_offsets.get(rel)
+            try:
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                actual_size = target.stat().st_size if target.is_file() else -1
+                if expected_offset is None or actual_size != expected_offset:
+                    logger.warning(
+                        "Mirror append offset mismatch for {} (local={}, expected={}); scheduling full resync.",
+                        rel,
+                        actual_size,
+                        expected_offset,
+                    )
+                    self._resync_required = True
+                    continue
+                with target.open("r+b") as handle:
+                    handle.seek(0, os.SEEK_END)
+                    if handle.tell() != expected_offset:
+                        logger.warning(
+                            "Mirror append seek mismatch for {} (tell={}, expected={}); scheduling full resync.",
+                            rel,
+                            handle.tell(),
+                            expected_offset,
+                        )
+                        self._resync_required = True
+                        continue
+                    written = handle.write(raw_bytes)
+                    if written != len(raw_bytes):
+                        handle.truncate(expected_offset)
+                        logger.warning(
+                            "Short mirror append write for {} ({}/{}); scheduling full resync.",
+                            rel,
+                            written,
+                            len(raw_bytes),
+                        )
+                        self._resync_required = True
+                        continue
+                self._mirrored_append_offsets[rel] = expected_offset + len(raw_bytes)
+            except OSError as error:
+                logger.warning(
+                    "Mirror append write failed for {} ({}); scheduling full resync.",
+                    rel,
+                    error,
+                )
+                if expected_offset is not None:
+                    with suppress(OSError):
+                        if target.is_file() and target.stat().st_size > expected_offset:
+                            with target.open("r+b") as rollback:
+                                rollback.truncate(expected_offset)
+                self._resync_required = True
+                continue
             touched_roots.add(root_dir)
             changed_paths.add(rel)
 
@@ -499,11 +625,11 @@ class RemoteSessionMirror:
             ignore_broken_pipe=False,
         )
 
-    def _collect_local_control_commands(
+    def _collect_state_diff_control_commands(
         self,
+        workflow_roots: list[tuple[str, Path]],
     ) -> list[tuple[dict[str, object], Callable[[], None]]]:
         commands: list[tuple[dict[str, object], Callable[[], None]]] = []
-        workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
         for scope, target_root in workflow_roots:
             prefix = _workflow_scope_prefix(scope)
             task_dir = target_root / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
@@ -609,6 +735,20 @@ class RemoteSessionMirror:
                             _commit_op_intent,
                         )
                     )
+        return commands
+
+    def _capture_unsent_reconnect_commands(self) -> None:
+        """Preserve unsent local diff-based control edits before a reconnect snapshot resets baselines."""
+        workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
+        for command, _ in self._collect_state_diff_control_commands(workflow_roots):
+            if command not in self._pending_reconnect_commands:
+                self._pending_reconnect_commands.append(command)
+
+    def _collect_local_control_commands(
+        self,
+    ) -> list[tuple[dict[str, object], Callable[[], None]]]:
+        workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
+        commands = self._collect_state_diff_control_commands(workflow_roots)
 
         for scope, target_root in workflow_roots:
             stop_file = WorkflowRunner.stop_request_path(target_root)
@@ -706,6 +846,10 @@ class RemoteSessionMirror:
             or self.process.returncode is not None
         ):
             return
+        while self._pending_reconnect_commands:
+            queued_command = self._pending_reconnect_commands[0]
+            await self.send_command(queued_command)
+            self._pending_reconnect_commands.pop(0)
         pending = await asyncio.to_thread(self._collect_local_control_commands)
         for command, commit in pending:
             await self.send_command(command)
@@ -957,6 +1101,7 @@ class RemoteSessionMirror:
         backoff_seconds = 1.5
         while not self._closing:
             reader_task: asyncio.Task[dict[str, object]] | None = None
+            resync_requested = False
             try:
                 while self.process is not None and self.process.returncode is None:
                     if reader_task is None:
@@ -965,6 +1110,7 @@ class RemoteSessionMirror:
                                 self.process,
                                 ssh_target=self.ssh_target,
                                 timeout_seconds=REMOTE_KEEPALIVE_READ_TIMEOUT_SECONDS,
+                                stderr_drain=self._stderr_drain,
                             )
                         )
                     done, _ = await asyncio.wait({reader_task}, timeout=0.25)
@@ -979,6 +1125,13 @@ class RemoteSessionMirror:
                                 frame,
                                 initial=bool(frame.get("initial", False)),
                             )
+                            if self._resync_required:
+                                self._resync_required = False
+                                resync_requested = True
+                                logger.info(
+                                    "Triggering full SSH mirror resync for {}", self.ssh_target
+                                )
+                                break
                             if changed:
                                 await self.refresh_member_panes(changed)
                         elif frame_type == "ack":
@@ -988,16 +1141,31 @@ class RemoteSessionMirror:
                     await self.forward_local_controls()
                 if self._closing:
                     break
-                exit_code = self.process.returncode if self.process is not None else None
-                raise EOFError(
-                    f"SSH stream to {self.ssh_target} closed unexpectedly"
-                    + (f" (exit status {exit_code})" if exit_code is not None else "")
-                )
+                if not resync_requested:
+                    exit_code = self.process.returncode if self.process is not None else None
+                    stderr_text = (
+                        await self._stderr_drain.collect(timeout_seconds=1.0)
+                        if self._stderr_drain is not None
+                        else ""
+                    )
+                    detail = f": {stderr_text}" if stderr_text else ""
+                    if stderr_text:
+                        raise _RemoteStreamClosedError(
+                            f"SSH stream to {self.ssh_target} closed unexpectedly{detail}",
+                            returncode=exit_code,
+                            stderr=stderr_text,
+                        )
+                    raise EOFError(
+                        f"SSH stream to {self.ssh_target} closed unexpectedly"
+                        + (f" (exit status {exit_code})" if exit_code is not None else "")
+                    )
             except (EOFError, TimeoutError, RuntimeError, OSError, ValueError) as error:
                 if self._closing:
                     break
                 logger.debug("Remote SSH sync stream closed ({}): {}", self.ssh_target, error)
-                self._record_ssh_disconnect_notice(str(error))
+                self._record_ssh_disconnect_notice(
+                    str(error), generic=_is_generic_eof_disconnect(error)
+                )
             finally:
                 if reader_task is not None:
                     if not reader_task.done():
@@ -1008,8 +1176,9 @@ class RemoteSessionMirror:
 
             await self._reset_failed_handshake()
             resume_marker = WorkflowRunner.resume_request_path(self.mirror_directory)
+            wait_budget = 0.0 if resync_requested else backoff_seconds
             waited = 0.0
-            while not self._closing and waited < backoff_seconds:
+            while not self._closing and waited < wait_budget:
                 # Break backoff immediately when user clicks Resume, WITHOUT swallowing `.resume-request` (#64).
                 if resume_marker.is_file():
                     break
@@ -1025,7 +1194,9 @@ class RemoteSessionMirror:
             except (EOFError, TimeoutError, RuntimeError, OSError, ValueError) as reconnect_err:
                 if self._closing:
                     break
-                self._record_ssh_disconnect_notice(str(reconnect_err))
+                self._record_ssh_disconnect_notice(
+                    str(reconnect_err), generic=_is_generic_eof_disconnect(reconnect_err)
+                )
                 backoff_seconds = min(15.0, backoff_seconds * 1.8)
 
     def _handle_remote_ack_frame(self, frame: Mapping[str, object]) -> None:
@@ -1034,7 +1205,7 @@ class RemoteSessionMirror:
             cmd_name = str(frame.get("cmd") or "control").strip() or "control"
             detail = f"Remote {cmd_name} failed: {error_text}"
             logger.warning("Remote SSH control command failed ({}): {}", self.ssh_target, detail)
-            self._record_ssh_disconnect_notice(detail)
+            self._record_ssh_disconnect_notice(detail, generic=False)
         else:
             with suppress(OSError):
                 self._ssh_error_marker.unlink(missing_ok=True)
@@ -1052,14 +1223,19 @@ class RemoteSessionMirror:
         else:
             detail = f"Remote SSH responder error on {self.ssh_target}."
         logger.warning("Remote SSH responder error ({}): {}", self.ssh_target, detail)
-        self._record_ssh_disconnect_notice(detail)
+        self._record_ssh_disconnect_notice(detail, generic=False)
 
-    def _record_ssh_disconnect_notice(self, error_text: str) -> None:
+    def _record_ssh_disconnect_notice(self, error_text: str, *, generic: bool = False) -> None:
+        if generic and self._ssh_error_marker.is_file():
+            existing = read_json_object(self._ssh_error_marker)
+            if isinstance(existing, dict) and existing.get("specific"):
+                return
         payload = json.dumps(
             {
                 "ssh_target": self.ssh_target,
                 "remote_session": self.remote_session_name,
                 "error": error_text.strip() or f"Lost SSH stream to {self.ssh_target}.",
+                "specific": not generic,
             },
             ensure_ascii=False,
         )
@@ -1074,22 +1250,25 @@ class RemoteSessionMirror:
         self.pending_batch_removed.clear()
         self.batch_in_progress = False
         await self.cancel_member_pane_sync()
-        if self.process is None:
-            return
         proc, self.process = self.process, None
-        if proc.returncode is None:
-            with suppress(OSError, RuntimeError):
-                if proc.stdin is not None:
-                    proc.stdin.write(b'{"cmd":"quit"}\n')
-                    await asyncio.wait_for(
-                        proc.stdin.drain(),
-                        timeout=REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS,
-                    )
-                    proc.stdin.close()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=1.0)
-            except TimeoutError:
-                await _terminate_subprocess_cleanly(proc)
+        drain, self._stderr_drain = self._stderr_drain, None
+        try:
+            if proc is not None and proc.returncode is None:
+                with suppress(OSError, RuntimeError):
+                    if proc.stdin is not None:
+                        proc.stdin.write(b'{"cmd":"quit"}\n')
+                        await asyncio.wait_for(
+                            proc.stdin.drain(),
+                            timeout=REMOTE_QUIT_DRAIN_TIMEOUT_SECONDS,
+                        )
+                        proc.stdin.close()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except TimeoutError:
+                    await _terminate_subprocess_cleanly(proc)
+        finally:
+            if drain is not None:
+                await drain.close()
 
     async def cancel_member_pane_sync(self) -> None:
         """Cancel any in-flight background member pane hydration or focus listener tasks cleanly."""
@@ -1106,8 +1285,19 @@ class RemoteSessionMirror:
     async def close(self) -> None:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
         self._closing = True
+        self._pending_reconnect_commands.clear()
         self._ssh_error_marker.unlink(missing_ok=True)
         await self._reset_failed_handshake()
+
+
+def _mirror_activity_mtime(directory: Path) -> float:
+    """Return the freshest mtime among `directory`, its `runtime/`, and `runtime/workflow.json`."""
+    freshest = 0.0
+    runtime_dir = directory / WorkflowConfig.RUNTIME_DIR_NAME
+    for candidate in (directory, runtime_dir, runtime_dir / WorkflowConfig.SESSION_RECORD_NAME):
+        with suppress(OSError):
+            freshest = max(freshest, candidate.stat().st_mtime)
+    return freshest
 
 
 def prune_stale_remote_mirrors(
@@ -1116,11 +1306,17 @@ def prune_stale_remote_mirrors(
     max_mirrors: int = MAX_CACHED_REMOTE_MIRRORS,
     max_age_seconds: int = REMOTE_MIRROR_MAX_AGE_SECONDS,
 ) -> None:
-    """Enforce count and age bounds on `<user-state-dir>/remote_sessions/` mirror caches."""
+    """Enforce count and age bounds on `<user-state-dir>/remote_sessions/` while protecting live & `@inner/` mirrors."""
     mirrors_root = user_state_dir() / "remote_sessions"
     if not mirrors_root.is_dir():
         return
     resolved_keep = keep_directory.resolve() if keep_directory is not None else None
+    active_bindings: dict[str, Path] = {}
+    with suppress(OSError, sqlite3.Error):
+        active_bindings = {
+            name: bound_dir.resolve() for name, bound_dir in read_session_bindings().items()
+        }
+
     candidates: list[tuple[float, Path]] = []
     for host_dir in mirrors_root.iterdir():
         if not host_dir.is_dir():
@@ -1128,17 +1324,62 @@ def prune_stale_remote_mirrors(
         for sess_dir in host_dir.iterdir():
             if sess_dir.is_dir():
                 with suppress(OSError):
-                    r = sess_dir.resolve()
-                    candidates.append((r.stat().st_mtime, r))
+                    resolved = sess_dir.resolve()
+                    candidates.append((_mirror_activity_mtime(resolved), resolved))
     candidates.sort(key=lambda pair: pair[0], reverse=True)
+
+    inner_children_by_outer: dict[Path, list[Path]] = {}
+    all_inner_dirs: set[Path] = set()
+    for _, directory in candidates:
+        inners = [d.resolve() for d in discover_managed_inner_session_dirs(directory)]
+        if inners:
+            inner_children_by_outer[directory] = inners
+            all_inner_dirs.update(inners)
+
+    protected: set[Path] = set()
+    if resolved_keep is not None:
+        protected.add(resolved_keep)
+        protected.update(d.resolve() for d in discover_managed_inner_session_dirs(resolved_keep))
+    for _, directory in candidates:
+        bound_parent = active_bindings.get(directory.name)
+        if bound_parent is not None and bound_parent == directory.parent.resolve():
+            protected.add(directory)
+            protected.update(inner_children_by_outer.get(directory, ()))
+
     cutoff = time.time() - max_age_seconds
-    for idx, (mtime, directory) in enumerate(candidates):
-        if directory != resolved_keep and (idx >= max_mirrors or mtime < cutoff):
-            unbind_session_storage(directory.name, directory.parent)
-            remove_directory_tree(directory, ignore_errors=True)
-            with suppress(OSError):
-                if directory.parent.is_dir() and not any(directory.parent.iterdir()):
-                    shutil.rmtree(directory.parent, ignore_errors=True)
+    kept_top_level = 0
+    for mtime, directory in candidates:
+        if directory in all_inner_dirs and directory not in protected:
+            continue
+        if directory in protected:
+            if directory not in all_inner_dirs:
+                kept_top_level += 1
+            continue
+        if kept_top_level < max_mirrors and mtime >= cutoff:
+            kept_top_level += 1
+            protected.add(directory)
+            protected.update(inner_children_by_outer.get(directory, ()))
+
+    for _, directory in candidates:
+        if directory in protected:
+            continue
+        try:
+            with session_startup(directory.name):
+                # Re-verify storage binding under the session startup lock before deleting.
+                with suppress(OSError, sqlite3.Error):
+                    live_parent = read_session_bindings().get(directory.name)
+                    if (
+                        live_parent is not None
+                        and live_parent.resolve() == directory.parent.resolve()
+                    ):
+                        continue
+                unbind_session_storage(directory.name, directory.parent)
+                remove_directory_tree(directory, ignore_errors=True)
+                with suppress(OSError):
+                    if directory.parent.is_dir() and not any(directory.parent.iterdir()):
+                        shutil.rmtree(directory.parent, ignore_errors=True)
+        except (SessionLockedError, OSError, sqlite3.Error):
+            continue
 
 
 def remote_python_shell_command(
@@ -1182,6 +1423,7 @@ async def run_oneshot_remote_query(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        stderr_drain = _StderrTailDrain(proc.stderr)
         try:
             assert proc.stdin is not None
             await _write_stdin_with_timeout(
@@ -1193,7 +1435,10 @@ async def run_oneshot_remote_query(
                 ignore_broken_pipe=True,
             )
             frame = await read_next_protocol_frame(
-                proc, ssh_target=ssh_target, timeout_seconds=query_timeout
+                proc,
+                ssh_target=ssh_target,
+                timeout_seconds=query_timeout,
+                stderr_drain=stderr_drain,
             )
             break
         except _RemoteStreamClosedError as error:
@@ -1202,12 +1447,15 @@ async def run_oneshot_remote_query(
                 raise
         finally:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except TimeoutError:
-                await _terminate_subprocess_cleanly(proc)
-            except BaseException:
-                await _terminate_subprocess_cleanly(proc)
-                raise
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    await _terminate_subprocess_cleanly(proc)
+                except BaseException:
+                    await _terminate_subprocess_cleanly(proc)
+                    raise
+            finally:
+                await stderr_drain.close()
     if frame is None:
         raise last_error or RuntimeError(f"Remote query to {ssh_target} failed.")
     if frame.get("type") == "error":
@@ -1220,6 +1468,7 @@ async def read_next_protocol_frame(
     *,
     ssh_target: str,
     timeout_seconds: float | None = None,
+    stderr_drain: _StderrTailDrain | None = None,
 ) -> dict[str, object]:
     """Read stdout lines skipping any login banner until the next `FORERSI_SYNC:` JSON frame."""
     assert process.stdout is not None
@@ -1243,7 +1492,9 @@ async def read_next_protocol_frame(
             raw_line = await read_coro
         if not raw_line or not raw_line.endswith(b"\n"):
             stderr_text = ""
-            if process.stderr is not None:
+            if stderr_drain is not None:
+                stderr_text = await stderr_drain.collect(timeout_seconds=1.0)
+            elif process.stderr is not None:
                 with suppress(OSError, TimeoutError):
                     stderr_bytes = await asyncio.wait_for(process.stderr.read(), timeout=1.0)
                     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
@@ -1267,12 +1518,28 @@ async def read_next_protocol_frame(
 
 
 def local_mirror_identity(ssh_target: str, remote_session_name: str) -> tuple[str, Path]:
-    """Derive a collision-free `(local_session_name, mirror_output_dir)` pair for an SSH session."""
+    """Derive a collision-free `(local_session_name, mirror_output_dir)` pair within the 64-byte terminal limit."""
     clean_host = _HOST_SLUG_RE.sub("-", ssh_target.strip()).strip("-") or "remote"
     digest = hashlib.sha256(ssh_target.encode("utf-8")).hexdigest()[:6]
     host_slug = f"{clean_host[:24]}-{digest}"
+    clean_remote = _HOST_SLUG_RE.sub("-", remote_session_name.strip()).strip("-") or "session"
+    if clean_remote in (".", ".."):
+        clean_remote = "session"
+    candidate = f"ssh-{host_slug}-{clean_remote}"
+    if (
+        len(candidate.encode("ascii")) > _MAX_TERMINAL_SESSION_NAME_BYTES
+        or clean_remote != remote_session_name
+    ):
+        name_digest = hashlib.sha256(f"{ssh_target}\0{remote_session_name}".encode()).hexdigest()[
+            :8
+        ]
+        compact_host = f"{clean_host[:14]}-{digest}"
+        prefix = f"ssh-{compact_host}-"
+        max_remote = _MAX_TERMINAL_SESSION_NAME_BYTES - len(prefix) - 1 - len(name_digest)
+        remote_prefix = clean_remote[: max(1, max_remote)].rstrip("-._") or "s"
+        candidate = f"{prefix}{remote_prefix}-{name_digest}"
     return (
-        f"ssh-{host_slug}-{remote_session_name}",
+        candidate,
         user_state_dir() / "remote_sessions" / host_slug,
     )
 
@@ -1280,6 +1547,12 @@ def local_mirror_identity(ssh_target: str, remote_session_name: str) -> tuple[st
 # ------------------------------------------------------------------
 # Internal SSH transport, stdin bundling, and mirror-file helpers
 # ------------------------------------------------------------------
+
+
+def _is_generic_eof_disconnect(error: BaseException) -> bool:
+    return isinstance(error, EOFError) or (
+        isinstance(error, _RemoteStreamClosedError) and not error.stderr.strip()
+    )
 
 
 def _handshake_timeout_for_mode(mode: object) -> float:

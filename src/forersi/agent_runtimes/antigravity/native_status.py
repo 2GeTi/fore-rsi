@@ -136,6 +136,15 @@ def report_status() -> None:
         snapshot["effort"] = model.get("effort")
     if total_usd is not None:
         snapshot["cost_usd"] = total_usd
+    raw_subagents = state.get("subagents")
+    if isinstance(raw_subagents, list):
+        terminal_sub_states = {"completed", "done", "failed", "cancelled", "canceled", "errored"}
+        snapshot["active_subagents"] = sum(
+            1
+            for sub in raw_subagents
+            if isinstance(sub, dict)
+            and str(sub.get("status") or "").strip().lower() not in terminal_sub_states
+        )
 
     status_path = Path(raw_status) if (raw_status := os.environ.get(STATUS_FILE_ENV)) else None
     previous_snapshot = _read_json_file(status_path) if status_path is not None else None
@@ -240,7 +249,7 @@ def should_post_status(status_path: Path | None, snapshot_changed: bool) -> bool
         try:
             last_post = stamp_path.stat().st_mtime
             last_change = status_path.stat().st_mtime
-            if (now - last_post) < STATUS_HEARTBEAT_INTERVAL_SECONDS:
+            if 0.0 <= (now - last_post) < STATUS_HEARTBEAT_INTERVAL_SECONDS:
                 return False
             if (last_post - last_change) >= SETTLED_SILENCE_AFTER_SECONDS:
                 return False

@@ -81,9 +81,7 @@ _ALLOWED_GIT_PUSH_CONFIG = (
 )
 
 
-def sync_remote_git_push_policy(
-    session_directory: Path, *, allow_remote_pr_actions: bool
-) -> Path:
+def sync_remote_git_push_policy(session_directory: Path, *, allow_remote_pr_actions: bool) -> Path:
     """Atomically write the session-local Git include policy enforcing `allow_remote_pr_actions`."""
     policy_path = (
         session_directory.expanduser().resolve()
@@ -344,6 +342,15 @@ async def archive_and_retire_candidate(
 ) -> None:
     """Archive `workspace.patch`, remove worktree checkout, and mark candidate `retired`."""
     cid = candidate_id.strip()
+    if cid and (
+        workflow.checkpoint.blind_check_candidate_id == cid
+        or (
+            maintainer is not None
+            and maintainer.awaiting_blind_check
+            and maintainer.blind_check_candidate_id == cid
+        )
+    ):
+        return
     if workflow.checkpoint.active_candidate_id == cid:
         workflow.checkpoint.active_candidate_id = None
     if maintainer is not None and maintainer.active_candidate_id == cid:

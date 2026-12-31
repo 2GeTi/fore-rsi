@@ -141,6 +141,7 @@ CONTEXT_OVERFLOW_RE = re.compile(
     r"|request too large"
     r"|input(?: is)? too long"
     r"|context window[^\n]{0,60}(?:exceeded|full|limit)"
+    r"|\bcontext[_ ]limit\b"
     r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b",
     re.IGNORECASE,
 )
@@ -309,6 +310,8 @@ def classify_turn_error(
     if isinstance(error, AgentNonRetryableTurnError):
         return error, 0.0
     detail = str(error).strip() or type(error).__name__
+    if CONTEXT_OVERFLOW_RE.search(detail):
+        return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
     is_quota_phrase, _ = classify_profile_quota_or_auth_fault(detail)
     if is_quota_phrase:
         return (
@@ -322,8 +325,6 @@ def classify_turn_error(
             AgentQuotaExhaustedError(f"Authentication key rejected on {agent_label}: {detail}"),
             0.0,
         )
-    if CONTEXT_OVERFLOW_RE.search(detail):
-        return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
     if NON_RETRYABLE_TURN_RE.search(detail) or DETERMINISTIC_MODEL_ARG_RE.search(detail):
         return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
     invalid_model_hit = bool(INVALID_MODEL_RE.search(detail))

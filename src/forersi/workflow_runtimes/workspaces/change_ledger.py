@@ -36,10 +36,12 @@ __all__ = [
 GIT_READ_CMD = ("git", "--no-optional-locks", "-c", "core.quotepath=false")
 FLOW_AST_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try)
 AST_BRANCH_TYPES = (*FLOW_AST_NODES, ast.TryStar, ast.Match, ast.IfExp)
-JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
+JINJA_COMMENT_RE = re.compile(r"\{#(?:[^#{]++|\{(?!#)|#(?!\}))*+#\}")
 JINJA_EXTENDS_RE = re.compile(r"\{%-?\s*extends\s+[\"']([^\"']+)[\"']\s*-?%\}")
 JINJA_NAMED_BLOCK_RE = re.compile(
-    r"(\{%-?\s*block\s+(\w+)(?:\s+scoped)?\s*-?%\})(.*?)(\{%-?\s*endblock(?:\s+\2)?\s*-?%\})",
+    r"(\{%-?\s*+block\s++(\w++)(?:\s++scoped)?\s*+-?%\})"
+    r"((?:[^{]++|\{(?!%-?\s*+(?:block\b|endblock\b)))*+)"
+    r"(\{%-?\s*+endblock(?:\s++\2)?\s*+-?%\})",
     re.DOTALL,
 )
 JINJA_SUPER_CALL_RE = re.compile(r"\{\{-?\s*super\(\)\s*-?\}\}")

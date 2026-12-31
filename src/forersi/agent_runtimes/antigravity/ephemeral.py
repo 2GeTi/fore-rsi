@@ -241,6 +241,7 @@ async def run_agy_ephemeral_subagent(
                 add_dir_args.extend(["--add-dir", str(directory)])
             cmd = [
                 str(executable),
+                "--no-server",
                 "--input-format",
                 "stream-json",
                 "--output-format",
@@ -280,6 +281,7 @@ async def run_agy_ephemeral_subagent(
             parsed, json_cid, error_detail = parse_agy_ephemeral_output(
                 stdout,
                 stderr=stderr,
+                returncode=code,
                 fallback_model=model,
                 hook_conversation_ids=tuple(session_ids),
             )
@@ -384,6 +386,7 @@ def parse_agy_ephemeral_output(
     stdout: str,
     *,
     stderr: str = "",
+    returncode: int = 0,
     fallback_model: str | None = None,
     hook_conversation_ids: Sequence[str] = (),
 ) -> tuple[EphemeralSubagentResult, str | None, str | None]:
@@ -391,7 +394,11 @@ def parse_agy_ephemeral_output(
     raw_text = stdout.strip()
     parsed: dict[str, object] | None = None
     stream_init_model: str | None = None
+    json_cid: str | None = None
     for loaded_line in iter_jsonl_dicts(raw_text):
+        if json_cid is None and isinstance(raw_line_cid := loaded_line.get("conversation_id"), str):
+            with suppress(ValueError):
+                json_cid = str(UUID(raw_line_cid.strip()))
         if (
             loaded_line.get("event") == "init"
             and isinstance(init_obj := loaded_line.get("init"), dict)
@@ -410,11 +417,16 @@ def parse_agy_ephemeral_output(
         if isinstance(loaded, dict):
             if loaded.get("event") == "result" and isinstance(loaded.get("result"), dict):
                 parsed = loaded["result"]
-            else:
+                if json_cid is None and isinstance(
+                    raw_outer_cid := loaded.get("conversation_id"), str
+                ):
+                    with suppress(ValueError):
+                        json_cid = str(UUID(raw_outer_cid.strip()))
+                break
+            if "event" not in loaded:
                 parsed = loaded
-            break
+                break
 
-    json_cid: str | None = None
     if parsed is not None and isinstance(raw_cid := parsed.get("conversation_id"), str):
         with suppress(ValueError):
             json_cid = str(UUID(raw_cid.strip()))
@@ -428,11 +440,16 @@ def parse_agy_ephemeral_output(
     )
 
     if parsed is None:
-        fallback_out = tp_text or (raw_text or stderr.strip())
+        fallback_out = tp_text or raw_text
+        missing_result_error = (
+            ((stderr or raw_text).strip()[-1200:] or f"exit status {returncode}")
+            if returncode != 0
+            else None
+        )
         return (
             EphemeralSubagentResult(
                 harness="agy",
-                model=tp_model or fallback_model,
+                model=tp_model or stream_init_model or fallback_model,
                 output=fallback_out,
                 input_tokens=tp_in,
                 cache_read_tokens=tp_cr,
@@ -442,12 +459,16 @@ def parse_agy_ephemeral_output(
                 is_priced=tp_is_priced,
             ),
             json_cid,
-            None,
+            missing_result_error,
         )
 
     status_str = str(parsed.get("status") or "").strip().upper()
     error_detail: str | None = None
-    if parsed.get("is_error") is True or status_str in {"ERROR", "FAILED"} or parsed.get("error"):
+    if (
+        parsed.get("is_error") is True
+        or (status_str and status_str != "SUCCESS")
+        or parsed.get("error")
+    ):
         error_detail = str(
             parsed.get("error") or parsed.get("response") or parsed.get("result") or raw_text
         ).strip()

@@ -110,7 +110,7 @@ _REL_MD = re.compile(
 )
 _NID_RE = re.compile(r"(?<![A-Za-z0-9_/.-])#(\d{1,4})(?![A-Za-z0-9_.-])")
 _SEAT_RE = re.compile(
-    r"(?:[a-z][a-z0-9_-]*/)?((?:explorer|experimenter|checker|watchdog|knowledge|coordinator|supervisor|maintainer)(?:-\d+){0,2})\b"
+    r"(?<![A-Za-z0-9_/-])(?:[a-z][a-z0-9_-]*+/)?((?:explorer|experimenter|checker|watchdog|knowledge|coordinator|supervisor|maintainer)(?:-\d+){0,2})\b"
 )
 _CLEAN_RE = re.compile(r"[（(]内部团队已接手[^）)]*[）)][:：]?|^(?:#{1,6}\s+|[-*]\s+|\d+[.)]\s+)+")
 _REL_H = frozenset({"Related Work", "相关工作与知识关联"})

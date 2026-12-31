@@ -22,5 +22,5 @@ Omit `--task` to give the survey scope in Coordinator chat. In structured YAML o
 
 `knowledge-1` mounts `general/research-and-learning` by default and rotates cleanly at the two-compaction 55% context watermark:
 
-1. `SURVEY_AND_SCREEN`: Pulls official tutorials, specifications, and full-text papers into `cache/literature/` alongside shallow-cloned repositories and failure-boundary issues in `cache/repos/`. Audits weak-baseline inflation and paper-versus-code discrepancies.
+1. `SURVEY_AND_SCREEN`: Pulls official tutorials, specifications, and full-text papers into session-scoped `runtime/research/literature/` alongside shallow-cloned repositories and failure-boundary issues in `runtime/research/repos/`. Audits weak-baseline inflation and paper-versus-code discrepancies.
 2. `AUTHOR_KNOWLEDGE`: Queries `search_knowledge` to merge, revise, retire, or author nine-section cards inside the private draft workspace, splitting directories past 30 to 50 cards into subtopics. Rebuilds recursive `index.md` files, verifies path and relative-link safety, and publishes atomically.

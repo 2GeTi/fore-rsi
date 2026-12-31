@@ -56,9 +56,11 @@ __all__ = [
 ]
 
 AGY_SUBAGENT_CREATED_RE = re.compile(
-    r'Created the following subagent:\s*\{.*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"',
+    r'Created the following subagent:\s*+\{[^{}]*?"conversationId"\s*+:\s*+"([0-9a-fA-F-]{36})"',
     re.DOTALL,
 )
+_AGY_SUBAGENT_MARKER = "Created the following subagent:"
+_UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 AGY_MESSAGE_SENT_RE = re.compile(r'Message sent to "([0-9a-fA-F-]{36})"')
 AGY_SYSTEM_SENDER_RE = re.compile(r"\bsender=([0-9a-fA-F-]{36})\b")
 AGY_SESSION_USAGE_CACHE: OrderedDict[tuple[object, ...], tuple[MemberUsage, ...]] = OrderedDict()
@@ -191,8 +193,8 @@ class AgySubagentCursor:
         entry_type = entry.get("type")
         content = entry.get("content")
         if entry_type == "GENERIC" and isinstance(content, str):
-            if "Created the following subagent:" in content:
-                for raw_cid in AGY_SUBAGENT_CREATED_RE.findall(content):
+            if _is_direct_subagent_creation_output(content):
+                for raw_cid in _extract_subagent_created_ids(content):
                     cid = raw_cid.lower()
                     self.session_spawned += 1
                     self.known_ids.add(cid)
@@ -471,14 +473,14 @@ def find_agy_transcript(
     now_mono = time.monotonic()
     with JSONL_CACHE_LOCK:
         cached = _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)
-        if cached is not None and (now_mono - cached[0]) < 10.0 and cached[1].is_file():
+        if cached is not None and (now_mono - cached[0]) < 120.0 and cached[1].is_file():
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
             return cached[1]
         if member_stem is None and resolved_agy is not None:
             stem_less = _AGY_TRANSCRIPT_PATH_CACHE.get((resolved_agy, None, conversation_id))
             if (
                 stem_less is not None
-                and (now_mono - stem_less[0]) < 10.0
+                and (now_mono - stem_less[0]) < 120.0
                 and stem_less[1].is_file()
             ):
                 return stem_less[1]
@@ -673,9 +675,50 @@ def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -
         and isinstance(content := parsed.get("content"), str)
         and _is_direct_subagent_creation_output(content)
     ):
-        ids = AGY_SUBAGENT_CREATED_RE.findall(content)
+        ids = _extract_subagent_created_ids(content)
         if ids:
             ledger.add_subagent_ids(ids)
+
+
+def _extract_subagent_created_ids(content: str) -> list[str]:
+    """Extract subagent UUIDs from `invoke_subagent` output in linear time."""
+    if _AGY_SUBAGENT_MARKER not in content or '"conversationId"' not in content:
+        return []
+    ids: list[str] = []
+    decoder = json.JSONDecoder()
+    pos = 0
+    marker_len = len(_AGY_SUBAGENT_MARKER)
+    total = len(content)
+    last_close_brace = content.rfind("}")
+    while True:
+        idx = content.find(_AGY_SUBAGENT_MARKER, pos)
+        if idx == -1:
+            break
+        cursor = idx + marker_len
+        while cursor < total and content[cursor].isspace():
+            cursor += 1
+        if cursor < total and content[cursor] == "{":
+            if cursor < last_close_brace:
+                try:
+                    parsed, end_pos = decoder.raw_decode(content, cursor)
+                except ValueError:
+                    pass
+                else:
+                    if isinstance(parsed, dict):
+                        raw_cid = parsed.get("conversationId")
+                        if isinstance(raw_cid, str) and _UUID_RE.fullmatch(raw_cid):
+                            ids.append(raw_cid)
+                    pos = end_pos
+                    continue
+            match = AGY_SUBAGENT_CREATED_RE.match(content, idx)
+            if match is not None:
+                ids.append(match.group(1))
+                pos = match.end()
+                continue
+            pos = cursor + 1
+        else:
+            pos = cursor
+    return ids
 
 
 def _is_direct_subagent_creation_output(content: str) -> bool:

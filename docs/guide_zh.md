@@ -333,7 +333,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 ### 多订阅账号按席位并发分流
 
-当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 会将并发席位分配到不同账号，并把租约记录在 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`。同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间固定在同一健康账号上，保护本地连续性与云端提示词缓存。
+当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 会将并发席位分配到不同账号，并把租约记录在 `<session>/runtime/harnesses/<harness>/account_profiles.json`。同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间固定在同一健康账号上，保护本地连续性与云端提示词缓存。
 
 单个账号触发 `429` 限流时，系统只冷却对应模型家族配额桶（如 Antigravity 的 Gemini Pro、Gemini Flash 与 Claude 独立冷却），并将受影响席位原地切到池内健康账号，保持原席位名与会话 ID 不变。若整个账号的 OAuth 凭证过期，该账号下跨模型家族的全部席位会一并切到健康备用账号，重新登录后恢复。
 

@@ -31,6 +31,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -169,9 +170,26 @@ class PublicationVerdict(BaseModel):
             "`exploration_map.md`: briefly summarize what the branch actually changed and how "
             "experiments progressed from firsthand on-disk evidence (full source modules, "
             "start-to-finish raw logs, per-slice/per-domain metrics, `#0` & parent deltas, and "
-            "any `runtime/eval/workers/` or `.private_eval/<session>/` checks), state plainly "
-            "whether the author's original plan expectation held up and why any discrepancy "
-            "occurred, and note any reusable assets worth carrying forward."
+            "aggregate holdout consistency), state plainly whether the author's original plan "
+            "expectation held up and why any discrepancy occurred, and note any reusable assets "
+            "worth carrying forward. Never leak raw hidden holdout items, answers, per-item logs, "
+            "or `.private_eval/` paths into `reason` (it is readable by Explorers)."
+        ),
+    )
+    falsified_landmark_labels: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional external landmark label(s) from `reference_landmarks.json` that this node's "
+            "verified evidence proved miscalibrated, impossible, or incomparable, so the host "
+            "marks them `falsified_by_checker=true`."
+        ),
+    )
+    recalibration_targets: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional ancestor node ID(s) (e.g. `['3', '7']`) whose earlier metrics appear "
+            "harness-bug-inflated based on this `fix bug` verification, waking `Watchdog` "
+            "immediately for recalibration."
         ),
     )
 
@@ -543,7 +561,8 @@ class CheckerAgent(BaseAgent):
             checker_results = item.results_for_viewer("checker")
             experiment_result_lines: list[str] = []
             for rec in checker_results:
-                parts: list[str] = [f"`[{rec.label}]`"]
+                label_tag = f"{rec.label} | early_stopped" if rec.early_stopped else rec.label
+                parts: list[str] = [f"`[{label_tag}]`"]
                 if rec.metrics:
                     parts.append(
                         "metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
@@ -733,7 +752,14 @@ class CheckerAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
-        by_id = {v.exploration_item_id.strip(): v for v in check.verdicts}
+        by_id: dict[str, PublicationVerdict] = {}
+        for verdict in check.verdicts:
+            normalized_id = verdict.exploration_item_id.strip().lstrip("#")
+            if normalized_id in by_id:
+                raise ToolError(
+                    f"`verdicts` contains duplicate entry for candidate ID `#{normalized_id}`."
+                )
+            by_id[normalized_id] = verdict
         expected_ids = set(active_req.specs)
         if set(by_id) != expected_ids:
             raise ToolError(
@@ -745,6 +771,16 @@ class CheckerAgent(BaseAgent):
         normalized_verdicts: list[PublicationVerdict] = []
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
+            for field_name, text_val in (
+                ("feedback", verdict.feedback),
+                ("reason", verdict.reason),
+            ):
+                lowered_text = text_val.lower()
+                if ".private_eval" in lowered_text or "runtime/private_eval" in lowered_text:
+                    raise ToolError(
+                        f"Candidate #{cid} `{field_name}` must not reference `.private_eval` or "
+                        "private holdout paths (both `feedback` and `reason` are visible to Explorers)."
+                    )
             if spec.is_baseline and verdict.outcome in ("reference", "retire"):
                 raise ToolError(
                     "Baseline #0 cannot settle as 'reference' or 'retire'; use outcome='mature' "
@@ -775,7 +811,8 @@ class CheckerAgent(BaseAgent):
                 and active_req.conclusion_validator is not None
             ):
                 try:
-                    active_req.conclusion_validator(
+                    await asyncio.to_thread(
+                        active_req.conclusion_validator,
                         item,
                         verdict.outcome,
                         verdict.reason,
@@ -898,8 +935,11 @@ def is_verified_zero_code_diff_candidate(
                     ["git", "-C", str(ws_path), "rev-list", "--count", "HEAD"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5.0,
                     check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
                 )
                 if rev_cnt.returncode == 0 and rev_cnt.stdout.strip() == "1":
                     git_deltas = collect_git_ref_file_deltas(ws_path, diff_ref="HEAD")
@@ -1118,7 +1158,11 @@ def _build_candidate_structural_ledger(
             latest_by_label: dict[str, dict[str, float]] = {}
             for orec in other.results_for_viewer("checker"):
                 olbl = orec.label.strip().lower()
-                if not olbl or orec.early_stopped or (orec.checks and not all(orec.checks.values())):
+                if (
+                    not olbl
+                    or orec.early_stopped
+                    or (orec.checks and not all(orec.checks.values()))
+                ):
                     continue
                 latest_by_label[olbl] = {mk: float(mv) for mk, mv in orec.metrics.items()}
             for olbl, metrics_map in latest_by_label.items():
@@ -1165,6 +1209,10 @@ def persist_checker_verdict(
             "feedback": verdict.feedback,
             "reason": verdict.reason,
         }
+        if verdict.falsified_landmark_labels:
+            row["falsified_landmark_labels"] = list(verdict.falsified_landmark_labels)
+        if verdict.recalibration_targets:
+            row["recalibration_targets"] = list(verdict.recalibration_targets)
         if submission_token.strip():
             row["submission_token"] = submission_token.strip()
         if stop_confirmation is not None:
@@ -1191,6 +1239,8 @@ def find_persisted_checker_verdict(
         if str(row.get("submission_token") or "").strip() != cleaned_token:
             continue
         with suppress(ValidationError, TypeError, ValueError):
+            raw_falsified = row.get("falsified_landmark_labels")
+            raw_recal = row.get("recalibration_targets")
             verdict = PublicationVerdict.model_validate(
                 {
                     "exploration_item_id": exploration_id,
@@ -1198,6 +1248,12 @@ def find_persisted_checker_verdict(
                     "outcome": row.get("outcome"),
                     "feedback": row.get("feedback"),
                     "reason": row.get("reason"),
+                    "falsified_landmark_labels": (
+                        list(raw_falsified) if isinstance(raw_falsified, list) else []
+                    ),
+                    "recalibration_targets": (
+                        list(raw_recal) if isinstance(raw_recal, list) else []
+                    ),
                 }
             )
             raw_stop = row.get("stop_confirmation")

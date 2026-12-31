@@ -117,6 +117,7 @@ from .checkpoint import (
 )
 from .experimenter_driver import (
     ExperimenterDriver,
+    _is_diagnostic_or_early_stop_label,
     cleanup_eval_workers_on_stop,
     clear_eval_cleanup_marker,
 )
@@ -249,13 +250,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.subflow_tasks.create_task(self.watch_stop_requests())
         self.subflow_tasks.create_task(self.watch_resume_requests())
         self.subflow_tasks.create_task(self.publish_task_reports())
+        needs_reparse = bool(self.subworkflow_reparse_task)
         if self.is_resident_coordinator_enabled():
             receive_task_worker = (
                 self.subflow_tasks.create_task(coordinator.receive_task())
-                if self.subworkflow_reparse_task
+                if needs_reparse
                 else None
             )
-            if not self.subworkflow_reparse_task:
+            if not needs_reparse:
                 self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
         else:
             receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
@@ -266,7 +268,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             not self.standby
             and not needs_operator_update
             and (
-                (self.task.current_task is not None and not self.subworkflow_reparse_task)
+                (self.task.current_task is not None and not needs_reparse)
                 or self.config.task is not None
             )
         ):
@@ -278,7 +280,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
 
-        if self.subworkflow_reparse_task and receive_task_worker is not None:
+        if needs_reparse and receive_task_worker is not None:
             stop_task = asyncio.create_task(self.stop_requested.wait())
             try:
                 await asyncio.wait(
@@ -674,8 +676,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Return the operator-authorized maximum concurrent `Experimenter` count."""
         if not self.has_team_experimenter():
             return 0
-        raw_cap = self.agent_scheduler.max_concurrent_role(ExperimenterAgent)
-        return 1 if raw_cap == "unlimited" else max(1, int(raw_cap))
+        raw_cap = self.agent_scheduler.max_role_slots(ExperimenterAgent)
+        return 1 if raw_cap is None else max(1, int(raw_cap))
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
         """Resolve active synthesis concurrency, merge spacing, impasse-restudy, and knowledge thresholds."""
@@ -1113,17 +1115,30 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 continue
             best_val = entry.get("best_value")
             best_src = entry.get("best_source")
-            if best_val is None:
-                best_val = entry.get("best_reference_value")
-                best_src = entry.get("best_reference_source")
+            best_is_reference = False
             if best_val is None:
                 base_v = entry.get("baseline_value")
-                if base_v is None:
-                    continue
-                best_val = base_v
-                best_src = f"#{BASELINE_ID}"
+                if base_v is not None:
+                    best_val = base_v
+                    best_src = entry.get("baseline_source") or f"#{BASELINE_ID}"
+                    best_is_reference = "(reference)" in str(best_src)
+                else:
+                    ref_v = entry.get("best_reference_value")
+                    if ref_v is None:
+                        continue
+                    best_val = ref_v
+                    raw_ref_src = entry.get("best_reference_source")
+                    ref_id = (
+                        str(raw_ref_src).strip().lstrip("#")
+                        if raw_ref_src is not None
+                        else BASELINE_ID
+                    )
+                    best_src = f"#{ref_id} (reference only)"
+                    best_is_reference = True
             best_item_id = (
-                str(best_src).strip().lstrip("#") if best_src is not None else BASELINE_ID
+                str(best_src).strip().lstrip("#").split()[0]
+                if best_src is not None
+                else BASELINE_ID
             )
             condition = str(entry.get("condition") or "")
             metric = str(entry.get("metric") or "")
@@ -1136,7 +1151,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "baseline_settled": bool(entry.get("baseline_settled")),
                 "best_value": best_val,
                 "best_item_id": best_item_id,
+                "best_source": str(best_src) if best_src is not None else f"#{best_item_id}",
+                "best_is_reference": best_is_reference,
             }
+            if entry.get("best_reference_value") is not None:
+                row["best_reference_value"] = entry.get("best_reference_value")
+                row["best_reference_source"] = entry.get("best_reference_source")
             if raw_landmarks := entry.get("landmarks"):
                 row["landmarks"] = raw_landmarks
             if strongest_floor := entry.get("strongest_floor"):
@@ -1175,20 +1195,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ranked.append(((tier, advanced_rank, idx), row))
 
         if max_inline_series > 0 and len(ranked) > max_inline_series:
-            tier0_n = sum(1 for (t, _, _), _ in ranked if t == 0)
-            keep_n = max(max_inline_series, tier0_n)
-            if len(ranked) > keep_n:
-                selected = sorted(ranked, key=lambda r: r[0])[:keep_n]
-                selected.sort(key=lambda r: r[0][2])
-                catalog = [r for _, r in selected]
-                catalog.append(
-                    {
-                        "omitted_diagnostic_series": len(ranked) - len(selected),
-                        "exploration_map_path": str(self.exploration_map_path),
-                    }
-                )
-                catalog.extend(unmatched_rows)
-                return catalog
+            selected = sorted(ranked, key=lambda r: r[0])[:max_inline_series]
+            selected.sort(key=lambda r: r[0][2])
+            catalog = [r for _, r in selected]
+            catalog.append(
+                {
+                    "omitted_diagnostic_series": len(ranked) - len(selected),
+                    "exploration_map_path": str(self.exploration_map_path),
+                }
+            )
+            catalog.extend(unmatched_rows)
+            return catalog
         return [r for _, r in ranked] + unmatched_rows
 
     def active_workflow_source(self) -> str:
@@ -1425,36 +1442,52 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         followup_directions: Sequence[str] = (),
     ) -> dict[str, object]:
         """Execute `TaskStop` on `approved=True`, or resume slots on `False`."""
-        cid = self.checkpoint.pending_closeout_candidate_id
+        pending_cid = self.checkpoint.pending_closeout_candidate_id
+        verified_cid = (
+            getattr(self.coordinator, "active_closeout_candidate_id", None)
+            if self.coordinator is not None
+            else None
+        )
+        cid = verified_cid or pending_cid
         stop_cond = self.checkpoint.pending_stop_condition
         prior_evidence = (self.checkpoint.pending_stop_evidence or "").strip()
 
         if approved:
-            self.checkpoint.pending_closeout_candidate_id = None
-            self.checkpoint.pending_stop_condition = None
-            self.checkpoint.pending_stop_evidence = None
             await self.knowledge_live_sidecar.flush_tail_before_closeout()
             if self.task.recorded_stop is None:
                 rev = self.task.current_task
+                matches_pending = (
+                    verified_cid is None or pending_cid is None or pending_cid == verified_cid
+                )
                 merged_evidence = (
                     f"{prior_evidence}\nCoordinator closeout verification: {summary}".strip()
-                    if prior_evidence
+                    if (matches_pending and prior_evidence)
                     else summary
                 )
                 self.task.record_stop(
                     TaskStop(
                         cause="condition",
-                        reason=stop_cond or "Coordinator verified final closeout",
+                        reason=(
+                            (stop_cond if matches_pending else None)
+                            or "Coordinator verified final closeout"
+                        ),
                         revision_number=rev.revision_number if rev is not None else 1,
                         evidence=merged_evidence,
                     )
                 )
+            self.checkpoint.pending_closeout_candidate_id = None
+            self.checkpoint.pending_stop_condition = None
+            self.checkpoint.pending_stop_evidence = None
             self.save_checkpoint()
             return {"approved": True, "candidate_id": cid, "summary": summary}
 
-        self.checkpoint.pending_closeout_candidate_id = None
-        self.checkpoint.pending_stop_condition = None
-        self.checkpoint.pending_stop_evidence = None
+        preserve_newer_pending = (
+            verified_cid is not None and pending_cid is not None and pending_cid != verified_cid
+        )
+        if not preserve_newer_pending:
+            self.checkpoint.pending_closeout_candidate_id = None
+            self.checkpoint.pending_stop_condition = None
+            self.checkpoint.pending_stop_evidence = None
         cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()] or [summary]
         self.enqueue_coordinator_followup_directions(cleaned_dirs, source_summary=summary)
         record_operator_intent(
@@ -1528,10 +1561,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         recovered = await super().reconcile_live_quota_recovery()
         if not recovered or self.shutting_down:
             return recovered
-        if self.checker_sidecar.subworkflow is not None:
-            await self.checker_sidecar.subworkflow.agent_scheduler.sync_exhaustion_from(
-                self.agent_scheduler
-            )
+        if (checker_sub := self.checker_sidecar.subworkflow) is not None:
+            await checker_sub.agent_scheduler.sync_exhaustion_from(self.agent_scheduler)
+            if hasattr(checker_sub, "notify_checker_pool_waiters"):
+                await checker_sub.notify_checker_pool_waiters()
         if self.knowledge_live_sidecar.subworkflow is not None:
             await self.knowledge_live_sidecar.subworkflow.agent_scheduler.sync_exhaustion_from(
                 self.agent_scheduler
@@ -1900,12 +1933,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             # BEFORE removing from the experiment queue or signaling `item_events[active_eid]` so a
             # woken `AWAIT_EXPERIMENT` slot can never allocate and immediately retire `#N+1`.
             async with self.explorers._slot_lock(slot.slot_index):
-                if slot.state == ExplorerStep.BLIND_CHECK:
-                    return False
-                if (
-                    slot.state == ExplorerStep.AWAIT_EXPERIMENT
-                    and slot.active_item_id == BASELINE_ID
-                ):
+                if slot.state in (ExplorerStep.BLIND_CHECK, ExplorerStep.AWAIT_EXPERIMENT):
                     return False
 
                 slot_short_name = (
@@ -1949,7 +1977,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             else:
                                 reset_ws = item.code_workspace_path
 
-                if slot.state == ExplorerStep.BLIND_CHECK:
+                if slot.state in (ExplorerStep.BLIND_CHECK, ExplorerStep.AWAIT_EXPERIMENT):
                     return False
 
                 if effective_preserve:
@@ -2145,15 +2173,84 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         reason: str,
     ) -> dict[str, object]:
         """Apply verified measurement invalidation, `mature` demotion, or quota repair."""
-        for raw_id in invalidate_node_ids:
-            eid = raw_id.strip().lstrip("#")
-            if eid and eid != BASELINE_ID:
-                self.experiments.remove_from_queue(eid)
         invalidated, demoted = self._apply_watchdog_pool_mutations(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             reason=reason,
         )
+        affected_ids = {
+            raw_id.strip().lstrip("#")
+            for raw_id in (*invalidate_node_ids, *demote_mature_node_ids)
+            if raw_id.strip().lstrip("#") and raw_id.strip().lstrip("#") != BASELINE_ID
+        }
+        for eid in affected_ids:
+            self.experiments.remove_from_queue(eid)
+        if invalidated:
+            inv_set = set(invalidated)
+            for slot in tuple(self.explorers.slots):
+                if slot.active_item_id not in inv_set:
+                    continue
+                async with self.explorers._slot_lock(slot.slot_index):
+                    old_eid = slot.active_item_id
+                    if old_eid not in inv_set:
+                        continue
+                    slot_task = self.explorers._slot_tasks.get(slot.slot_index)
+                    slot_task_running = slot_task is not None and not slot_task.done()
+                    notice = f"Watchdog invalidated node #{old_eid}: {reason}"
+                    if slot_task_running and slot.state == ExplorerStep.BLIND_CHECK:
+                        continue
+                    if slot_task_running and slot.state == ExplorerStep.AWAIT_EXPERIMENT:
+                        slot.feedback = notice
+                        slot.kick_reset_target = self.explorers.default_reset_origin()
+                        continue
+                    live_agent = slot.agent
+                    mid_turn = live_agent is not None and (
+                        live_agent.foreground_turn_lock.locked()
+                        or live_agent.agent_runtime.turn_active
+                    )
+                    if slot_task_running and mid_turn and live_agent is not None:
+                        slot.kick_preserve_node = False
+                        slot.kick_reset_target = self.explorers.default_reset_origin()
+                        clean_goal = notice.replace("```", "")
+                        briefing = Turn1Briefing(
+                            kind="boundary",
+                            clarified_stage_goal=clean_goal,
+                            verified_code_and_env_facts=(
+                                VerifiedFact(
+                                    source=str(self.exploration_map_path),
+                                    fact=f"Node #{old_eid} was invalidated and retired by Watchdog ({reason}).",
+                                ),
+                            ),
+                            invariants_and_acceptance=(
+                                "Start fresh from SELECT_DIRECTION using verified frontier parents.",
+                            ),
+                        )
+                        await live_agent.kick_and_respawn(
+                            KickDirective(
+                                reason=notice,
+                                sender="watchdogs/watchdog",
+                                briefing=briefing,
+                            )
+                        )
+                        continue
+                    if (
+                        slot_task_running
+                        and live_agent is not None
+                        and live_agent.state in (AgentState.RUNNING, AgentState.QUEUED)
+                    ):
+                        slot.feedback = notice
+                        await self.deliver_agent_notice(
+                            live_agent,
+                            notice,
+                            sender="watchdogs/watchdog",
+                            steer=True,
+                        )
+                        continue
+                    slot.active_item_id = None
+                    slot.pending_check = None
+                    slot.experiment_return_step = None
+                    slot.feedback = notice
+                    slot.state = self.explorers.default_reset_origin()
         updated_quotas = await self.apply_watchdog_role_quotas(
             role_quotas,
             required_role_names=self.required_team_role_names,
@@ -2287,6 +2384,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if outcome not in ("mature", "reference"):
             return
         if outcome == "mature":
+            if not item.direction_committed:
+                raise WorkflowValidationError(
+                    f"Cannot promote pre-commit node `#{item.exploration_id}` to `mature`; "
+                    "pre-commit nodes can only settle as `reference` or `retire`."
+                )
             if item.drifted_during_measurement() or (
                 item.verified_workspace_fingerprint
                 and item.submitted_workspace_fingerprint
@@ -2299,26 +2401,51 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
                     "checkout first."
                 )
+            has_results = bool(item.experiment_results)
+            has_measurements = bool(item.measurements)
+            if self.has_team_experimenter() and not (
+                has_results or has_measurements or item.experiment_result == "succeeded"
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` to `mature` without settled "
+                    "measurements or objective experiment results from `Experimenter`."
+                )
+            if has_measurements and not any(
+                m.status != "failed" and m.value is not None for m in item.measurements
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` to `mature` when recorded "
+                    "measurements contain only failed or empty values."
+                )
+            if has_results:
+                if all(
+                    rec.early_stopped or any(v is False for v in rec.checks.values())
+                    for rec in item.experiment_results
+                ):
+                    raise WorkflowValidationError(
+                        f"Cannot promote `#{item.exploration_id}` to `mature` when every submitted "
+                        "experiment result is `early_stopped` or has failing checks."
+                    )
+                latest_by_canonical_label: dict[str, Any] = {}
+                for rec in item.experiment_results:
+                    if not _is_diagnostic_or_early_stop_label(rec.label):
+                        latest_by_canonical_label[rec.label] = rec
+                failed_canonical = [
+                    label
+                    for label, rec in latest_by_canonical_label.items()
+                    if rec.early_stopped or any(v is False for v in rec.checks.values())
+                ]
+                if failed_canonical:
+                    labels_text = ", ".join(f"`{lbl}`" for lbl in failed_canonical)
+                    raise WorkflowValidationError(
+                        f"Cannot promote `#{item.exploration_id}` to `mature` because the latest "
+                        f"canonical experiment result for {labels_text} was `early_stopped` or "
+                        "had failing checks."
+                    )
             if (
                 self.has_team_experimenter()
-                and (
-                    item.prior_retry_evaluations
-                    or item.prior_stage_evaluations
-                    or item.experiment_result is not None
-                    or item.measurements
-                    or item.experiment_results
-                )
-                and not (
-                    (
-                        item.measurements
-                        or item.experiment_results
-                        or item.experiment_result == "succeeded"
-                    )
-                    and (
-                        not item.code_workspace_path
-                        or item.verified_workspace_fingerprint is not None
-                    )
-                )
+                and item.code_workspace_path
+                and item.verified_workspace_fingerprint is None
             ):
                 raise WorkflowValidationError(
                     f"Cannot promote `#{item.exploration_id}` to `mature` without settled measurements "
@@ -2394,6 +2521,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "exploration_map_path": self.exploration_map_path,
             "pool_directory": self.exploration_pool.directory.resolve(),
             "shared_cache": self.shared_cache,
+            "research_dir": self.research_directory,
+            "research_repos_dir": self.research_repos_dir,
+            "research_literature_dir": self.research_literature_dir,
             "operator_intent_path": self.operator_intent_path,
             "operator_intent_exists": self.operator_intent_path.is_file(),
             "target_profile_path": self.target_profile_path,

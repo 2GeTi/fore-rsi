@@ -21,10 +21,11 @@ def contains_cjk(text: str) -> bool:
     """Return whether `text` contains any CJK Unified Ideograph character."""
     return any("\u4e00" <= char <= "\u9fff" for char in text)
 
+
 CODE_SPAN_OR_FENCE_RE = re.compile(r"(````[\s\S]*?````|```[\s\S]*?```|`[^`\n]+`)")
-LATEX_DISPLAY_DOLLAR_RE = re.compile(r"\$\$([\s\S]+?)\$\$")
-LATEX_DISPLAY_BRACKET_RE = re.compile(r"\\\[([\s\S]+?)\\\]")
-LATEX_INLINE_PAREN_RE = re.compile(r"\\\(([^\n]+?)\\\)")
+LATEX_DISPLAY_DOLLAR_RE = re.compile(r"\$\$((?:[^$]++|\$(?!\$))++)\$\$")
+LATEX_DISPLAY_BRACKET_RE = re.compile(r"\\\[((?:[^\\]++|\\(?!\[|\]))++)\\\]")
+LATEX_INLINE_PAREN_RE = re.compile(r"\\\(((?:[^\\\n]++|\\(?!\(|\)))++)\\\)")
 LATEX_INLINE_DOLLAR_RE = re.compile(
     r"(?<!\\)(?<!\$)\$(?!\$)(?!\s)([^\n$]{1,180}?)(?<!\s)(?<!\\)\$(?![0-9$])"
 )

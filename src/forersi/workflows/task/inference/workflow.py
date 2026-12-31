@@ -62,11 +62,16 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
 
     @property
     def inference_cache_directory(self) -> Path:
-        """Return the persistent per-workflow inference compiler cache directory."""
+        """Return the persistent per-workflow inference compiler and weight cache directory."""
         return self.shared_cache.workflow_dir(self.workflow_name).resolve()
 
+    @property
+    def inference_captures_directory(self) -> Path:
+        """Return the session-scoped directory for 1-device sublayer captures."""
+        return (self.runtime_directory / "captures").resolve()
+
     def extra_prompt_context(self) -> dict[str, object]:
-        """Expose session `target_profile.md` and persistent inference compiler cache paths."""
+        """Expose session `target_profile.md`, captures, and persistent inference cache paths."""
         snap_inf = next(
             (
                 kb.directory
@@ -78,5 +83,6 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
         return {
             **super().extra_prompt_context(),
             "inference_cache_dir": self.inference_cache_directory,
+            "inference_captures_dir": self.inference_captures_directory,
             "inference_kb_dir": snap_inf,
         }

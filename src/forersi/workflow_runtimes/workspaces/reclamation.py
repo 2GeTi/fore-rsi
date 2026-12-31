@@ -38,6 +38,7 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     list_git_node_snapshot_refs,
     load_snapshot_cache,
     materialize_snapshot_ref_readonly,
+    node_snapshot_ref_name,
     provision_workspace_from_git_ref,
     read_session_snapshot_namespace,
     repair_settled_workspaces_git_metadata,
@@ -141,6 +142,7 @@ def inspect_workspace_disk_waterline(
         low_threshold_gib=effective_low,
         critical_threshold_gib=effective_critical,
     )
+
 
 _RECLAIM_WORKSPACES_GUARD = threading.Lock()
 _RECLAIM_WORKSPACES_LOCKS: dict[str, threading.Lock] = {}
@@ -616,16 +618,42 @@ def reclaim_retired_workspaces(
                     LOW_DISK_MATURE_WORKSPACE_RETENTION,
                 )
 
-        repair_settled_workspaces_git_metadata(items)
         existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
         session_namespace_read = read_session_snapshot_namespace(pool)
         existing_refs_by_common: dict[Path, dict[str, str]] = {}
+        already_snapshotted_ids: set[str] = set()
         if session_namespace_read is not None:
             for common_dir in dict.fromkeys(git_common_by_id.values()):
-                existing_refs_by_common[common_dir] = list_git_node_snapshot_refs(
+                refs_map = list_git_node_snapshot_refs(
                     common_dir,
                     namespace=session_namespace_read,
                 )
+                existing_refs_by_common[common_dir] = refs_map
+                already_snapshotted_ids.update(refs_map)
+
+        # Never re-attach `.git` metadata to a settled checkout that already has an immutable
+        # `node-<id>` snapshot ref: a missing `.git` on an already-snapshotted checkout indicates
+        # a partially deleted tree that must never be re-snapshotted over its immutable ref.
+        repair_candidates = [
+            item
+            for item in items
+            if not (
+                item.exploration_id in already_snapshotted_ids
+                and item.exploration_id in existing_checkout_by_id
+                and not (existing_checkout_by_id[item.exploration_id] / ".git").exists()
+            )
+        ]
+        if repair_settled_workspaces_git_metadata(repair_candidates) > 0:
+            existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
+            if session_namespace_read is not None:
+                for common_dir in dict.fromkeys(git_common_by_id.values()):
+                    if common_dir not in existing_refs_by_common:
+                        refs_map = list_git_node_snapshot_refs(
+                            common_dir,
+                            namespace=session_namespace_read,
+                        )
+                        existing_refs_by_common[common_dir] = refs_map
+                        already_snapshotted_ids.update(refs_map)
 
         items_by_id = {
             item.exploration_id: item for item in items if item.exploration_id is not None
@@ -680,18 +708,50 @@ def reclaim_retired_workspaces(
             workspaces_root=workspaces_root,
             mature_protected_ids=mature_protected_ids,
             retired_protected_ids=retired_protected_ids,
+            already_snapshotted_ids=already_snapshotted_ids,
         )
 
         # Phase 1: Incrementally snapshot Git-backed settled nodes & sync external portable bundles.
+        # Existing immutable `node-<id>` snapshot refs are verified and preserved intact so a
+        # partially-deleted or drifted checkout can never overwrite an already-committed snapshot.
         session_namespace: str | None = None
         committed_snapshots: dict[str, tuple[Path, str, str, str | None, str | None]] = {}
         failed_bundle_common_dirs: set[Path] = set()
         cache_dirty = False
+        if session_namespace_read is not None:
+            for item in items:
+                item_id = item.exploration_id
+                if (
+                    item_id is None
+                    or item.cleanup_pending
+                    or item.status not in ("mature", "reference", "retired", "rejected")
+                    or item_id not in already_snapshotted_ids
+                ):
+                    continue
+                for common_dir, refs_map in existing_refs_by_common.items():
+                    existing_sha = refs_map.get(item_id)
+                    if existing_sha is None:
+                        continue
+                    with suppress(ValueError):
+                        node_ref = node_snapshot_ref_name(item_id, namespace=session_namespace_read)
+                        if resolve_git_ref_commit(common_dir, node_ref) == existing_sha:
+                            committed_snapshots[item_id] = (
+                                common_dir,
+                                node_ref,
+                                existing_sha,
+                                None,
+                                None,
+                            )
+                            break
+
         if durable_git_common_by_id and has_non_baseline_git_worktrees:
             session_namespace = ensure_session_snapshot_namespace(pool)
-            committed_snapshots, snap_dirty = snapshot_git_lineage_nodes(
+            unsnapshotted_items = [
+                item for item in items if item.exploration_id not in committed_snapshots
+            ]
+            newly_committed, snap_dirty = snapshot_git_lineage_nodes(
                 session_root,
-                items,
+                unsnapshotted_items,
                 items_by_id=items_by_id,
                 existing_checkout_by_id=existing_checkout_by_id,
                 durable_git_common_by_id=durable_git_common_by_id,
@@ -699,6 +759,7 @@ def reclaim_retired_workspaces(
                 session_namespace=session_namespace,
                 cache=cache,
             )
+            committed_snapshots = {**committed_snapshots, **newly_committed}
             external_common_dirs = {
                 common_dir
                 for common_dir in durable_git_common_by_id.values()
@@ -748,8 +809,16 @@ def reclaim_retired_workspaces(
                 low_disk_free_gib=low_disk_free_gib,
                 critical_disk_free_gib=critical_disk_free_gib,
             )
-            after_gib = after_waterline.free_gib if after_waterline is not None else initial_waterline.free_gib
-            after_sev = after_waterline.severity if after_waterline is not None else initial_waterline.severity
+            after_gib = (
+                after_waterline.free_gib
+                if after_waterline is not None
+                else initial_waterline.free_gib
+            )
+            after_sev = (
+                after_waterline.severity
+                if after_waterline is not None
+                else initial_waterline.severity
+            )
             logger.warning(
                 "Low-disk CoW workspace reclamation ({} -> {}, {:.2f} -> {:.2f} GiB free on {}): "
                 "reclaimed {} checkout(s) (effective mature retention={}).",
@@ -927,8 +996,6 @@ def has_pending_reclamation_or_snapshot_work(
     if not has_non_baseline_git_worktrees:
         return False
 
-    raw_nodes = cache.get("nodes")
-    cached_nodes: Mapping[str, Any] = raw_nodes if isinstance(raw_nodes, Mapping) else {}
     for item in items:
         item_id = item.exploration_id
         if (
@@ -943,17 +1010,7 @@ def has_pending_reclamation_or_snapshot_work(
         resolved = existing_checkout_by_id[item_id]
         existing_ref_sha = existing_refs_by_common.get(common_dir, {}).get(item_id)
         if existing_ref_sha is not None:
-            cached_entry = cached_nodes.get(item_id)
-            if (
-                isinstance(cached_entry, Mapping)
-                and cached_entry.get("commit_sha") == existing_ref_sha
-                and cached_entry.get("common_dir") == str(common_dir)
-                and (
-                    item.verified_workspace_fingerprint is None
-                    or cached_entry.get("fingerprint") == item.verified_workspace_fingerprint
-                )
-            ):
-                continue
+            continue
         if not has_nested_git_marker(resolved) and not is_cached_skipped_node(
             item_id, resolved, common_dir, cache
         ):
@@ -998,6 +1055,7 @@ def build_reclaim_targets(
     workspaces_root: Path,
     mature_protected_ids: set[str],
     retired_protected_ids: set[str],
+    already_snapshotted_ids: Collection[str] = (),
 ) -> tuple[
     list[tuple[ExplorationItem, Path, bool, tuple[ExplorationItem, ...]]],
     set[str],
@@ -1019,7 +1077,7 @@ def build_reclaim_targets(
         if (item.status in ("retired", "rejected") and item_id not in retired_protected_ids) or (
             item.status == "mature"
             and item_id not in mature_protected_ids
-            and item_id in git_common_by_id
+            and (item_id in git_common_by_id or item_id in already_snapshotted_ids)
         ):
             candidate_reclaim_ids.add(item_id)
 
@@ -1190,8 +1248,7 @@ def execute_reclaim_targets(
                         continue
                     if (resolved / ".git").is_file():
                         pruned_common_dirs.add(common_dir)
-                    remove_directory_tree(resolved, ignore_errors=True)
-                    if not resolved.exists():
+                    if _atomically_reclaim_directory(resolved):
                         reclaimed.append(item_id)
                         removed_ids.update(group_ids)
                 continue
@@ -1261,8 +1318,7 @@ def execute_reclaim_targets(
                 target_common = resolve_git_common_dir(resolved)
                 if target_common is not None:
                     pruned_common_dirs.add(target_common)
-            remove_directory_tree(resolved, ignore_errors=True)
-            if not resolved.exists():
+            if _atomically_reclaim_directory(resolved):
                 reclaimed.append(item_id)
                 removed_ids.update(group_ids)
 
@@ -1430,8 +1486,22 @@ def claim_checkout_for_reclamation(target: Path) -> Generator[bool]:
                 _RECLAIMING_CHECKOUT_PATHS.discard(resolved)
 
 
+def _atomically_reclaim_directory(resolved: Path) -> bool:
+    """Move `resolved` aside to a hidden `.reclaim-trash-*` sibling before `rmtree` to prevent half-deleted checkouts."""
+    if not resolved.exists():
+        return True
+    trash_path = resolved.with_name(f".{resolved.name}.reclaim-trash-{uuid4().hex[:8]}")
+    try:
+        replace_path(resolved, trash_path)
+    except OSError as error:
+        logger.debug("Deferring reclamation of {} (atomic move-aside failed: {})", resolved, error)
+        return False
+    remove_directory_tree(trash_path, ignore_errors=True)
+    return not resolved.exists()
+
+
 def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:
-    """Remove crashed `.switch-backup-*`, `.switch-admin-*`, or unowned `.select-slot-*` dirs."""
+    """Remove crashed `.switch-backup-*`, `.switch-admin-*`, `.reclaim-trash-*`, or unowned `.select-slot-*` dirs."""
     affected_common_dirs: set[Path] = set()
     with suppress(OSError), os.scandir(workspaces_root) as entries:
         for entry in entries:
@@ -1439,6 +1509,7 @@ def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:
             if not name.startswith(".") or (
                 ".switch-backup-" not in name
                 and ".switch-admin-" not in name
+                and ".reclaim-trash-" not in name
                 and not name.startswith(".select-slot-")
             ):
                 continue

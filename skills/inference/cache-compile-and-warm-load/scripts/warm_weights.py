@@ -27,6 +27,7 @@ import glob
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -193,7 +194,8 @@ def manage_sglang_daemon(
     """Start, reuse, inspect, or stop SGLang's zero-copy IPC `weight_cache.daemon`."""
     state_dir = state_dir.resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
-    meta_file = state_dir / "sglang_weight_cache.json"
+    host = _host_token()
+    meta_file = state_dir / f"sglang_weight_cache_{host}_gpu{base_gpu_id}.json"
 
     if action == "stop":
         return stop_tracked_daemons(meta_file)
@@ -226,7 +228,7 @@ def manage_sglang_daemon(
 
     stop_tracked_daemons(meta_file)
 
-    sock_prefix = str(state_dir / f"sgl_wc_{signature}")
+    sock_prefix = str(state_dir / f"sgl_wc_{host}_gpu{base_gpu_id}_{signature}")
     sock_tpl = f"{sock_prefix}_{{device_uuid}}.sock"
     ready_tpl = f"{sock_prefix}_{{device_uuid}}.ready"
     for stale in glob.glob(f"{sock_prefix}_*"):
@@ -265,7 +267,7 @@ def manage_sglang_daemon(
 
     for group_idx in range(groups):
         group_gpu = base_gpu_id + group_idx * gpus_per_group
-        log_fp = state_dir / f"sglang_wc_group{group_idx}.log"
+        log_fp = state_dir / f"sglang_wc_{host}_gpu{base_gpu_id}_group{group_idx}.log"
         with log_fp.open("wb") as log_handle:
             proc = subprocess.Popen(
                 [
@@ -292,6 +294,8 @@ def manage_sglang_daemon(
         if len(glob.glob(f"{sock_prefix}_*.ready")) >= expected_ranks:
             record = {
                 "engine": "sglang",
+                "host": host,
+                "base_gpu_id": base_gpu_id,
                 "signature": signature,
                 "pids": pids,
                 "socket_prefix": sock_prefix,
@@ -315,7 +319,10 @@ def manage_sglang_daemon(
         Path(stale).unlink(missing_ok=True)
     return {
         "ok": False,
-        "error": f"sglang.srt.weight_cache.daemon failed or timed out; inspect {state_dir}/sglang_wc_group*.log",
+        "error": (
+            f"sglang.srt.weight_cache.daemon failed or timed out; inspect "
+            f"{state_dir}/sglang_wc_{host}_gpu{base_gpu_id}_group*.log"
+        ),
     }
 
 
@@ -329,6 +336,7 @@ def manage_vllm_daemon(
     pp_size: int = 1,
     dtype: str = "auto",
     quantization: str = "",
+    base_gpu_id: int = 0,
     extra_args: list[str] | None = None,
     ready_wait_seconds: float = 15.0,
     idle_ttl_seconds: float = 3600.0,
@@ -336,7 +344,8 @@ def manage_vllm_daemon(
     """Start, reuse, inspect, or stop `vllm preload` daemons for `--load-format ipc_cache`."""
     state_dir = state_dir.resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
-    meta_file = state_dir / "vllm_weight_cache.json"
+    host = _host_token()
+    meta_file = state_dir / f"vllm_weight_cache_{host}_gpu{base_gpu_id}.json"
 
     if action == "stop":
         return stop_tracked_daemons(meta_file)
@@ -356,7 +365,7 @@ def manage_vllm_daemon(
         dtype=dtype,
         quantization=quantization,
         dp_attn=False,
-        base_gpu=0,
+        base_gpu=base_gpu_id,
     )
     existing = inspect_tracked_daemons(meta_file)
     if existing.get("alive") and existing.get("signature") == signature:
@@ -381,7 +390,7 @@ def manage_vllm_daemon(
     if extra_args:
         cmd.extend(extra_args)
 
-    log_fp = state_dir / "vllm_preload.log"
+    log_fp = state_dir / f"vllm_preload_{host}_gpu{base_gpu_id}.log"
     with log_fp.open("wb") as log_handle:
         proc = subprocess.Popen(
             cmd,
@@ -399,12 +408,14 @@ def manage_vllm_daemon(
                 "error": f"vllm preload exited early (rc={proc.returncode}); inspect {log_fp}",
             }
         log_text = log_fp.read_text(encoding="utf-8", errors="ignore").lower()
-        if "ready" in log_text or "listening" in log_text or "preload" in log_text:
+        if "ready" in log_text or "listening" in log_text:
             break
         time.sleep(0.5)
 
     record = {
         "engine": "vllm",
+        "host": host,
+        "base_gpu_id": base_gpu_id,
         "signature": signature,
         "pids": [proc.pid],
         "log_file": str(log_fp),
@@ -462,6 +473,12 @@ def check_sglang_ipc_quant_allowlist(model_path: Path, explicit_quant: str) -> t
         False,
         f"Quantization {q_method!r} is outside SGLang's zero-copy IPC allowlist; use prewarm-pagecache instead.",
     )
+
+
+def _host_token() -> str:
+    """Return a filesystem-safe hostname token for per-host daemon state isolation on NFS."""
+    raw = socket.gethostname() or "localhost"
+    return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in raw) or "localhost"
 
 
 def compute_topology_signature(**kwargs: Any) -> str:
@@ -574,6 +591,9 @@ def inspect_tracked_daemons(meta_file: Path) -> dict[str, Any]:
     if not meta_file.is_file():
         return {"ok": True, "alive": False, "pids": []}
     data = json.loads(meta_file.read_text(encoding="utf-8"))
+    owner_host = data.get("host")
+    if owner_host and owner_host != _host_token():
+        return {"ok": True, "alive": False, "foreign_host": True, **data}
     pids = [int(p) for p in (data.get("pids") or [])]
     alive = bool(pids) and all(is_pid_alive(p) and is_process_group_alive(p) for p in pids)
     return {"ok": True, "alive": alive, **data}
@@ -584,6 +604,17 @@ def stop_tracked_daemons(meta_file: Path) -> dict[str, Any]:
     if not meta_file.is_file():
         return {"ok": True, "stopped_pids": []}
     data = json.loads(meta_file.read_text(encoding="utf-8"))
+    owner_host = data.get("host")
+    if owner_host and owner_host != _host_token():
+        return {
+            "ok": False,
+            "foreign_host": True,
+            "error": (
+                f"Refusing to kill daemon PIDs owned by remote host {owner_host!r} "
+                f"from {_host_token()!r}."
+            ),
+            "stopped_pids": [],
+        }
     pids = [int(p) for p in (data.get("pids") or [])]
     for pid in pids:
         kill_process_group(pid)
@@ -640,6 +671,7 @@ def main(argv: list[str] | None = None) -> int:
     p_vllm.add_argument("--pp", type=int, default=1)
     p_vllm.add_argument("--dtype", default="auto")
     p_vllm.add_argument("--quantization", default="")
+    p_vllm.add_argument("--base-gpu-id", type=int, default=0)
     p_vllm.add_argument("--idle-ttl-seconds", type=float, default=3600.0)
 
     p_reap = sub.add_parser("reap-idle", help="Internal idle-TTL watchdog reaper")
@@ -684,6 +716,7 @@ def main(argv: list[str] | None = None) -> int:
             pp_size=args.pp,
             dtype=args.dtype,
             quantization=args.quantization,
+            base_gpu_id=args.base_gpu_id,
             idle_ttl_seconds=args.idle_ttl_seconds,
         )
 

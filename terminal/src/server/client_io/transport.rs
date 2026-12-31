@@ -42,7 +42,12 @@ const MIN_CLIENT_ROWS: u16 = 1;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[cfg(unix)]
-const OBSERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upper bounds for the reliable control-lane queue so a stalled client cannot
+/// accumulate unbounded frames in memory before disconnect cleanup runs.
+const MAX_CONTROL_QUEUE_FRAMES: usize = 4096;
+const MAX_CONTROL_QUEUE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
 /// Maximum input payload size (bytes) for a single `ClientMessage::Input`.
 const MAX_INPUT_PAYLOAD: usize = 1024 * 1024; // 1 MB
@@ -144,6 +149,7 @@ impl ClientWriter {
     #[cfg(all(test, unix))]
     pub(crate) fn test_drain(&self) -> Vec<Vec<u8>> {
         let mut state = self.render.queue.lock_state();
+        state.control_bytes = 0;
         let mut frames = state.control.drain(..).collect::<Vec<_>>();
         frames.extend(state.ordered.drain(..));
         frames.extend(state.render.take());
@@ -273,6 +279,7 @@ struct ClientWriterQueue {
 #[derive(Debug, Default)]
 struct ClientWriterQueueState {
     control: VecDeque<Vec<u8>>,
+    control_bytes: usize,
     ordered: VecDeque<Vec<u8>>,
     render: Option<Vec<u8>>,
     senders: usize,
@@ -312,6 +319,23 @@ impl ClientWriterQueue {
         if !state.writer_alive {
             return Err(SendError(data));
         }
+        let next_bytes = state.control_bytes.saturating_add(data.len());
+        if state.control.len() >= MAX_CONTROL_QUEUE_FRAMES || next_bytes > MAX_CONTROL_QUEUE_BYTES {
+            warn!(
+                queued_frames = state.control.len(),
+                queued_bytes = state.control_bytes,
+                incoming_bytes = data.len(),
+                "client control writer queue exceeded limit, closing writer"
+            );
+            state.writer_alive = false;
+            state.control.clear();
+            state.control_bytes = 0;
+            state.render = None;
+            state.ordered.clear();
+            self.ready.notify_all();
+            return Err(SendError(data));
+        }
+        state.control_bytes = next_bytes;
         state.control.push_back(data);
         self.ready.notify_one();
         Ok(())
@@ -356,7 +380,11 @@ impl ClientWriterQueue {
     fn recv(&self) -> Option<ClientWriteItem> {
         let mut state = self.lock_state();
         loop {
+            if !state.writer_alive {
+                return None;
+            }
             if let Some(data) = state.control.pop_front() {
+                state.control_bytes = state.control_bytes.saturating_sub(data.len());
                 return Some(ClientWriteItem::Control(data));
             }
             if let Some(data) = state.ordered.pop_front() {
@@ -376,9 +404,15 @@ impl ClientWriterQueue {
         }
     }
 
+    fn is_alive(&self) -> bool {
+        self.lock_state().writer_alive
+    }
+
     fn close_writer(&self) {
         let mut state = self.lock_state();
         state.writer_alive = false;
+        state.control.clear();
+        state.control_bytes = 0;
         state.render = None;
         state.ordered.clear();
         self.ready.notify_all();
@@ -859,6 +893,17 @@ pub(crate) fn handle_client_handshake(
         client_id,
     )?;
 
+    #[cfg(unix)]
+    {
+        // Bound writes on every client stream (ClientShell, TerminalAttach,
+        // ControlTerminal, and ObserveTerminal) so a stalled client or half-open
+        // SSH tunnel cannot hang `herdr-client-writer` indefinitely.
+        // ClientStreamReader preserves blocking reads on the shared socket, and
+        // write_client_stream resets the deadline on every partial write.
+        stream.set_send_timeout(Some(CLIENT_WRITE_TIMEOUT))?;
+        stream.set_nonblocking(true)?;
+    }
+
     // Create separate channels for reliable control messages and droppable renders.
     let writer_queue = ClientWriterQueue::new();
     let writer = ClientWriter {
@@ -959,6 +1004,7 @@ fn client_writer_loop(
     writer_queue: Arc<ClientWriterQueue>,
     server_event_tx: mpsc::Sender<ServerEvent>,
 ) {
+    let mut disconnected = false;
     while let Some(item) = writer_queue.recv() {
         let written = match item {
             ClientWriteItem::Control(data) => write_framed_bytes(&mut stream, &data),
@@ -969,9 +1015,14 @@ fn client_writer_loop(
             }
         };
         if !written {
-            let _ = server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
+            disconnected = true;
             break;
         }
+    }
+    if disconnected || !writer_queue.is_alive() {
+        #[cfg(unix)]
+        let _ = crate::platform::shutdown_client_stream(&stream);
+        let _ = server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
     }
     writer_queue.close_writer();
     debug!("client writer thread exiting");
@@ -1080,7 +1131,7 @@ fn client_read_loop_with_endpoint_controls(
                     // macOS Unix sockets can block even with per-send MSG_DONTWAIT.
                     // ClientStreamReader preserves blocking reads on the shared socket.
                     let configured = stream
-                        .set_send_timeout(Some(OBSERVER_WRITE_TIMEOUT))
+                        .set_send_timeout(Some(CLIENT_WRITE_TIMEOUT))
                         .and_then(|()| stream.set_nonblocking(true));
                     if let Err(err) = configured {
                         let _ = crate::platform::shutdown_client_stream(&stream);
@@ -1611,6 +1662,35 @@ mod tests {
             writer.render.try_send(second),
             Err(TrySendError::Full(_))
         ));
+    }
+
+    #[test]
+    fn client_writer_queue_bounds_control_frames_and_bytes() {
+        let (writer, queue) = test_queue_writer();
+        for _ in 0..MAX_CONTROL_QUEUE_FRAMES {
+            writer
+                .control
+                .send(vec![1])
+                .expect("control frame within frame limit");
+        }
+        assert!(
+            writer.control.send(vec![1]).is_err(),
+            "exceeding frame cap must close writer"
+        );
+        assert!(!queue.is_alive());
+        assert_eq!(queue.recv(), None);
+
+        let (writer, queue) = test_queue_writer();
+        writer
+            .control
+            .send(vec![0; MAX_CONTROL_QUEUE_BYTES])
+            .expect("single control frame at byte limit fits");
+        assert!(
+            writer.control.send(vec![1]).is_err(),
+            "exceeding byte cap must close writer"
+        );
+        assert!(!queue.is_alive());
+        assert_eq!(queue.recv(), None);
     }
 
     #[test]

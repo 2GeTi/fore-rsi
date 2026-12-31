@@ -98,7 +98,7 @@ EXPLORATION_NAME_FIELD_DESCRIPTION = (
 
 
 def normalize_external_ref_entry(raw_entry: str) -> str:
-    """Normalize an external reference cleanly, collapsing cached repo/literature paths to relative form."""
+    """Normalize an external reference cleanly, dropping internal session paths and shortening research/cache paths."""
     text = " ".join(str(raw_entry).strip().split()).strip("`'\"")
     if not text:
         return ""
@@ -108,13 +108,23 @@ def normalize_external_ref_entry(raw_entry: str) -> str:
     while normalized.startswith("./"):
         normalized = normalized[2:]
     lower = normalized.lower()
-    for marker in ("cache/repos/", "cache/literature/"):
+    for internal_prefix in ("workspaces/", "explorations/", "knowledge/"):
+        if lower.startswith(internal_prefix) or f"/{internal_prefix}" in lower:
+            return ""
+    for marker, short_prefix in (
+        ("runtime/research/repos/", "research/repos/"),
+        ("runtime/research/literature/", "research/literature/"),
+        ("research/repos/", "research/repos/"),
+        ("research/literature/", "research/literature/"),
+        ("cache/repos/", "cache/repos/"),
+        ("cache/literature/", "cache/literature/"),
+    ):
         if lower.startswith(marker):
-            return normalized
+            return short_prefix + normalized[len(marker) :]
         nested = f"/{marker}"
         pos = lower.rfind(nested)
         if pos >= 0:
-            return normalized[pos + 1 :]
+            return short_prefix + normalized[pos + len(nested) :]
     return normalized
 
 
@@ -191,7 +201,7 @@ class ExplorationSubmission(BaseModel):
             "whose checkout initializes the candidate workspace. The initial baseline has no parents."
         ),
     )
-    code_workspace_path: RequiredText | None = Field(
+    code_workspace_path: SingleLineText | None = Field(
         default=None,
         description="Absolute path of the source checkout, if one has been prepared.",
     )
@@ -936,8 +946,6 @@ class SessionProgress:
     explorer_slots: tuple[int, int | Literal["unlimited"]] | None = None
     experiment_blocker: str | None = None
     blocked_experiments: frozenset[str] = frozenset()
-
-
 
 
 def exploration_item_directory(

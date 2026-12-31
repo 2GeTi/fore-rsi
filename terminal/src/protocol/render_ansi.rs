@@ -309,16 +309,22 @@ fn compute_prof_blit_stats(
         let mut to_skip = 0usize;
         for col in 0..frame.width {
             let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
-            let prev_cell = &prev.cells[idx];
+            let (Some(cell), Some(prev_cell)) = (frame.cells.get(idx), prev.cells.get(idx)) else {
+                break;
+            };
+            if to_skip > 0 {
+                to_skip -= 1;
+                in_run = false;
+                invalidated = cmp::max(cell_width(prev_cell), invalidated).saturating_sub(1);
+                continue;
+            }
             let changed = !cell.skip
                 && (!cells_visually_equal(
                     &sanitized_hyperlinks,
                     cell,
                     &prev_sanitized_hyperlinks,
                     prev_cell,
-                ) || invalidated > 0)
-                && to_skip == 0;
+                ) || invalidated > 0);
             if changed {
                 stats.changed_cells += 1;
                 if !in_run {
@@ -328,7 +334,11 @@ fn compute_prof_blit_stats(
             } else {
                 in_run = false;
             }
-            to_skip = cell_width(cell).saturating_sub(1);
+            to_skip = if cell.skip {
+                0
+            } else {
+                cell_width(cell).saturating_sub(1)
+            };
             let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
             invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
         }
@@ -622,10 +632,19 @@ fn blit_patch_to(
         let mut to_skip = 0usize;
         let mut next_inline_col = None;
         for (offset, cell) in row.cells.iter().enumerate() {
-            let col = row.x + offset as u16;
+            let Some(col) = row.x.checked_add(offset as u16) else {
+                break;
+            };
             let idx = usize::from(row.y) * usize::from(frame.width) + usize::from(col);
-            let prev_cell = &frame.cells[idx];
-            if !cell.skip && (!cells_equal(cell, prev_cell) || invalidated > 0) && to_skip == 0 {
+            let Some(prev_cell) = frame.cells.get(idx) else {
+                break;
+            };
+            if to_skip > 0 {
+                to_skip -= 1;
+                invalidated = cmp::max(cell_width(prev_cell), invalidated).saturating_sub(1);
+                continue;
+            }
+            if !cell.skip && (!cells_equal(cell, prev_cell) || invalidated > 0) {
                 let cursor_position =
                     (next_inline_col != Some(col) || invalidated > 0).then_some((col, row.y));
                 write_cell(
@@ -639,7 +658,11 @@ fn blit_patch_to(
                 );
                 next_inline_col = inline_next_column(cell, col, frame.width);
             }
-            to_skip = cell_width(cell).saturating_sub(1);
+            to_skip = if cell.skip {
+                0
+            } else {
+                cell_width(cell).saturating_sub(1)
+            };
             let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
             invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
         }
@@ -904,7 +927,9 @@ fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
             }
 
             let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
+            let Some(cell) = frame.cells.get(idx) else {
+                break;
+            };
 
             if cell.skip {
                 next_inline_col = None;
@@ -1050,8 +1075,14 @@ fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameD
 
         for col in 0..frame.width {
             let idx = (row as usize) * (frame.width as usize) + (col as usize);
-            let cell = &frame.cells[idx];
-            let prev_cell = &prev.cells[idx];
+            let (Some(cell), Some(prev_cell)) = (frame.cells.get(idx), prev.cells.get(idx)) else {
+                break;
+            };
+            if to_skip > 0 {
+                to_skip -= 1;
+                invalidated = cmp::max(cell_width(prev_cell), invalidated).saturating_sub(1);
+                continue;
+            }
 
             if !cell.skip
                 && (!cells_visually_equal(
@@ -1060,7 +1091,6 @@ fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameD
                     &prev_sanitized_hyperlinks,
                     prev_cell,
                 ) || invalidated > 0)
-                && to_skip == 0
             {
                 let cursor_position =
                     (next_inline_col != Some(col) || invalidated > 0).then_some((col, row));
@@ -1076,7 +1106,11 @@ fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameD
                 next_inline_col = inline_next_column(cell, col, frame.width);
             }
 
-            to_skip = cell_width(cell).saturating_sub(1);
+            to_skip = if cell.skip {
+                0
+            } else {
+                cell_width(cell).saturating_sub(1)
+            };
             let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
             invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
         }
@@ -2567,6 +2601,91 @@ mod tests {
         assert!(
             output_str.contains("\x1b[1;2H"),
             "cells hidden by a previous halfwidth voiced kana must be redrawn when visible"
+        );
+    }
+
+    #[test]
+    fn wide_grapheme_skip_does_not_overwrite_remaining_skip_from_stale_continuation() {
+        let prev = make_frame(3, 1, vec![make_cell(" ", 0, 0, 0); 3]);
+        // Column 1 is a stale wide cell covered by column 0's wide grapheme;
+        // it must decrement to_skip rather than overwriting it and hiding column 2.
+        let curr = make_frame(
+            3,
+            1,
+            vec![
+                make_cell("工", 0, 0, 0),
+                make_cell("作", 0, 0, 0),
+                make_cell("Z", 0, 0, 0),
+            ],
+        );
+
+        let mut output = Vec::new();
+        blit_frame_to(&mut output, &curr, Some(&prev));
+        let output_str = String::from_utf8(output).unwrap();
+        assert!(output_str.contains('工'));
+        assert!(!output_str.contains('作'));
+        assert!(
+            output_str.contains('Z'),
+            "column 2 must not be skipped: {output_str:?}"
+        );
+
+        let stats = compute_prof_blit_stats(&curr, Some(&prev), false);
+        assert_eq!(stats.changed_cells, 2);
+
+        let mut patch_out = Vec::new();
+        let mut last_cursor = None;
+        let mut last_shape = 0;
+        let rows = vec![PaneSurfacePatchRow {
+            x: 0,
+            y: 0,
+            cells: curr.cells.clone(),
+        }];
+        blit_patch_to(
+            &mut patch_out,
+            &prev,
+            &rows,
+            None,
+            &mut last_cursor,
+            &mut last_shape,
+            false,
+            false,
+        );
+        let patch_str = String::from_utf8(patch_out).unwrap();
+        assert!(patch_str.contains('工'));
+        assert!(!patch_str.contains('作'));
+        assert!(
+            patch_str.contains('Z'),
+            "patch column 2 must not be skipped: {patch_str:?}"
+        );
+    }
+
+    #[test]
+    fn mismatched_short_frame_cells_do_not_panic() {
+        let short_prev = make_frame(4, 2, vec![make_cell("a", 0, 0, 0); 3]);
+        let short_curr = make_frame(4, 2, vec![make_cell("b", 0, 0, 0); 2]);
+
+        let mut out = Vec::new();
+        write_all_cells(&mut out, &short_curr);
+        out.clear();
+        write_changed_cells(&mut out, &short_curr, &short_prev);
+        let _ = compute_prof_blit_stats(&short_curr, Some(&short_prev), false);
+
+        let mut last_cursor = None;
+        let mut last_shape = 0;
+        let rows = vec![PaneSurfacePatchRow {
+            x: 0,
+            y: 1,
+            cells: vec![make_cell("c", 0, 0, 0); 4],
+        }];
+        blit_patch_to(
+            &mut out,
+            &short_prev,
+            &rows,
+            None,
+            &mut last_cursor,
+            &mut last_shape,
+            false,
+            false,
         );
     }
 }

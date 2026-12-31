@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -30,6 +31,7 @@ from pathlib import Path
 
 from forersi.agent_runtimes.usage.store import encode_member_stem, stat_sig
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import append_unique_lines, exclusive_file_lock, write_private_text
 
 __all__ = [
     "TURN_SENDERS_DIRNAME",
@@ -44,16 +46,10 @@ __all__ = [
 
 TURN_SENDERS_DIRNAME = "turn_senders"
 _ENTRY_MEMBERS_FILENAME = ".entry_members"
-_WORKING_REGISTER_SPLIT_TOKEN = f"\n{WorkflowConfig.WORKING_REGISTER_HEADING}"
-_HANDOFF_HEADLINE_PREFIXES: tuple[str, ...] = (
-    "Clean-boundary conversation rotation (",
-    "Fresh restart after a mid-turn reset (",
-    "Context overflow recovery (",
-    "Context compaction recovery",
-    "Your earlier conversation context was just compacted",
-)
 _TURN_1_VERIFICATION_MARKER = "Turn-1 disk reality check:"
 _MAX_CACHED_ATTRIBUTION_INDICES = 256
+_MAX_LEDGER_BYTES = 2 * 1024 * 1024
+_MAX_LEDGER_ENTRIES = 16_384
 _ATTRIBUTION_CACHE_LOCK = threading.Lock()
 _ATTRIBUTION_CACHE: OrderedDict[
     tuple[Path, str],
@@ -114,8 +110,10 @@ def turn_prompt_fingerprint(raw_text: str) -> str:
 
 
 def extract_turn_step_body(raw_text: str) -> str:
-    """Strip trailing working-register reminders and prepended handoff/intent blocks from `raw_text`."""
-    body = raw_text.split(_WORKING_REGISTER_SPLIT_TOKEN, 1)[0].strip()
+    """Strip canonical injected blocks, trailing working registers, and legacy handoff headers."""
+    from forersi.agent_runtimes.usage.transcript_heritage import strip_injected_prompt_wrappers
+
+    body = strip_injected_prompt_wrappers(raw_text)
     if not body:
         return ""
 
@@ -125,12 +123,6 @@ def extract_turn_step_body(raw_text: str) -> str:
         split_parts = after_marker.split("\n\n", 1)
         if len(split_parts) == 2 and split_parts[1].strip():
             body = split_parts[1].strip()
-
-    while body.startswith(_HANDOFF_HEADLINE_PREFIXES):
-        parts = body.split("\n\n", 1)
-        if len(parts) < 2 or not parts[1].strip():
-            break
-        body = parts[1].strip()
 
     return body
 
@@ -146,19 +138,65 @@ def init_turn_senders_ledger(
         / WorkflowConfig.RUNTIME_DIR_NAME
         / TURN_SENDERS_DIRNAME
     )
-    with suppress(OSError):
+    with suppress(OSError, TimeoutError):
         senders_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if entry_member is not None:
             stem = encode_member_stem(entry_member[0], entry_member[1])
             entry_file = senders_dir / _ENTRY_MEMBERS_FILENAME
-            existing = (
-                set(entry_file.read_text(encoding="utf-8", errors="replace").splitlines())
-                if entry_file.is_file()
-                else set()
-            )
-            if stem not in existing:
-                with entry_file.open("a", encoding="utf-8") as handle:
-                    handle.write(stem + "\n")
+            lock_file = senders_dir / f".{_ENTRY_MEMBERS_FILENAME}.lock"
+            with exclusive_file_lock(lock_file):
+                append_unique_lines(entry_file, (stem,))
+
+
+def _write_all_append(path: Path, data: bytes) -> None:
+    """Append all bytes of `data` to `path` using a write-all loop under the caller's lock."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(f"Short write appending to {path}")
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _compact_turn_sender_ledger(target: Path, new_payload: Mapping[str, str]) -> None:
+    """Deduplicate and bound an oversized `<member>.jsonl` ledger without dropping recent attribution."""
+    deduped: OrderedDict[tuple[str, str, str], dict[str, str]] = OrderedDict()
+    if target.is_file():
+        for raw_line in target.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            with suppress(ValueError):
+                parsed = json.loads(stripped)
+                if isinstance(parsed, Mapping):
+                    sender = str(parsed.get("sender") or "").strip()
+                    fp = str(parsed.get("fp") or "").strip()
+                    if not sender or not fp:
+                        continue
+                    body_fp = str(parsed.get("body_fp") or "").strip()
+                    stripped_fp = str(parsed.get("stripped_fp") or "").strip()
+                    row_obj: dict[str, str] = {"fp": fp, "body_fp": body_fp, "sender": sender}
+                    if stripped_fp and stripped_fp != body_fp:
+                        row_obj["stripped_fp"] = stripped_fp
+                    key = (fp, body_fp, stripped_fp)
+                    deduped[key] = row_obj
+                    deduped.move_to_end(key)
+    new_key = (
+        str(new_payload.get("fp") or ""),
+        str(new_payload.get("body_fp") or ""),
+        str(new_payload.get("stripped_fp") or ""),
+    )
+    deduped[new_key] = dict(new_payload)
+    deduped.move_to_end(new_key)
+    while len(deduped) > _MAX_LEDGER_ENTRIES:
+        deduped.popitem(last=False)
+    serialized = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in deduped.values())
+    write_private_text(target, serialized)
 
 
 def record_dispatched_turn_sender(
@@ -196,11 +234,15 @@ def record_dispatched_turn_sender(
         / TURN_SENDERS_DIRNAME
     )
     target = senders_dir / f"{encode_member_stem(workgroup_name, agent_name)}.jsonl"
-    row = json.dumps(payload, ensure_ascii=False)
-    with suppress(OSError):
+    lock_file = senders_dir / f".{target.name}.lock"
+    row_bytes = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    with suppress(OSError, TimeoutError):
         senders_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with target.open("a", encoding="utf-8") as handle:
-            handle.write(row + "\n")
+        with exclusive_file_lock(lock_file):
+            if target.is_file() and target.stat().st_size + len(row_bytes) > _MAX_LEDGER_BYTES:
+                _compact_turn_sender_ledger(target, payload)
+            else:
+                _write_all_append(target, row_bytes)
 
 
 def load_turn_attribution_index(

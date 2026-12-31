@@ -20,5 +20,5 @@ Your working directory: `{{ eval_worker_dir }}`.
 In this turn (follow your system prompt's runner, saturation, anchoring, and zero-cost sleep discipline):
 1. Check live jobs first: inspect logs, intermediate metrics, and utilization for any running or `OVERDUE` candidate; fix recoverable disconnects, update honest ETAs, or early-stop broken/stalled/hopeless runs and report via `submit_result`.
 2. Claim and schedule open items: prioritize candidates already `claimed_by` your seat, call `claim_experiment(candidate_ids=[...])` before launching additional unclaimed items, skip peers' claimed items, and batch cleanly through your parameterized runner in `{{ eval_worker_dir }}`.
-3. Settle completed items immediately via `submit_result` or `return_experiment` on build/crash failures.
+3. Settle completed items immediately via `submit_result` (or `submit_result(..., keep_queued=true)` when recording a passing fast-screen and immediately launching the full run on the same candidate without an Explorer round-trip) or `return_experiment` on build/crash failures.
 4. While jobs remain running, call `schedule_checkin(wake_after_seconds=..., note=..., candidate_ids=[...], estimated_seconds_by_candidate={...}, watch_pids=[...], watch_done_paths=[...])`; when idle, call `schedule_checkin(wake_after_seconds=0)`.

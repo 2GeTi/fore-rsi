@@ -16,6 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import (
+    default_effort_for_harness_model,
     default_harness_model,
     detect_default_harness,
 )
@@ -125,7 +126,10 @@ async def run_workflow_cognitive_check(
                 prompt=prompt,
                 cwd=Path(workdir).resolve(),
                 model=model,
-                effort=effective_config.workflow.entry_effort or "low",
+                effort=(
+                    effective_config.workflow.entry_effort
+                    or default_effort_for_harness_model(harness, model)
+                ),
                 timeout_seconds=timeout_seconds,
                 extra_directories=extra_directories,
                 read_only=True,

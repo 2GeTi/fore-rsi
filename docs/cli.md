@@ -117,7 +117,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |
 | `--auto-resume-on-quota-reset` | `False` | Run / Resume | Resume automatically from checkpoint after rolling quota resets and unexpected host process kills |
 
-Each `--account-profile` entry writes `<session>/runtime/harnesses/<harness>/oauth_profiles.json` (`0600`) without modifying global `active.json`. Pass a profile list (`codex:default,acct-99a1b2c3`), `<seat>=<profile>` to pin a seat across `-2` and `-3` rotations while leaving remaining profiles enabled for other seats, `<seat>=all` to clear a seat pin, or `agy:all` on `resume` to re-enable all saved accounts and clear prior pins:
+Each `--account-profile` entry writes `<session>/runtime/harnesses/<harness>/account_profiles.json` (`0600`) without modifying global `active.json`. Pass a profile list (`codex:default,acct-99a1b2c3`), `<seat>=<profile>` to pin a seat across `-2` and `-3` rotations while leaving remaining profiles enabled for other seats, `<seat>=all` to clear a seat pin, or `agy:all` on `resume` to re-enable all saved accounts and clear prior pins:
 
 ```bash
 forersi --session multi-acct --harness agy \

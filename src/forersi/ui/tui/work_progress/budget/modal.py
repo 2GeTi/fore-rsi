@@ -335,9 +335,7 @@ def load_budget_modal_snapshot(
     )
     is_rem = rem_t is not None
     owns = not is_rem and owns_native_harness_storage(rsess)
-    psnap = load_account_pool_snapshot(
-        rsess, remote_ssh=is_rem, remote_ssh_target=rem_t
-    )
+    psnap = load_account_pool_snapshot(rsess, remote_ssh=is_rem, remote_ssh_target=rem_t)
     rcnts = _read_recorded_pool_counts(rsess)
     paused_h = (
         resolve_paused_quota_harnesses(
@@ -496,6 +494,33 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         self.expanded_key_harnesses = {
             hk for hk, auth in self._session_auth.items() if auth.mode == "api_key"
         }
+        self._initial_auto_resume = self.auto_resume_on_quota
+        self._initial_role_specs: dict[int, str] = {}
+        self._initial_hb_specs: dict[str, tuple[str, str]] = {}
+        self._initial_time_spec = ""
+        self._initial_cost_spec = ""
+        self._initial_token_spec = ""
+        if self.latest_revision is not None:
+            init_sub = self.latest_revision.task_submission
+            for idx, (primary, _) in enumerate(self.role_groups):
+                self._initial_role_specs[idx] = format_allocation_spec(
+                    init_sub.agent_team.roles[primary],
+                    default_harness=self.default_harness,
+                )
+            init_hb = init_sub.constraints.normalized_harness_budgets()
+            for hk in ALL_HARNESS_KEYS:
+                hb = init_hb.get(hk)
+                self._initial_hb_specs[hk] = (
+                    f"{hb.cost_budget:g}" if hb and hb.cost_budget is not None else "",
+                    format_token_input(hb.token_budget if hb else None),
+                )
+            self._initial_time_spec = format_duration_input(init_sub.constraints.time_budget)
+            self._initial_cost_spec = (
+                f"{init_sub.constraints.cost_budget:g}"
+                if init_sub.constraints.cost_budget is not None
+                else ""
+            )
+            self._initial_token_spec = format_token_input(init_sub.constraints.token_budget)
 
     @property
     def is_zh(self) -> bool:
@@ -1623,45 +1648,101 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             f"#in-apikeys-{hk}", Input
                         ).value.strip() and not await self._apply_api_keys(hk):
                             return
-            new_time = parse_duration_input(self.query_one("#in-time-budget", Input).value)
-            new_cost = parse_usd_input(self.query_one("#in-cost-budget", Input).value)
-            new_pause = parse_usd_input(self.query_one("#in-pause-after-cost", Input).value)
-            new_tok = parse_token_input(self.query_one("#in-token-budget", Input).value)
+            raw_time = self.query_one("#in-time-budget", Input).value
+            raw_cost = self.query_one("#in-cost-budget", Input).value
+            raw_pause = self.query_one("#in-pause-after-cost", Input).value
+            raw_tok = self.query_one("#in-token-budget", Input).value
+            new_time = parse_duration_input(raw_time)
+            new_cost = parse_usd_input(raw_cost)
+            new_pause = parse_usd_input(raw_pause)
+            new_tok = parse_token_input(raw_tok)
             intent = self.query_one("#in-operator-intent", Input).value.strip()
-            new_hb: dict[str, HarnessBudget] = {}
+            raw_hb_inputs: dict[str, tuple[str, str]] = {}
+            parsed_hb_by_key: dict[str, HarnessBudget | None] = {}
             for hk in ALL_HARNESS_KEYS:
-                hc = parse_usd_input(self.query_one(f"#in-hcost-{hk}", Input).value)
-                ht = parse_token_input(self.query_one(f"#in-htok-{hk}", Input).value)
-                if hc is not None or ht is not None:
-                    new_hb[display_harness_badge(hk)] = HarnessBudget(
-                        token_budget=ht, cost_budget=hc
-                    )
-            sub = self.latest_revision.task_submission
-            new_roles: dict[str, list[AgentAllocation]] = {}
-            for idx, (primary, grouped) in enumerate(self.role_groups):
-                parsed = parse_role_allocations_spec(
-                    self.query_one(f"#in-role-{idx}", Input).value,
-                    default_harness=self.default_harness,
-                    prior_allocations=sub.agent_team.roles[primary],
+                raw_hc = self.query_one(f"#in-hcost-{hk}", Input).value
+                raw_ht = self.query_one(f"#in-htok-{hk}", Input).value
+                raw_hb_inputs[hk] = (raw_hc, raw_ht)
+                hc = parse_usd_input(raw_hc)
+                ht = parse_token_input(raw_ht)
+                parsed_hb_by_key[hk] = (
+                    HarnessBudget(token_budget=ht, cost_budget=hc)
+                    if (hc is not None or ht is not None)
+                    else None
                 )
+            raw_role_inputs = [
+                self.query_one(f"#in-role-{idx}", Input).value
+                for idx in range(len(self.role_groups))
+            ]
+            fresh_revision = await asyncio.to_thread(
+                lambda: Task(self.session_directory, auto_start_clock=False).current_task
+            )
+            base_revision = fresh_revision if fresh_revision is not None else self.latest_revision
+            is_newer_base = base_revision.revision_number != self.latest_revision.revision_number
+            sub = base_revision.task_submission
+            new_roles: dict[str, list[AgentAllocation]] = {
+                rk: [a.model_copy() for a in allocs] for rk, allocs in sub.agent_team.roles.items()
+            }
+            for idx, (primary, grouped) in enumerate(self.role_groups):
+                raw_spec = raw_role_inputs[idx]
+                if raw_spec == self._initial_role_specs.get(idx) and all(
+                    rk in sub.agent_team.roles for rk in grouped
+                ):
+                    continue
                 for rk in grouped:
-                    new_roles[rk] = [a.model_copy() for a in parsed]
+                    prior = list(
+                        sub.agent_team.roles.get(rk)
+                        or sub.agent_team.roles.get(primary)
+                        or self.latest_revision.task_submission.agent_team.roles[primary]
+                    )
+                    new_roles[rk] = parse_role_allocations_spec(
+                        raw_spec,
+                        default_harness=self.default_harness,
+                        prior_allocations=prior,
+                    )
+            if is_newer_base:
+                base_hb = sub.constraints.normalized_harness_budgets()
+                new_hb: dict[str, HarnessBudget] = {}
+                for hk in ALL_HARNESS_KEYS:
+                    if raw_hb_inputs[hk] != self._initial_hb_specs.get(hk):
+                        if (edited := parsed_hb_by_key[hk]) is not None:
+                            new_hb[display_harness_badge(hk)] = edited
+                    elif (existing_hb := base_hb.get(hk)) is not None:
+                        new_hb[display_harness_badge(hk)] = HarnessBudget(
+                            token_budget=existing_hb.token_budget,
+                            cost_budget=existing_hb.cost_budget,
+                        )
+            else:
+                new_hb = {
+                    display_harness_badge(hk): spec
+                    for hk, spec in parsed_hb_by_key.items()
+                    if spec is not None
+                }
+            constraint_updates: dict[str, object] = {}
+            if not is_newer_base or raw_time != self._initial_time_spec:
+                constraint_updates["time_budget"] = new_time
+            if not is_newer_base or raw_cost != self._initial_cost_spec:
+                constraint_updates["cost_budget"] = new_cost
+            if not is_newer_base or raw_tok != self._initial_token_spec:
+                constraint_updates["token_budget"] = new_tok
+            if not is_newer_base or raw_hb_inputs != self._initial_hb_specs:
+                constraint_updates["harness_budgets"] = new_hb
+            if not is_newer_base or self.auto_resume_on_quota != self._initial_auto_resume:
+                constraint_updates["auto_resume_on_quota_reset"] = self.auto_resume_on_quota
             upd_sub = sub.model_copy(
                 update={
-                    "constraints": sub.constraints.model_copy(
-                        update={
-                            "time_budget": new_time,
-                            "cost_budget": new_cost,
-                            "token_budget": new_tok,
-                            "harness_budgets": new_hb,
-                            "auto_resume_on_quota_reset": self.auto_resume_on_quota,
-                        }
-                    ),
+                    "constraints": sub.constraints.model_copy(update=constraint_updates),
                     "agent_team": sub.agent_team.model_copy(update={"roles": new_roles}),
                 }
             )
+            self.latest_revision = base_revision
+            effective_auto_resume = (
+                bool(upd_sub.constraints.auto_resume_on_quota_reset)
+                if upd_sub.constraints.auto_resume_on_quota_reset is not None
+                else self.auto_resume_on_quota
+            )
             rec_upd: dict[str, object] = {
-                "auto_resume_on_quota_reset": self.auto_resume_on_quota,
+                "auto_resume_on_quota_reset": effective_auto_resume,
                 "auto_resume_configured": True,
                 **resolve_migrated_entry_harness_updates(
                     new_roles,
@@ -1676,7 +1757,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 updated_submission=upd_sub,
                 record_updates=rec_upd,
                 is_remote_ssh=(not self.owns_local_harness_storage),
-                auto_resume_on_quota=self.auto_resume_on_quota,
+                auto_resume_on_quota=effective_auto_resume,
                 workflow_state=self.workflow_state,
                 resume_after=resume_after,
                 pause_diag_kind=(self.pause_diag.kind if self.pause_diag else None),

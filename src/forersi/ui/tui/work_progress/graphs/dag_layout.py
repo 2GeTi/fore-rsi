@@ -9,7 +9,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -298,6 +298,51 @@ def layout(
     )
 
 
+def _acyclic_topological_order(
+    raw_parents: Mapping[str, Sequence[str]],
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Sanitize `raw_parents` and return `(acyclic_parents, topo_order)`, breaking cycles gracefully."""
+    parents = {
+        k: list(dict.fromkeys(p for p in ps if p and p != k)) for k, ps in raw_parents.items()
+    }
+    if not parents:
+        return {}, []
+    try:
+        return parents, list(TopologicalSorter(parents).static_order())
+    except CycleError:
+        pass
+
+    all_nodes = sorted(
+        {*parents, *(p for ps in parents.values() for p in ps)},
+        key=node_sort_key,
+    )
+    visit_state: dict[str, int] = {}
+    acyclic_parents: dict[str, list[str]] = {k: [] for k in parents}
+    stack: list[tuple[str, int]] = []
+    for root in all_nodes:
+        if visit_state.get(root, 0) != 0:
+            continue
+        visit_state[root] = 1
+        stack.append((root, 0))
+        while stack:
+            node, idx = stack[-1]
+            ps = parents.get(node, ())
+            if idx < len(ps):
+                stack[-1] = (node, idx + 1)
+                par = ps[idx]
+                pst = visit_state.get(par, 0)
+                if pst == 1:
+                    continue
+                acyclic_parents.setdefault(node, []).append(par)
+                if pst == 0:
+                    visit_state[par] = 1
+                    stack.append((par, 0))
+            else:
+                visit_state[node] = 2
+                stack.pop()
+    return acyclic_parents, list(TopologicalSorter(acyclic_parents).static_order())
+
+
 def layout_elastic_dag(
     raw_parents: Mapping[str, Sequence[str]],
     *,
@@ -311,9 +356,10 @@ def layout_elastic_dag(
 ) -> tuple[_PosMap, _EdgeList, dict[object, int], dict[object, int], _LineageMap, dict[int, int]]:
     if not raw_parents:
         return {}, [], {}, {}, {}, {}
+    clean_parents, topo_order = _acyclic_topological_order(raw_parents)
     t_depths: dict[str, int] = {}
-    for key in TopologicalSorter(raw_parents).static_order():
-        ps = [p for p in raw_parents.get(key, ()) if p and p != key]
+    for key in topo_order:
+        ps = clean_parents.get(key, ())
         for p in ps:
             t_depths.setdefault(p, 0)
         t_depths[key] = max((t_depths.get(p, -1) + 1 for p in ps), default=0)
@@ -327,7 +373,7 @@ def layout_elastic_dag(
         col_w[d] = max(col_w[d], w)
     rows = body_row_counts_for_widths(col_w, t_depths)
     base_pos, edges, heights, _, depths, lineages = layout_parent_dag(
-        raw_parents,
+        clean_parents,
         body_row_counts=rows,
         column_step=min_box_width + gutter_width,
         card_height=card_height,
@@ -358,15 +404,13 @@ def layout_parent_dag(
     card_height: int = CARD_HEIGHT,
     row_gap: int = ROW_GAP,
 ) -> _DagResult:
-    parents = {
-        k: list(dict.fromkeys(p for p in ps if p and p != k)) for k, ps in raw_parents.items()
-    }
+    parents, topo_order = _acyclic_topological_order(raw_parents)
     if not parents:
         return {}, [], {}, parents, {}, {}
 
     cols: dict[int, list[object]] = defaultdict(list)
     depths: dict[object, int] = {}
-    for key in TopologicalSorter(parents).static_order():
+    for key in topo_order:
         d = max((depths.get(p, -1) + 1 for p in parents.get(key, ())), default=0)
         depths[key] = d
         cols[d].append(key)

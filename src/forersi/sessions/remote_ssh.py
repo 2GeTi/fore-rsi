@@ -107,40 +107,53 @@ async def _view_remote_ssh_session(
     except SessionLockedError as error:
         raise SystemExit(f"forersi: {error}") from None
     finally:
-        if sync_task is not None:
-            sync_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await sync_task
-        await mirror.close()
-        if storage_bound:
-            with (
-                suppress(
-                    OSError,
-                    SessionLockedError,
-                    subprocess.CalledProcessError,
-                    sqlite3.Error,
-                    RuntimeError,
-                ),
-                session_startup(mirror.local_session_name),
-            ):
-                if await terminal_attached_clients(mirror.local_session_name) in (0, None):
-                    with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
-                        await run_terminal(
-                            ["session", "stop", "--", mirror.local_session_name],
-                            capture_output=True,
-                        )
-                        await run_terminal(
-                            ["session", "delete", "--", mirror.local_session_name],
-                            capture_output=True,
-                        )
-                    with suppress(OSError, sqlite3.Error, RuntimeError):
-                        unbind_session_storage(mirror.local_session_name, mirror.mirror_output_dir)
-                        if mirror.mirror_directory.is_dir():
-                            os.utime(mirror.mirror_directory, None)
-                        await asyncio.to_thread(
-                            prune_stale_remote_mirrors,
-                            keep_directory=mirror.mirror_directory,
-                        )
+
+        async def _cleanup_viewer() -> None:
+            if sync_task is not None:
+                sync_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sync_task
+            await mirror.close()
+            if storage_bound:
+                with (
+                    suppress(
+                        OSError,
+                        SessionLockedError,
+                        subprocess.CalledProcessError,
+                        sqlite3.Error,
+                        RuntimeError,
+                    ),
+                    session_startup(mirror.local_session_name),
+                ):
+                    if await terminal_attached_clients(mirror.local_session_name) in (0, None):
+                        with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
+                            await run_terminal(
+                                ["session", "stop", "--", mirror.local_session_name],
+                                capture_output=True,
+                            )
+                        with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
+                            await run_terminal(
+                                ["session", "delete", "--", mirror.local_session_name],
+                                capture_output=True,
+                            )
+                        with suppress(OSError, sqlite3.Error, RuntimeError):
+                            unbind_session_storage(
+                                mirror.local_session_name, mirror.mirror_output_dir
+                            )
+                            if mirror.mirror_directory.is_dir():
+                                os.utime(mirror.mirror_directory, None)
+                            await asyncio.to_thread(
+                                prune_stale_remote_mirrors,
+                                keep_directory=mirror.mirror_directory,
+                            )
+
+        cleanup_task = asyncio.create_task(_cleanup_viewer())
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await cleanup_task
+            raise
 
 
 async def _list_remote_ssh_sessions(ssh_target: str, *, explicit_output_dir: str | None) -> None:

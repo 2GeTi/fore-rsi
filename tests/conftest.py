@@ -88,8 +88,18 @@ class ForersiSandbox:
         )
 
 
+@pytest.fixture(scope="session")
+def _shared_matplotlib_config_dir() -> Generator[Path]:
+    """Share one warmed Matplotlib font-cache directory across tests to prevent per-test font rescans."""
+    mpl_dir = Path(tempfile.mkdtemp(prefix="frsi-mpl-")).resolve()
+    try:
+        yield mpl_dir
+    finally:
+        remove_directory_tree(mpl_dir, ignore_errors=True)
+
+
 @pytest.fixture(autouse=True)
-def isolated_forersi_sandbox() -> Generator[ForersiSandbox]:
+def isolated_forersi_sandbox(_shared_matplotlib_config_dir: Path) -> Generator[ForersiSandbox]:
     """Provide every test with an isolated short-path `HOME`/`XDG_*` sandbox and process reaper."""
     default_tmp = Path(tempfile.gettempdir())
     if os.name == "nt":
@@ -117,6 +127,7 @@ def isolated_forersi_sandbox() -> Generator[ForersiSandbox]:
         "XDG_STATE_HOME": str(xdg_state),
         "XDG_CACHE_HOME": str(xdg_cache),
         "XDG_DATA_HOME": str(xdg_data),
+        "MPLCONFIGDIR": str(_shared_matplotlib_config_dir),
         "APPDATA": str(xdg_config),
         "LOCALAPPDATA": str(xdg_state),
         "COLUMNS": "100",

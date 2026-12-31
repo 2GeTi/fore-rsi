@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import OrderedDict
 from collections.abc import Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -99,6 +100,8 @@ CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
 LOCAL_INLINE_CHART_DPI, SSH_INLINE_CHART_DPI, PUBLICATION_EXPORT_DPI = 200, 144, 240
 MAX_CACHED_CHART_FILES = 72
+_MAX_PNG_CACHE = 64
+_MAX_CTX_CACHE = 8
 _DEFAULT_CELL_ASPECT = 0.48
 _HIDE_JSON = '{"visible": false, "charts": []}'
 
@@ -161,6 +164,80 @@ def _bar(
     return out
 
 
+def _compute_chart_ctx_sync(
+    src: Path,
+    items: Sequence[ExplorationItem],
+    zh: bool,
+    usage: Any,
+    outer_session_directory: Path | None,
+    cached_entry: tuple[tuple[int, int] | None, _ChartCtx] | None,
+) -> tuple[tuple[int, int] | None, _ChartCtx]:
+    """Read reference landmarks and activity timeline off-thread without touching widget state."""
+    lm_path = src / "runtime" / "reference_landmarks.json"
+    try:
+        lm_st = lm_path.stat()
+        lm_sig: tuple[int, int] | None = (lm_st.st_mtime_ns, lm_st.st_size)
+    except OSError:
+        lm_sig = None
+    if cached_entry is not None and cached_entry[0] == lm_sig:
+        return cached_entry
+    base = next((i for i in items if i.exploration_id == BASELINE_ID), None)
+    exp_u = (
+        (usage.experiment_unit_seconds or usage.experiment_seconds)
+        if usage
+        else sum(
+            i.total_experiment_unit_seconds()
+            for i in items
+            if i.total_experiment_unit_seconds() > 0
+        )
+    )
+    act_s = usage.active_seconds if usage else None
+    lm = tuple(read_reference_landmarks(src))
+    tl = extract_session_activity_timeline(
+        src,
+        items=list(items),
+        usage=usage,
+        active_seconds=act_s,
+        outer_session_directory=outer_session_directory,
+        is_zh=zh,
+    )
+    res_a = max(act_s or 0.0, tl.end_seconds) if (tl and tl.end_seconds > 0.0) else act_s
+    ctx = _ChartCtx(
+        len(items),
+        usage.total.turns if usage else 0,
+        usage.total.cost_usd if usage else 0.0,
+        usage.total.total_tokens if usage else 0,
+        exp_u,
+        res_a,
+        base.name if base else "",
+        lm,
+        build_resource_ledger(items, usage, include_stage_history=False),
+        tl if (tl and tl.has_lanes) else None,
+    )
+    return lm_sig, ctx
+
+
+def _meta_from_ctx(key: ComparisonKey, *, zh: bool, dark: bool, ctx: _ChartCtx) -> ChartSessionMeta:
+    refs = tuple((m.label, m.value) for m in match_active_landmarks_for_key(key, ctx.landmarks))
+    return ChartSessionMeta(
+        key[0],
+        key[1],
+        key[2],
+        zh,
+        dark,
+        ctx.total_exp,
+        ctx.turns,
+        ctx.cost,
+        ctx.tokens,
+        ctx.exp_units,
+        ctx.active_s,
+        ctx.base_name,
+        refs,
+        ctx.ledger,
+        ctx.timeline,
+    )
+
+
 class ProgressChartsView(Static):
     """Full-width native Kitty PNG chart viewer with zero UI-thread disk I/O."""
 
@@ -168,6 +245,7 @@ class ProgressChartsView(Static):
 
     def __init__(self) -> None:
         super().__init__(id="progress-charts", markup=False)
+        self.can_focus = True
         self.auto_links = self.user_selected_axis = False
         self.chart_kind: ChartKind = "milestones"
         self.selected_key: ComparisonKey | None = None
@@ -176,8 +254,12 @@ class ProgressChartsView(Static):
         self.ordered_keys: list[ComparisonKey] = []
         self.rendering_keys: set[_RenderJob] = set()
         self._tasks: set[asyncio.Task[None]] = set()
-        self._ctx_cache: dict[tuple[object, ...], _ChartCtx] = {}
-        self._png_cache: dict[_PairKey, tuple[int, Path | None, Path | None]] = {}
+        self._ctx_cache: OrderedDict[
+            tuple[object, ...], tuple[tuple[int, int] | None, _ChartCtx]
+        ] = OrderedDict()
+        self._png_cache: OrderedDict[_PairKey, tuple[int, Path | None, Path | None]] = OrderedDict()
+        self._overlay_lock = asyncio.Lock()
+        self._overlay_seq = 0
         self.last_overlay_payload = ""
 
     @property
@@ -344,37 +426,36 @@ class ProgressChartsView(Static):
         self.refresh()
         return True
 
-    def _build_meta(
-        self, key: ComparisonKey, *, allow_disk: bool, dark_theme: bool | None = None
-    ) -> tuple[int, ChartSessionMeta]:
+    def _snapshot_meta_inputs(
+        self, *, dark_theme: bool | None = None
+    ) -> tuple[
+        Path,
+        tuple[ExplorationItem, ...],
+        bool,
+        bool,
+        Any,
+        Path | None,
+        tuple[object, ...],
+    ]:
         app = self.progress_app
         src, raw_items, _, _, dlg = self.chart_data_source()
-        items = [it for it in raw_items if isinstance(it, ExplorationItem)]
-        zh, dark = app.language == "zh", self.is_dark_theme() if dark_theme is None else dark_theme
+        items = tuple(it for it in raw_items if isinstance(it, ExplorationItem))
+        zh = app.language == "zh"
+        dark = self.is_dark_theme() if dark_theme is None else dark_theme
         u = None if dlg else app.usage_summary
-        lm_path = src / "runtime" / "reference_landmarks.json"
-        try:
-            lm_st = lm_path.stat()
-            lm_sig: tuple[int, int] | None = (lm_st.st_mtime_ns, lm_st.st_size)
-        except OSError:
-            lm_sig = None
         base_for_sig = next((i for i in items if i.exploration_id == BASELINE_ID), None)
         sig: tuple[object, ...] = (
             src,
             zh,
             len(items),
             base_for_sig.name if base_for_sig else "",
-            lm_sig,
             tuple(
                 (
                     i.exploration_id,
                     i.status,
                     i.measured_at_seconds,
                     i.completed_at_seconds,
-                    tuple(
-                        (m.condition, m.metric, m.status, m.value)
-                        for m in i.measurements
-                    ),
+                    tuple((m.condition, m.metric, m.status, m.value) for m in i.measurements),
                 )
                 for i in items
             ),
@@ -384,74 +465,58 @@ class ProgressChartsView(Static):
             u.total.total_tokens if u else 0,
             round(u.experiment_unit_seconds or u.experiment_seconds or 0.0, 1) if u else 0.0,
         )
-        if (ctx := self._ctx_cache.get(sig)) is None:
-            base = next((i for i in items if i.exploration_id == BASELINE_ID), None)
-            exp_u = (
-                (u.experiment_unit_seconds or u.experiment_seconds)
-                if u
-                else sum(
-                    i.total_experiment_unit_seconds()
-                    for i in items
-                    if i.total_experiment_unit_seconds() > 0
-                )
+        return src, items, zh, dark, u, (app.session_directory if dlg else None), sig
+
+    def _resolve_cached_meta(
+        self, key: ComparisonKey, *, dark_theme: bool | None = None
+    ) -> tuple[int, ChartSessionMeta]:
+        _, items, zh, dark, u, _, sig = self._snapshot_meta_inputs(dark_theme=dark_theme)
+        if (cached := self._ctx_cache.get(sig)) is not None:
+            self._ctx_cache.move_to_end(sig)
+            ctx = cached[1]
+            return id(ctx), _meta_from_ctx(key, zh=zh, dark=dark, ctx=ctx)
+        base = next((i for i in items if i.exploration_id == BASELINE_ID), None)
+        exp_u = (
+            (u.experiment_unit_seconds or u.experiment_seconds)
+            if u
+            else sum(
+                i.total_experiment_unit_seconds()
+                for i in items
+                if i.total_experiment_unit_seconds() > 0
             )
-            act_s = u.active_seconds if u else None
-            lm = tuple(read_reference_landmarks(src)) if allow_disk else ()
-            tl = (
-                extract_session_activity_timeline(
-                    src,
-                    items=items,
-                    usage=u,
-                    active_seconds=act_s,
-                    outer_session_directory=app.session_directory if dlg else None,
-                    is_zh=zh,
-                )
-                if allow_disk
-                else None
-            )
-            res_a = max(act_s or 0.0, tl.end_seconds) if (tl and tl.end_seconds > 0.0) else act_s
-            ctx = _ChartCtx(
-                len(items),
-                u.total.turns if u else 0,
-                u.total.cost_usd if u else 0.0,
-                u.total.total_tokens if u else 0,
-                exp_u,
-                res_a,
-                base.name if base else "",
-                lm,
-                build_resource_ledger(items, u, include_stage_history=False),
-                tl if (tl and tl.has_lanes) else None,
-            )
-            if allow_disk:
-                if len(self._ctx_cache) >= 6:
-                    self._ctx_cache.clear()
-                self._ctx_cache[sig] = ctx
-        refs = tuple((m.label, m.value) for m in match_active_landmarks_for_key(key, ctx.landmarks))
-        return id(ctx), ChartSessionMeta(
-            key[0],
-            key[1],
-            key[2],
-            zh,
-            dark,
-            ctx.total_exp,
-            ctx.turns,
-            ctx.cost,
-            ctx.tokens,
-            ctx.exp_units,
-            ctx.active_s,
-            ctx.base_name,
-            refs,
-            ctx.ledger,
-            ctx.timeline,
         )
+        ctx = _ChartCtx(
+            len(items),
+            u.total.turns if u else 0,
+            u.total.cost_usd if u else 0.0,
+            u.total.total_tokens if u else 0,
+            exp_u,
+            u.active_seconds if u else None,
+            base.name if base else "",
+            (),
+            build_resource_ledger(items, u, include_stage_history=False),
+            None,
+        )
+        return 0, _meta_from_ctx(key, zh=zh, dark=dark, ctx=ctx)
+
+    async def _load_meta_async(
+        self, key: ComparisonKey, *, dark_theme: bool | None = None
+    ) -> tuple[int, ChartSessionMeta]:
+        src, items, zh, dark, u, outer_dir, sig = self._snapshot_meta_inputs(dark_theme=dark_theme)
+        cached = self._ctx_cache.get(sig)
+        lm_sig, ctx = await asyncio.to_thread(
+            _compute_chart_ctx_sync, src, items, zh, u, outer_dir, cached
+        )
+        self._ctx_cache[sig] = (lm_sig, ctx)
+        self._ctx_cache.move_to_end(sig)
+        while len(self._ctx_cache) > _MAX_CTX_CACHE:
+            self._ctx_cache.popitem(last=False)
+        return id(ctx), _meta_from_ctx(key, zh=zh, dark=dark, ctx=ctx)
 
     def build_meta_cached(
         self, key: ComparisonKey, *, dark_theme: bool | None = None
     ) -> ChartSessionMeta:
-        return self._build_meta(key, allow_disk=False, dark_theme=dark_theme)[1]
-
-    def build_meta(self, key: ComparisonKey, *, dark_theme: bool | None = None) -> ChartSessionMeta:
-        return self._build_meta(key, allow_disk=True, dark_theme=dark_theme)[1]
+        return self._resolve_cached_meta(key, dark_theme=dark_theme)[1]
 
     def effective_axis(
         self, obs: Sequence[Observation], base: MeasuredBaseline | None, meta: ChartSessionMeta
@@ -469,6 +534,13 @@ class ProgressChartsView(Static):
     def on_hide(self) -> None:
         self.hide_overlay()
 
+    def on_unmount(self) -> None:
+        self.rendering_keys.clear()
+        for task in tuple(self._tasks):
+            if not task.done():
+                task.cancel()
+        self._tasks.clear()
+
     def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
         t = asyncio.create_task(coro)
         self._tasks.add(t)
@@ -479,11 +551,18 @@ class ProgressChartsView(Static):
         if not isinstance(rdir, Path) or (not force and payload == self.last_overlay_payload):
             return
         self.last_overlay_payload = payload
+        self._overlay_seq += 1
+        seq = self._overlay_seq
         path = rdir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
+
+        async def _serialized_write() -> None:
+            async with self._overlay_lock:
+                if seq != self._overlay_seq:
+                    return
+                await asyncio.to_thread(_write_overlay_sync, path, payload)
+
         with suppress(RuntimeError):
-            self.app.call_later(
-                lambda: self._spawn(asyncio.to_thread(_write_overlay_sync, path, payload))
-            )
+            self.app.call_later(lambda: self._spawn(_serialized_write()))
 
     def hide_overlay(self, *, force: bool = False) -> None:
         if force or (self.last_overlay_payload and self.last_overlay_payload != _HIDE_JSON):
@@ -497,7 +576,7 @@ class ProgressChartsView(Static):
         rkind: ChartKind = kind if kind in VALID_CHART_KINDS else self.chart_kind
         obs, base = list(c.get(rk, ())), b.get(rk)
         ym = self.effective_y_mode(rk[3], base, obs)
-        meta = await asyncio.to_thread(self.build_meta, rk, dark_theme=False)
+        _, meta = await self._load_meta_async(rk, dark_theme=False)
         axis, has_t = (
             self.effective_axis(obs, base, meta),
             has_meaningful_time_axis(obs, base, meta),
@@ -655,9 +734,11 @@ class ProgressChartsView(Static):
 
         async def _worker() -> None:
             obs, base = list(c.get(key, ())), b.get(key)
-            ctx_id, meta = await asyncio.to_thread(
-                self._build_meta, key, allow_disk=True, dark_theme=dark_theme
-            )
+            try:
+                ctx_id, meta = await self._load_meta_async(key, dark_theme=dark_theme)
+            except BaseException:
+                self.rendering_keys.discard(job)
+                raise
             modes = [
                 y_mode,
                 *(m for m in supported_chart_y_modes(key[3], base, obs) if m != y_mode),
@@ -692,6 +773,9 @@ class ProgressChartsView(Static):
                     _, pm, ps = self._png_cache.get(pk, (0, None, None))
                     if mp or pm or sp or ps:
                         self._png_cache[pk] = (ctx_id, mp or pm, sp or ps)
+                        self._png_cache.move_to_end(pk)
+                        while len(self._png_cache) > _MAX_PNG_CACHE:
+                            self._png_cache.popitem(last=False)
                 finally:
                     self.rendering_keys.discard(j)
                 if (
@@ -824,7 +908,7 @@ class ProgressChartsView(Static):
             supported_chart_y_modes(key[3], base, obs),
             resolve_effective_y_mode(self.y_mode, key[3], base, obs),
         )
-        ctx_id, meta = self._build_meta(key, allow_disk=False)
+        ctx_id, meta = self._resolve_cached_meta(key)
         axis = self.effective_axis(obs, base, meta)
         tb = self._toolbar(w, axis)
         if h < 5:
@@ -834,9 +918,12 @@ class ProgressChartsView(Static):
         ah, has_f, resizing = h - 1, h >= 8, bool(getattr(app, "resizing_split", False))
         asp, png = self._viewport_aspect(), None
         if not resizing:
-            hit = self._png_cache.get((src, key, axis, act_y, meta.dark_theme, asp))
+            pk = (src, key, axis, act_y, meta.dark_theme, asp)
+            hit = self._png_cache.get(pk)
+            if hit is not None:
+                self._png_cache.move_to_end(pk)
             png = (hit[1] if self.chart_kind == "milestones" else hit[2]) if hit else None
-            if hit is None or hit[0] != ctx_id or png is None:
+            if hit is None or ctx_id == 0 or hit[0] != ctx_id or png is None:
                 self.schedule_background_png_render(
                     key,
                     axis,

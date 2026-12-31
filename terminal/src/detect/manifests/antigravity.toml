@@ -79,4 +79,7 @@ state = "working"
 priority = 100
 region = "bottom_non_empty_lines(12)"
 visible_working = true
-line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+line_regex = ['^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\p{L}']
+not = [
+  { contains = ["? for shortcuts"] },
+]

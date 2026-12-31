@@ -42,7 +42,12 @@ from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from forersi.utils.math_text import contains_cjk
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.paths import (
+    remove_directory_tree,
+    replace_path,
+    write_private_bytes,
+    write_private_text,
+)
 
 __all__ = [
     "FENCE_RE",
@@ -140,7 +145,11 @@ _LEGACY_FLAT_BULLET_RE = re.compile(
     r"(?:\s*[:：]\s*(.+?))?\s*$"
 )
 FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--(?:[^<-]++|<(?!!--)|-(?!->))*+-->", re.DOTALL)
+_LEADING_HTML_COMMENT_RE = re.compile(
+    rf"^\ufeff?({_HTML_COMMENT_RE.pattern})[ \t]*\r?\n",
+    re.DOTALL,
+)
 HTML_COMMENT_RE = _HTML_COMMENT_RE
 _YAML_FRONTMATTER_RE = re.compile(r"^---[ \t]*\r?\n")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
@@ -151,7 +160,7 @@ _INLINE_REL_LINK_RE = re.compile(
 )
 _PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
     r"(?:"
-    r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/|/mnt/[A-Za-z0-9._-]+/|/data/[A-Za-z0-9._-]+/|/opt/[A-Za-z0-9._-]+/|/scratch/[A-Za-z0-9._-]+/)"
+    r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/|/mnt/[A-Za-z0-9._-]+/|/data/[A-Za-z0-9._-]+/|/scratch/[A-Za-z0-9._-]+/)"
     r"|(?<![A-Za-z0-9_:])[A-Za-z]:(?:\\|/)(?!/)[A-Za-z0-9._-]+(?:\\|/)"
     r"|(?<![A-Za-z0-9_.-])outputs/[A-Za-z0-9._-]+/"
     r"|(?<![A-Za-z0-9_.-])local/(?:knowledge|skills)/[a-z0-9_-]+/"
@@ -1588,7 +1597,7 @@ def _restore_single_tree_files(
         target = resolved / rel_posix
         target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         if not target.is_file() or target.read_bytes() != payload:
-            target.write_bytes(payload)
+            write_private_bytes(target, payload)
             with suppress(OSError):
                 target.chmod(0o644)
     for directory in sorted(
@@ -2550,7 +2559,7 @@ def _read_existing_dir_index_metadata(
         return leading_comment, top_title, "", subdir_entries, legacy_cat_titles
     with suppress(OSError, UnicodeError):
         full_text = index_path.read_text(encoding="utf-8")
-        if m_comment := re.match(r"^\ufeff?(<!--.*?-->)[ \t]*\r?\n", full_text, re.DOTALL):
+        if m_comment := _LEADING_HTML_COMMENT_RE.match(full_text):
             leading_comment = m_comment.group(1).strip()
         seen_body_list = False
         last_cat_heading: str | None = None
@@ -2719,7 +2728,14 @@ def _validate_article_relative_links(
             m.group(1).strip()
             for m in _MARKDOWN_LINK_RE.finditer(_INLINE_CODE_RE.sub(" ", raw_line))
         ]
-        targets.extend(m.group(1).strip() for m in _INLINE_REL_LINK_RE.finditer(raw_line))
+        companion_prefix = f"./{article_path.stem}/"
+        for m in _INLINE_REL_LINK_RE.finditer(raw_line):
+            inline_target = m.group(1).strip()
+            clean_target = inline_target.split("#", 1)[0].split("?", 1)[0]
+            if inline_target.startswith(companion_prefix) or (
+                inline_target.startswith("../") and clean_target.endswith(".md")
+            ):
+                targets.append(inline_target)
         for raw_target in targets:
             if not raw_target or raw_target.startswith(
                 ("http://", "https://", "mailto:", "#", "file://")

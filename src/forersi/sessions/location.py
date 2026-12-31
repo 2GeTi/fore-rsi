@@ -154,8 +154,10 @@ def live_foreign_host_heartbeat(
         ):
             continue
         hb_at = parsed.get("heartbeat_at")
-        fresh = isinstance(hb_at, (int, float)) and abs(now - float(hb_at)) <= ttl_seconds
-        if not fresh:
+        if isinstance(hb_at, (int, float)) and not isinstance(hb_at, bool):
+            fresh = abs(now - float(hb_at)) <= ttl_seconds
+        else:
+            fresh = False
             with suppress(OSError):
                 fresh = abs(now - hb_path.stat().st_mtime) <= ttl_seconds
         if fresh:
@@ -775,18 +777,67 @@ def is_isolated_session_cwd(directory: Path) -> bool:
         return False
 
 
+def _isolated_session_cwd_owner_dir(session_uuid: str) -> Path | None:
+    """Return the resolved `session_dir` recorded in `session-cwds/<uuid>/.owner.json`, if any."""
+    clean_uuid = session_uuid.strip()
+    if not _SAFE_SESSION_UUID_RE.fullmatch(clean_uuid):
+        return None
+    owner_file = (user_state_dir() / SESSION_CWDS_DIR_NAME / clean_uuid / ".owner.json").resolve()
+    payload = read_json_object(owner_file)
+    raw_dir = payload.get("session_dir") if isinstance(payload, dict) else None
+    if not isinstance(raw_dir, str) or not raw_dir.strip() or is_foreign_os_path(raw_dir):
+        return None
+    with suppress(OSError):
+        return safe_expanduser(raw_dir.strip()).resolve()
+    return None
+
+
+def _write_isolated_session_cwd_owner(cwd_dir: Path, session_directory: Path) -> None:
+    """Persist `.owner.json` inside `cwd_dir` pointing at `session_directory`."""
+    resolved_session = safe_expanduser(session_directory).resolve()
+    with suppress(OSError):
+        write_private_text(
+            cwd_dir / ".owner.json",
+            json.dumps(
+                {
+                    "session_dir": str(resolved_session),
+                    "session_name": resolved_session.name,
+                    "pid": os.getpid(),
+                    "created_at": time.time(),
+                }
+            )
+            + "\n",
+        )
+
+
 def resolve_session_agent_working_directory(
     session_directory: Path,
     *,
     binds_launch_repository_cwd: bool,
     launch_working_directory: Path,
     record: Mapping[str, object] | None = None,
+    allocate_fresh_uuid: bool = False,
 ) -> tuple[str, Path, Path]:
-    """Resolve constant `(session_uuid, agent_working_directory, context_scope_root)`."""
-    _ = session_directory
-    session_uuid = _extract_session_uuid_from_record(record)
+    """Resolve constant `(session_uuid, agent_working_directory, context_scope_root)`.
+
+    Allocates a fresh `session_uuid` when `allocate_fresh_uuid` is requested or when the recorded
+    `session-cwds/<uuid>/.owner.json` belongs to another still-existing session directory; updates
+    `.owner.json` on genuine moves so `cleanup_orphaned_session_cwds` never wipes the active cwd.
+    """
+    resolved_session = safe_expanduser(session_directory).resolve()
+    owner_dir: Path | None = None
+    if allocate_fresh_uuid:
+        session_uuid = uuid4().hex
+    else:
+        session_uuid = _extract_session_uuid_from_record(record)
+        owner_dir = _isolated_session_cwd_owner_dir(session_uuid)
+        if owner_dir is not None and owner_dir != resolved_session and owner_dir.exists():
+            session_uuid = uuid4().hex
+            owner_dir = None
     if not binds_launch_repository_cwd:
         isolated = ensure_isolated_session_cwd(session_uuid)
+        if owner_dir != resolved_session:
+            _write_isolated_session_cwd_owner(isolated, resolved_session)
         return session_uuid, isolated, isolated
     if (
         record is not None
@@ -874,6 +925,9 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
                     candidates.append(safe_expanduser(raw_cwd.strip()).resolve())
             for target in dict.fromkeys(candidates):
                 if is_isolated_session_cwd(target) and target.exists():
+                    owner_dir = _isolated_session_cwd_owner_dir(target.name)
+                    if owner_dir is not None and owner_dir != resolved and owner_dir.exists():
+                        continue
                     remove_directory_tree(target, ignore_errors=True)
         sub_root = current / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
         if sub_root.is_dir():

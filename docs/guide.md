@@ -339,7 +339,7 @@ Every backend row in Accounts & Budgets also includes an `[API Key]` toggle for 
 
 ### Shard seats across multiple subscription accounts
 
-When two or more saved OAuth profiles are enabled for a session, ForeRSI distributes concurrent seats across distinct accounts and records sticky leases in `<session>/runtime/harnesses/<harness>/oauth_profiles.json`. Each base seat (`explorer-1` across `-2` and `-3` rotations) stays on its leased account across turns so local transcripts and cloud prompt caches remain warm.
+When two or more saved OAuth profiles are enabled for a session, ForeRSI distributes concurrent seats across distinct accounts and records sticky leases in `<session>/runtime/harnesses/<harness>/account_profiles.json`. Each base seat (`explorer-1` across `-2` and `-3` rotations) stays on its leased account across turns so local transcripts and cloud prompt caches remain warm.
 
 When one account hits a `429` quota limit, ForeRSI cools only the depleted model-family bucket on that account (for example, Antigravity Gemini Pro, Gemini Flash, and Claude cool independently) and moves affected seats in place with the same member name and conversation ID.
 

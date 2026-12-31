@@ -20,6 +20,7 @@ from forersi.agent_runtimes.lifecycle.context_window import (
 from forersi.config import AgentConfig
 
 __all__ = [
+    "CLAUDE_1M_OPT_IN_SLUGS",
     "CLAUDE_ALIASES",
     "CLAUDE_AUTOCOMPACT_RESERVE_TOKENS",
     "SUBSCRIPTION_OPUS_1M_ORGS",
@@ -75,7 +76,7 @@ def resolve_claude_launch_context(
     `run_ephemeral_subagent()` without mutating user settings files.
 
     Resolution flow:
-        load settings.json (user -> project -> local) + os.environ + .claude.json oauthAccount
+        load profile `settings.json` + `os.environ` + `.claude.json` `oauthAccount`
             --> compute desired `--autocompact` window `auto_compact_tokens + 33_000` (clamped to
                 `200_000` when `CLAUDE_CODE_DISABLE_1M_CONTEXT` is truthy)
             --> upgrade eligible 200K-default models (`opus-4-6`, `sonnet-4-6`/`4-5`, `opus`, `sonnet`)
@@ -150,32 +151,31 @@ def resolve_claude_launch_context(
 
 def load_claude_context_settings(
     profile: Path,
-    working_directory: Path,
+    working_directory: Path | None = None,
     *,
     session_env_overrides: Mapping[str, str | None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
-    """Read merged Claude `settings.json` keys, effective `env` map, and `oauthAccount` metadata."""
+    """Read profile `settings.json` keys, effective `env` map, and `oauthAccount` metadata.
+
+    Reads only `profile / "settings.json"` (never repo-local `.claude/settings*.json`) so
+    context resolution matches `--setting-sources ""` cleanly.
+    """
+    _ = working_directory
     merged_settings: dict[str, Any] = {}
     effective_env: dict[str, str] = {}
-    for settings_file in (
-        profile / "settings.json",
-        working_directory / ".claude" / "settings.json",
-        working_directory / ".claude" / "settings.local.json",
-    ):
-        if not settings_file.is_file():
-            continue
+    settings_file = profile / "settings.json"
+    if settings_file.is_file():
         try:
             data = json.loads(settings_file.read_bytes())
         except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        env_block = data.get("env")
-        if isinstance(env_block, dict):
-            for key, value in env_block.items():
-                if isinstance(key, str) and value is not None:
-                    effective_env[key] = str(value)
-        merged_settings.update(data)
+            data = None
+        if isinstance(data, dict):
+            env_block = data.get("env")
+            if isinstance(env_block, dict):
+                for key, value in env_block.items():
+                    if isinstance(key, str) and value is not None:
+                        effective_env[key] = str(value)
+            merged_settings.update(data)
     is_default = profile.expanduser().resolve() == default_harness_config_dir("claude").resolve()
     for key, value in os.environ.items():
         if is_default or key not in CLAUDE_SECRET_ENV_KEYS:

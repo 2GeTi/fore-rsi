@@ -11,6 +11,7 @@ import shutil
 import sys
 import tomllib
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from setuptools import Distribution, setup
@@ -177,6 +178,9 @@ class BuildTerminalData(build_rust):
             binary_name = "forersi-terminal.exe" if os.name == "nt" else "forersi-terminal"
             cached_bin = Path(cache_dir_env).expanduser().resolve() / fingerprint / binary_name
             if cached_bin.is_file() and cached_bin.stat().st_size > 0:
+                if os.name != "nt" and (cached_bin.stat().st_mode & 0o777) != 0o755:
+                    with suppress(OSError):
+                        cached_bin.chmod(0o755)
                 print(
                     f"[terminal-cache] Reusing fingerprinted {binary_name} ({fingerprint[:12]})",
                     file=sys.stderr,
@@ -334,12 +338,14 @@ def collect_packaged_tree_data_files(
         return []
     grouped: dict[str, list[str]] = {}
     for file_path in sorted(tree_root.rglob("*")):
+        rel_parts = file_path.relative_to(tree_root).parts
         if (
             not file_path.is_file()
             or file_path.is_symlink()
             or file_path.name.startswith(".")
             or file_path.name.endswith((".pyc", ".pyo", ".local.md"))
-            or "__pycache__" in file_path.relative_to(tree_root).parts
+            or "__pycache__" in rel_parts
+            or any(part.startswith(".") for part in rel_parts[:-1])
         ):
             continue
         rel_file = file_path.relative_to(project_root).as_posix()
@@ -389,6 +395,20 @@ setup(
                 "src/forersi/agent_runtimes/antigravity/agy_launch.py",
                 "src/forersi/agent_runtimes/antigravity/native_status.py",
                 "src/forersi/agent_runtimes/antigravity/turn_events.py",
+            ],
+        ),
+        (
+            "libexec/forersi/turn_events/.claude-plugin",
+            [
+                "src/forersi/agent_runtimes/claude_code/turn_events/.claude-plugin/plugin.json",
+            ],
+        ),
+        (
+            "libexec/forersi/turn_events/hooks",
+            [
+                "src/forersi/agent_runtimes/claude_code/turn_events/hooks/hooks.json",
+                "src/forersi/agent_runtimes/claude_code/turn_events/hooks/input_stream.py",
+                "src/forersi/agent_runtimes/claude_code/turn_events/hooks/register.js",
             ],
         ),
         (

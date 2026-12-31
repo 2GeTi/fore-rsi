@@ -74,7 +74,11 @@ from forersi.sessions.location import (
     ensure_isolated_session_cwd,
     is_isolated_session_cwd,
 )
-from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.utils.paths import (
+    prune_covered_directories,
+    stage_runtime_asset,
+    write_private_text,
+)
 from forersi.utils.terminal import (
     PaneLocation,
     call_terminal_rpc,
@@ -83,7 +87,6 @@ from forersi.utils.terminal import (
     report_terminal_metadata,
     run_terminal,
     send_terminal_agent_keys,
-    terminal_executable,
     wait_terminal_agent,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -97,10 +100,10 @@ _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
 _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
 _MAX_EPHEMERAL_FAILOVER_ATTEMPTS = 12
 _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS = 1.0
-_LINGERING_TURN_POLL_SECONDS = 0.2
-_LINGERING_POST_REPLY_QUIESCENT_SECONDS = 0.3
-_LINGERING_NO_REPLY_WEDGED_SECONDS = 0.8
-_LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 0.4
+_LINGERING_TURN_POLL_SECONDS = 0.5
+_LINGERING_POST_REPLY_QUIESCENT_SECONDS = 1.5
+_LINGERING_NO_REPLY_WEDGED_SECONDS = 15.0
+_LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 0.8
 _MAX_LINGERING_INTERRUPT_ATTEMPTS = 5
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
@@ -634,6 +637,7 @@ class AgentRuntime(ABC):
                 await asyncio.to_thread(self._ensure_agent_working_directory_exists)
                 if not self.dormant:
                     if self.headless_active:
+                        self.sync_profile_reload_if_needed()
                         if (
                             self.config_restart_pending
                             or self.profile_reload_pending
@@ -2067,7 +2071,10 @@ class AgentRuntime(ABC):
         Consumed by backends (Codex, Claude Code, Antigravity) whose native CLIs speak MCP over
         stdio. Runs Python with `-I -S` and resolves the live HTTP port from `.mcp-url` per request.
         """
-        bridge = terminal_executable().with_name("tool_stdio.py")
+        bridge = stage_runtime_asset(
+            Path(__file__).resolve().parent / "tools" / "tool_stdio.py",
+            "tools",
+        )
         return {
             "command": sys.executable,
             "args": ["-I", "-S", str(bridge), str(self.get_agent_file_path(".mcp-url"))],

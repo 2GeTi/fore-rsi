@@ -1082,6 +1082,10 @@ impl HeadlessServer {
     }
 
     fn remove_client_and_resize_if_needed(&mut self, client_id: u64) {
+        let was_geometry_controller = self
+            .tab_geometry_controllers
+            .values()
+            .any(|&controller_id| controller_id == client_id);
         let restore_shell_controller = self.clients.get(&client_id).and_then(|client| {
             let ClientConnectionMode::TerminalAttach { terminal_id } = &client.mode else {
                 return None;
@@ -1091,6 +1095,8 @@ impl HeadlessServer {
         self.remove_client(client_id);
         if let Some((controller_id, target)) = restore_shell_controller {
             self.restore_shell_tab_geometry(controller_id, target);
+        } else if was_geometry_controller {
+            self.reapply_controlled_shell_tab_geometry(true);
         } else {
             self.resize_tabs_for_only_shell_client(true);
         }
@@ -3234,6 +3240,13 @@ impl HeadlessServer {
             };
             self.handle_api_request_with_shutdown_check(msg);
         }
+        for msg in std::mem::take(&mut self.deferred_alt_screen_reads) {
+            Self::reject_api_request_for_shutdown(msg);
+        }
+        // Dropping in-flight alt-screen reads closes their response channels so
+        // waiting clients unblock immediately with `server_unavailable` instead
+        // of waiting through session persistence and PTY teardown.
+        self.pending_alt_screen_reads.clear();
     }
 
     fn reject_api_request_for_shutdown(msg: api::ApiRequestMessage) {

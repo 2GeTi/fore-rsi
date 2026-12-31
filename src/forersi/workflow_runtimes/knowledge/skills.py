@@ -123,8 +123,12 @@ def candidate_skill_roots(
         ("local", base_wd / "local" / "skills"),
         ("local", git_root / "local" / "skills"),
     ]
-    if (_SOURCE_REPO_ROOT / "pyproject.toml").is_file():
-        raw_candidates.append(("local", _SOURCE_REPO_ROOT / "local" / "skills"))
+    resolved_source_repo = _SOURCE_REPO_ROOT.resolve()
+    if (resolved_source_repo / "pyproject.toml").is_file() and (
+        base_wd.is_relative_to(resolved_source_repo)
+        or git_root.is_relative_to(resolved_source_repo)
+    ):
+        raw_candidates.append(("local", resolved_source_repo / "local" / "skills"))
 
     for proj_root in (base_wd / "skills", git_root / "skills"):
         with suppress(OSError):
@@ -321,6 +325,7 @@ def load_snapshotted_session_skills(session_directory: Path) -> tuple[Snapshotte
     skills_container = root / "skills"
     if not skills_container.is_dir():
         return ()
+    resolved_container = skills_container.resolve()
 
     manifest_entries: list[dict[str, object]] = []
     manifest_path = root / SKILLS_MANIFEST_FILENAME
@@ -334,11 +339,13 @@ def load_snapshotted_session_skills(session_directory: Path) -> tuple[Snapshotte
     seen_slugs: set[str] = set()
     for entry in manifest_entries:
         slug = str(entry.get("slug") or "").strip()
-        if not slug or slug in seen_slugs:
+        if not slug or slug in seen_slugs or "/" in slug or "\\" in slug or slug in (".", ".."):
             continue
         skill_dir = (skills_container / slug).resolve()
+        if skill_dir == resolved_container or not skill_dir.is_relative_to(resolved_container):
+            continue
         skill_file = skill_dir / SKILL_FILENAME
-        if not skill_file.is_file():
+        if not skill_file.is_file() or not skill_file.resolve().is_relative_to(skill_dir):
             continue
         seen_slugs.add(slug)
         fallback_name, fallback_desc = parse_skill_frontmatter(skill_file)

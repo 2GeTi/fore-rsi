@@ -73,6 +73,20 @@ MAX_SYNCED_FILE_BYTES = 2_097_152
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
+EXTERNAL_HARNESS_SCAN_INTERVAL_SECONDS = 3.0
+_CODEX_INDEX_CACHE: (
+    tuple[
+        Path,
+        tuple[int, ...] | None,
+        tuple[
+            dict[tuple[str, str], Path],
+            dict[str, set[str]],
+            dict[tuple[str, str], list[str]],
+            dict[tuple[str, str], list[str]],
+        ],
+    ]
+    | None
+) = None
 _WINDOWS_REPLACE_WINERRORS = frozenset({5, 32})
 _WINDOWS_REPLACE_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -103,6 +117,7 @@ _EXCLUDED_DIRS = frozenset(
         "ephemeral_subagents",
         "tool_outputs",
         "homes",
+        "key-slots",
         "__pycache__",
         ".git",
         ".pytest_cache",
@@ -122,6 +137,10 @@ _EXCLUDED_FILES = frozenset(
         ".resume-request",
         ".stop-request",
         ".workflow-switch",
+        "account_profiles.json",
+        "api_key",
+        "api_keys.json",
+        "auth.json",
         "coordinator_rotate.request",
         "remote_host_resources.json",
         "transcript_full.jsonl",
@@ -129,6 +148,7 @@ _EXCLUDED_FILES = frozenset(
 )
 _EXCLUDED_SUFFIXES = (
     ".lock",
+    ".mcp-url",
     ".sock",
     ".pid",
     ".pyc",
@@ -279,12 +299,18 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     known_sigs: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
     codex_cache: dict[str, tuple[Path | None, float]] = {}
+    external_scan_cache: dict[str, Any] = {}
     _refresh_account_pools_snapshot(session_dir, background=False)
     last_acct_at = time.monotonic()
     host_res_bytes = _serialize_host_resources(session_dir)
     last_host_at = time.monotonic()
     u0, a0, r0 = _collect_session_delta(
-        session_dir, known_sigs, streamed_offsets, codex_cache, host_res_bytes
+        session_dir,
+        known_sigs,
+        streamed_offsets,
+        codex_cache,
+        host_res_bytes,
+        external_scan_cache=external_scan_cache,
     )
     _emit_delta_frames(u0, a0, r0, initial=True)
     last_hb_at = time.monotonic()
@@ -323,7 +349,12 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
             _refresh_account_pools_snapshot(session_dir, background=True)
             last_acct_at = now
         updates, appends, removed = _collect_session_delta(
-            session_dir, known_sigs, streamed_offsets, codex_cache, host_res_bytes
+            session_dir,
+            known_sigs,
+            streamed_offsets,
+            codex_cache,
+            host_res_bytes,
+            external_scan_cache=external_scan_cache,
         )
         if updates or appends or removed:
             _emit_delta_frames(updates, appends, removed, initial=False)
@@ -734,6 +765,8 @@ def _collect_session_delta(
     streamed_offsets: dict[str, tuple[int, int, int, int, int]],
     codex_cache: dict[str, tuple[Path | None, float]],
     host_res_bytes: bytes | None,
+    *,
+    external_scan_cache: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
     updates: dict[str, str] = {}
     appends: list[tuple[str, str]] = []
@@ -742,8 +775,26 @@ def _collect_session_delta(
         (session_dir, ""),
         *((d, f"{INNER_MIRROR_PREFIX}{n}/") for n, d in _discover_managed_inners(session_dir)),
     ]
-    rollouts, history_blobs = _collect_codex_virtual_entries(scan_targets, codex_cache)
-    rollouts.update(_collect_external_agy_and_claude_entries(scan_targets))
+    now = time.monotonic()
+    target_key = tuple((str(d), p) for d, p in scan_targets)
+    idx_sig = _codex_index_sig(_user_state_dir() / "sessions.sqlite3")
+    if (
+        external_scan_cache is not None
+        and external_scan_cache.get("targets") == target_key
+        and external_scan_cache.get("idx_sig") == idx_sig
+        and now - float(external_scan_cache.get("at", 0.0)) < EXTERNAL_HARNESS_SCAN_INTERVAL_SECONDS
+    ):
+        rollouts = dict(external_scan_cache["rollouts"])
+        history_blobs = dict(external_scan_cache["history_blobs"])
+    else:
+        rollouts, history_blobs = _collect_codex_virtual_entries(scan_targets, codex_cache)
+        rollouts.update(_collect_external_agy_and_claude_entries(scan_targets))
+        if external_scan_cache is not None:
+            external_scan_cache["at"] = now
+            external_scan_cache["targets"] = target_key
+            external_scan_cache["idx_sig"] = idx_sig
+            external_scan_cache["rollouts"] = dict(rollouts)
+            external_scan_cache["history_blobs"] = dict(history_blobs)
 
     for root_dir, vprefix in scan_targets:
         for walk_root, dir_names, file_names in os.walk(root_dir):
@@ -850,6 +901,15 @@ def _collect_session_delta(
     for k in removed:
         known_sigs.pop(k, None)
         streamed_offsets.pop(k, None)
+    if codex_cache:
+        stale_codex_keys = [
+            ckey
+            for ckey, (cpath, _) in codex_cache.items()
+            if cpath is not None
+            and f"{ckey.rsplit(':', 1)[0]}/sessions/{cpath.name}" not in known_sigs
+        ]
+        for ckey in stale_codex_keys:
+            codex_cache.pop(ckey, None)
     return updates, appends, removed
 
 
@@ -882,6 +942,7 @@ def _collect_codex_virtual_entries(
     now = time.monotonic()
     rollouts: dict[str, Path] = {}
     histories: dict[str, bytes] = {}
+    seen_ckeys: set[str] = set()
 
     for wf_root, prefix in _iter_workflow_roots(scan_targets):
         codex_dir = wf_root / "runtime" / "harnesses" / "codex"
@@ -955,6 +1016,7 @@ def _collect_codex_virtual_entries(
                 and (owned_home is not None or tid in owned_idx or tid in active_ids)
             )
             ckey = f"{rel_codex}:{tid}"
+            seen_ckeys.add(ckey)
             rfile: Path | None = None
             if (cached := codex_cache.get(ckey)) is not None:
                 cpath, checked_at = cached
@@ -988,6 +1050,8 @@ def _collect_codex_virtual_entries(
                 codex_cache[ckey] = (rfile, now)
             if rfile is not None:
                 rollouts[f"{rel_codex}/sessions/{rfile.name}"] = rfile
+    for stale_key in [k for k in codex_cache if k not in seen_ckeys]:
+        codex_cache.pop(stale_key, None)
     return rollouts, histories
 
 
@@ -1471,15 +1535,37 @@ def _read_syncable_bytes(full: Path, parts: Sequence[str], size: int) -> bytes |
         return None
 
 
+def _codex_index_sig(idx_file: Path) -> tuple[int, ...] | None:
+    try:
+        st = idx_file.stat()
+    except OSError:
+        return None
+    sig = [st.st_mtime_ns, st.st_size]
+    for suf in ("-wal", "-shm"):
+        with suppress(OSError):
+            ws = Path(f"{idx_file}{suf}").stat()
+            sig.extend([ws.st_mtime_ns, ws.st_size])
+    return tuple(sig)
+
+
 def _read_codex_index() -> tuple[
     dict[tuple[str, str], Path],
     dict[str, set[str]],
     dict[tuple[str, str], list[str]],
     dict[tuple[str, str], list[str]],
 ]:
+    global _CODEX_INDEX_CACHE
     idx_file = _user_state_dir() / "sessions.sqlite3"
-    if not idx_file.is_file():
+    sig = _codex_index_sig(idx_file)
+    if sig is None:
+        _CODEX_INDEX_CACHE = None
         return {}, {}, {}, {}
+    if (
+        _CODEX_INDEX_CACHE is not None
+        and _CODEX_INDEX_CACHE[0] == idx_file
+        and _CODEX_INDEX_CACHE[1] == sig
+    ):
+        return _CODEX_INDEX_CACHE[2]
     owned: dict[tuple[str, str], Path] = {}
     owners: dict[str, set[str]] = {}
     members: dict[tuple[str, str], list[str]] = {}
@@ -1518,7 +1604,9 @@ def _read_codex_index() -> tuple[
                             b = target.setdefault((wk, str(mem)), [])
                             if cid not in b:
                                 b.append(cid)
-    return owned, owners, members, subs
+    result = (owned, owners, members, subs)
+    _CODEX_INDEX_CACHE = (idx_file, sig, result)
+    return result
 
 
 def _locate_codex_rollout(thread_id: str, homes: Sequence[Path]) -> Path | None:
@@ -1608,8 +1696,14 @@ def _live_foreign_host_heartbeat(session_dir: Path, *, ttl_seconds: float = 35.0
         ):
             continue
         hb_at = parsed.get("heartbeat_at")
-        if isinstance(hb_at, (int, float)) and abs(now - float(hb_at)) <= ttl_seconds:
-            return True
+        if (
+            isinstance(hb_at, (int, float))
+            and not isinstance(hb_at, bool)
+            and math.isfinite(float(hb_at))
+        ):
+            if abs(now - float(hb_at)) <= ttl_seconds:
+                return True
+            continue
         try:
             if abs(now - hb_path.stat().st_mtime) <= ttl_seconds:
                 return True
@@ -1776,20 +1870,17 @@ def _list_remote_sessions_table(explicit_out: str | None) -> list[list[str]]:
 
 
 def _resolve_remote_session_directory(session_name: str, explicit_out: str | None) -> Path:
+    if explicit_out:
+        return (_expand_user_path(explicit_out) / session_name).resolve()
     bindings = _read_session_bindings()
     cands = [
-        *([_expand_user_path(explicit_out)] if explicit_out else []),
         *([bindings[session_name]] if session_name in bindings else []),
         Path("./outputs"),
     ]
     for base in cands:
         if ((d := base / session_name) / "runtime" / "workflow.json").is_file():
             return d.resolve()
-    fb = (
-        _expand_user_path(explicit_out)
-        if explicit_out
-        else bindings.get(session_name, Path("./outputs"))
-    )
+    fb = bindings.get(session_name, Path("./outputs"))
     return (fb / session_name).resolve()
 
 

@@ -840,7 +840,7 @@ def update_incremental_jsonl_ledger(
                     cached is not None
                     and file_stat.st_ino != 0
                     and cached[0] == file_stat.st_ino
-                    and file_stat.st_size > cached[2]
+                    and file_stat.st_size >= cached[2]
                 ):
                     start_offset = cached[2]
                     ledger = cached[3]

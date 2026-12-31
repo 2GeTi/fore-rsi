@@ -47,6 +47,7 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_mod
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import (
     CoordinatorStep,
+    pop_coordinator_events,
     write_coordinator_register,
 )
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -81,7 +82,10 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     resolve_session_brief_path,
     split_operator_intent_document,
 )
-from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    read_parent_outer_session_dir,
+    resolve_effective_session_budget_and_usage,
+)
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -90,6 +94,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
+_MAX_COORDINATOR_DECISION_LOG_ENTRIES = 64
 
 __all__ = [
     "BaseCoordinatorAgent",
@@ -165,6 +170,7 @@ class BaseCoordinatorAgent(BaseAgent):
         self.operator_rotation_requested_at = 0.0
         self.operator_rotation_in_flight = False
         self.active_closeout_candidate_id: str | None = None
+        self.active_closeout_intent_revision: int | None = None
         tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
         for builtin_tool in (self.resume_workflow, self.stop_workflow):
             if not any(existing.__name__ == builtin_tool.__name__ for existing in tools):
@@ -180,14 +186,16 @@ class BaseCoordinatorAgent(BaseAgent):
                 ]
             )
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
-        self.system_prompt = merge_prompts(
-            [
-                workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                workflow.render_role_prompt(
-                    "coordinator/system.j2",
-                    {"role_name": self.role_name},
-                ),
-            ]
+        self.update_system_prompt(
+            merge_prompts(
+                [
+                    workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
+                    workflow.render_role_prompt(
+                        "coordinator/system.j2",
+                        {"role_name": self.role_name},
+                    ),
+                ]
+            )
         )
 
     def deliver_inbox_message(
@@ -242,6 +250,12 @@ class BaseCoordinatorAgent(BaseAgent):
         ]
         return cleaned_summary, cleaned_dirs
 
+    def _append_coordinator_decision_log(self, entry: str) -> None:
+        log = self.workflow.coordinator_decision_log
+        log.append(entry)
+        if len(log) > _MAX_COORDINATOR_DECISION_LOG_ENTRIES:
+            del log[:-_MAX_COORDINATOR_DECISION_LOG_ENTRIES]
+
     def _finalize_coordinator_settlement(
         self,
         step: CoordinatorStep,
@@ -249,7 +263,7 @@ class BaseCoordinatorAgent(BaseAgent):
         cleaned_summary: str,
     ) -> None:
         stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-        self.workflow.coordinator_decision_log.append(f"[{stamp}] {log_label}: {cleaned_summary}")
+        self._append_coordinator_decision_log(f"[{stamp}] {log_label}: {cleaned_summary}")
         write_coordinator_register(
             self.workflow,
             active_state=step,
@@ -335,6 +349,53 @@ class BaseCoordinatorAgent(BaseAgent):
         cleaned_summary, cleaned_directions = self._prepare_coordinator_settlement(
             "complete_closeout_verification", summary, followup_directions
         )
+        if not self.workflow.has_pending_closeout_request():
+            return {
+                "approved": False,
+                "stale": True,
+                "summary": cleaned_summary,
+                "reason": "No pending closeout request remains active (already settled or cleared).",
+            }
+        if approved:
+            pending_intents = await asyncio.to_thread(
+                pop_coordinator_events,
+                self.workflow.session_directory,
+                kind="intent_notice",
+                coalesce_all_of_kind=True,
+            )
+            for ev in pending_intents:
+                self.deliver_inbox_message(
+                    ev.summary,
+                    sender=ev.source,
+                    coalesce_key=ev.coalesce_key or None,
+                )
+                if ev.relay_to_team:
+                    await self.workflow.relay_operator_intent_update(
+                        ev.summary,
+                        sender=ev.source,
+                    )
+            current_intent_rev = await asyncio.to_thread(
+                read_operator_intent_revision,
+                self.workflow.session_directory,
+            )
+            intent_rev_advanced = (
+                self.active_closeout_intent_revision is not None
+                and current_intent_rev > self.active_closeout_intent_revision
+            )
+            if pending_intents or intent_rev_advanced:
+                self.active_closeout_intent_revision = current_intent_rev
+                intent_path = operator_intent_file_path(self.workflow.session_directory)
+                notice_clause = (
+                    f" New notice(s): {'; '.join(ev.summary for ev in pending_intents)}."
+                    if pending_intents
+                    else ""
+                )
+                raise ToolError(
+                    "New operator steering arrived while auditing closeout."
+                    f"{notice_clause} Read `{intent_path}` first before approving closeout, "
+                    "and call `complete_closeout_verification(approved=False, ...)` with follow-up "
+                    "directions if the new requirement is not yet satisfied."
+                )
         cleaned_paths = [p.strip() for p in (inspected_primary_paths or ()) if p and p.strip()]
         if approved and not cleaned_paths:
             raise ToolError(
@@ -376,7 +437,7 @@ class BaseCoordinatorAgent(BaseAgent):
                     saved_pending_fields[field_name] = getattr(ckpt, field_name)
         cid_clause = f" #{verified_cid}" if verified_cid else ""
         stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-        self.workflow.coordinator_decision_log.append(
+        self._append_coordinator_decision_log(
             f"[{stamp}] VERIFY_CLOSEOUT ({verdict_tag}{cid_clause}): {cleaned_summary}"
         )
         result = await self.workflow.apply_coordinator_closeout_verdict(
@@ -447,7 +508,8 @@ class BaseCoordinatorAgent(BaseAgent):
         wall_now = time.time()
         for path in self.agent_runtime.conversation_files():
             with suppress(OSError):
-                if (wall_now - path.stat().st_mtime) < self.ROTATION_QUIET_SETTLE_SECONDS:
+                age = wall_now - path.stat().st_mtime
+                if 0.0 <= age < self.ROTATION_QUIET_SETTLE_SECONDS:
                     return True
         return False
 
@@ -487,9 +549,10 @@ class BaseCoordinatorAgent(BaseAgent):
         return Turn1Briefing(
             kind="boundary",
             clarified_stage_goal=(
-                "Seamless operator-confirmed Coordinator session continuation. Use the verbatim "
-                "chronological user prompts, recent visible dialogue window, and live session "
-                "ledgers below as your authoritative state anchor so completed earlier requests "
+                "Seamless operator-confirmed Coordinator session continuation. Anchor first on "
+                "`operator_intent.md` and `coordinator_register.md`, then selectively inspect "
+                "the filtered `text=` transcript view(s), complete `full=` raw transcript ranges, "
+                "and `_index.md` shift directory index listed below so completed earlier requests "
                 "are distinguished from active open threads."
             ),
             applicable_principles=(
@@ -540,12 +603,13 @@ class BaseCoordinatorAgent(BaseAgent):
                 briefing=briefing,
             )
             await self.run_unstructured_turn(
-                "Your Coordinator conversation was refreshed on user confirmation. Read the "
-                "Dimension-1 immediate shift heritage file (and Dimension-2 cumulative seat "
-                "lineage file when multi-shift) listed at the top of your Turn-1 briefing in full "
-                "via `read_file`, verify `operator_intent.md` and your Coordinator "
-                "register on disk, and post one short natural sentence letting the user know the "
-                "refreshed window is ready.",
+                "Your Coordinator conversation was refreshed on user confirmation. Anchor first "
+                "on `operator_intent.md` and your Coordinator register on disk, then use "
+                "`read_file` selectively across the full arc of the filtered `text=` transcript "
+                "view(s) listed in your Turn-1 briefing (jumping to `[Lstart-Lend]` ranges in the "
+                "complete `full=` transcript or the `_index.md` shift directory index as needed), "
+                "and post one short natural sentence letting the user know the refreshed window "
+                "is ready.",
                 step="coordinator_handoff",
             )
             self.workflow.publish_agent_states()
@@ -668,6 +732,8 @@ class BaseCoordinatorAgent(BaseAgent):
                     self.workflow.shutting_down = True
                 raise
         if not submitted:
+            if self.workflow.shutting_down:
+                return
             attempts = min(self.workflow_config.max_attempts, 2)
             raise AgentStepSubmissionError(
                 f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts.",
@@ -1288,21 +1354,31 @@ async def commit_coordinator_task_submission(
                     )
                 }
             )
+    was_reparse = bool(getattr(workflow, "subworkflow_reparse_task", False))
     usage_summary = await asyncio.to_thread(workflow.collect_usage)
-    workflow.task.sync_usage(
-        total_tokens=usage_summary.total.total_tokens,
-        cost_usd=usage_summary.total.cost_usd,
-        by_harness=usage_summary.by_harness,
-        priced_tokens=usage_summary.total.priced_tokens,
-        unpriced_tokens=usage_summary.total.unpriced_tokens,
+    effective_budget = await asyncio.to_thread(
+        resolve_effective_session_budget_and_usage,
+        workflow.session_directory,
+        own_usage=usage_summary,
+        active_seconds=workflow.task.elapsed_seconds,
     )
-    parent_outer_dir = (
-        await asyncio.to_thread(read_parent_outer_session_dir, workflow.session_directory)
-        if workflow.task.current_task is None
-        else None
+    synced_usage = (
+        effective_budget.combined_usage
+        if effective_budget.is_coupled and effective_budget.is_outer_session
+        else usage_summary
+    )
+    workflow.task.sync_usage(
+        total_tokens=synced_usage.total.total_tokens,
+        cost_usd=synced_usage.total.cost_usd,
+        by_harness=synced_usage.by_harness,
+        priced_tokens=synced_usage.total.priced_tokens,
+        unpriced_tokens=synced_usage.total.unpriced_tokens,
+    )
+    parent_outer_dir = await asyncio.to_thread(
+        read_parent_outer_session_dir, workflow.session_directory
     )
     applied_cli_budgets = False
-    if parent_outer_dir is None and workflow.task.current_task is None:
+    if parent_outer_dir is None and (workflow.task.current_task is None or was_reparse):
         cli_constraint_updates = {
             **(
                 {"cost_budget": workflow.cli_cost_budget}
@@ -1333,7 +1409,7 @@ async def commit_coordinator_task_submission(
         task_submission.constraints.cost_budget is not None or parent_cost_budget is not None
     )
     if requires_priced_models and (
-        unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)
+        unpriced := find_unpriced_budget_models(workflow, effective_roles, synced_usage)
     ):
         models_text = ", ".join(repr(name) for name in unpriced)
         raise ToolError(
@@ -1535,6 +1611,54 @@ async def commit_coordinator_task_submission(
                 )
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
+    task_scope_changed = previous is not None and (
+        revision.task_submission.goal.strip() != previous.task_submission.goal.strip()
+        or list(revision.task_submission.constraints.stop_conditions)
+        != list(previous.task_submission.constraints.stop_conditions)
+        or _raw_comment_items(revision.task_submission.task_comments)
+        != _raw_comment_items(previous.task_submission.task_comments)
+        or dict(revision.task_submission.constraints.common_constraints)
+        != dict(previous.task_submission.constraints.common_constraints)
+    )
+    if task_scope_changed or was_reparse:
+        await asyncio.to_thread(
+            pop_coordinator_events,
+            workflow.session_directory,
+            kind="closeout_request",
+            coalesce_all_of_kind=True,
+        )
+        clear_hook = getattr(workflow, "clear_pending_closeout_request", None)
+        if callable(clear_hook):
+            clear_hook()
+        else:
+            had_pending = workflow.has_pending_closeout_request()
+            ckpt = getattr(workflow, "checkpoint", None)
+            cleared_any = False
+            if ckpt is not None:
+                if getattr(ckpt, "pending_closeout_due", False):
+                    ckpt.pending_closeout_due = False
+                    cleared_any = True
+                for field_name in (
+                    "pending_closeout_candidate_id",
+                    "pending_closeout_stop_condition",
+                    "pending_closeout_evidence",
+                    "pending_stop_condition",
+                    "pending_stop_evidence",
+                ):
+                    if getattr(ckpt, field_name, None) is not None:
+                        setattr(ckpt, field_name, None)
+                        cleared_any = True
+            if cleared_any or had_pending:
+                wf_state: Any = workflow
+                if hasattr(wf_state, "_last_closeout_verdict"):
+                    wf_state._last_closeout_verdict = (
+                        False,
+                        "Task specification updated; stale closeout request cleared.",
+                    )
+                verdict_event = getattr(workflow, "closeout_verdict_event", None)
+                if isinstance(verdict_event, asyncio.Event):
+                    verdict_event.set()
+                workflow.save_checkpoint()
     await asyncio.to_thread(
         record_task_submission_intent,
         workflow.session_directory,

@@ -39,9 +39,14 @@ import runpy
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+_fcntl: Any = None
+with contextlib.suppress(ImportError):
+    import fcntl as _fcntl
 
 __all__ = [
     "DEFAULT_MODULE_REGEX",
@@ -211,11 +216,7 @@ class SublayerCaptureSession:
             return
         self.bucket_counts[(mod_name, bucket)] += 1
 
-        existing_records = _read_existing_manifest_records(self.out_dir)
-        idx = len(existing_records)
         safe_mod = re.sub(r"[^A-Za-z0-9_.-]+", "_", mod_name).strip("_")[-80:]
-        snap_id = f"{idx:02d}_{self.worker_prefix}{safe_mod}_{bucket}"
-        snap_file = f"{snap_id}.pt"
 
         routing: dict[str, Any] = {}
         prefix = f"{mod_name}."
@@ -264,46 +265,71 @@ class SublayerCaptureSession:
                 ),
             }
 
-        meta = {
-            "snapshot_id": snap_id,
-            "file": snap_file,
-            "module_name": mod_name,
-            "module_class": f"{type(module).__module__}.{type(module).__qualname__}",
-            "is_draft_worker": bool(self.worker_prefix),
-            "stage": stage,
-            "num_tokens": num_tokens,
-            "bucket": bucket,
-            "estimated_io_bytes": io_bytes,
-            "has_module_state": state_blob is not None,
-            "routing": routing_summary,
-            "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-        payload = {
-            "meta": meta,
-            "args": _serialize_value(args),
-            "kwargs": _serialize_value(kwargs),
-            "reference_output": _serialize_value(output),
-            "routing_tensors": {k: _serialize_value(v) for k, v in routing.items()},
-            "module_state": state_blob,
-        }
-        tmp_pt = self.out_dir / f".{snap_file}.tmp"
-        torch_mod.save(payload, tmp_pt)
-        tmp_pt.replace(self.out_dir / snap_file)
+        serialized_args = _serialize_value(args)
+        serialized_kwargs = _serialize_value(kwargs)
+        serialized_output = _serialize_value(output)
+        serialized_routing = {k: _serialize_value(v) for k, v in routing.items()}
 
-        self.records.append(meta)
-        merged_records = [*existing_records, meta]
-        tmp_mf = self.out_dir / f".manifest.{os.getpid()}.json.tmp"
-        tmp_mf.write_text(
-            json.dumps(
-                {"captures": merged_records, "total": len(merged_records)},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        tmp_mf.replace(self.out_dir / "manifest.json")
+        with _manifest_lock(self.out_dir):
+            existing_records = _read_existing_manifest_records(self.out_dir)
+            idx = len(existing_records)
+            snap_id = f"{idx:02d}_{self.worker_prefix}{safe_mod}_{bucket}"
+            snap_file = f"{snap_id}.pt"
+            meta = {
+                "snapshot_id": snap_id,
+                "file": snap_file,
+                "module_name": mod_name,
+                "module_class": f"{type(module).__module__}.{type(module).__qualname__}",
+                "is_draft_worker": bool(self.worker_prefix),
+                "stage": stage,
+                "num_tokens": num_tokens,
+                "bucket": bucket,
+                "estimated_io_bytes": io_bytes,
+                "has_module_state": state_blob is not None,
+                "routing": routing_summary,
+                "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            payload = {
+                "meta": meta,
+                "args": serialized_args,
+                "kwargs": serialized_kwargs,
+                "reference_output": serialized_output,
+                "routing_tensors": serialized_routing,
+                "module_state": state_blob,
+            }
+            tmp_pt = self.out_dir / f".{snap_file}.{os.getpid()}.tmp"
+            torch_mod.save(payload, tmp_pt)
+            tmp_pt.replace(self.out_dir / snap_file)
+
+            self.records.append(meta)
+            merged_records = [*existing_records, meta]
+            tmp_mf = self.out_dir / f".manifest.{os.getpid()}.json.tmp"
+            tmp_mf.write_text(
+                json.dumps(
+                    {"captures": merged_records, "total": len(merged_records)},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            tmp_mf.replace(self.out_dir / "manifest.json")
         if len(self.records) >= self.max_total:
             self.detach()
+
+
+@contextlib.contextmanager
+def _manifest_lock(out_dir: Path) -> Iterator[None]:
+    """Serialize `manifest.json` read-modify-write across concurrent target/draft capture workers."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir / ".manifest.lock"
+    with lock_path.open("a+b") as lock_fh:
+        if _fcntl is not None:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
 
 
 def _read_existing_manifest_records(out_dir: Path) -> list[dict[str, Any]]:
@@ -370,13 +396,15 @@ def replay_snapshot(
 
     cand_fn = _load_callable_target(target_spec, mod_state, resolved_dev)
     with torch.no_grad():
-        cand_out = cand_fn(*args, **kwargs)
+        cand_args, cand_kwargs = _clone_inputs(args), _clone_inputs(kwargs)
+        cand_out = cand_fn(*cand_args, **cand_kwargs)
 
     base_timing: dict[str, float] | None = None
     if baseline_spec:
         base_fn = _load_callable_target(baseline_spec, mod_state, resolved_dev)
         with torch.no_grad():
-            ref_out = base_fn(*args, **kwargs)
+            base_args, base_kwargs = _clone_inputs(args), _clone_inputs(kwargs)
+            ref_out = base_fn(*base_args, **base_kwargs)
         base_timing = _benchmark_callable(
             base_fn, args, kwargs, resolved_dev, warmup, iters, flush_l2_mb
         )
@@ -692,6 +720,34 @@ def _compare_outputs(cand: Any, ref: Any, *, rtol_cos: float, atol: float) -> di
     }
 
 
+def _clone_inputs(value: Any) -> Any:
+    """Deep-clone nested tensors (preserving non-contiguous strides) so in-place ops stay isolated."""
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        if value.is_contiguous() or value.numel() == 0:
+            return value.clone()
+        shape = tuple(int(d) for d in value.shape)
+        stride = tuple(int(s) for s in value.stride())
+        max_i = sum((d - 1) * s for d, s in zip(shape, stride, strict=True) if d > 0 and s > 0)
+        min_i = sum((d - 1) * s for d, s in zip(shape, stride, strict=True) if d > 0 and s < 0)
+        flat = torch.empty(0, dtype=value.dtype, device=value.device)
+        flat.set_(
+            value.untyped_storage(),
+            int(value.storage_offset()) + min_i,
+            (max_i - min_i + 1,),
+            (1,),
+        )
+        return torch.as_strided(flat.clone(), shape, stride, -min_i)
+    if isinstance(value, tuple):
+        return tuple(_clone_inputs(v) for v in value)
+    if isinstance(value, list):
+        return [_clone_inputs(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _clone_inputs(v) for k, v in value.items()}
+    return value
+
+
 def _benchmark_callable(
     fn: Any, args: Any, kwargs: Any, device: str, warmup: int, iters: int, flush_l2_mb: int
 ) -> dict[str, float]:
@@ -715,7 +771,8 @@ def _benchmark_callable(
     )
     with torch.no_grad():
         for _ in range(max(1, warmup)):
-            fn(*args, **kwargs)
+            w_args, w_kwargs = _clone_inputs(args), _clone_inputs(kwargs)
+            fn(*w_args, **w_kwargs)
         if use_cuda:
             torch.cuda.synchronize()
         elif use_npu:
@@ -725,13 +782,14 @@ def _benchmark_callable(
 
         samples: list[float] = []
         for _ in range(max(1, iters)):
+            iter_args, iter_kwargs = _clone_inputs(args), _clone_inputs(kwargs)
             if l2_buf is not None:
                 l2_buf.zero_()
             if use_cuda:
                 s_ev = torch.cuda.Event(enable_timing=True)
                 e_ev = torch.cuda.Event(enable_timing=True)
                 s_ev.record()
-                fn(*args, **kwargs)
+                fn(*iter_args, **iter_kwargs)
                 e_ev.record()
                 torch.cuda.synchronize()
                 samples.append(float(s_ev.elapsed_time(e_ev)) * 1000.0)
@@ -739,19 +797,19 @@ def _benchmark_callable(
                 s_ev = npu_mod.Event(enable_timing=True)
                 e_ev = npu_mod.Event(enable_timing=True)
                 s_ev.record()
-                fn(*args, **kwargs)
+                fn(*iter_args, **iter_kwargs)
                 e_ev.record()
                 npu_mod.synchronize()
                 samples.append(float(s_ev.elapsed_time(e_ev)) * 1000.0)
             elif use_mps:
                 mps_mod.synchronize()
                 t0 = time.perf_counter()
-                fn(*args, **kwargs)
+                fn(*iter_args, **iter_kwargs)
                 mps_mod.synchronize()
                 samples.append((time.perf_counter() - t0) * 1e6)
             else:
                 t0 = time.perf_counter()
-                fn(*args, **kwargs)
+                fn(*iter_args, **iter_kwargs)
                 samples.append((time.perf_counter() - t0) * 1e6)
     samples.sort()
     n = len(samples)

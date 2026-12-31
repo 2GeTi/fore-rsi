@@ -711,13 +711,23 @@ def resolve_node_phase_timings(
     live_turns = context.live_turn_starts_by_node.get(item_id, ())
     has_live_review = any(phase == "reviewing" for phase, _ in live_turns)
 
-    active_phase: ActiveNodePhase | None = None
-    if (
+    node_is_live = (
         show_live_progress
         and not inactive
         and not item.branch_stop_reason
         and status not in _TERMINAL
-    ):
+    )
+    can_show_frozen_open = (
+        not show_live_progress and not item.branch_stop_reason and status not in _TERMINAL
+    )
+    open_phase_clock = (
+        live_active_seconds
+        if node_is_live
+        else (context.saved_elapsed if can_show_frozen_open else None)
+    )
+
+    active_phase: ActiveNodePhase | None = None
+    if node_is_live:
         if status == "queued_for_experiment" or standby or subphase == "queued_for_review":
             active_phase = "queued"
         elif status == "experimenting":
@@ -734,7 +744,9 @@ def resolve_node_phase_timings(
     closed_review = list(context.closed_review_by_node.get(item_id, ()))
     active_lease = context.active_leases_by_node.get(item_id)
     live_seconds = live_active_seconds
-    is_live_inline = bool(active_lease and active_lease.is_inline_fast_screen and not standby)
+    is_live_inline = bool(
+        node_is_live and active_lease and active_lease.is_inline_fast_screen and not standby
+    )
 
     # 1. Exploring (carving out nested inline fast screens)
     exploring_intervals = list(closed_exploring)
@@ -834,7 +846,7 @@ def resolve_node_phase_timings(
             )
         )
     )
-    if item.status == "experimenting" and not standby:
+    if item.status == "experimenting" and not standby and (node_is_live or can_show_frozen_open):
         prior_secs = _completed_round_secs(
             item, closed_exploring, closed_measuring, closed_inline, exclude_open=True
         )
@@ -846,8 +858,8 @@ def resolve_node_phase_timings(
             closed_lead_measuring,
             live_turns,
             context,
-            show_live_progress,
-            live_seconds,
+            node_is_live,
+            open_phase_clock,
             now_epoch,
         )
         experiment_float = prior_secs + live_run_secs
@@ -895,19 +907,19 @@ def resolve_node_phase_timings(
         None if standby else active_lease,
         standby,
         context,
-        show_live_progress,
-        live_seconds,
+        node_is_live,
+        open_phase_clock,
         now_epoch,
     )
     live_queue = 0.0
-    if standby:
+    if standby and (node_is_live or can_show_frozen_open):
         standby_elapsed = (
             _elapsed_since(
                 active_lease.started_at_elapsed,
                 active_lease.started_at_epoch,
                 context,
-                live_seconds,
-                show_live_progress,
+                open_phase_clock,
+                node_is_live,
                 now_epoch,
             )
             if active_lease
@@ -923,12 +935,12 @@ def resolve_node_phase_timings(
                 closed_measuring,
                 closed_lead_measuring,
                 context,
-                show_live_progress,
-                live_seconds,
+                node_is_live,
+                open_phase_clock,
                 now_epoch,
             )
         )
-    elif (
+    elif (node_is_live or can_show_frozen_open) and (
         item.status == "queued_for_experiment"
         or status == "queued_for_experiment"
         or active_phase == "queued"
@@ -940,8 +952,8 @@ def resolve_node_phase_timings(
             closed_measuring,
             closed_lead_measuring,
             context,
-            show_live_progress,
-            live_seconds,
+            node_is_live,
+            open_phase_clock,
             now_epoch,
         )
     queued_float = (
@@ -1005,13 +1017,14 @@ def resolve_provisional_elapsed_seconds(
     sk = _seat_key(workgroup, agent)
     wm = context.prenode_settled_by_seat.get(sk, 0.0)
     ivs = [(max(s, wm), e) for s, e in context.closed_prenode_by_seat.get(sk, ()) if e > wm + 1e-3]
+    effective_clock = live_active_seconds if show_live_progress else context.saved_elapsed
     if (
         turn_started_at_seconds is not None
-        and live_active_seconds is not None
-        and live_active_seconds > max(turn_started_at_seconds, wm)
+        and effective_clock is not None
+        and effective_clock > max(turn_started_at_seconds, wm)
     ):
         ivs = merge_closed_active_work_interval(
-            ivs, max(turn_started_at_seconds, wm), live_active_seconds
+            ivs, max(turn_started_at_seconds, wm), effective_clock
         )
     tot = max(0, round(_sum_ivs(ivs)))
     return (tot, (show_live_progress and turn_started_at_seconds is not None) or tot > 0)

@@ -46,8 +46,8 @@ _EXPECTATION_RECONCILIATION_LINE_RE = re.compile(
     r"\n{1,2}Expectation vs actual: [^\n]*",
 )
 _PROSE_KNOWLEDGE_PATH_RE = re.compile(
-    r"(?:[A-Za-z0-9_./:-]*/)?(?:(?:runtime|local)/)?knowledge/"
-    r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+"
+    r"(?<![A-Za-z0-9_./:-])/?(?:[A-Za-z0-9_.:-]++/)*?(?:(?:runtime|local)/)?knowledge/"
+    r"[A-Za-z0-9_-]++(?:/[A-Za-z0-9_-]++(?:\.[A-Za-z0-9_-]++)*+)++"
 )
 _KNOWLEDGE_DISPROOF_CUE_RE = re.compile(
     r"(?:disprov|falsif|invalidat|contradict|outdated|supersed|counter-?evidence|"
@@ -58,6 +58,19 @@ _KNOWLEDGE_DISPROOF_CUE_RE = re.compile(
     r"证伪|推翻|反证|不成立|失效|过时|"
     r"收窄(?:了|该|此|原|旧)?\s*(?:卡|卡片|结论|前提|适用|范围|边界|knowledge/))",
     re.IGNORECASE,
+)
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_FENCE_MARKER_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_STRUCTURED_STATUS_LINE_RE = re.compile(
+    r"^- Status: `(?:selecting|pending_confirmation|approved|rejected|exploring|"
+    r"queued_for_experiment|experimenting|reference|retired|mature|blocked)`"
+)
+_STRUCTURED_SECTION_HEADINGS: frozenset[str] = frozenset(
+    {
+        "## Plan & Expectations",
+        "## Progress & Experiment Log",
+        "## Checker Official Conclusion & Expectation Reconciliation",
+    }
 )
 
 
@@ -208,43 +221,178 @@ def _format_item_expectation_reconciliation_line(item: ExplorationItem) -> str:
     return f"Expectation vs actual: {'; '.join(bits)}."
 
 
-def _clip_prose_bytes(text: str, *, max_bytes: int) -> str:
-    """Bound `text` cleanly within `max_bytes` UTF-8 bytes without bold markup or mid-char cuts."""
-    cleaned = text.replace("**", "").strip()
-    raw = cleaned.encode("utf-8")
+def _format_inline_code(text: str) -> str:
+    """Wrap `text` in a CommonMark inline code span safely escaping any embedded backticks."""
+    max_run = max((len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    delim = "`" * (max_run + 1)
+    if text and (
+        text.startswith("`")
+        or text.endswith("`")
+        or (text.startswith(" ") and text.endswith(" ") and text.strip())
+    ):
+        return f"{delim} {text} {delim}"
+    return f"{delim}{text}{delim}"
+
+
+def _format_fenced_code(text: str, lang: str = "sh") -> str:
+    """Wrap `text` in a backtick code fence longer than any backtick run inside `text`."""
+    max_run = max((len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    fence = "`" * max(3, max_run + 1)
+    return f"{fence}{lang}\n{text}\n{fence}"
+
+
+def _advance_fence_state(
+    line: str,
+    open_fence: tuple[str, int] | None,
+) -> tuple[str, int] | None:
+    """Update CommonMark fenced-code-block state `(fence_char, fence_len)` across one line."""
+    match = _FENCE_MARKER_RE.match(line)
+    if match is None:
+        return open_fence
+    marker = match.group(1)
+    trailing = match.group(2)
+    fence_char = marker[0]
+    fence_len = len(marker)
+    if open_fence is None:
+        if fence_char == "`" and "`" in trailing:
+            return None
+        return (fence_char, fence_len)
+    if fence_char == open_fence[0] and fence_len >= open_fence[1] and not trailing.strip():
+        return None
+    return open_fence
+
+
+def _open_fence_marker(text: str) -> str | None:
+    """Return the closing fence string if `text` ends inside an unclosed fenced code block."""
+    open_fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        open_fence = _advance_fence_state(line, open_fence)
+    if open_fence is None:
+        return None
+    return open_fence[0] * open_fence[1]
+
+
+def _unclosed_inline_backtick_run(text: str) -> str:
+    """Return the opening backtick delimiter if the trailing non-fenced text has an unclosed code span."""
+    open_fence: tuple[str, int] | None = None
+    tail_lines: list[str] = []
+    for line in text.splitlines():
+        prev_fence = open_fence
+        open_fence = _advance_fence_state(line, open_fence)
+        if prev_fence is None and open_fence is None:
+            tail_lines.append(line)
+        else:
+            tail_lines.clear()
+    if open_fence is not None or not tail_lines:
+        return ""
+    segment = "\n".join(tail_lines)
+    open_len: int | None = None
+    for match in _BACKTICK_RUN_RE.finditer(segment):
+        run_len = len(match.group(0))
+        if open_len is None:
+            open_len = run_len
+        elif run_len == open_len:
+            open_len = None
+    return "`" * open_len if open_len is not None else ""
+
+
+def _trim_utf8_prefix(text: str, *, max_bytes: int) -> str:
+    """Trim `text` at a UTF-8 and natural punctuation/word boundary within `max_bytes` bytes."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
     if len(raw) <= max_bytes:
-        return cleaned
-    budget = max(32, max_bytes - 4)
-    clipped = raw[:budget].decode("utf-8", errors="ignore").rstrip()
+        return text.rstrip()
+    clipped = raw[:max_bytes].decode("utf-8", errors="ignore").rstrip()
     for sep in ("\n", "。", ". ", "；", "; ", "，", ", ", " "):
         cut = clipped.rfind(sep)
         if cut >= len(clipped) // 2:
             clipped = clipped[: cut + (1 if sep in ("。", "；", "，") else 0)].rstrip()
             break
-    return f"{clipped}..."
+    return clipped
+
+
+def _clip_prose_bytes(
+    text: str,
+    *,
+    max_bytes: int,
+    strip_bold: bool = True,
+) -> str:
+    """Bound `text` cleanly within `max_bytes` UTF-8 bytes, closing open fences and inline backticks."""
+    cleaned = (text.replace("**", "") if strip_bold else text).strip()
+    raw = cleaned.encode("utf-8")
+    if len(raw) <= max_bytes:
+        if strip_bold and (open_fence := _open_fence_marker(cleaned)) is not None:
+            fence_close = f"\n{open_fence}"
+            if len(raw) + len(fence_close.encode("utf-8")) <= max_bytes:
+                return f"{cleaned}{fence_close}"
+        else:
+            return cleaned
+
+    budget = max(1, max_bytes - 3)
+    for _ in range(3):
+        clipped = _trim_utf8_prefix(cleaned, max_bytes=budget)
+        if strip_bold:
+            lines = clipped.splitlines()
+            while len(lines) > 1 and lines[-1].lstrip().startswith("#"):
+                lines.pop()
+            clipped = "\n".join(lines).rstrip()
+        open_fence = _open_fence_marker(clipped) if strip_bold else None
+        inline_close = (
+            _unclosed_inline_backtick_run(clipped) if (strip_bold and open_fence is None) else ""
+        )
+        if open_fence is not None:
+            suffix = f"\n{open_fence}\n..."
+        elif inline_close:
+            suffix = f"{inline_close}..."
+        else:
+            suffix = "..."
+        candidate = f"{clipped}{suffix}"
+        if len(candidate.encode("utf-8")) <= max_bytes:
+            return candidate
+        budget = max(1, max_bytes - len(suffix.encode("utf-8")))
+
+    fallback_budget = max(1, max_bytes - 3)
+    fallback = raw[:fallback_budget].decode("utf-8", errors="ignore").rstrip()
+    return f"{fallback}..." if max_bytes >= 3 else fallback
 
 
 def clip_record_lines_bytes(text: str, *, max_bytes: int = MAX_STRUCTURED_RECORD_BYTES) -> str:
-    """Guarantee rendered `record.md` stays within `max_bytes` while closing any open code fence."""
+    """Guarantee rendered `record.md` stays within `max_bytes` while preserving long single lines and closing fences."""
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
         return text
     kept: list[str] = []
     used = 0
-    in_fence = False
-    reserve = 24
+    open_fence: tuple[str, int] | None = None
     for line in text.splitlines():
+        next_fence = _advance_fence_state(line, open_fence)
         line_bytes = len(line.encode("utf-8")) + 1
-        if used + line_bytes + (4 if in_fence else 0) + reserve > max_bytes:
+        close_fence_bytes = (next_fence[1] + 1) if next_fence is not None else 0
+        # Reserve space for closing fence (if open) + `\n...\n` (or `...\n`).
+        if used + line_bytes + close_fence_bytes + 5 > max_bytes:
+            current_close_bytes = (open_fence[1] + 1) if open_fence is not None else 0
+            remaining = max_bytes - used - current_close_bytes - 4
+            is_fence_line = _FENCE_MARKER_RE.match(line) is not None
+            if (not kept or remaining >= 48) and remaining >= 4 and not is_fence_line:
+                if open_fence is None:
+                    clipped_line = _clip_prose_bytes(line, max_bytes=remaining + 3)
+                    kept.append(clipped_line)
+                    return "\n".join(kept).rstrip() + "\n"
+                clipped_line = _trim_utf8_prefix(line, max_bytes=max(1, remaining - 1))
+                if clipped_line:
+                    kept.append(clipped_line)
             break
         kept.append(line)
         used += line_bytes
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-    if in_fence:
-        kept.append("```")
+        open_fence = next_fence
+    if open_fence is not None:
+        kept.append(open_fence[0] * open_fence[1])
     kept.append("...")
-    return "\n".join(kept).rstrip() + "\n"
+    result = "\n".join(kept).rstrip() + "\n"
+    if len(result.encode("utf-8")) <= max_bytes:
+        return result
+    return _clip_prose_bytes(result, max_bytes=max(4, max_bytes - 1)) + "\n"
 
 
 def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> str:
@@ -323,6 +471,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
         )
     if item.target_metrics:
         target_cap = 6 if scale >= 0.9 else (4 if scale >= 0.5 else 3)
+        target_line_budget = max(140, round(300 * scale))
         t_lines: list[str] = []
         for target in item.target_metrics[:target_cap]:
             exp_txt = (
@@ -331,10 +480,11 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 else "baseline anchor"
             )
             unit_txt = f" {target.unit}" if target.unit else ""
-            t_lines.append(
-                f"- Target `{target.condition} / {target.metric}`: "
+            raw_target = (
+                f"- Target {_format_inline_code(f'{target.condition} / {target.metric}')}: "
                 f"{exp_txt}{unit_txt} (`{target.direction}` is better)"
             )
+            t_lines.append(_clip_prose_bytes(raw_target, max_bytes=target_line_budget))
         if len(item.target_metrics) > target_cap:
             t_lines.append(
                 f"- (+{len(item.target_metrics) - target_cap} more declared target metrics)"
@@ -359,9 +509,15 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
     if has_progress:
         prog_parts = ["## Progress & Experiment Log"]
         if item.probe_command:
-            cmd_txt = _clip_prose_bytes(item.probe_command, max_bytes=max(110, round(320 * scale)))
+            cmd_txt = _clip_prose_bytes(
+                item.probe_command,
+                max_bytes=max(110, round(320 * scale)),
+                strip_bold=False,
+            )
             prog_parts.append(
-                f"```sh\n{cmd_txt}\n```" if "\n" in cmd_txt else f"Local check: `{cmd_txt}`"
+                _format_fenced_code(cmd_txt, "sh")
+                if "\n" in cmd_txt
+                else f"Local check: {_format_inline_code(cmd_txt)}"
             )
         if item.probe_summary:
             prog_parts.append(
@@ -375,24 +531,30 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             cmds_txt = _clip_prose_bytes(
                 "\n".join(item.experiment_commands[:4]),
                 max_bytes=max(110, round(320 * scale)),
+                strip_bold=False,
             )
-            prog_parts.append(f"```sh\n{cmds_txt}\n```")
+            prog_parts.append(_format_fenced_code(cmds_txt, "sh"))
         if explorer_results:
             res_cap = 6 if scale >= 0.5 else 4
+            metric_cap = 8 if scale >= 0.6 else 5
+            res_line_budget = max(180, round(460 * scale))
             r_lines: list[str] = []
             for rec in explorer_results[:res_cap]:
                 bits: list[str] = []
                 if rec.metrics:
-                    bits.append(
-                        "metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
-                    )
+                    metric_items = list(rec.metrics.items())
+                    metric_str = ", ".join(f"{k}={v:g}" for k, v in metric_items[:metric_cap])
+                    if len(metric_items) > metric_cap:
+                        metric_str += f" (+{len(metric_items) - metric_cap} more)"
+                    bits.append("metrics: " + metric_str)
                 if rec.checks:
-                    bits.append(
-                        "checks: "
-                        + ", ".join(
-                            f"{k}={'pass' if ok else 'fail'}" for k, ok in rec.checks.items()
-                        )
+                    check_items = list(rec.checks.items())
+                    check_str = ", ".join(
+                        f"{k}={'pass' if ok else 'fail'}" for k, ok in check_items[:metric_cap]
                     )
+                    if len(check_items) > metric_cap:
+                        check_str += f" (+{len(check_items) - metric_cap} more)"
+                    bits.append("checks: " + check_str)
                 if rec.elapsed_seconds is not None:
                     bits.append(f"elapsed: {rec.elapsed_seconds:.1f}s")
                 if rec.summary:
@@ -401,11 +563,19 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                     )
                 if rec.artifacts:
                     art_txt = ", ".join(
-                        f"`{_clip_prose_bytes(p, max_bytes=max(48, round(80 * scale)))}`"
+                        _format_inline_code(
+                            _clip_prose_bytes(
+                                p,
+                                max_bytes=max(48, round(80 * scale)),
+                                strip_bold=False,
+                            )
+                        )
                         for p in rec.artifacts[:3]
                     )
                     bits.append(f"artifacts: {art_txt}")
-                r_lines.append(f"- Result `[{rec.label}]`: {'; '.join(bits) or 'recorded'}")
+                label_tag = f"{rec.label} | early_stopped" if rec.early_stopped else rec.label
+                raw_res = f"- Result {_format_inline_code(f'[{label_tag}]')}: {'; '.join(bits) or 'recorded'}"
+                r_lines.append(_clip_prose_bytes(raw_res, max_bytes=res_line_budget))
             if len(explorer_results) > res_cap:
                 r_lines.append(
                     f"- (+{len(explorer_results) - res_cap} more objective experiment results in `lineage.sqlite3`)"
@@ -413,6 +583,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             prog_parts.append("\n".join(r_lines))
         if item.measurements:
             meas_cap = 6 if scale >= 0.5 else 4
+            meas_line_budget = max(140, round(320 * scale))
             m_lines: list[str] = []
             for m in item.measurements[:meas_cap]:
                 val_txt = (
@@ -426,14 +597,15 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                     else ""
                 )
                 ev_clause = (
-                    f", evidence: `{_clip_prose_bytes(m.evidence, max_bytes=max(48, round(80 * scale)))}`"
+                    f", evidence: {_format_inline_code(_clip_prose_bytes(m.evidence, max_bytes=max(48, round(80 * scale)), strip_bold=False))}"
                     if m.evidence
                     else ""
                 )
-                m_lines.append(
-                    f"- Measured `{m.condition} / {m.metric}`: "
+                raw_meas = (
+                    f"- Measured {_format_inline_code(f'{m.condition} / {m.metric}')}: "
                     f"{val_txt} (`{m.status}`{p_clause}{ev_clause})"
                 )
+                m_lines.append(_clip_prose_bytes(raw_meas, max_bytes=meas_line_budget))
             if len(item.measurements) > meas_cap:
                 m_lines.append(
                     f"- (+{len(item.measurements) - meas_cap} more measurements in `lineage.sqlite3`)"
@@ -456,9 +628,9 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 or "target_profile" in causal_clean
             )
             causal_budget = (
-                max(2400, round(4200 * scale))
+                max(480, round(3600 * scale))
                 if has_card_or_profile_ref
-                else max(900, round(2400 * scale))
+                else max(360, round(2000 * scale))
             )
             prog_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))
         blocks.append("\n\n".join(prog_parts))
@@ -524,9 +696,10 @@ def _is_structured_record_head(
     for base in canonical_bases:
         if cleaned == base:
             return True
-    if cleaned.endswith("\n..."):
-        body = cleaned[:-4]
-        unclosed_prefix = body.removesuffix("\n```") if body.endswith("\n```") else None
+    if cleaned.endswith("..."):
+        body = cleaned[:-4] if cleaned.endswith("\n...") else cleaned[:-3]
+        fence_tail_match = re.search(r"\n(`{3,}|~{3,})$", body)
+        unclosed_prefix = body[: fence_tail_match.start()] if fence_tail_match else None
         for base in canonical_bases:
             if len(body) >= 32 and base.startswith(body):
                 return True
@@ -539,6 +712,65 @@ def _is_structured_record_head(
     return False
 
 
+def _looks_like_structured_record_head(
+    head_text: str,
+    item: ExplorationItem,
+) -> bool:
+    """Recognize ForeRSI's deterministic `record.md` header layout even from a prior revision."""
+    cleaned = head_text.lstrip("\ufeff").replace("\r\n", "\n").strip()
+    if not cleaned:
+        return False
+    lines = cleaned.splitlines()
+    eid_prefix = f"# #{item.exploration_id}: " if item.exploration_id is not None else "# Draft: "
+    if not lines[0].startswith(eid_prefix):
+        return False
+    if len(lines) < 4 or lines[1].strip():
+        return False
+    if not _STRUCTURED_STATUS_LINE_RE.match(lines[2]):
+        return False
+    if not lines[3].startswith("- Parents: "):
+        return False
+    open_fence: tuple[str, int] | None = None
+    has_plan_section = False
+    for line in lines[4:]:
+        prev_fence = open_fence
+        open_fence = _advance_fence_state(line, open_fence)
+        if prev_fence is None and open_fence is None and line == "## Plan & Expectations":
+            has_plan_section = True
+    if open_fence is not None:
+        return False
+    return has_plan_section or cleaned.endswith("...")
+
+
+def _iter_top_level_supplement_splits(text: str) -> list[int]:
+    """Return left-to-right indices of `\\n\\n---\\n\\n` separators outside fenced code blocks."""
+    splits: list[int] = []
+    open_fence: tuple[str, int] | None = None
+    offset = 0
+    lines = text.splitlines(keepends=True)
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.rstrip("\n")
+        prev_fence = open_fence
+        open_fence = _advance_fence_state(line, open_fence)
+        if (
+            prev_fence is None
+            and open_fence is None
+            and line == "---"
+            and idx >= 2
+            and idx + 2 < len(lines)
+            and lines[idx - 1] == "\n"
+            and lines[idx + 1] == "\n"
+        ):
+            sep_start = offset - 2
+            if (
+                text[sep_start : sep_start + len(_RECORD_SUPPLEMENT_SEPARATOR)]
+                == _RECORD_SUPPLEMENT_SEPARATOR
+            ):
+                splits.append(sep_start)
+        offset += len(raw_line)
+    return splits
+
+
 def parse_exploration_record(
     raw_text: str,
     item: ExplorationItem,
@@ -548,8 +780,8 @@ def parse_exploration_record(
     Called by `sqlite_store.sync_record_file` and
     `ui.tui.work_progress.panels.node_tabs.clean_inline_record_markdown` so structured-head
     recognition and supplement extraction live in one authoritative place independent of host
-    workspace path moves or adaptive header shrinking. Pure function with zero disk or database
-    mutations.
+    workspace path moves, adaptive header shrinking, or a prior crash leaving `record.md` one
+    revision behind SQLite. Pure function with zero disk or database mutations.
     """
     normalized = raw_text.lstrip("\ufeff").replace("\r\n", "\n")
     if not normalized.strip():
@@ -562,8 +794,8 @@ def parse_exploration_record(
     if _is_structured_record_head(normalized, canonical_bases):
         return ParsedExplorationRecord(is_structured=True, supplement="")
 
-    search_end = len(normalized)
     sep_len = len(_RECORD_SUPPLEMENT_SEPARATOR)
+    search_end = len(normalized)
     while True:
         split_at = normalized.rfind(_RECORD_SUPPLEMENT_SEPARATOR, 0, search_end)
         if split_at < 0:
@@ -575,5 +807,28 @@ def parse_exploration_record(
                 supplement = supplement[:-4].rstrip()
             return ParsedExplorationRecord(is_structured=True, supplement=supplement)
         search_end = split_at
+
+    # Self-healing structural fallback: recognize a prior-revision ForeRSI-rendered structured head
+    # (for example after a crash between SQLite COMMIT and `record.md` sync) without misclassifying
+    # pre-structured hand-written prose files.
+    for split_at in _iter_top_level_supplement_splits(normalized):
+        head_part = normalized[:split_at]
+        tail_part = normalized[split_at + sep_len :]
+        if any(
+            heading in tail_part
+            for heading in (
+                "\n## Progress & Experiment Log\n",
+                "\n## Checker Official Conclusion & Expectation Reconciliation\n",
+            )
+        ):
+            continue
+        if _looks_like_structured_record_head(head_part, item):
+            supplement = tail_part.strip()
+            if supplement.endswith("\n..."):
+                supplement = supplement[:-4].rstrip()
+            return ParsedExplorationRecord(is_structured=True, supplement=supplement)
+
+    if _looks_like_structured_record_head(normalized, item):
+        return ParsedExplorationRecord(is_structured=True, supplement="")
 
     return ParsedExplorationRecord(is_structured=False, supplement="")

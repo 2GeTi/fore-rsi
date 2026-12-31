@@ -8,7 +8,7 @@ import json
 import re
 from collections.abc import Mapping
 from contextlib import suppress
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import cast
 
@@ -87,10 +87,14 @@ async def check_auth_method(
         process.stdout,
     )
     try:
+        client_version = version("forersi")
+    except PackageNotFoundError:
+        client_version = "0.0.0+unknown"
+    try:
         async with asyncio.timeout(20):
             await connection.initialize(
                 protocol_version=PROTOCOL_VERSION,
-                client_info=schema.Implementation(name="forersi", version=version("forersi")),
+                client_info=schema.Implementation(name="forersi", version=client_version),
             )
             await connection.authenticate(method_id=method_id)
             return True

@@ -52,6 +52,13 @@ __all__ = ["main", "render_worker_job"]
 
 _BASELINE_CORAL = "#e05263"
 _PEAK_RING_CYAN = "#0ea5e9"
+_MAX_PLOTTABLE_Y = 1e100
+
+
+def _clamp_plottable(val: float) -> float:
+    return max(-_MAX_PLOTTABLE_Y, min(_MAX_PLOTTABLE_Y, val))
+
+
 _COLOR_WORKING_MATURE = "#2563eb"
 _COLOR_WORKING_ACTIVE = "#0ea5e9"
 _COLOR_MEASURING_BG = "#14b8a6"
@@ -127,6 +134,8 @@ def _resolve_verified_cjk_fonts() -> list[str]:
                 ["fc-list", ":lang=zh", "-f", "%{file}\n"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3.0,
                 check=False,
             )
@@ -160,24 +169,26 @@ def render_worker_job(job: Mapping[str, Any]) -> None:
     fig, canvas, axis, lanes_axis = _create_figure(
         job, pal, dpi=dpi, wide=wide, aspect=aspect, timeline=timeline if has_lanes else None
     )
-    if job.get("kind") == "milestones":
-        _draw_milestones(axis, lanes_axis, job, pal, is_zh=is_zh)
-    else:
-        _draw_search(axis, lanes_axis, job, pal, is_zh=is_zh)
+    try:
+        if job.get("kind") == "milestones":
+            _draw_milestones(axis, lanes_axis, job, pal, is_zh=is_zh)
+        else:
+            _draw_search(axis, lanes_axis, job, pal, is_zh=is_zh)
 
-    canvas.draw()
-    png_path = Path(str(job["output_png"]))
-    png_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    import io
+        canvas.draw()
+        png_path = Path(str(job["output_png"]))
+        png_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        import io
 
-    png_buf = io.BytesIO()
-    canvas.print_png(png_buf)
-    write_private_bytes(png_path, png_buf.getvalue())
-    if output_svg := job.get("output_svg"):
-        svg_buf = io.StringIO()
-        fig.savefig(svg_buf, format="svg")
-        write_private_bytes(Path(str(output_svg)), svg_buf.getvalue().encode("utf-8"))
-    fig.clear()
+        png_buf = io.BytesIO()
+        canvas.print_png(png_buf)
+        write_private_bytes(png_path, png_buf.getvalue())
+        if output_svg := job.get("output_svg"):
+            svg_buf = io.StringIO()
+            fig.savefig(svg_buf, format="svg")
+            write_private_bytes(Path(str(output_svg)), svg_buf.getvalue().encode("utf-8"))
+    finally:
+        fig.clear()
 
 
 def _create_figure(
@@ -299,10 +310,20 @@ def _style_axes(
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
 
     def _fmt_y(v: float, _: object) -> str:
+        if not math.isfinite(v):
+            return ""
         if y_mode == "gain_pct":
-            return "0%" if abs(v) < 1e-9 else f"{v:+.1f}%".replace(".0%", "%")
+            if abs(v) < 1e-9:
+                return "0%"
+            if abs(v) >= 1e9:
+                return f"{v:+.2e}%"
+            return f"{v:+.1f}%".replace(".0%", "%")
         if y_mode == "multiple":
-            return "0×" if abs(v) < 1e-9 else f"{v:.2f}".rstrip("0").rstrip(".") + "×"
+            if abs(v) < 1e-9:
+                return "0×"
+            if abs(v) >= 1e9:
+                return f"{v:.2e}×"
+            return f"{v:.2f}".rstrip("0").rstrip(".") + "×"
         return format_plain_axis_number(v)
 
     ax.yaxis.set_major_formatter(FuncFormatter(_fmt_y))
@@ -310,7 +331,11 @@ def _style_axes(
         steps = [1, 2, 3, 5, 10] if x_axis in ("time", "compute") else [1, 2, 2.5, 5, 10]
         ax.xaxis.set_major_locator(MaxNLocator(nbins=6, steps=steps, integer=(x_axis == "calls")))
         ax.xaxis.set_major_formatter(
-            FuncFormatter(lambda v, _: "" if v < -1e-9 else format_plain_axis_number(v))
+            FuncFormatter(
+                lambda v, _: (
+                    "" if (not math.isfinite(v) or v < -1e-9) else format_plain_axis_number(v)
+                )
+            )
         )
 
 
@@ -322,28 +347,59 @@ def _draw_references_and_ylim(
     x_left: float,
     x_right: float,
 ) -> None:
-    base_y = job.get("baseline_y")
-    all_y = list(ys) + ([float(base_y)] if base_y is not None else [])
+    base_y_raw = job.get("baseline_y")
+    base_y = (
+        _clamp_plottable(float(base_y_raw))
+        if (base_y_raw is not None and math.isfinite(float(base_y_raw)))
+        else None
+    )
+    finite_ys = [_clamp_plottable(float(y)) for y in ys if math.isfinite(float(y))]
+    all_y = [*finite_ys, *([base_y] if base_y is not None else [])]
+    if not all_y:
+        return
     y_min, y_max = min(all_y), max(all_y)
-    span = max(y_max - y_min, abs(y_max) * 0.14, 1e-3 if job.get("y_mode") == "multiple" else 0.5)
+    raw_diff = y_max - y_min
+    if not math.isfinite(raw_diff):
+        raw_diff = max(abs(y_min), abs(y_max))
+    span = max(raw_diff, abs(y_max) * 0.14, abs(y_min) * 0.14, 1e-12)
+    if not math.isfinite(span) or span <= 0.0:
+        span = 1.0
     visible_refs: list[tuple[str, float, str]] = []
     for ref in job.get("reference_lines") or ():
         if len(ref) == 4 and ref[2] is not None and math.isfinite(float(ref[2])):
-            ry = float(ref[2])
-            if (y_min - span * 0.8) <= ry <= (y_max + span * 1.4):
+            ry = _clamp_plottable(float(ref[2]))
+            lo_bound = y_min - span * 0.8
+            hi_bound = y_max + span * 1.4
+            if (not math.isfinite(lo_bound) or lo_bound <= ry) and (
+                not math.isfinite(hi_bound) or ry <= hi_bound
+            ):
                 visible_refs.append((str(ref[0]), ry, str(ref[3])))
     if visible_refs:
         y_min = min(y_min, *(r[1] for r in visible_refs))
         y_max = max(y_max, *(r[1] for r in visible_refs))
-        span = max(y_max - y_min, span)
+        new_diff = y_max - y_min
+        if math.isfinite(new_diff):
+            span = max(new_diff, span)
     low = y_min - span * 0.12
-    if job.get("y_mode") in ("raw", "multiple") and min(ys) >= 0.0 and low < 0.0:
+    if not math.isfinite(low):
+        low = y_min
+    high = y_max + span * 0.25
+    if not math.isfinite(high):
+        high = y_max
+    if job.get("y_mode") in ("raw", "multiple") and y_min >= 0.0 and low < 0.0:
         low = 0.0
-    ax.set_ylim(low, y_max + span * 0.25)
+    if low == high:
+        pad = max(abs(low) * 0.1, 1e-12)
+        if math.isfinite(low - pad):
+            low = low - pad
+        if math.isfinite(high + pad):
+            high = high + pad
+    if math.isfinite(low) and math.isfinite(high) and math.isfinite(high - low) and low < high:
+        ax.set_ylim(low, high)
 
     if base_y is not None:
         ax.axhline(
-            float(base_y),
+            base_y,
             color=_BASELINE_CORAL,
             lw=1.2,
             linestyle=(0, (5, 3)),
@@ -424,8 +480,14 @@ def _place_clean_callouts(
 def _draw_milestones(
     ax: Axes, lanes_ax: Axes | None, job: Mapping[str, Any], pal: ChartPalette, *, is_zh: bool
 ) -> None:
-    stops = job.get("stops") or ()
+    stops = [
+        s
+        for s in (job.get("stops") or ())
+        if math.isfinite(float(s["x"])) and math.isfinite(float(s["y"]))
+    ]
     if not stops:
+        if lanes_ax is not None:
+            lanes_ax.set_visible(False)
         ax.set_xticks([])
         ax.set_yticks([])
         ax.text(
@@ -439,7 +501,7 @@ def _draw_milestones(
         )
         return
     xs = [float(s["x"]) for s in stops]
-    ys = [float(s["y"]) for s in stops]
+    ys = [_clamp_plottable(float(s["y"])) for s in stops]
     is_cont = bool(job.get("is_continuous"))
     end_x = float(job.get("end_x") or (xs[-1] if xs else 1.0))
     if is_cont:
@@ -462,7 +524,11 @@ def _draw_milestones(
         ax.set_xticks(xs, [str(i) for i in range(len(xs))])
 
     if len(xs) >= 2:
-        floor_y = float(job["baseline_y"]) if job.get("baseline_y") is not None else ys[0]
+        floor_y = (
+            _clamp_plottable(float(job["baseline_y"]))
+            if (job.get("baseline_y") is not None and math.isfinite(float(job["baseline_y"])))
+            else ys[0]
+        )
         ax.fill_between(xs, floor_y, ys, color=pal.curve_glow, alpha=0.14, zorder=1.6)
     ax.plot(xs, ys, color=pal.curve_glow, lw=5.5, alpha=0.20, zorder=3.6)
     ax.plot(xs, ys, color=pal.curve_blue, lw=2.3, zorder=3.9)
@@ -497,7 +563,13 @@ def _draw_milestones(
         ax,
         pal,
         [
-            (float(s["x"]), float(s["y"]), str(s["badge"]), str(s["label"]), bool(s["is_baseline"]))
+            (
+                float(s["x"]),
+                _clamp_plottable(float(s["y"])),
+                str(s["badge"]),
+                str(s["label"]),
+                bool(s["is_baseline"]),
+            )
             for s in stops
         ],
         x_left=x_left,
@@ -523,12 +595,32 @@ def _draw_milestones(
 def _draw_search(
     ax: Axes, lanes_ax: Axes | None, job: Mapping[str, Any], pal: ChartPalette, *, is_zh: bool
 ) -> None:
-    jumps = job.get("jumps") or ()
-    trials = job.get("trials") or ()
-    step_xs = [float(x) for x in (job.get("step_xs") or ())]
-    step_ys = [float(y) for y in (job.get("step_ys") or ())]
-    all_ys = [*step_ys, *(float(t[1]) for t in trials)]
+    jumps = [
+        j
+        for j in (job.get("jumps") or ())
+        if math.isfinite(float(j["x"])) and math.isfinite(float(j["y"]))
+    ]
+    raw_step_xs = [float(x) for x in (job.get("step_xs") or ())]
+    raw_step_ys = [float(y) for y in (job.get("step_ys") or ())]
+    step_pairs = [
+        (x, _clamp_plottable(y))
+        for x, y in zip(raw_step_xs, raw_step_ys, strict=False)
+        if math.isfinite(x) and math.isfinite(y)
+    ]
+    step_xs = [x for x, _ in step_pairs]
+    step_ys = [y for _, y in step_pairs]
+    trial_pts: list[tuple[float, float, bool]] = []
+    for t in job.get("trials") or ():
+        if len(t) >= 2:
+            tx, ty = float(t[0]), float(t[1])
+            is_disq = bool(t[2]) if len(t) >= 3 else False
+            if math.isfinite(tx) and math.isfinite(ty):
+                trial_pts.append((tx, _clamp_plottable(ty), is_disq))
+    scale_ys = [*step_ys, *(ty for _, ty, is_disq in trial_pts if not is_disq)]
+    all_ys = scale_ys or [ty for _, ty, _ in trial_pts]
     if not all_ys:
+        if lanes_ax is not None:
+            lanes_ax.set_visible(False)
         ax.set_xticks([])
         ax.set_yticks([])
         ax.text(
@@ -542,7 +634,12 @@ def _draw_search(
         )
         return
     is_cont = bool(job.get("is_continuous"))
-    all_xs = [*step_xs, *(float(t[0]) for t in trials), float(job.get("end_x") or 1.0)]
+    end_x_raw = float(job.get("end_x") or 1.0)
+    all_xs = [
+        *step_xs,
+        *(tx for tx, _, _ in trial_pts),
+        *([end_x_raw] if math.isfinite(end_x_raw) else []),
+    ]
     min_x, max_x = min(0.0, min(all_xs)), max(all_xs)
     x_span = max(max_x - min_x, 0.25 if is_cont else 1.0)
     x_left, x_right = min_x - x_span * 0.035, max_x + x_span * 0.05
@@ -561,10 +658,10 @@ def _draw_search(
         ax.xaxis.set_major_locator(MaxNLocator(nbins=8, integer=True))
 
     if len(step_xs) >= 2:
-        if job.get("baseline_y") is not None:
+        if job.get("baseline_y") is not None and math.isfinite(float(job["baseline_y"])):
             ax.fill_between(
                 step_xs,
-                float(job["baseline_y"]),
+                _clamp_plottable(float(job["baseline_y"])),
                 step_ys,
                 step="post",
                 color=pal.curve_glow,
@@ -575,10 +672,10 @@ def _draw_search(
             step_xs, step_ys, where="post", color=pal.curve_glow, lw=5.5, alpha=0.20, zorder=3.8
         )
         ax.step(step_xs, step_ys, where="post", color=pal.curve_blue, lw=2.3, zorder=4.1)
-    if trials:
+    if trial_pts:
         ax.scatter(
-            [float(t[0]) for t in trials],
-            [float(t[1]) for t in trials],
+            [tx for tx, _, _ in trial_pts],
+            [ty for _, ty, _ in trial_pts],
             s=24,
             facecolor=VALID_DOT,
             alpha=0.48,
@@ -586,7 +683,8 @@ def _draw_search(
             zorder=3.0,
         )
     if jumps:
-        jxs, jys = [float(j["x"]) for j in jumps], [float(j["y"]) for j in jumps]
+        jxs = [float(j["x"]) for j in jumps]
+        jys = [_clamp_plottable(float(j["y"])) for j in jumps]
         ax.scatter(
             jxs[:-1],
             jys[:-1],
@@ -620,7 +718,7 @@ def _draw_search(
             [
                 (
                     float(j["x"]),
-                    float(j["y"]),
+                    _clamp_plottable(float(j["y"])),
                     str(j["badge"]),
                     str(j["label"]),
                     bool(j["is_baseline"]),
@@ -633,8 +731,9 @@ def _draw_search(
     _attach_legend(
         ax,
         pal,
-        has_baseline=job.get("baseline_y") is not None,
-        has_trials=bool(trials),
+        has_baseline=job.get("baseline_y") is not None and math.isfinite(float(job["baseline_y"])),
+        has_best=bool(step_xs),
+        has_trials=bool(trial_pts),
         is_zh=is_zh,
     )
     if lanes_ax is not None and isinstance(tl := job.get("activity_timeline"), Mapping):
@@ -652,15 +751,22 @@ def _draw_search(
 
 
 def _attach_legend(
-    ax: Axes, pal: ChartPalette, *, has_baseline: bool, has_trials: bool, is_zh: bool
+    ax: Axes,
+    pal: ChartPalette,
+    *,
+    has_baseline: bool,
+    has_trials: bool,
+    is_zh: bool,
+    has_best: bool = True,
 ) -> None:
     handles: list[Any] = []
     labels: list[str] = []
     if has_baseline:
         handles.append(Line2D([0], [0], color=_BASELINE_CORAL, lw=1.3, linestyle=(0, (5, 3))))
         labels.append("基线" if is_zh else "Baseline")
-    handles.append(Line2D([0], [0], color=pal.curve_blue, lw=2.2))
-    labels.append("当前最优" if is_zh else "Best")
+    if has_best:
+        handles.append(Line2D([0], [0], color=pal.curve_blue, lw=2.2))
+        labels.append("当前最优" if is_zh else "Best")
     if has_trials:
         handles.append(
             Line2D(
@@ -675,6 +781,8 @@ def _attach_legend(
             )
         )
         labels.append("实验点" if is_zh else "Trials")
+    if not handles:
+        return
     ax.legend(
         handles,
         labels,

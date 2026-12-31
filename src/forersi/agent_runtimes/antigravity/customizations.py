@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import cast
 
 from forersi.agent_runtimes.account_profiles import (
-    GEMINI_FLASH_TIER_TOKENS,
     default_harness_config_dir,
     isolated_profiles_directory,
     resolve_host_home,
@@ -144,12 +143,6 @@ _AGY_FOREIGN_MODEL_PREFIXES: tuple[str, ...] = (
     "grok-",
     "llama-",
 )
-
-
-def _is_agy_flash_slug(slug: str) -> bool:
-    """Return whether `slug` belongs to Antigravity's `Gemini Flash` physical quota bucket."""
-    tokens = set(re.findall(r"[a-z0-9]+", slug.lower()))
-    return bool(tokens & GEMINI_FLASH_TIER_TOKENS)
 
 
 def _looks_like_foreign_non_agy_model(lowered: str) -> bool:
@@ -326,31 +319,18 @@ def agy_healthy_family_model_slugs(
         return tuple(
             slug for slug in ordered_families if slug.startswith("claude-") and "opus" not in slug
         )
-    if "flash" in clean_family:
-        preferred_flash = ("gemini-helium", "gemini-4-hydrogen")
-        return tuple(
-            dict.fromkeys(
-                [
-                    *(slug for slug in preferred_flash if slug in families),
-                    *(
-                        slug
-                        for slug in ordered_families
-                        if slug.startswith("gemini-") and _is_agy_flash_slug(slug)
-                    ),
-                ]
-            )
-        )
     if "gemini" in clean_family:
-        preferred_pro = ("gemini-4-neon",)
+        preferred_gemini = (
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-helium",
+        )
         return tuple(
             dict.fromkeys(
                 [
-                    *(slug for slug in preferred_pro if slug in families),
-                    *(
-                        slug
-                        for slug in ordered_families
-                        if slug.startswith("gemini-") and not _is_agy_flash_slug(slug)
-                    ),
+                    *(slug for slug in preferred_gemini if slug in families),
+                    *(slug for slug in ordered_families if slug.startswith("gemini-")),
                 ]
             )
         )
@@ -506,7 +486,6 @@ def normalize_and_validate_agy_model_effort(
 
     valid_slugs = [
         *agy_healthy_family_model_slugs("Gemini", is_api_key=False, home=home),
-        *agy_healthy_family_model_slugs("Gemini Flash", is_api_key=False, home=home),
         *agy_healthy_family_model_slugs("Claude 3P", is_api_key=False, home=home),
     ]
     slug_hint = ", ".join(f"`{slug}`" for slug in valid_slugs) or "a model slug from `agy models`"

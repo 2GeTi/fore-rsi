@@ -180,6 +180,7 @@ def build_live_member_state_entry(
     *,
     paused_all: bool = False,
     completed_all: bool = False,
+    prior_entries: Mapping[tuple[str, str], dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Build one canonical `agent_states.json` member entry from a live `BaseAgent`."""
     inactive_all = paused_all or completed_all
@@ -231,10 +232,14 @@ def build_live_member_state_entry(
     )
     compaction_events = agent.observed_compaction_events
     if inactive_all and compaction_events == 0:
-        prior_entry = _read_preserved_member_entry(
-            workflow.runtime_directory,
-            workgroup,
-            agent.agent_name,
+        prior_entry = (
+            prior_entries.get((workgroup, agent.agent_name))
+            if prior_entries is not None
+            else _read_preserved_member_entry(
+                workflow.runtime_directory,
+                workgroup,
+                agent.agent_name,
+            )
         )
         compaction_events = _preserved_compaction_events(prior_entry)
     return build_member_state_entry(
@@ -277,6 +282,7 @@ def build_saved_member_state_entry(
     item_ids: Sequence[str] = (),
     paused_all: bool = False,
     completed_all: bool = False,
+    prior_entries: Mapping[tuple[str, str], dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Build one canonical `agent_states.json` member entry for an uninstantiated saved member.
 
@@ -413,8 +419,14 @@ def build_saved_member_state_entry(
         if (generic_role_cfg is not None and generic_role_cfg.max_subagents is not None)
         else AgentConfig.DEFAULT_MAX_SUBAGENTS
     )
-    prior_entry = _read_preserved_member_entry(workflow.runtime_directory, workgroup, agent_name)
-    preserved_acct = _preserved_member_account(prior_entry) if state in ("retired", "failed") else None
+    prior_entry = (
+        prior_entries.get((workgroup, agent_name))
+        if prior_entries is not None
+        else _read_preserved_member_entry(workflow.runtime_directory, workgroup, agent_name)
+    )
+    preserved_acct = (
+        _preserved_member_account(prior_entry) if state in ("retired", "failed") else None
+    )
     if preserved_acct is not None:
         acct_profile, acct_label = preserved_acct
     else:
@@ -569,6 +581,7 @@ def publish_workflow_agent_states(
     from forersi.workflow_runtimes.base_agent import AgentState
 
     states_file = workflow.runtime_directory / "agent_states.json"
+    prior_entries = _read_preserved_member_entries_map(states_file)
     active_paused_pairs = (
         workflow.paused_checkpoint_members()
         if ((inactive_all or workflow.standby) and not effective_completed)
@@ -626,6 +639,7 @@ def publish_workflow_agent_states(
                     agent,
                     paused_all=False if is_woken_standby_entry else effective_paused,
                     completed_all=False if is_woken_standby_entry else effective_completed,
+                    prior_entries=prior_entries,
                 )
             )
 
@@ -688,6 +702,7 @@ def publish_workflow_agent_states(
                     state="failed" if prior_retired_state == "failed" else "retired",
                     paused_all=effective_paused,
                     completed_all=effective_completed,
+                    prior_entries=prior_entries,
                 )
             )
 
@@ -933,27 +948,35 @@ def _schedule_pane_badge_updates(
     task.add_done_callback(workflow.auth_badge_sync_tasks.discard)
 
 
+def _read_preserved_member_entries_map(
+    states_file: Path,
+) -> dict[tuple[str, str], dict[str, object]]:
+    """Parse `agent_states.json` once into a `(workgroup, agent)` lookup table."""
+    if not states_file.is_file():
+        return {}
+    entries: dict[tuple[str, str], dict[str, object]] = {}
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        loaded = json.loads(states_file.read_text(encoding="utf-8"))
+        raw_members = loaded.get("members") if isinstance(loaded, dict) else None
+        if isinstance(raw_members, list):
+            for entry in raw_members:
+                if isinstance(entry, dict):
+                    wg = entry.get("workgroup")
+                    ag = entry.get("agent")
+                    if isinstance(wg, str) and isinstance(ag, str):
+                        entries[(wg, ag)] = entry
+    return entries
+
+
 def _read_preserved_member_entry(
     runtime_directory: Path,
     workgroup_name: str,
     agent_name: str,
 ) -> dict[str, object] | None:
     """Read the last persisted `agent_states.json` entry matching `(workgroup_name, agent_name)`."""
-    states_file = runtime_directory / "agent_states.json"
-    if not states_file.is_file():
-        return None
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        loaded = json.loads(states_file.read_text(encoding="utf-8"))
-        raw_members = loaded.get("members") if isinstance(loaded, dict) else None
-        if isinstance(raw_members, list):
-            for entry in raw_members:
-                if (
-                    isinstance(entry, dict)
-                    and entry.get("workgroup") == workgroup_name
-                    and entry.get("agent") == agent_name
-                ):
-                    return entry
-    return None
+    return _read_preserved_member_entries_map(runtime_directory / "agent_states.json").get(
+        (workgroup_name, agent_name)
+    )
 
 
 def _preserved_member_account(entry: Mapping[str, object] | None) -> tuple[str, str | None] | None:

@@ -735,7 +735,7 @@ _SCHOLARLY_META_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _HTML_TAG_STRIP_RE = re.compile(
-    r"(?is)<(?:script|style|head)\b[^>]*>.*?</(?:script|style|head)>|<[^>]+>"
+    r"(?is)<(script|style|head)\b[^<>]*+>(?:[^<]++|<(?!/?\1\b))*+</\1\s*+>|<[^<>]++>"
 )
 
 

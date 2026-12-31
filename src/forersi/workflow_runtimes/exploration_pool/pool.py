@@ -63,7 +63,6 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     ancestor_ids_for_parents,
     database_commit_token,
     downgrade_measurements_to_failed,
-    initial_record_markdown,
     item_from_row,
     next_evaluation_step,
     read_items,
@@ -83,6 +82,10 @@ __all__ = [
     "ExplorationPool",
     "PoolChangeMonitor",
 ]
+
+_WAL_CHECKPOINT_INTERVAL = 16
+_WAL_TRUNCATE_THRESHOLD_BYTES = 512 * 1024
+_WAL_CHECKPOINT_BUSY_TIMEOUT_MS = 50
 
 type _DatabaseFileIdentity = tuple[
     tuple[int, int] | None,
@@ -272,6 +275,9 @@ class ExplorationPool:
         self.progress_field_cache: dict[str, tuple[object, DatabaseCommitToken | None]] = {}
         self._cached_progress_token: DatabaseCommitToken | None = None
         self._cached_session_progress: SessionProgress = SessionProgress()
+        self._record_locks_guard = threading.Lock()
+        self._record_locks: dict[str, threading.Lock] = {}
+        self._writes_since_checkpoint = 0
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -295,6 +301,21 @@ class ExplorationPool:
                     f"Exploration {exploration_id!r} not found in {self.directory}"
                 )
             return cached.model_copy(deep=True).for_viewer(viewer)
+
+    def snapshot_items(
+        self,
+        *,
+        viewer: ResultVisibilityRole = "explorer",
+    ) -> tuple[ExplorationItem, ...]:
+        """Return a zero-copy tuple snapshot of cached items (read-only callers must not mutate)."""
+        with self.cache_lock:
+            try:
+                items = self.refresh_snapshot_cache(require_db=False)
+            except FileNotFoundError:
+                return ()
+            if viewer == "experimenter":
+                return items
+            return tuple(item.for_viewer(viewer) for item in items)
 
     def list(
         self,
@@ -384,8 +405,12 @@ class ExplorationPool:
                 self.cached_catalog_landmarks = resolved_landmarks
             return [dict(row) for row in self.cached_catalog]
 
-    def read_progress(self) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
-        """Read a single transactional snapshot of all items and team scheduling metadata."""
+    def read_progress(
+        self,
+        *,
+        viewer: ResultVisibilityRole = "explorer",
+    ) -> tuple[builtins.list[ExplorationItem], SessionProgress]:
+        """Read a single transactional snapshot of all items (deep-copied and viewer-projected) and progress."""
         with self.cache_lock:
             token = database_commit_token(self.database_path)
             if token is None and not self.database_path.exists():
@@ -399,7 +424,13 @@ class ExplorationPool:
                 and token == self.cached_token
                 and token == self._cached_progress_token
             ):
-                return list(self.cached_all_items), self._cached_session_progress
+                return (
+                    [
+                        item.model_copy(deep=True).for_viewer(viewer)
+                        for item in self.cached_all_items
+                    ],
+                    self._cached_session_progress,
+                )
             try:
                 with self.connection() as database:
                     database.execute("BEGIN")
@@ -443,7 +474,10 @@ class ExplorationPool:
             self.cached_token = valid_token
             self._cached_progress_token = valid_token
             self._cached_session_progress = progress
-            return list(items_tuple), progress
+            return (
+                [item.model_copy(deep=True).for_viewer(viewer) for item in items_tuple],
+                progress,
+            )
 
     def open_change_monitor(self) -> PoolChangeMonitor:
         """Create a self-healing read-only `PoolChangeMonitor` tracking commits to `self.database_path`."""
@@ -500,7 +534,11 @@ class ExplorationPool:
                 --> create `<id>/` with `record.md`
                 --> COMMIT (or unwind created files via `ExitStack`) --> fire `on_update`
         """
-        with self.write_transaction() as (database, undo):
+        now = self.sample_elapsed_seconds()
+        needs_workspace_alloc = (
+            exploration.code_workspace_path is None and workspace_root is not None
+        )
+        with self.write_transaction(notify=not needs_workspace_alloc) as (database, _undo):
             exploration_id = exploration.exploration_id
             if exploration_id is None:
                 last = database.execute(
@@ -517,13 +555,7 @@ class ExplorationPool:
                 raise FileExistsError(f"Exploration {exploration_id!r} already exists.")
 
             validate_parent_links(database, exploration_id, exploration.parent_exploration_ids)
-            directory = self.item_directory(exploration_id)
             updates: dict[str, object] = {"exploration_id": exploration_id}
-            if exploration.code_workspace_path is None and workspace_root is not None:
-                allocated_ws = allocate_item_workspace(workspace_root, directory.name, undo)
-                updates["code_workspace_path"] = str(allocated_ws)
-
-            now = self.sample_elapsed_seconds()
             is_prior_settled_reuse = (
                 bool(exploration.reused_from) and exploration.status in SETTLED_EXPLORATION_STATUSES
             )
@@ -562,11 +594,36 @@ class ExplorationPool:
             item.task_revision_number = task_revision_number
             database.execute(INSERT_EXPLORATION_SQL, row_values(item))
 
-            directory.mkdir(mode=0o700)
-            undo.callback(directory.rmdir)
-            record = directory / EXPLORATION_RECORD_FILENAME
-            write_private_text(record, initial_record_markdown(item, extra_entry=record_entry))
-            undo.callback(record.unlink)
+        directory = self.item_directory(exploration_id)
+        if needs_workspace_alloc:
+            assert workspace_root is not None
+            with ExitStack() as ws_undo:
+                try:
+                    allocated_ws = allocate_item_workspace(workspace_root, directory.name, ws_undo)
+                    with self.write_transaction(notify=True) as (database, _undo):
+                        database.execute(
+                            "UPDATE explorations SET code_workspace_path = ? WHERE exploration_id = ?",
+                            (str(allocated_ws), exploration_id),
+                        )
+                    item = item.model_copy(update={"code_workspace_path": str(allocated_ws)})
+                    ws_undo.pop_all()
+                except BaseException:
+                    with (
+                        suppress(sqlite3.Error, OSError),
+                        self.write_transaction(notify=False) as (database, _undo),
+                    ):
+                        database.execute(
+                            "DELETE FROM explorations WHERE exploration_id = ?",
+                            (exploration_id,),
+                        )
+                    raise
+
+        self._sync_node_record_file(
+            exploration_id,
+            fallback_before=item,
+            extra_entry=record_entry or None,
+            create_dir=True,
+        )
 
         exploration.exploration_id = exploration_id
         exploration.task_revision_number = task_revision_number
@@ -609,13 +666,17 @@ class ExplorationPool:
         """
         if not (changes or fields or record_entry or parent_entries or reset_experiment):
             return self.get(exploration_id)
+        now = self.sample_elapsed_seconds()
+        pending_retry_archive: tuple[int, builtins.list[dict[str, object]]] | None = None
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
             merged_changes: dict[str, object] = {}
             if reset_experiment is not None:
-                merged_changes.update(self._reset_experiment_round(item, reset_experiment, undo))
+                reset_changes, pending_retry_archive = self._reset_experiment_round(
+                    item, reset_experiment
+                )
+                merged_changes.update(reset_changes)
             merged_changes.update({**(changes or {}), **fields})
-            now = self.sample_elapsed_seconds()
             is_prior_settled_reuse = (
                 bool(merged_changes.get("reused_from", item.reused_from))
                 and item.status in SETTLED_EXPLORATION_STATUSES
@@ -634,10 +695,7 @@ class ExplorationPool:
                     **merged_changes,
                     "exploration_id": exploration_id,
                 },
-                context={
-                    "allow_legacy_name": "name" not in merged_changes,
-                    "allow_legacy_description": "description" not in merged_changes,
-                },
+                context={"from_storage": True},
             )
             recording_eval = (
                 ("measurements" in merged_changes or "experiment_result" in merged_changes)
@@ -682,9 +740,24 @@ class ExplorationPool:
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
-            directory = self.item_directory(exploration_id)
-            sync_record_file(directory, item, updated, undo, extra_entry=record_entry)
-            self.append_parent_followups(exploration_id, directory, parents, undo)
+        directory = self.item_directory(exploration_id)
+        if pending_retry_archive is not None:
+            attempt_num, safe_payload = pending_retry_archive
+            with self._record_lock_for(exploration_id), suppress(OSError):
+                if directory.is_dir():
+                    while (directory / f"experiment_results.attempt-{attempt_num}.json").exists():
+                        attempt_num += 1
+                    results_archive = directory / f"experiment_results.attempt-{attempt_num}.json"
+                    write_private_text(
+                        results_archive,
+                        json.dumps(safe_payload, indent=2, ensure_ascii=False) + "\n",
+                    )
+        self._sync_node_record_file(
+            exploration_id,
+            fallback_before=item,
+            extra_entry=record_entry,
+        )
+        self.append_parent_followups(exploration_id, directory, parents)
         became_reclaimable = (
             updated.status in SETTLED_EXPLORATION_STATUSES
             and not updated.cleanup_pending
@@ -699,9 +772,8 @@ class ExplorationPool:
         self,
         item: ExplorationItem,
         mode: Literal["retry", "advance"],
-        undo: ExitStack,
-    ) -> dict[str, object]:
-        """Archive prior stage/attempt history and reset current-round evaluation fields under the write lock."""
+    ) -> tuple[dict[str, object], tuple[int, builtins.list[dict[str, object]]] | None]:
+        """Prepare prior stage/attempt history and reset current-round evaluation fields (pure SQLite, zero NFS I/O)."""
         if item.cleanup_pending:
             raise ValueError(
                 "Confirm experiment resource cleanup before starting another evaluation round."
@@ -712,7 +784,6 @@ class ExplorationPool:
             )
 
         assert item.exploration_id is not None
-        directory = self.item_directory(item.exploration_id)
         had_evaluation = bool(
             item.experiment_result
             or item.experiment_results
@@ -738,9 +809,9 @@ class ExplorationPool:
             "estimated_seconds": None,
             "verified_workspace_fingerprint": None,
             "analysis_summary": None,
-            "causal_notes": "",
         }
         if mode == "retry":
+            changes["causal_notes"] = ""
             # Only wipe measurements when retrying changed code; `mode="advance"` runs an additional
             # condition/stage on the unchanged workspace and must keep earlier conditions visible.
             changes["measurements"] = []
@@ -751,6 +822,7 @@ class ExplorationPool:
             if item.experiment_unit_seconds is not None and item.experiment_unit_seconds > 0
             else (duration_secs * max(1, item.required_units) if duration_secs > 0 else None)
         )
+        pending_retry_archive: tuple[int, builtins.list[dict[str, object]]] | None = None
 
         if mode == "advance":
             changes["expected_duration_seconds"] = None
@@ -779,19 +851,11 @@ class ExplorationPool:
                 retry_history = item.prior_retry_evaluations
                 attempt = (retry_history[-1].attempt + 1) if retry_history else 1
                 if item.experiment_results:
-                    while (directory / f"experiment_results.attempt-{attempt}.json").exists():
-                        attempt += 1
-                    if directory.is_dir():
-                        results_archive = directory / f"experiment_results.attempt-{attempt}.json"
-                        safe_payload = [
-                            rec.for_viewer("explorer").model_dump(mode="json")
-                            for rec in item.experiment_results
-                        ]
-                        write_private_text(
-                            results_archive,
-                            json.dumps(safe_payload, indent=2, ensure_ascii=False) + "\n",
-                        )
-                        undo.callback(results_archive.unlink)
+                    safe_payload = [
+                        rec.for_viewer("explorer").model_dump(mode="json")
+                        for rec in item.experiment_results
+                    ]
+                    pending_retry_archive = (attempt, safe_payload)
                 if duration_secs > 0 or item.measured_at_seconds is not None:
                     retry_record = RetryEvaluationRecord(
                         attempt=attempt,
@@ -801,7 +865,7 @@ class ExplorationPool:
                     )
                     changes["prior_retry_evaluations"] = [*retry_history, retry_record]
 
-        return changes
+        return changes, pending_retry_archive
 
     def append_experiment_results(
         self,
@@ -845,10 +909,15 @@ class ExplorationPool:
             stamped_records.append(record)
             grouped.setdefault(record.candidate_id, []).append(record)
 
-        with self.write_transaction() as (database, undo):
-            now = self.sample_elapsed_seconds()
+        now = self.sample_elapsed_seconds()
+        pending_record_syncs: builtins.list[tuple[str, ExplorationItem]] = []
+        with self.write_transaction() as (database, _undo):
             for candidate_id, candidate_records in grouped.items():
                 item = self.fetch_item(database, candidate_id)
+                if item.status in ("retired", "rejected"):
+                    raise ValueError(
+                        f"Exploration #{candidate_id} is already {item.status!r} and cannot accept new experiment results."
+                    )
                 updates: dict[str, object] = {
                     "experiment_results": [*item.experiment_results, *candidate_records],
                 }
@@ -885,16 +954,28 @@ class ExplorationPool:
                     )
                     if last_submitter is not None:
                         updates["experimenter_name"] = last_submitter
-                last_elapsed = next(
-                    (
-                        rec.elapsed_seconds
-                        for rec in reversed(candidate_records)
-                        if rec.elapsed_seconds is not None
-                    ),
-                    None,
-                )
-                if last_elapsed is not None:
-                    updates["experiment_duration_seconds"] = max(0, round(float(last_elapsed)))
+                if not (candidate_id == BASELINE_ID and extra_updates_fn is not None):
+                    last_elapsed = next(
+                        (
+                            rec.elapsed_seconds
+                            for rec in reversed(candidate_records)
+                            if rec.elapsed_seconds is not None and not rec.early_stopped
+                        ),
+                        None,
+                    )
+                    if last_elapsed is None and (
+                        candidate_id != BASELINE_ID or item.experiment_duration_seconds is None
+                    ):
+                        last_elapsed = next(
+                            (
+                                rec.elapsed_seconds
+                                for rec in reversed(candidate_records)
+                                if rec.elapsed_seconds is not None
+                            ),
+                            None,
+                        )
+                    if last_elapsed is not None:
+                        updates["experiment_duration_seconds"] = max(0, round(float(last_elapsed)))
                 all_candidate_results = [*item.experiment_results, *candidate_records]
                 if extra_updates and (per_item_extra := extra_updates.get(candidate_id)):
                     updates.update(per_item_extra)
@@ -911,8 +992,14 @@ class ExplorationPool:
                     context={"from_storage": True},
                 )
                 database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
-                directory = self.item_directory(candidate_id)
-                sync_record_file(directory, item, updated, undo, only_if_exists=True)
+                pending_record_syncs.append((candidate_id, item))
+
+        for candidate_id, prev_item in pending_record_syncs:
+            self._sync_node_record_file(
+                candidate_id,
+                fallback_before=prev_item,
+                only_if_exists=True,
+            )
 
         return stamped_records
 
@@ -941,9 +1028,10 @@ class ExplorationPool:
                 "DELETE FROM explorations WHERE exploration_id = ?",
                 (BASELINE_ID,),
             )
+            removed_dir = self.item_directory(BASELINE_ID)
+        with self.cache_lock:
             self.active_work_span_counts.pop(BASELINE_ID, None)
             self.closed_active_work_spans.pop(BASELINE_ID, None)
-            removed_dir = self.item_directory(BASELINE_ID)
         if removed_dir is not None and removed_dir.is_dir():
             remove_directory_tree(removed_dir, ignore_errors=True)
         return True
@@ -983,6 +1071,7 @@ class ExplorationPool:
             {c.strip() for c in conditions if c and c.strip()} if conditions is not None else None
         )
 
+        now = self.sample_elapsed_seconds()
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
             (
@@ -1015,7 +1104,10 @@ class ExplorationPool:
 
             has_remaining_active_valid = any(m.status == "valid" for m in new_measurements) or (
                 not new_measurements
-                and any(not r.checks or all(r.checks.values()) for r in remaining_results)
+                and any(
+                    not r.early_stopped and (not r.checks or all(r.checks.values()))
+                    for r in remaining_results
+                )
             )
             has_remaining_active_usable = any(
                 m.status in ("valid", "reference") for m in new_measurements
@@ -1136,7 +1228,6 @@ class ExplorationPool:
                 },
                 context={"from_storage": True},
             )
-            now = self.sample_elapsed_seconds()
             is_prior_settled_reuse = (
                 bool(item.reused_from) and item.status in SETTLED_EXPLORATION_STATUSES
             )
@@ -1153,7 +1244,6 @@ class ExplorationPool:
             updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
-            directory = self.item_directory(exploration_id)
             cond_clause = (
                 f" ({', '.join(f'`{c}`' for c in affected_conditions)})"
                 if affected_conditions
@@ -1195,13 +1285,11 @@ class ExplorationPool:
                         "Unverified contributions:\n"
                         + "\n".join(f"- {c}" for c in orig_contributions)
                     )
-            sync_record_file(
-                directory,
-                item,
-                updated,
-                undo,
-                extra_entry="\n\n".join(note_sections),
-            )
+        self._sync_node_record_file(
+            exploration_id,
+            fallback_before=item,
+            extra_entry="\n\n".join(note_sections),
+        )
         became_reclaimable = (
             updated.status in SETTLED_EXPLORATION_STATUSES
             and not updated.cleanup_pending
@@ -1245,7 +1333,7 @@ class ExplorationPool:
             if prior_stage_evaluations is not None
             else None
         )
-        with self.write_transaction() as (database, undo):
+        with self.write_transaction() as (database, _undo):
             item = self.fetch_item(database, exploration_id)
             restored = ExplorationItem.model_validate(
                 {
@@ -1305,8 +1393,11 @@ class ExplorationPool:
                 context={"from_storage": True},
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
-            directory = self.item_directory(exploration_id)
-            sync_record_file(directory, item, restored, undo, extra_entry=clean_reason)
+        self._sync_node_record_file(
+            exploration_id,
+            fallback_before=item,
+            extra_entry=clean_reason,
+        )
         restored_ws_raw = restored.code_workspace_path
         if restored_ws_raw and status != "retired" and not Path(restored_ws_raw).is_dir():
             patch_path = self.item_directory(exploration_id) / "workspace.patch"
@@ -1355,34 +1446,36 @@ class ExplorationPool:
             timing_patches["completed_at_seconds"] = round(
                 max(now, meas_ref, candidate.started_at_seconds or 0.0), 3
             )
-        previous_span_count = self.active_work_span_counts.get(exploration_id, 0)
-        previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-        if candidate.active_work_started_at_seconds is not None:
-            span_start = float(candidate.active_work_started_at_seconds)
-            span_delta = 0.0
-            if now is not None and math.isfinite(now):
-                end_val = round(max(span_start, now), 3)
-                span_delta, merged_intervals = claim_uncovered_active_work_window(
-                    previous_intervals,
-                    span_start,
-                    end_val,
-                )
-                self.closed_active_work_spans[exploration_id] = merged_intervals
-            if (
-                now is not None
-                and math.isfinite(now)
-                and "active_work_seconds" not in merged_changes
-            ):
-                timing_patches["active_work_seconds"] = round(
-                    float(candidate.active_work_seconds or 0.0) + span_delta, 3
-                )
-            timing_patches["active_work_started_at_seconds"] = None
-        self.active_work_span_counts.pop(exploration_id, None)
+        with self.cache_lock:
+            previous_span_count = self.active_work_span_counts.get(exploration_id, 0)
+            previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
+            if candidate.active_work_started_at_seconds is not None:
+                span_start = float(candidate.active_work_started_at_seconds)
+                span_delta = 0.0
+                if now is not None and math.isfinite(now):
+                    end_val = round(max(span_start, now), 3)
+                    span_delta, merged_intervals = claim_uncovered_active_work_window(
+                        previous_intervals,
+                        span_start,
+                        end_val,
+                    )
+                    self.closed_active_work_spans[exploration_id] = merged_intervals
+                if (
+                    now is not None
+                    and math.isfinite(now)
+                    and "active_work_seconds" not in merged_changes
+                ):
+                    timing_patches["active_work_seconds"] = round(
+                        float(candidate.active_work_seconds or 0.0) + span_delta, 3
+                    )
+                timing_patches["active_work_started_at_seconds"] = None
+            self.active_work_span_counts.pop(exploration_id, None)
 
         def restore_settle_spans() -> None:
-            if previous_span_count > 0:
-                self.active_work_span_counts[exploration_id] = previous_span_count
-            self.restore_closed_active_work_spans(exploration_id, previous_intervals)
+            with self.cache_lock:
+                if previous_span_count > 0:
+                    self.active_work_span_counts[exploration_id] = previous_span_count
+                self.restore_closed_active_work_spans(exploration_id, previous_intervals)
 
         undo.callback(restore_settle_spans)
         return timing_patches
@@ -1395,8 +1488,9 @@ class ExplorationPool:
         """Fold any open active-work spans from a prior process or pause into `active_work_seconds`."""
         if self.read_only:
             return
-        self.active_work_span_counts.clear()
-        self.closed_active_work_spans.clear()
+        with self.cache_lock:
+            self.active_work_span_counts.clear()
+            self.closed_active_work_spans.clear()
         if not any(item.active_work_started_at_seconds is not None for item in self.list()):
             return
         now = self.sample_elapsed_seconds()
@@ -1437,12 +1531,15 @@ class ExplorationPool:
         """Open or reference-count a 1D active-work span on `exploration_id` on the session clock."""
         if not exploration_id or self.read_only:
             return
-        previous_count = self.active_work_span_counts.get(exploration_id, 0)
         start_ts = (
             float(started_at_elapsed)
             if started_at_elapsed is not None
             else self.sample_elapsed_seconds()
         )
+        with self.cache_lock:
+            previous_count = self.active_work_span_counts.get(exploration_id, 0)
+            if previous_count > 0:
+                self.active_work_span_counts[exploration_id] = previous_count + 1
         if previous_count > 0:
             if started_at_elapsed is not None and start_ts is not None and math.isfinite(start_ts):
                 self.extend_active_work_span_start(
@@ -1450,46 +1547,50 @@ class ExplorationPool:
                     start_ts,
                     allow_settled=allow_settled,
                 )
-            self.active_work_span_counts[exploration_id] = previous_count + 1
             return
         with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
             item = self.fetch_item(database, exploration_id)
             if not allow_settled and item.status in SETTLED_EXPLORATION_STATUSES:
                 return
-            previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-            self.active_work_span_counts[exploration_id] = 1
+            with self.cache_lock:
+                live_count = self.active_work_span_counts.get(exploration_id, 0)
+                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
+                self.active_work_span_counts[exploration_id] = live_count + 1
 
             def restore_begin_state() -> None:
-                self.active_work_span_counts.pop(exploration_id, None)
-                self.restore_closed_active_work_spans(exploration_id, previous_intervals)
+                with self.cache_lock:
+                    if live_count > 0:
+                        self.active_work_span_counts[exploration_id] = live_count
+                    else:
+                        self.active_work_span_counts.pop(exploration_id, None)
+                    self.restore_closed_active_work_spans(exploration_id, previous_intervals)
 
             undo.callback(restore_begin_state)
             if start_ts is not None and math.isfinite(start_ts):
                 requested_start = round(max(0.0, start_ts), 3)
-                overlap_end = latest_closed_overlap_end(previous_intervals, requested_start)
-                open_start = (
-                    max(requested_start, overlap_end)
-                    if overlap_end is not None
-                    else requested_start
-                )
-                pre_credit = 0.0
-                if open_start > requested_start:
-                    pre_credit, merged_intervals = claim_uncovered_active_work_window(
-                        previous_intervals,
-                        requested_start,
-                        open_start,
-                    )
-                    self.closed_active_work_spans[exploration_id] = merged_intervals
-                updates: dict[str, object] = {}
                 if item.active_work_started_at_seconds is None:
-                    updates["active_work_started_at_seconds"] = open_start
-                if pre_credit > 0.0:
-                    updates["active_work_seconds"] = round(
-                        float(item.active_work_seconds or 0.0) + pre_credit, 3
+                    overlap_end = latest_closed_overlap_end(previous_intervals, requested_start)
+                    open_start = (
+                        max(requested_start, overlap_end)
+                        if overlap_end is not None
+                        else requested_start
                     )
-                if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                    updates["started_at_seconds"] = backdated
-                if updates:
+                    pre_credit = 0.0
+                    if open_start > requested_start:
+                        pre_credit, merged_intervals = claim_uncovered_active_work_window(
+                            previous_intervals,
+                            requested_start,
+                            open_start,
+                        )
+                        with self.cache_lock:
+                            self.closed_active_work_spans[exploration_id] = merged_intervals
+                    updates: dict[str, object] = {"active_work_started_at_seconds": open_start}
+                    if pre_credit > 0.0:
+                        updates["active_work_seconds"] = round(
+                            float(item.active_work_seconds or 0.0) + pre_credit, 3
+                        )
+                    if (backdated := self.backdated_started_at(item, requested_start)) is not None:
+                        updates["started_at_seconds"] = backdated
                     self.persist_active_work_updates(
                         database,
                         undo,
@@ -1497,6 +1598,46 @@ class ExplorationPool:
                         item,
                         updates,
                         sync_progress=pre_credit > 0.0,
+                    )
+                elif started_at_elapsed is not None and requested_start < float(
+                    item.active_work_started_at_seconds
+                ):
+                    current_open = float(item.active_work_started_at_seconds)
+                    overlap_end = latest_closed_overlap_end(
+                        previous_intervals,
+                        requested_start,
+                        upper_bound=current_open,
+                    )
+                    new_open = min(
+                        current_open,
+                        max(requested_start, overlap_end)
+                        if overlap_end is not None
+                        else requested_start,
+                    )
+                    pre_credit = 0.0
+                    if new_open > requested_start:
+                        pre_credit, merged_intervals = claim_uncovered_active_work_window(
+                            previous_intervals,
+                            requested_start,
+                            new_open,
+                        )
+                        with self.cache_lock:
+                            self.closed_active_work_spans[exploration_id] = merged_intervals
+                    updates = {"active_work_started_at_seconds": new_open}
+                    if pre_credit > 0.0:
+                        updates["active_work_seconds"] = round(
+                            float(item.active_work_seconds or 0.0) + pre_credit, 3
+                        )
+                    if (backdated := self.backdated_started_at(item, requested_start)) is not None:
+                        updates["started_at_seconds"] = backdated
+                    self.persist_active_work_updates(
+                        database,
+                        undo,
+                        exploration_id,
+                        item,
+                        updates,
+                        sync_progress=pre_credit > 0.0,
+                        require_open_span=True,
                     )
 
     def extend_active_work_span_start(
@@ -1519,7 +1660,8 @@ class ExplorationPool:
             current_open = float(item.active_work_started_at_seconds)
             if requested_start >= current_open:
                 return
-            previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
+            with self.cache_lock:
+                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
             undo.callback(self.restore_closed_active_work_spans, exploration_id, previous_intervals)
             overlap_end = latest_closed_overlap_end(
                 previous_intervals,
@@ -1537,7 +1679,8 @@ class ExplorationPool:
                     requested_start,
                     new_open,
                 )
-                self.closed_active_work_spans[exploration_id] = merged_intervals
+                with self.cache_lock:
+                    self.closed_active_work_spans[exploration_id] = merged_intervals
             updates: dict[str, object] = {"active_work_started_at_seconds": new_open}
             if pre_credit > 0.0:
                 updates["active_work_seconds"] = round(
@@ -1564,25 +1707,31 @@ class ExplorationPool:
         """Close one reference on `exploration_id`'s 1D active-work span; credit only on `1 -> 0`."""
         if not exploration_id or self.read_only:
             return
-        current_count = self.active_work_span_counts.get(exploration_id, 0)
-        remaining = max(0, current_count - 1)
-        if remaining > 0:
-            self.active_work_span_counts[exploration_id] = remaining
-            return
+        with self.cache_lock:
+            current_count = self.active_work_span_counts.get(exploration_id, 0)
+            if current_count > 1:
+                self.active_work_span_counts[exploration_id] = current_count - 1
+                return
         end_ts = (
             float(ended_at_elapsed)
             if ended_at_elapsed is not None
             else self.sample_elapsed_seconds()
         )
-        previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-        self.active_work_span_counts.pop(exploration_id, None)
+        with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
+            with self.cache_lock:
+                live_count = self.active_work_span_counts.get(exploration_id, 0)
+                if live_count > 1:
+                    self.active_work_span_counts[exploration_id] = live_count - 1
+                    return
+                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
+                self.active_work_span_counts.pop(exploration_id, None)
 
-        def restore_span_state() -> None:
-            if current_count > 0:
-                self.active_work_span_counts[exploration_id] = current_count
-            self.restore_closed_active_work_spans(exploration_id, previous_intervals)
+            def restore_span_state() -> None:
+                with self.cache_lock:
+                    if live_count > 0:
+                        self.active_work_span_counts[exploration_id] = live_count
+                    self.restore_closed_active_work_spans(exploration_id, previous_intervals)
 
-        with suppress(FileNotFoundError), self.write_transaction() as (database, undo):
             undo.callback(restore_span_state)
             item = self.fetch_item(database, exploration_id)
             span_start = item.active_work_started_at_seconds
@@ -1596,7 +1745,8 @@ class ExplorationPool:
                     float(span_start),
                     end_val,
                 )
-                self.closed_active_work_spans[exploration_id] = merged_intervals
+                with self.cache_lock:
+                    self.closed_active_work_spans[exploration_id] = merged_intervals
                 updates["active_work_seconds"] = round(
                     float(item.active_work_seconds or 0.0) + claimed, 3
                 )
@@ -1610,7 +1760,7 @@ class ExplorationPool:
         *,
         max_seconds: float | None = None,
         earliest_started_at: float | None = None,
-        notify: bool = True,
+        notify: bool = False,
     ) -> float:
         """Claim uncovered 1D active-work seconds on `exploration_id` within `[started_clock, ended_clock]`."""
         if (
@@ -1635,7 +1785,8 @@ class ExplorationPool:
                 segment_end = min(segment_end, float(item.completed_at_seconds))
                 if segment_end <= segment_start:
                     return 0.0
-            previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
+            with self.cache_lock:
+                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
             effective_intervals = previous_intervals
             if item.active_work_started_at_seconds is not None:
                 open_start = float(item.active_work_started_at_seconds)
@@ -1664,7 +1815,8 @@ class ExplorationPool:
                 closed_cap,
                 max_seconds=claimed,
             )
-            self.closed_active_work_spans[exploration_id] = new_closed
+            with self.cache_lock:
+                self.closed_active_work_spans[exploration_id] = new_closed
             undo.callback(self.restore_closed_active_work_spans, exploration_id, previous_intervals)
             updates: dict[str, object] = {
                 "active_work_seconds": round(float(item.active_work_seconds or 0.0) + claimed, 3)
@@ -1765,10 +1917,11 @@ class ExplorationPool:
         previous_intervals: builtins.list[tuple[float, float]],
     ) -> None:
         """Restore `closed_active_work_spans[exploration_id]` when a SQLite transaction rolls back."""
-        if previous_intervals:
-            self.closed_active_work_spans[exploration_id] = previous_intervals
-        else:
-            self.closed_active_work_spans.pop(exploration_id, None)
+        with self.cache_lock:
+            if previous_intervals:
+                self.closed_active_work_spans[exploration_id] = previous_intervals
+            else:
+                self.closed_active_work_spans.pop(exploration_id, None)
 
     def progress_field_unchanged(self, field_name: str, expected_value: object) -> bool:
         """Return True when `session_progress` already holds `expected_value` at the current commit token."""
@@ -1843,22 +1996,31 @@ class ExplorationPool:
                 raise
             undo.pop_all()
             if progress_field is not None:
-                # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
-                # post-close disk state when idle without ever blocking on concurrent readers.
-                try:
-                    database.execute("PRAGMA busy_timeout = 0")
-                    with suppress(sqlite3.OperationalError):
-                        database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                finally:
-                    with suppress(sqlite3.OperationalError):
-                        database.execute(
-                            f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}"
-                        )
+                self._checkpoint_wal(database, prefer_truncate=True)
                 post_token = database_commit_token(self.database_path)
                 post_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
                 external_write_seen = (
                     pre_data_version is None or post_data_version != pre_data_version
                 )
+            else:
+                should_checkpoint = False
+                prefer_truncate = False
+                with self.cache_lock:
+                    self._writes_since_checkpoint += 1
+                    if self._writes_since_checkpoint >= _WAL_CHECKPOINT_INTERVAL:
+                        self._writes_since_checkpoint = 0
+                        should_checkpoint = True
+                wal_path = self.database_path.with_name(f"{self.database_path.name}-wal")
+                wal_bytes = 0
+                with suppress(OSError):
+                    wal_bytes = wal_path.stat().st_size
+                if wal_bytes >= _WAL_TRUNCATE_THRESHOLD_BYTES:
+                    should_checkpoint = True
+                    prefer_truncate = notify
+                    with self.cache_lock:
+                        self._writes_since_checkpoint = 0
+                if should_checkpoint:
+                    self._checkpoint_wal(database, prefer_truncate=prefer_truncate)
         with self.cache_lock:
             # Always drop cached item snapshots on commit: a fresh SQLite connection's
             # `PRAGMA data_version` starts at 1 and cannot rule out an earlier external in-place
@@ -1967,28 +2129,86 @@ class ExplorationPool:
                 resolved[parent_id] = (self.fetch_item(database, parent_id), entry)
         return resolved
 
+    def _checkpoint_wal(
+        self,
+        database: sqlite3.Connection,
+        *,
+        prefer_truncate: bool,
+    ) -> None:
+        """Bound `-wal` growth via non-blocking `PASSIVE` or brief-timeout `TRUNCATE` checkpoints."""
+        if not prefer_truncate:
+            with suppress(sqlite3.OperationalError):
+                database.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            return
+        try:
+            database.execute(f"PRAGMA busy_timeout = {_WAL_CHECKPOINT_BUSY_TIMEOUT_MS}")
+            row = database.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is not None and int(row[0]) != 0:
+                database.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.OperationalError:
+            with suppress(sqlite3.OperationalError):
+                database.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            with suppress(sqlite3.OperationalError):
+                database.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}")
+
+    def _record_lock_for(self, exploration_id: str) -> threading.Lock:
+        """Return the per-node in-process lock serializing `record.md` writes outside SQLite."""
+        with self._record_locks_guard:
+            lock = self._record_locks.get(exploration_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._record_locks[exploration_id] = lock
+            return lock
+
+    def _sync_node_record_file(
+        self,
+        exploration_id: str,
+        *,
+        fallback_before: ExplorationItem | None = None,
+        extra_entry: str | None = None,
+        only_if_exists: bool = False,
+        create_dir: bool = False,
+    ) -> None:
+        """Serialize `<id>/record.md` updates per node, re-reading the latest committed SQLite row."""
+        directory = self.item_directory(exploration_id)
+        with self._record_lock_for(exploration_id), suppress(OSError, FileNotFoundError):
+            latest_item = self.get(exploration_id, viewer="experimenter")
+            if create_dir:
+                directory.mkdir(mode=0o700, exist_ok=True)
+            if not directory.is_dir():
+                return
+            with ExitStack() as fs_undo:
+                sync_record_file(
+                    directory,
+                    fallback_before or latest_item,
+                    latest_item,
+                    fs_undo,
+                    extra_entry=extra_entry,
+                    only_if_exists=only_if_exists,
+                )
+                fs_undo.pop_all()
+
     def append_parent_followups(
         self,
         exploration_id: str,
         child_directory: Path,
         parents: Mapping[str, tuple[ExplorationItem, str]],
-        undo: ExitStack,
+        undo: ExitStack | None = None,
     ) -> None:
-        """Append attributed follow-up comparison notes onto ancestor `record.md` files."""
+        """Append attributed follow-up comparison notes onto ancestor `record.md` files under per-node locks."""
+        _ = undo
+        link = f"../{quote(child_directory.name)}/{EXPLORATION_RECORD_FILENAME}"
         for parent_id, (parent, entry) in parents.items():
-            parent_directory = self.item_directory(parent_id)
-            link = f"../{quote(child_directory.name)}/{EXPLORATION_RECORD_FILENAME}"
-            sync_record_file(
-                parent_directory,
-                parent,
-                parent,
-                undo,
+            self._sync_node_record_file(
+                parent_id,
+                fallback_before=parent,
                 extra_entry=f"### Follow-up from [exploration #{exploration_id}]({link})\n\n{entry}",
             )
 
     def initialize_schema(self) -> None:
         """Create SQLite tables, indexes, and missing `record.md` summaries on writable startup."""
-        items_to_sync: builtins.list[tuple[ExplorationItem, Path]] = []
+        items_to_sync: builtins.list[tuple[str, ExplorationItem, Path]] = []
         with self.connection() as database:
             with suppress(sqlite3.OperationalError):
                 database.execute("PRAGMA journal_mode=WAL")
@@ -2002,7 +2222,9 @@ class ExplorationPool:
                 added_active_work_col = "active_work_seconds" not in existing_cols
                 for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
                     if col_name not in existing_cols:
-                        database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}")
+                        database.execute(
+                            f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}"
+                        )
                 if added_active_work_col:
                     now = self.sample_elapsed_seconds()
                     if now is not None:
@@ -2033,8 +2255,9 @@ class ExplorationPool:
                 )
                 for row in database.execute("SELECT * FROM explorations"):
                     decoded_item = item_from_row(row, session_directory=self.directory.parent)
-                    item_dir = self.item_directory(row["exploration_id"])
-                    items_to_sync.append((decoded_item, item_dir))
+                    eid = str(row["exploration_id"])
+                    item_dir = self.item_directory(eid)
+                    items_to_sync.append((eid, decoded_item, item_dir))
                 database.execute("COMMIT")
             except BaseException:
                 if database.in_transaction:
@@ -2043,20 +2266,18 @@ class ExplorationPool:
                 raise
 
         # Sync record.md files strictly outside the SQLite write lock so disk I/O never stalls writers.
-        for decoded_item, item_dir in items_to_sync:
+        for eid, decoded_item, item_dir in items_to_sync:
             rec_path = item_dir / EXPLORATION_RECORD_FILENAME
             if not rec_path.exists() or rec_path.stat().st_size == 0:
-                write_private_text(rec_path, record_markdown(decoded_item))
+                with self._record_lock_for(eid), suppress(OSError):
+                    item_dir.mkdir(mode=0o700, exist_ok=True)
+                    write_private_text(rec_path, record_markdown(decoded_item))
             elif item_dir.is_dir():
-                with ExitStack() as init_undo, suppress(OSError):
-                    sync_record_file(
-                        item_dir,
-                        decoded_item,
-                        decoded_item,
-                        init_undo,
-                        only_if_exists=True,
-                    )
-                    init_undo.pop_all()
+                self._sync_node_record_file(
+                    eid,
+                    fallback_before=decoded_item,
+                    only_if_exists=True,
+                )
 
 
 def _clean_single_line_text(raw: str) -> str:

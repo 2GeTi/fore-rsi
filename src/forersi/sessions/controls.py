@@ -137,6 +137,7 @@ async def resume_root_session(root_session_directory: Path, *, root_standby_live
     from forersi.cli.parser import parse_args
     from forersi.sessions.host import start_interactive_host
     from forersi.sessions.manager import session_startup
+    from forersi.sessions.portability import rebase_relocated_session_directory
 
     session_name = root_session_directory.name
     workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or "w1"
@@ -146,6 +147,11 @@ async def resume_root_session(root_session_directory: Path, *, root_standby_live
     cfg.output_dir = output_dir
     record_path = WorkflowRunner.session_record_path(output_dir, session_name)
     with session_startup(session_name):
+        await asyncio.to_thread(
+            rebase_relocated_session_directory,
+            root_session_directory,
+            output_dir=output_dir,
+        )
         current = await asyncio.to_thread(
             WorkflowRunner.read_workflow_session, root_session_directory
         )
@@ -172,8 +178,19 @@ async def terminate_root_session(
 ) -> None:
     """Request terminal completion on a live root session or finalize a paused root session offline."""
     existing = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
-    is_live = root_workflow_state == WorkflowState.RUNNING or root_standby_live
-    if is_live or (existing is not None and bool(existing.get("remote_ssh_target"))):
+    is_live = (
+        root_workflow_state == WorkflowState.RUNNING
+        or root_standby_live
+        or (
+            existing is not None
+            and (
+                existing.get("state") == WorkflowState.RUNNING.value
+                or bool(existing.get("standby_live"))
+                or bool(existing.get("remote_ssh_target"))
+            )
+        )
+    )
+    if is_live:
         await asyncio.to_thread(
             write_private_text,
             WorkflowRunner.stop_request_path(root_session_directory),
@@ -336,7 +353,11 @@ def persist_session_budget_revision(
     """Sync usage, publish `updated_submission`, update `workflow.json`, `--pause-after-cost`, and intent."""
     fresh_task = Task(session_directory, auto_start_clock=False)
     sync_task_store_usage(fresh_task, collect_session_usage(session_directory))
-    revision = fresh_task.publish_task(updated_submission, allow_clear_stop=True)
+    allow_clear_stop = bool(
+        resume_after
+        or (fresh_task.recorded_stop is not None and fresh_task.recorded_stop.is_budget_limit)
+    )
+    revision = fresh_task.publish_task(updated_submission, allow_clear_stop=allow_clear_stop)
     WorkflowRunner.update_session_record_fields(
         session_directory, record_updates, output_dir=output_dir
     )

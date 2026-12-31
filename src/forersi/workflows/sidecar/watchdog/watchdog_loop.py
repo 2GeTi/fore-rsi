@@ -67,6 +67,7 @@ from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .checkpoint import (
     DEFAULT_PATROL_INTERVAL_SECONDS,
+    MAX_BACKOFF_PATROL_INTERVAL_SECONDS,
     MAX_PATROL_INTERVAL_SECONDS,
     MIN_PATROL_INTERVAL_SECONDS,
     WATCHDOG_CAUSAL_RESET_FILENAME,
@@ -110,11 +111,11 @@ def _is_baseline_settled_lightweight(target_dir: Path) -> bool:
     return False
 
 
-def _default_patrol_interval_seconds(
+def _resolve_watchdog_patrol_pacing(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
-) -> int:
-    """Derive continuous proportional patrol interval from the target session's budget, spend share, and team config."""
+) -> tuple[int, float]:
+    """Derive `(proportional_default_seconds, overhead_dilation)` from budget, spend share, and team config."""
     parent = workflow.attached_parent
     time_budget: float | None = None
     elapsed_seconds = 0.0
@@ -166,10 +167,19 @@ def _default_patrol_interval_seconds(
         configured_watchdog_default=configured_default,
     )
     ceiling = max(MAX_PATROL_INTERVAL_SECONDS, configured_default)
-    return max(
+    default_interval = max(
         MIN_PATROL_INTERVAL_SECONDS,
         min(ceiling, int(pacing.watchdog_fallback_seconds)),
     )
+    return default_interval, max(1.0, float(pacing.overhead_dilation))
+
+
+def _default_patrol_interval_seconds(
+    workflow: SidecarWatchdogWorkflow,
+    target_dir: Path,
+) -> int:
+    """Derive continuous proportional patrol interval from the target session's budget, spend share, and team config."""
+    return _resolve_watchdog_patrol_pacing(workflow, target_dir)[0]
 
 
 async def _wait_for_watchdog_patrol(
@@ -210,6 +220,23 @@ async def _wait_for_watchdog_patrol(
             ):
                 return []
 
+        fault_until = ckpt.fault_backoff_until_epoch
+        if fault_until is not None:
+            now_fault = time.time()
+            fault_remaining = fault_until - now_fault
+            if fault_remaining > 120.0:
+                fault_until = now_fault + 120.0
+                ckpt.fault_backoff_until_epoch = fault_until
+                fault_remaining = 120.0
+            if fault_remaining > 0.0:
+                await _sleep_until_signal(
+                    workflow,
+                    timeout=min(fault_remaining, 15.0),
+                    include_wake_signals=False,
+                )
+                continue
+            ckpt.fault_backoff_until_epoch = None
+
         workflow.operator_interrupt.clear()
         reasons: list[str] = list(ckpt.pending_wake_reasons)
         ckpt.pending_wake_reasons.clear()
@@ -242,9 +269,10 @@ async def _wait_for_watchdog_patrol(
 
         # Phase 2: Gentle scheduled patrol at 0 idle tokens (always active even if `#0` is pending).
         now = time.time()
+        max_interval = float(ckpt.next_check_after_seconds or default_patrol)
         due_at = ckpt.next_check_at_epoch
-        if due_at is None:
-            due_at = now + float(ckpt.next_check_after_seconds or default_patrol)
+        if due_at is None or (due_at - now) > max_interval:
+            due_at = now + max_interval
             ckpt.next_check_at_epoch = due_at
         remaining = due_at - now
         if remaining <= 0.0:
@@ -258,19 +286,25 @@ async def _wait_for_watchdog_patrol(
     return []
 
 
-async def _sleep_until_signal(workflow: SidecarWatchdogWorkflow, *, timeout: float) -> None:
+async def _sleep_until_signal(
+    workflow: SidecarWatchdogWorkflow,
+    *,
+    timeout: float,
+    include_wake_signals: bool = True,
+) -> None:
     """Block cleanly until `timeout`, operator/inbox interrupt, parent wake event, or stop signal."""
     waiters = [
         workflow.stop_requested.wait(),
         workflow.attached_close_event.wait(),
         workflow.task.wait_for_stop(),
-        workflow.operator_interrupt.wait(),
     ]
+    if include_wake_signals:
+        waiters.append(workflow.operator_interrupt.wait())
     parent = workflow.attached_parent
     if parent is not None:
         waiters.append(parent.stop_requested.wait())
         waiters.append(parent.task.wait_for_stop())
-        if hasattr(parent, "watchdog_wake"):
+        if include_wake_signals and hasattr(parent, "watchdog_wake"):
             waiters.append(parent.watchdog_wake.wait())
     with suppress(TimeoutError):
         await asyncio.wait_for(workflow.wait_for_first_signal(*waiters), timeout=max(0.1, timeout))
@@ -326,6 +360,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             --> _apply_watchdog_decision() + schedule gentle next patrol
     """
     standalone_one_shot = workflow.attached_parent is None
+    rapid_retry_streak = 0
     while (
         not workflow.shutting_down
         and not workflow.attached_close_event.is_set()
@@ -508,6 +543,13 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                         step=watchdog.audit_tools.step,
                     )
             except AgentKickedTurnError:
+                rapid_retry_streak += 1
+                if rapid_retry_streak >= 2:
+                    await _sleep_until_signal(
+                        workflow,
+                        timeout=min(5.0, 2.0 * (rapid_retry_streak - 1)),
+                        include_wake_signals=False,
+                    )
                 continue
             except AgentQuotaExhaustedError as quota_error:
                 if await workflow.failover_exhausted_agent(
@@ -526,7 +568,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 await isolate_local_worker_fault(watchdog, reason=f"watchdog_review: {turn_err}")
                 if standalone_one_shot:
                     raise
-                workflow.checkpoint.next_check_at_epoch = time.time() + 120.0
+                cooldown_until = time.time() + 120.0
+                workflow.checkpoint.next_check_at_epoch = cooldown_until
+                workflow.checkpoint.fault_backoff_until_epoch = cooldown_until
                 workflow.save_checkpoint()
                 continue
             except RuntimeError as rt_err:
@@ -541,9 +585,16 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 ):
                     if watchdog.agent_name in watchdog.workgroup.agents:
                         await watchdog.workgroup.discard_member(watchdog)
+                    rapid_retry_streak += 1
+                    await _sleep_until_signal(
+                        workflow,
+                        timeout=min(5.0, 2.0 * rapid_retry_streak),
+                        include_wake_signals=False,
+                    )
                     continue
                 raise
 
+            rapid_retry_streak = 0
             decision = watchdog.pending_decision
             new_interventions, report_published = await _apply_watchdog_decision(
                 workflow,
@@ -557,17 +608,27 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
 
             now_wall = time.time()
-            proportional_default = await asyncio.to_thread(
-                _default_patrol_interval_seconds,
+            proportional_default, overhead_dilation = await asyncio.to_thread(
+                _resolve_watchdog_patrol_pacing,
                 workflow,
                 target_dir,
             )
+            requested_interval = decision.next_check_after_seconds or proportional_default
+            if (
+                decision.next_check_after_seconds is not None
+                and not decision.has_intervention
+                and not is_opening_check
+                and overhead_dilation >= 1.15
+            ):
+                requested_interval = round(requested_interval * overhead_dilation)
+            base_ceiling = max(
+                MAX_PATROL_INTERVAL_SECONDS,
+                proportional_default,
+                MAX_BACKOFF_PATROL_INTERVAL_SECONDS if overhead_dilation >= 1.15 else 0,
+            )
             base_interval = max(
                 MIN_PATROL_INTERVAL_SECONDS,
-                min(
-                    max(MAX_PATROL_INTERVAL_SECONDS, proportional_default),
-                    decision.next_check_after_seconds or proportional_default,
-                ),
+                min(base_ceiling, requested_interval),
             )
             ckpt = workflow.checkpoint
             activity_spike = _update_activity_and_detect_spike(
@@ -605,6 +666,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 ckpt.opening_reality_check_done = True
             ckpt.next_check_after_seconds = next_interval
             ckpt.next_check_at_epoch = now_wall + float(next_interval)
+            ckpt.fault_backoff_until_epoch = None
             ckpt.last_summary = decision.summary.strip()[:240]
             ckpt.pending_interventions = [*still_open, *new_interventions][-8:]
             for node in snapshot.nodes:
@@ -644,7 +706,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 rev_num,
                 exc,
             )
-            workflow.checkpoint.next_check_at_epoch = time.time() + 60.0
+            cooldown_until = time.time() + 60.0
+            workflow.checkpoint.next_check_at_epoch = cooldown_until
+            workflow.checkpoint.fault_backoff_until_epoch = cooldown_until
             workflow.save_checkpoint()
 
         if standalone_one_shot:

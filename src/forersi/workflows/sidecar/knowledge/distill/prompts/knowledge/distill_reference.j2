@@ -15,7 +15,7 @@ Distill durable 9-section knowledge from `--reference` session(s) {{ reference_s
 {% if draft_overlay_dir %}- Private local overlay draft: `{{ draft_overlay_dir }}` (published atomically to `{{ paired_overlay_dir }}`; never create `index.md` here)
 {% endif %}- Primary evidence coordinates (inspect FIRST):
   - Reference session transcripts: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/harnesses/`{% if not loop.last %}, {% endif %}{% endfor %}
-  - External primary cache: `{{ shared_cache.repos_dir }}`, `{{ shared_cache.literature_dir }}`
+  - Session research & offline cache: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/research/`{% if not loop.last %}, {% endif %}{% endfor %} (fallback cache: `{{ shared_cache.root }}`)
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
 1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers FIRST alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.

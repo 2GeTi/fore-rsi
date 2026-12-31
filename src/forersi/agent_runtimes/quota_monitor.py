@@ -113,6 +113,12 @@ _ON_DEMAND_PROFILE_LOCKS: WeakKeyDictionary[
 _BACKGROUND_PROBE_TASKS: WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str, str, tuple[str, ...]], asyncio.Task[None]]
 ] = WeakKeyDictionary()
+_RUNNING_PROBE_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _discard_running_probe_task(task: asyncio.Task[None]) -> None:
+    with _PROBE_COOLDOWN_LOCK:
+        _RUNNING_PROBE_TASKS.discard(task)
 
 
 def _record_probe_cooldown(lock_key: tuple[str, str], next_allowed_at: float) -> None:
@@ -172,6 +178,12 @@ async def refresh_account(
     if on_checking:
         on_checking()
 
+    pre_wait_snapshot = await asyncio.to_thread(
+        peek_cached_account_quota,
+        normalized,
+        profile_id=profile_id,
+    )
+    pre_wait_checked = pre_wait_snapshot.checked if pre_wait_snapshot is not None else 0.0
     lock_path = account_profile_lock_path(normalized, profile_id, scope="quota_probe")
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     handle = await asyncio.to_thread(open_lock_file_handle, lock_path)
@@ -195,7 +207,24 @@ async def refresh_account(
             requested_at=requested,
         ):
             return cached
+        # Coalesce cross-process waiters when the previous lock holder just completed a fresh
+        # probe whose `checked_at=probe_started_at` slightly predates this waiter's `requested`.
+        if waited:
+            post_wait = await asyncio.to_thread(
+                read_fresh_quota_snapshot,
+                normalized,
+                profile_id=profile_id,
+                expected_key=login_key,
+                requested_at=0.0,
+            )
+            if (
+                post_wait is not None
+                and post_wait.checked > pre_wait_checked
+                and post_wait.checked >= max(0.0, requested - QUERY_TIMEOUT)
+            ):
+                return post_wait
         query_failed = False
+        probe_started_at = time()
         try:
             if normalized == "pi":
                 readings = [
@@ -205,28 +234,39 @@ async def refresh_account(
             else:
                 readings = await _query_account_windows(normalized, profile_id=profile_id)
         except Exception as error:
-            logger.debug("Quota query for {} failed ({})", normalized, type(error).__name__)
+            logger.debug(
+                "Quota query for {} failed ({}: {})",
+                normalized,
+                type(error).__name__,
+                error,
+            )
             query_failed = True
             readings = []
         if login_key != (await asyncio.to_thread(_quota_login, normalized, profile_id))[0]:
             return None
-        if query_failed:
-            # Preserve any existing cached 5h/weekly snapshot on disk and apply a short failure backoff.
-            _record_probe_cooldown(
-                (normalized, profile_id or "default"),
-                time() + _FAILED_PROBE_BACKOFF_SECONDS,
-            )
-            return await asyncio.to_thread(
+        has_valid_readings = any(
+            row.resets_at is None or row.resets_at > probe_started_at for row in readings
+        )
+        if query_failed or not has_valid_readings:
+            existing_cached = await asyncio.to_thread(
                 peek_cached_account_quota,
                 normalized,
                 profile_id=profile_id,
             )
+            if query_failed or (existing_cached is not None and existing_cached.readings):
+                # Never overwrite a valid cached 5h/weekly snapshot with a failed or empty probe.
+                _record_probe_cooldown(
+                    (normalized, profile_id or "default"),
+                    time() + _FAILED_PROBE_BACKOFF_SECONDS,
+                )
+                return existing_cached
         return await asyncio.to_thread(
             persist_quota_snapshot,
             normalized,
             profile_id=profile_id,
             account_id_key=login_key,
             readings=readings,
+            checked_at=probe_started_at,
         )
     finally:
         await asyncio.shield(asyncio.to_thread(_close_lock, handle, locked))
@@ -247,7 +287,7 @@ async def ensure_session_pool_quotas_fresh(
         session_directory is None
         or normalized not in ("antigravity", "codex", "claude")
         or is_offline_verification_sandbox()
-        or (len(profiles) < 2 and not only_profile_ids)
+        or not profiles
     ):
         return
     target_filter = set(only_profile_ids) if only_profile_ids is not None else None
@@ -257,8 +297,11 @@ async def ensure_session_pool_quotas_fresh(
     async def _probe_single(profile: SavedAccountProfile, delay_index: int) -> None:
         if target_filter is not None and profile.profile_id not in target_filter:
             return
-        if any(
-            harness_model_matches_quota_key(
+        now_initial = time()
+        matching_exhausted = [
+            reset_at
+            for exhausted_key, reset_at in profile.exhausted_models
+            if harness_model_matches_quota_key(
                 normalized,
                 model,
                 exhausted_key,
@@ -266,9 +309,23 @@ async def ensure_session_pool_quotas_fresh(
                 profile_dir=profile.config_directory,
                 is_default_profile=(profile.profile_id == "default"),
             )
-            for exhausted_key, _ in profile.exhausted_models
+        ]
+        # Skip routine background probes only while every matching exhaustion has a known future
+        # reset deadline; always probe on manual/explicit refreshes or once a reset has elapsed.
+        if (
+            min_checked_at <= 0.0
+            and matching_exhausted
+            and all(
+                reset_at is not None and reset_at > now_initial for reset_at in matching_exhausted
+            )
         ):
             return
+        elapsed_resets = [
+            reset_at
+            for reset_at in matching_exhausted
+            if reset_at is not None and reset_at <= now_initial
+        ]
+        effective_min_checked_at = max(min_checked_at, max(elapsed_resets, default=0.0))
         lock_key = (normalized, profile.profile_id)
         profile_lock = _get_on_demand_profile_lock(lock_key)
         async with profile_lock:
@@ -280,15 +337,15 @@ async def ensure_session_pool_quotas_fresh(
                 active_profile_ids=active_profile_ids,
                 active_profile_loads=active_profile_loads,
                 now=now,
-                min_checked_at=min_checked_at,
+                min_checked_at=effective_min_checked_at,
             )
             if not needs_probe:
                 return
             with _PROBE_COOLDOWN_LOCK:
                 next_allowed = _ON_DEMAND_PROBE_COOLDOWNS.get(lock_key, 0.0)
-            if min_checked_at <= 0.0 and now < next_allowed:
+            if effective_min_checked_at <= 0.0 and now < next_allowed:
                 return
-            if delay_index > 0 or min_checked_at > 0.0:
+            if delay_index > 0 or effective_min_checked_at > 0.0:
                 await asyncio.sleep(random.uniform(0.35, 1.05))
             weighted_load = active_profile_loads.get(profile.profile_id, 0.0)
             cooldown_seconds = (
@@ -297,11 +354,17 @@ async def ensure_session_pool_quotas_fresh(
                 else CACHE_SECONDS * random.uniform(0.85, 1.25)
             )
             _record_probe_cooldown(lock_key, time() + cooldown_seconds)
+            if effective_min_checked_at > 0.0:
+                requested_at = effective_min_checked_at
+            elif weighted_load >= HEAVY_ACTIVE_BURN_SEAT_THRESHOLD:
+                requested_at = max(0.0, now - HEAVY_ACTIVE_BURN_REFRESH_SECONDS * 0.5)
+            else:
+                requested_at = 0.0
             await refresh_account(
                 session_directory,
                 normalized,
                 profile_id=profile.profile_id,
-                requested=min_checked_at if min_checked_at > 0.0 else now,
+                requested=requested_at,
             )
 
     await asyncio.gather(*(_probe_single(profile, index) for index, profile in enumerate(profiles)))
@@ -322,7 +385,7 @@ def schedule_session_pool_quota_probe(
         session_directory is None
         or normalized not in ("antigravity", "codex", "claude")
         or is_offline_verification_sandbox()
-        or (len(profiles) < 2 and not only_profile_ids)
+        or not profiles
     ):
         return None
     try:
@@ -356,13 +419,19 @@ def schedule_session_pool_quota_probe(
             )
         except Exception as error:
             logger.debug(
-                "Background quota probe for {} skipped ({})", normalized, type(error).__name__
+                "Background quota probe for {} skipped ({}: {})",
+                normalized,
+                type(error).__name__,
+                error,
             )
         finally:
             if loop_tasks.get(task_key) is task:
                 loop_tasks.pop(task_key, None)
 
     task = loop.create_task(_runner())
+    with _PROBE_COOLDOWN_LOCK:
+        _RUNNING_PROBE_TASKS.add(task)
+    task.add_done_callback(_discard_running_probe_task)
     loop_tasks[task_key] = task
     return task
 

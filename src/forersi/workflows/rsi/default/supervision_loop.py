@@ -74,6 +74,7 @@ from .tools import (
     WorkflowCheckDecision,
     allocate_workflow_candidate,
     commit_supervision_turn,
+    read_inner_previous_workflow_dir,
     read_inner_workflow_dir,
     reload_inner_session_with_workflow,
     run_detached_inner_cli,
@@ -145,20 +146,30 @@ def _enter_stage(workflow: RsiDefaultWorkflow, current: RsiStep, target: RsiStep
 async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
     """Drive `RSI_STATE_GRAPH` with 0-token bootstrap/attach, pause-safe sleep timers, and auto-rollback."""
     bootstrap_mode = await _bootstrap_inner_zero_token(workflow)
+    no_pending_interrupts = not (
+        workflow.checkpoint.pending_wake_reasons
+        or workflow.checkpoint.pending_feedback
+        or workflow.checkpoint.pending_closeout_due
+    )
+    resumed_mid_sleep = (
+        not workflow.exploration_pool.is_empty()
+        and workflow.checkpoint.current_stage == RsiStep.SLEEP_MONITOR_INNER.value
+        and workflow.checkpoint.sleep_started_elapsed_seconds is not None
+        and compute_remaining_sleep_seconds(workflow) > 0.5
+        and no_pending_interrupts
+    )
     if bootstrap_mode == "sleep":
         workflow.checkpoint.pending_wake_reasons.clear()
         workflow.save_checkpoint()
         state = RsiStep.SLEEP_MONITOR_INNER
     elif bootstrap_mode == "supervise":
         state = RsiStep.SUPERVISE
-    elif (
+    elif resumed_mid_sleep or (
         not workflow.exploration_pool.is_empty()
-        and workflow.has_live_running_inner_session()
-        and not (
-            workflow.checkpoint.pending_wake_reasons
-            or workflow.checkpoint.pending_feedback
-            or workflow.checkpoint.pending_closeout_due
+        and (
+            workflow.has_live_running_inner_session() or workflow.is_in_inner_resume_grace_window()
         )
+        and no_pending_interrupts
     ):
         state = RsiStep.SLEEP_MONITOR_INNER
     else:
@@ -179,11 +190,11 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         )
         if approved:
             return True
-        feedback, wake_reasons, state = (
-            resumed_fb,
-            ["coordinator_closeout_rejected"],
-            RsiStep.SUPERVISE,
-        )
+        queued_fb, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
+        wake_reasons = _drain_wake_reasons(workflow, ("coordinator_closeout_rejected",))
+        feedback = queued_fb or resumed_fb
+        state = RsiStep.SUPERVISE
+        workflow.save_checkpoint()
 
     while not (
         workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop
@@ -384,57 +395,87 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     return False
 
 
+def _resolve_rollback_target(
+    workflow: RsiDefaultWorkflow,
+    *,
+    inner_dir: Path,
+    disallowed_dir: Path | None,
+    previous_hint: str | None,
+) -> tuple[Path | None, Path | None, str]:
+    """Resolve `(fallback_dir, next_previous_dir, human_label)` distinguishing previous version vs `v0`."""
+    base_dir = workflow.baseline_workspace_path()
+    disallowed = disallowed_dir.resolve() if disallowed_dir is not None else None
+    candidates: list[Path] = []
+    if previous_hint and previous_hint.strip():
+        candidates.append(Path(previous_hint.strip()).expanduser().resolve())
+    if persisted_prev := read_inner_previous_workflow_dir(inner_dir):
+        candidates.append(persisted_prev.resolve())
+    if base_dir is not None and base_dir.is_dir():
+        candidates.append(base_dir.resolve())
+
+    fallback_dir: Path | None = None
+    for cand in candidates:
+        if cand.is_dir() and (disallowed is None or cand != disallowed):
+            fallback_dir = cand
+            break
+    if fallback_dir is None:
+        return None, None, ""
+    is_v0 = base_dir is not None and base_dir.is_dir() and fallback_dir == base_dir.resolve()
+    rollback_prev = (
+        base_dir.resolve() if (base_dir is not None and base_dir.is_dir() and not is_v0) else None
+    )
+    label = f"v0 baseline `{fallback_dir}`" if is_v0 else f"previous version `{fallback_dir}`"
+    return fallback_dir, rollback_prev, label
+
+
 async def _rollback_observing_candidate_if_active(
     workflow: RsiDefaultWorkflow, candidate_id: str
 ) -> str | None:
-    """When retiring/rejecting the live `observing_candidate_id`, switch inner back to previous/v0 first."""
-    if workflow.checkpoint.observing_candidate_id != candidate_id:
-        return None
+    """When retiring/rejecting a live or observed candidate, switch inner back to previous/v0 first."""
     hyp = workflow.checkpoint.first_lap_hypothesis
     inner_dir = _resolve_active_inner_dir(workflow)
+    cand_dir: Path | None = None
+    with suppress(FileNotFoundError):
+        raw_ws = workflow.exploration_pool.get(candidate_id).code_workspace_path
+        if raw_ws:
+            cand_dir = Path(raw_ws).resolve()
+    current_dir = await asyncio.to_thread(read_inner_workflow_dir, inner_dir) if inner_dir else None
+    is_live_in_inner = bool(
+        cand_dir is not None and current_dir is not None and Path(current_dir).resolve() == cand_dir
+    )
+    is_observed = workflow.checkpoint.observing_candidate_id == candidate_id
+    matches_hyp = bool(
+        hyp is not None
+        and cand_dir is not None
+        and Path(hyp.switched_workflow_dir).resolve() == cand_dir
+    )
+    if not (is_live_in_inner or is_observed or matches_hyp):
+        return None
+
     note: str | None = None
-    if inner_dir is not None:
-        cand_dir: Path | None = None
-        with suppress(FileNotFoundError):
-            raw_ws = workflow.exploration_pool.get(candidate_id).code_workspace_path
-            if raw_ws:
-                cand_dir = Path(raw_ws).resolve()
-        current_dir = read_inner_workflow_dir(inner_dir)
-        if (
-            cand_dir is not None
-            and current_dir is not None
-            and Path(current_dir).resolve() == cand_dir
-        ):
-            fallback_dir = (
-                Path(hyp.previous_workflow_dir)
-                if hyp and hyp.previous_workflow_dir and Path(hyp.previous_workflow_dir).is_dir()
-                else workflow.baseline_workspace_path()
+    if inner_dir is not None and is_live_in_inner and cand_dir is not None:
+        fallback_dir, rollback_prev, target_label = await asyncio.to_thread(
+            _resolve_rollback_target,
+            workflow,
+            inner_dir=inner_dir,
+            disallowed_dir=cand_dir,
+            previous_hint=hyp.previous_workflow_dir if hyp else None,
+        )
+        if fallback_dir is not None:
+            rb_ok, rb_err = await reload_inner_session_with_workflow(
+                inner_dir,
+                target_workflow_dir=fallback_dir,
+                previous_workflow_dir=rollback_prev,
             )
-            if (
-                fallback_dir is not None
-                and fallback_dir.is_dir()
-                and fallback_dir.resolve() != cand_dir
-            ):
-                base_dir = workflow.baseline_workspace_path()
-                rollback_prev = (
-                    base_dir
-                    if (
-                        base_dir is not None
-                        and base_dir.is_dir()
-                        and base_dir.resolve() != fallback_dir.resolve()
-                    )
-                    else None
-                )
-                rb_ok, rb_err = await reload_inner_session_with_workflow(
-                    inner_dir, target_workflow_dir=fallback_dir, previous_workflow_dir=rollback_prev
-                )
-                note = (
-                    f"Auto-rolled inner `{inner_dir.name}` back to `{fallback_dir}`."
-                    if rb_ok
-                    else f"Failed to auto-roll inner `{inner_dir.name}` back to `{fallback_dir}`: {rb_err}"
-                )
-    workflow.checkpoint.observing_candidate_id = None
-    workflow.checkpoint.first_lap_hypothesis = None
+            note = (
+                f"Auto-rolled inner `{inner_dir.name}` back to {target_label}."
+                if rb_ok
+                else f"Failed to auto-roll inner `{inner_dir.name}` back to {target_label}: {rb_err}"
+            )
+    if is_observed:
+        workflow.checkpoint.observing_candidate_id = None
+    if is_observed or matches_hyp or is_live_in_inner:
+        workflow.checkpoint.first_lap_hypothesis = None
     workflow.save_checkpoint()
     return note
 
@@ -541,11 +582,16 @@ async def _apply_decision(
                 workflow.checkpoint.current_stage = None
                 workflow.save_checkpoint()
                 return True, RsiStep.BLIND_CHECK, None, []
+            queued_fb, workflow.checkpoint.pending_feedback = (
+                workflow.checkpoint.pending_feedback,
+                None,
+            )
+            rej_reasons = _drain_wake_reasons(workflow, ("coordinator_closeout_rejected",))
             return (
                 False,
                 _enter_stage(workflow, RsiStep.BLIND_CHECK, RsiStep.SUPERVISE),
-                close_fb,
-                ["coordinator_closeout_rejected"],
+                queued_fb or close_fb,
+                rej_reasons,
             )
         await workflow.rotate_lead_if_needed(supervisor)
         return (
@@ -745,7 +791,7 @@ async def _sleep_until_macro_wakeup(
     while not (
         workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop
     ):
-        workflow.refresh_combined_budget_usage()
+        await workflow.refresh_combined_budget_usage_async()
         if workflow.shutting_down or workflow.stop_requested.is_set() or workflow.task.should_stop:
             return [], None, last_pre_paused_alert
         if workflow.operator_interrupt.is_set() or workflow.has_pending_lead_wakeup():
@@ -768,28 +814,40 @@ async def _sleep_until_macro_wakeup(
         )
         if snap is not None:
             hyp = workflow.checkpoint.first_lap_hypothesis
+            crashed_switched_dir: Path | None = None
+            crashed_prev_hint: str | None = None
             if (
-                hyp
-                and inner_dir
+                inner_dir
                 and snap.state in (WorkflowState.FAILED.value, WorkflowState.INTERRUPTED.value)
                 and await asyncio.to_thread(read_task_stop, inner_dir) is None
             ):
-                base_dir = workflow.baseline_workspace_path()
-                prev_dir = (
-                    Path(hyp.previous_workflow_dir)
-                    if hyp.previous_workflow_dir and Path(hyp.previous_workflow_dir).is_dir()
-                    else base_dir
+                if hyp is not None:
+                    crashed_switched_dir = Path(hyp.switched_workflow_dir).expanduser().resolve()
+                    crashed_prev_hint = hyp.previous_workflow_dir
+                else:
+                    live_wf_raw = await asyncio.to_thread(read_inner_workflow_dir, inner_dir)
+                    if live_wf_raw:
+                        live_wf_resolved = Path(live_wf_raw).expanduser().resolve()
+                        base_dir = workflow.baseline_workspace_path()
+                        if base_dir is None or live_wf_resolved != base_dir.resolve():
+                            for item in workflow.exploration_pool.list():
+                                if (
+                                    item.exploration_id != BASELINE_ID
+                                    and item.status in ACTIVE_EXPLORATION_STATUSES
+                                    and item.code_workspace_path
+                                    and Path(item.code_workspace_path).resolve() == live_wf_resolved
+                                ):
+                                    crashed_switched_dir = live_wf_resolved
+                                    break
+            if crashed_switched_dir is not None and inner_dir is not None:
+                prev_dir, rollback_prev, target_label = await asyncio.to_thread(
+                    _resolve_rollback_target,
+                    workflow,
+                    inner_dir=inner_dir,
+                    disallowed_dir=crashed_switched_dir,
+                    previous_hint=crashed_prev_hint,
                 )
-                if prev_dir and prev_dir.is_dir():
-                    rollback_prev = (
-                        base_dir
-                        if (
-                            base_dir is not None
-                            and base_dir.is_dir()
-                            and base_dir.resolve() != prev_dir.resolve()
-                        )
-                        else None
-                    )
+                if prev_dir is not None:
                     rb_ok, rb_err = await reload_inner_session_with_workflow(
                         inner_dir,
                         target_workflow_dir=prev_dir,
@@ -801,12 +859,12 @@ async def _sleep_until_macro_wakeup(
                     if rb_ok:
                         return (
                             ["switched_workflow_crashed_rolled_back"],
-                            f"Switched workflow `{hyp.switched_workflow_dir}` crashed ({snap.stop_reason or snap.state}) and rolled back to `{prev_dir}`.",
+                            f"Switched workflow `{crashed_switched_dir}` crashed ({snap.stop_reason or snap.state}) and rolled back to {target_label}.",
                             None,
                         )
                     return (
                         ["switched_workflow_crash_rollback_failed"],
-                        f"Switched workflow `{hyp.switched_workflow_dir}` crashed ({snap.stop_reason or snap.state}) and rollback to `{prev_dir}` failed: {rb_err}",
+                        f"Switched workflow `{crashed_switched_dir}` crashed ({snap.stop_reason or snap.state}) and rollback to {target_label} failed: {rb_err}",
                         None,
                     )
             if was_running and snap.state != WorkflowState.RUNNING.value:
@@ -814,6 +872,7 @@ async def _sleep_until_macro_wakeup(
             if snap.state == WorkflowState.RUNNING.value:
                 was_running = True
                 last_pre_paused_alert = None
+                workflow.clear_inner_resume_grace_window()
             elif (
                 not was_running
                 and inner_dir is not None
@@ -822,6 +881,10 @@ async def _sleep_until_macro_wakeup(
                     WorkflowState.STOPPED.value,
                     WorkflowState.INTERRUPTED.value,
                     WorkflowState.FAILED.value,
+                )
+                and not (
+                    workflow.is_in_inner_resume_grace_window()
+                    and snap.state in (WorkflowState.STOPPED.value, WorkflowState.INTERRUPTED.value)
                 )
                 and await asyncio.to_thread(read_task_stop, inner_dir) is None
             ):
@@ -961,6 +1024,24 @@ def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
             tokens.extend(["--reference", str(resolved_ref)])
     for kb_spec in _inner_domain_knowledge_specs(workflow):
         tokens.extend(["--knowledge", kb_spec])
+    for skill_spec in dict.fromkeys(s.strip() for s in workflow.config.skills if s and s.strip()):
+        tokens.extend(["--skill", skill_spec])
+    rev = workflow.task.current_task
+    effective_elastic = (
+        rev.task_submission.agent_team.elastic_slots
+        if rev is not None and rev.task_submission.agent_team.elastic_slots is not None
+        else workflow.config.elastic_slots
+    )
+    effective_auto_resume = (
+        rev.task_submission.constraints.auto_resume_on_quota_reset
+        if rev is not None
+        and rev.task_submission.constraints.auto_resume_on_quota_reset is not None
+        else workflow.config.auto_resume_on_quota_reset
+    )
+    if effective_elastic:
+        tokens.append("--elastic-slots")
+    if effective_auto_resume:
+        tokens.append("--auto-resume-on-quota-reset")
     return tokens
 
 

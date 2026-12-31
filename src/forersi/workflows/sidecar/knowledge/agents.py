@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sqlite3
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -121,6 +122,8 @@ DRAFT_META_FILENAME = "meta.json"
 __all__ = [
     "DEFAULT_META_KNOWLEDGE_SLICE",
     "DRAFT_DIR_NAME",
+    "DRAFT_KNOWLEDGE_SUBDIR",
+    "DRAFT_OVERLAY_SUBDIR",
     "KNOWLEDGE_OUTPUT_ENV_VAR",
     "KNOWLEDGE_WORKGROUP_NAME",
     "KnowledgeAgent",
@@ -250,6 +253,10 @@ def _find_oversized_knowledge_cards(
         candidate = draft_kb_dir / rel
         if not candidate.is_file():
             continue
+        # Companion Markdown docs inside `<category>/<slug>/` (when `<category>/<slug>.md` exists)
+        # hold long code coordinates or reference extracts and are exempt from the 25 KiB card cap.
+        if candidate.parent != draft_kb_dir and candidate.parent.with_suffix(".md").is_file():
+            continue
         size = candidate.stat().st_size
         if size > max_bytes:
             oversized.append((rel, size))
@@ -344,15 +351,29 @@ def collect_primary_node_coordinates(
         or it.status in ("mature", "reference", "retired")
     ]
     baseline = [it for it in settled if (it.exploration_id or "").strip() == BASELINE_ID]
-    others = [it for it in settled if (it.exploration_id or "").strip() != BASELINE_ID]
+    others = [
+        it
+        for _, it in sorted(
+            enumerate(it for it in settled if (it.exploration_id or "").strip() != BASELINE_ID),
+            key=lambda pair: (
+                pair[1].completed_at_seconds if pair[1].completed_at_seconds is not None else -1.0,
+                pair[0],
+            ),
+        )
+    ]
     if len(others) <= max_recent:
         selected_others = others
     else:
+        disproved_indices = [
+            idx
+            for idx, it in enumerate(others)
+            if any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(it))
+        ]
         positive_quota = max(1, max_recent // 2)
         positive_indices = [
             idx for idx, it in enumerate(others) if it.status in ("mature", "reference")
         ][-positive_quota:]
-        chosen_indices = set(positive_indices)
+        chosen_indices = set(disproved_indices) | set(positive_indices)
         for idx in range(len(others) - 1, -1, -1):
             if len(chosen_indices) >= max_recent:
                 break
@@ -522,6 +543,7 @@ class KnowledgeAgent(BaseAgent):
         self.active_draft_before_stats: dict[str, tuple[int, int, int]] | None = None
         self.active_before_digest: str | None = None
         self.active_resumed_draft: bool = False
+        self._conflict_reported_at_ns: int | None = None
         self.pending_turn_submission: KnowledgeTurnSubmission | None = None
         self.pending_turn_diff: KnowledgeTurnDiff | None = None
         super().__init__(
@@ -534,13 +556,9 @@ class KnowledgeAgent(BaseAgent):
         self.refresh_system_prompt()
 
     def knowledge_search_roots(self) -> tuple[Path, ...]:
-        """Search active private draft (or target wiki) plus mounted reference packages."""
+        """Search published target wiki plus mounted reference packages (never private `draft/`)."""
         roots: list[Path] = []
-        primary = (
-            self.active_draft_knowledge_dir
-            or self.active_target_knowledge_dir
-            or self.workflow.resolve_target_knowledge_dir()
-        )
+        primary = self.active_target_knowledge_dir or self.workflow.resolve_target_knowledge_dir()
         for cand in (primary, *self.mounted_knowledge_directories()):
             resolved = cand.expanduser().resolve()
             if resolved.is_dir() and not resolved.is_symlink() and resolved not in roots:
@@ -658,6 +676,7 @@ class KnowledgeAgent(BaseAgent):
                 )
 
         # Guard against accidental direct writes to `target_dir` being silently overwritten by `draft/`.
+        reconciled_conflict_rels: tuple[str, ...] = ()
         if draft_kb_dir.resolve() != target_dir.resolve() and self.active_before_digest is not None:
             current_published_stats = await asyncio.to_thread(
                 stat_knowledge_files,
@@ -671,14 +690,70 @@ class KnowledgeAgent(BaseAgent):
                     current_published_stats,
                     compare_inode=False,
                 )
-                changed = ", ".join(f"`{p}`" for p in (*d_add, *d_mod, *d_rem)[:6])
+                conflicted_rels = (*d_add, *d_mod, *d_rem)
+                if conflicted_rels:
+                    draft_now_stats = await asyncio.to_thread(
+                        stat_knowledge_files,
+                        draft_kb_dir,
+                        overlay_root=draft_overlay_dir,
+                    )
+                    baseline_for_conflict = (
+                        self.active_before_stats or {}
+                        if self.active_resumed_draft or self.active_draft_before_stats is None
+                        else self.active_draft_before_stats
+                    )
+                    pub_conflict_bytes = await asyncio.to_thread(
+                        _read_rel_bytes_subset,
+                        target_dir,
+                        paired_overlay,
+                        (*d_add, *d_mod),
+                    )
+                    draft_conflict_bytes = await asyncio.to_thread(
+                        _read_rel_bytes_subset,
+                        draft_kb_dir,
+                        draft_overlay_dir,
+                        (*d_add, *d_mod),
+                    )
+                    unreconciled: list[str] = []
+                    for rel in (*d_add, *d_mod):
+                        pub_meta = current_published_stats[rel]
+                        draft_meta = draft_now_stats.get(rel)
+                        if draft_meta is None:
+                            unreconciled.append(rel)
+                            continue
+                        if pub_conflict_bytes.get(rel) == draft_conflict_bytes.get(rel):
+                            continue
+                        min_merge_ns = max(pub_meta[1], self._conflict_reported_at_ns or 0)
+                        if (
+                            draft_meta != baseline_for_conflict.get(rel)
+                            and draft_meta[1] >= min_merge_ns
+                        ):
+                            continue
+                        unreconciled.append(rel)
+                    for rel in d_rem:
+                        draft_meta = draft_now_stats.get(rel)
+                        if draft_meta is None:
+                            continue
+                        if (
+                            self._conflict_reported_at_ns is not None
+                            and draft_meta != baseline_for_conflict.get(rel)
+                            and draft_meta[1] >= self._conflict_reported_at_ns
+                        ):
+                            continue
+                        unreconciled.append(rel)
+                    if unreconciled:
+                        if self._conflict_reported_at_ns is None:
+                            self._conflict_reported_at_ns = time.time_ns()
+                        changed = ", ".join(f"`{p}`" for p in unreconciled[:6])
+                        raise ToolError(
+                            f"Published directory `{target_dir}` changed during this turn ({changed}). "
+                            f"Edit only inside private draft `{draft_kb_dir}`; merge or copy any intended "
+                            f"changes from `{target_dir}` into `{draft_kb_dir}` and call `submit_knowledge_turn` again."
+                        )
+                    reconciled_conflict_rels = conflicted_rels
                 self.active_before_stats = current_published_stats
                 self.active_before_digest = current_digest
-                raise ToolError(
-                    f"Published directory `{target_dir}` changed during this turn ({changed or 'index/files'}). "
-                    f"Edit only inside private draft `{draft_kb_dir}`; merge or copy any intended "
-                    f"changes from `{target_dir}` into `{draft_kb_dir}` and call `submit_knowledge_turn` again."
-                )
+                self._conflict_reported_at_ns = None
 
         if not draft_kb_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, draft_kb_dir)
@@ -721,7 +796,9 @@ class KnowledgeAgent(BaseAgent):
         hand_edited_indexes = [
             rel for rel in (*idx_add, *idx_mod, *idx_rem) if _is_auto_index_rel(rel)
         ]
-        all_dirty_rels = sorted({*added_rels, *modified_rels, *removed_rels})
+        all_dirty_rels = sorted(
+            {*added_rels, *modified_rels, *removed_rels, *reconciled_conflict_rels}
+        )
         dirty_kb_rels = sorted(
             {
                 *(
@@ -868,7 +945,8 @@ class KnowledgeAgent(BaseAgent):
             dirty_kb_rels if (dirty_kb_rels and has_root_index) else None
         )
         validated_count = 0
-        if dirty_kb_rels or not has_root_index:
+        should_publish_kb = bool(dirty_kb_rels or not has_root_index)
+        if should_publish_kb:
             rebuild_knowledge_index(draft_kb_dir, dirty_paths=effective_dirty)
             entries = validate_knowledge_tree(
                 draft_kb_dir,
@@ -877,13 +955,8 @@ class KnowledgeAgent(BaseAgent):
                 dirty_paths=effective_dirty,
             )
             validated_count = len(entries)
-            if draft_kb_dir.resolve() != target_dir.resolve():
-                mirror_knowledge_tree(
-                    draft_kb_dir,
-                    target_dir,
-                    dirty_paths=effective_dirty if target_dir.is_dir() else None,
-                )
 
+        overlay_action: Literal["none", "mirror", "remove"] = "none"
         if paired_overlay_dir is not None and draft_overlay_dir is not None:
             has_overlay_files = draft_overlay_dir.is_dir() and any(draft_overlay_dir.iterdir())
             if dirty_overlay_rels or (dirty_kb_rels and has_overlay_files):
@@ -898,13 +971,26 @@ class KnowledgeAgent(BaseAgent):
                         draft_overlay_dir,
                         base_package_root=draft_kb_dir,
                     )
-                    mirror_companion_overlay_tree(
-                        draft_overlay_dir,
-                        paired_overlay_dir,
-                        base_package_root=target_dir,
-                    )
+                    overlay_action = "mirror"
                 elif paired_overlay_dir.exists():
-                    remove_directory_tree(paired_overlay_dir, ignore_errors=True)
+                    overlay_action = "remove"
+
+        if should_publish_kb and draft_kb_dir.resolve() != target_dir.resolve():
+            mirror_knowledge_tree(
+                draft_kb_dir,
+                target_dir,
+                dirty_paths=effective_dirty if target_dir.is_dir() else None,
+            )
+        if overlay_action == "mirror":
+            assert draft_overlay_dir is not None and paired_overlay_dir is not None
+            mirror_companion_overlay_tree(
+                draft_overlay_dir,
+                paired_overlay_dir,
+                base_package_root=target_dir,
+            )
+        elif overlay_action == "remove":
+            assert paired_overlay_dir is not None
+            remove_directory_tree(paired_overlay_dir, ignore_errors=True)
         return validated_count
 
 
@@ -1313,6 +1399,7 @@ class KnowledgeWorkflowBase[
                             if self.attached_parent is not None
                             else None
                         ),
+                        exclude_private_eval=True,
                     )
                 )
         target_kb = self.resolve_target_knowledge_dir()
@@ -1382,6 +1469,15 @@ class KnowledgeWorkflowBase[
             ),
             "paired_overlay_dir": paired_overlay_dir,
             "shared_docs": self.target_shared_docs(),
+            "research_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research"
+            ).resolve(),
+            "research_repos_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research" / "repos"
+            ).resolve(),
+            "research_literature_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research" / "literature"
+            ).resolve(),
             "target_profile_path": resolve_session_brief_path(
                 target_session, TARGET_PROFILE_FILENAME
             ),
@@ -1605,6 +1701,7 @@ class KnowledgeWorkflowBase[
         agent.active_draft_before_stats = draft_before_stats
         agent.active_before_digest = _compute_stat_digest(before_stats)
         agent.active_resumed_draft = resumed_draft
+        agent._conflict_reported_at_ns = None
         agent.pending_turn_submission = None
         agent.pending_turn_diff = None
         try:
@@ -1639,6 +1736,7 @@ class KnowledgeWorkflowBase[
             agent.active_draft_before_stats = None
             agent.active_before_digest = None
             agent.active_resumed_draft = False
+            agent._conflict_reported_at_ns = None
 
     def refresh_mounted_knowledge_stores(self) -> None:
         """Refresh session `KnowledgeStore` views and trigger `report.md` / `exploration_map.md` republish."""

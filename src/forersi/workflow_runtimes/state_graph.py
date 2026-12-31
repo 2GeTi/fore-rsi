@@ -17,17 +17,19 @@ stepping-stone decoupling, fast screening probes, or full evaluation as empirica
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import importlib
 import inspect
 import re
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypeVar
 
+from loguru import logger
 from pydantic import BaseModel, ValidationError
 from pydantic_core import PydanticUndefined
 
@@ -214,8 +216,15 @@ def discover_workflow_state_graphs(
     ):
         for py_file in sorted(package_dir.glob("*.py")):
             if py_file.stem != "__init__":
-                with suppress(Exception):
-                    importlib.import_module(f"{raw_packages[0]}.{py_file.stem}")
+                module_name = f"{raw_packages[0]}.{py_file.stem}"
+                try:
+                    importlib.import_module(module_name)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to import workflow module {} during StateGraph discovery: {}",
+                        module_name,
+                        exc,
+                    )
 
     found_by_id: dict[int, StateGraph[Any]] = {}
     ancestor_pkgs = frozenset(
@@ -311,6 +320,8 @@ class StepToolCalls:
     attempt_baseline_tools: int = 0
     error_snapshot_non_mcp_tools: int = 0
     error_snapshot_workspace_sig: str = ""
+    in_flight_exit_tools: set[str] = field(default_factory=set)
+    exit_tool_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def has_expected_tool_calls(self) -> bool:
         """Return whether `successful_tools` satisfies `expected`."""
@@ -596,15 +607,18 @@ def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> 
     annotations: dict[str, Any] = {}
     factory_fields: set[str] = set()
     for field_name, field_info in model_cls.model_fields.items():
-        annotation: Any = field_info.annotation if field_info.annotation is not None else Any
+        base_annotation: Any = field_info.annotation if field_info.annotation is not None else Any
+        preserved_field = copy.copy(field_info)
+        preserved_field.annotation = None
         if field_info.is_required():
             default = inspect.Parameter.empty
         elif field_info.default_factory is not None:
             factory_fields.add(field_name)
-            default = None
-            annotation = annotation | None
+            default = inspect.Parameter.empty
         else:
             default = None if field_info.default is PydanticUndefined else field_info.default
+            preserved_field.default = PydanticUndefined
+        annotation: Any = Annotated[base_annotation, preserved_field]
         parameters.append(
             inspect.Parameter(
                 field_name,
@@ -620,6 +634,11 @@ def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> 
         from mcp.server.mcpserver.exceptions import ToolError
 
         agent.require_tool_submission(tool_name)
+        step_calls = agent.active_step_calls
+        if step_calls is None:
+            raise ToolError(
+                f"The current step ({agent.active_step_name or 'idle'}) is not requesting `{tool_name}`."
+            )
         payload = {
             key: value
             for key, value in kwargs.items()
@@ -629,20 +648,34 @@ def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> 
             parsed = model_cls.model_validate(payload)
         except ValidationError as error:
             raise ToolError(str(error)) from error
-        validator = agent.active_step_validators.get(model_cls)
-        if validator is not None:
-            try:
-                outcome = validator(parsed)
-                if inspect.isawaitable(outcome):
-                    outcome = await outcome
-            except ToolError:
-                raise
-            except ValueError as error:
-                raise ToolError(str(error)) from error
-            if isinstance(outcome, model_cls):
-                parsed = outcome
-        agent.active_step_result = parsed
-        return {"ok": True}
+        step_calls.in_flight_exit_tools.add(tool_name)
+        try:
+            validator = agent.active_step_validators.get(model_cls)
+            if validator is not None:
+                try:
+                    outcome = validator(parsed)
+                    if inspect.isawaitable(outcome):
+                        outcome = await outcome
+                except ToolError:
+                    raise
+                except ValueError as error:
+                    raise ToolError(str(error)) from error
+                if isinstance(outcome, model_cls):
+                    parsed = outcome
+            if (
+                step_calls is not agent.active_step_calls
+                or step_calls.outcome is not None
+                or tool_name in step_calls.successful_tools
+                or step_calls.is_step_complete()
+            ):
+                raise ToolError(
+                    f"Step `{step_calls.expected.step}` was interrupted or already completed "
+                    f"while validating `{tool_name}`."
+                )
+            agent.active_step_result = parsed
+            return {"ok": True}
+        finally:
+            step_calls.in_flight_exit_tools.discard(tool_name)
 
     tool_fn: Any = submit_step_model
     tool_fn.__name__ = tool_name

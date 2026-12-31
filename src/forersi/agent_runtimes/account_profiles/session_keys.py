@@ -109,9 +109,18 @@ type _ProbeVerdictStatus = Literal[
 SESSION_API_KEYS_FILENAME = "api_keys.json"
 SESSION_OAUTH_PROFILES_FILENAME = "account_profiles.json"
 SESSION_SINGLE_API_KEY_FILENAME = "api_key"
+_ENV_DISABLED_KEYS_FILENAME = ".env_api_keys_disabled.json"
 _API_KEY_PROBE_CACHE_FILENAME = "api_key_probes.json"
 _PROBE_CACHE_TTL_SECONDS = 600.0
 _PROBE_TIMEOUT_SECONDS = 10.0
+_QUOTA_DISABLED_KEY_TTL_SECONDS = 3600.0
+_AUTH_DISABLED_KEY_TTL_SECONDS = 6 * 3600.0
+_HARD_QUOTA_429_RE = re.compile(
+    r"per[\s_-]*(?:day|week|month)\b"
+    r"|(?:requests?|tokens?|queries|calls|permodel)per(?:day|week|month)"
+    r"|\b(?:daily|weekly|monthly)\b[^\n]{0,60}\b(?:quota|limit|cap|allowance)\b",
+    re.IGNORECASE,
+)
 
 _HARNESS_SUBDIR = {"antigravity": "agy", "codex": "codex", "claude": "claude", "pi": "pi"}
 _FIXED_PROVIDER = {"antigravity": "google", "codex": "openai", "claude": "anthropic"}
@@ -470,19 +479,124 @@ def configure_session_oauth_mode(harness_key: str, session_directory: Path) -> N
     target_dir = _session_harness_dir(normalized, owning)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
-    write_private_text(pool_file, json.dumps({"mode": "oauth", "keys": []}, indent=2) + "\n")
-    invalidate_stat_cached_json(pool_file)
-    (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
+    lock_file = target_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
+    with exclusive_file_lock(lock_file):
+        write_private_text(pool_file, json.dumps({"mode": "oauth", "keys": []}, indent=2) + "\n")
+        invalidate_stat_cached_json(pool_file)
+        (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
+        env_disabled = target_dir / _ENV_DISABLED_KEYS_FILENAME
+        env_disabled.unlink(missing_ok=True)
+        invalidate_stat_cached_json(env_disabled)
 
 
 def clear_session_auth_override(harness_key: str, session_directory: Path) -> None:
     normalized = normalize_budget_harness_key(harness_key)
     candidates = _candidate_session_harness_dirs(normalized, session_directory)
     for harness_dir in candidates:
+        if not harness_dir.is_dir():
+            continue
         pool_file = harness_dir / SESSION_API_KEYS_FILENAME
-        pool_file.unlink(missing_ok=True)
+        lock_file = harness_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
+        with exclusive_file_lock(lock_file):
+            pool_file.unlink(missing_ok=True)
+            invalidate_stat_cached_json(pool_file)
+            (harness_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
+            env_disabled = harness_dir / _ENV_DISABLED_KEYS_FILENAME
+            env_disabled.unlink(missing_ok=True)
+            invalidate_stat_cached_json(env_disabled)
+
+
+def _serialize_disabled_keys(
+    disabled_keys: Mapping[str, _DisabledKeyRecord],
+    *,
+    valid_fps: set[str],
+) -> dict[str, dict[str, object]]:
+    return {
+        fp: {
+            "http_status": rec.http_status,
+            "kind": rec.kind,
+            "reason": rec.reason[:240],
+            "disabled_at": rec.disabled_at,
+        }
+        for fp, rec in disabled_keys.items()
+        if fp in valid_fps
+    }
+
+
+def _env_disabled_keys_path(normalized: str, session_directory: Path | None) -> Path:
+    if session_directory is not None:
+        owning = _resolve_owning_pool_session_dir(
+            normalized, session_directory, prefer_enclosing_root=True
+        )
+        return _session_harness_dir(normalized, owning) / _ENV_DISABLED_KEYS_FILENAME
+    return state_root_for_home() / "account_profiles" / normalized / _ENV_DISABLED_KEYS_FILENAME
+
+
+def _persist_env_disabled_keys(
+    normalized: str,
+    session_directory: Path | None,
+    disabled_keys: Mapping[str, _DisabledKeyRecord],
+    *,
+    valid_fps: set[str],
+) -> None:
+    target = _env_disabled_keys_path(normalized, session_directory)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_file = target.parent / f".{target.name}.lock"
+    serialized = _serialize_disabled_keys(disabled_keys, valid_fps=valid_fps)
+    with exclusive_file_lock(lock_file):
+        if serialized:
+            write_private_text(
+                target,
+                json.dumps({"disabled_keys": serialized}, ensure_ascii=False, indent=2) + "\n",
+            )
+        else:
+            target.unlink(missing_ok=True)
+        invalidate_stat_cached_json(target)
+
+
+def _update_file_disabled_keys(
+    normalized: str,
+    session_directory: Path,
+    disabled_keys: Mapping[str, _DisabledKeyRecord],
+    *,
+    default_model: str | None = None,
+) -> None:
+    owning = _resolve_owning_pool_session_dir(normalized, session_directory)
+    target_dir = _session_harness_dir(normalized, owning)
+    pool_file = target_dir / SESSION_API_KEYS_FILENAME
+    if not pool_file.is_file():
+        return
+    lock_file = target_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
+    pi_provider = _infer_pi_provider(default_model, owning) if normalized == "pi" else ""
+    with exclusive_file_lock(lock_file):
+        raw = read_json_object(pool_file)
+        if not isinstance(raw, dict):
+            return
+        if str(raw.get("mode") or "").strip().lower() in ("oauth", "profile"):
+            return
+        raw_keys = raw.get("keys")
+        entries = (
+            _parse_key_list(normalized, raw_keys, pi_provider=pi_provider)
+            if isinstance(raw_keys, list)
+            else ()
+        )
+        assignments = _normalize_assignments(raw.get("assignments"))
+        valid_fps = {entry.fingerprint for entry in entries}
+        for target_val in assignments.values():
+            if isinstance(target_val, str) and not target_val.isdigit():
+                parsed_target = _parse_key_token(
+                    normalized, target_val, pi_provider=pi_provider, strict=False
+                )
+                if parsed_target is not None:
+                    valid_fps.add(parsed_target.fingerprint)
+        serialized = _serialize_disabled_keys(disabled_keys, valid_fps=valid_fps)
+        updated = dict(raw)
+        if serialized:
+            updated["disabled_keys"] = serialized
+        else:
+            updated.pop("disabled_keys", None)
+        write_private_text(pool_file, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
         invalidate_stat_cached_json(pool_file)
-        (harness_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
 
 
 def configure_session_api_keys(
@@ -508,36 +622,36 @@ def configure_session_api_keys(
     target_dir = _session_harness_dir(normalized, owning)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
-    existing = read_stat_cached_json(pool_file)
-    kept_assignments = (
-        dict(assignments)
-        if assignments is not None
-        else (
-            _normalize_assignments(existing.get("assignments"))
-            if isinstance(existing, dict)
-            else {}
+    lock_file = target_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
+    with exclusive_file_lock(lock_file):
+        existing = read_json_object(pool_file)
+        kept_assignments = (
+            dict(assignments)
+            if assignments is not None
+            else (
+                _normalize_assignments(existing.get("assignments"))
+                if isinstance(existing, dict)
+                else {}
+            )
         )
-    )
-    payload: dict[str, object] = {"mode": "api_key", "keys": [entry.raw_token for entry in parsed]}
-    if kept_assignments:
-        payload["assignments"] = kept_assignments
-    if disabled_keys:
-        valid_fps = {entry.fingerprint for entry in parsed}
-        serialized = {
-            fp: {
-                "http_status": rec.http_status,
-                "kind": rec.kind,
-                "reason": rec.reason[:240],
-                "disabled_at": rec.disabled_at,
-            }
-            for fp, rec in disabled_keys.items()
-            if fp in valid_fps
+        payload: dict[str, object] = {
+            "mode": "api_key",
+            "keys": [entry.raw_token for entry in parsed],
         }
-        if serialized:
-            payload["disabled_keys"] = serialized
-    write_private_text(pool_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    invalidate_stat_cached_json(pool_file)
-    (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
+        if kept_assignments:
+            payload["assignments"] = kept_assignments
+        if disabled_keys:
+            serialized = _serialize_disabled_keys(
+                disabled_keys, valid_fps={entry.fingerprint for entry in parsed}
+            )
+            if serialized:
+                payload["disabled_keys"] = serialized
+        write_private_text(pool_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        invalidate_stat_cached_json(pool_file)
+        (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
+        env_disabled = target_dir / _ENV_DISABLED_KEYS_FILENAME
+        env_disabled.unlink(missing_ok=True)
+        invalidate_stat_cached_json(env_disabled)
     return parsed
 
 
@@ -612,7 +726,20 @@ def describe_session_auth(
         return _SessionAuthSnapshot(normalized, "oauth", (), (), {}, {}, "file")
 
     if env_entries := _load_env_keys(normalized, pi_provider=pi_provider):
-        return _SessionAuthSnapshot(normalized, "api_key", env_entries, env_entries, {}, {}, "env")
+        env_disabled_file = _env_disabled_keys_path(normalized, session_directory)
+        raw_env_disabled = (
+            read_stat_cached_json(env_disabled_file) if env_disabled_file.is_file() else None
+        )
+        disabled = _parse_disabled_keys(
+            raw_env_disabled.get("disabled_keys")
+            if isinstance(raw_env_disabled, Mapping)
+            else None,
+            valid_fps={entry.fingerprint for entry in env_entries},
+        )
+        healthy = tuple(entry for entry in env_entries if entry.fingerprint not in disabled)
+        return _SessionAuthSnapshot(
+            normalized, "api_key", env_entries, healthy, disabled, {}, "env"
+        )
     return _SessionAuthSnapshot(normalized, "default", (), (), {}, {}, "none")
 
 
@@ -763,9 +890,7 @@ def session_key_launch_overrides(
 
 
 def is_offline_verification_sandbox() -> bool:
-    return os.environ.get("FORERSI_VERIFY_LOCAL_ONLY", "").strip() == "1" or bool(
-        os.environ.get("FORERSI_TEST_SANDBOX_ID", "").strip()
-    )
+    return bool(os.environ.get("FORERSI_TEST_SANDBOX_ID", "").strip())
 
 
 async def probe_and_configure_session_api_keys(
@@ -847,7 +972,7 @@ async def probe_session_api_key_pool(
     ]
     quarantined = [v for v in verdicts if v.quota_capped]
     rejected = [v for v in verdicts if v.entry not in healthy and not v.quota_capped]
-    if persist_quarantine and session_directory is not None and snap.source == "file":
+    if persist_quarantine and snap.source in ("file", "env"):
         new_disabled: dict[str, _DisabledKeyRecord] = {}
         for verdict in (*quarantined, *rejected):
             kind: Literal["quota_exhausted", "unauthorized", "forbidden"] = (
@@ -863,16 +988,22 @@ async def probe_session_api_key_pool(
                 time.time(),
             )
         if set(new_disabled) != set(snap.disabled_keys):
-            owning = _resolve_owning_pool_session_dir(normalized, session_directory)
-            await asyncio.to_thread(
-                configure_session_api_keys,
-                normalized,
-                owning,
-                snap.all_keys,
-                disabled_keys=new_disabled,
-                assignments=snap.assignments,
-                default_model=default_model,
-            )
+            if snap.source == "file" and session_directory is not None:
+                await asyncio.to_thread(
+                    _update_file_disabled_keys,
+                    normalized,
+                    session_directory,
+                    new_disabled,
+                    default_model=default_model,
+                )
+            elif snap.source == "env":
+                await asyncio.to_thread(
+                    _persist_env_disabled_keys,
+                    normalized,
+                    session_directory,
+                    new_disabled,
+                    valid_fps={entry.fingerprint for entry in snap.all_keys},
+                )
     healthy_tuple = tuple(healthy)
     return _SessionKeyPoolProbeReport(
         normalized,
@@ -908,7 +1039,7 @@ async def _probe_all_entries(
         base_url, model = _resolve_probe_endpoint(
             normalized, entry.provider, default_model, session_directory
         )
-        digest = sha256(f"{entry.provider}:{base_url}:{entry.secret}".encode()).hexdigest()
+        digest = _probe_cache_digest(entry.provider, base_url, model, entry.secret)
         if use_cache and isinstance(cached := cache.get(digest), dict):
             checked, status = cached.get("checked_at"), str(cached.get("status") or "")
             if (
@@ -1015,13 +1146,25 @@ async def _execute_one_token_probe(
         return _ApiKeyProbeVerdict(
             index, entry, "forbidden", 403, message or "permission denied (403)"
         )
-    if code in (402, 429):
-        if code == 429 and is_burst_rate_limit_fault(f"HTTP 429: {message or body}"):
+    if code == 402:
+        return _ApiKeyProbeVerdict(
+            index, entry, "quota_exhausted", 402, message or "payment required (402)"
+        )
+    if code == 429:
+        detail_429 = f"HTTP 429: {message or body}"
+        is_quota_429, is_auth_429 = classify_profile_quota_or_auth_fault(detail_429)
+        if is_auth_429:
             return _ApiKeyProbeVerdict(
-                index, entry, "rate_limited_burst", 429, message or "burst 429"
+                index, entry, "unauthorized", 429, message or "auth error (429)"
+            )
+        if not is_burst_rate_limit_fault(detail_429) and (
+            is_quota_429 or bool(_HARD_QUOTA_429_RE.search(detail_429))
+        ):
+            return _ApiKeyProbeVerdict(
+                index, entry, "quota_exhausted", 429, message or "quota exhausted (429)"
             )
         return _ApiKeyProbeVerdict(
-            index, entry, "quota_exhausted", code, message or f"quota ({code})"
+            index, entry, "rate_limited_burst", 429, message or "rate limited (429)"
         )
     is_quota, is_auth = classify_profile_quota_or_auth_fault(f"HTTP {code}: {body}")
     if is_auth:
@@ -1213,6 +1356,10 @@ def _format_verdict(verdict: _ApiKeyProbeVerdict, *, is_zh: bool) -> str:
     return f"Key #{verdict.index} ({verdict.entry.masked_tail}): {code_prefix}{short}".strip()
 
 
+def _probe_cache_digest(provider: str, base_url: str, model: str, secret: str) -> str:
+    return sha256(f"{provider}:{base_url}:{model}:{secret}".encode()).hexdigest()
+
+
 def _probe_cache_path() -> Path:
     return state_root_for_home() / "account_profiles" / _API_KEY_PROBE_CACHE_FILENAME
 
@@ -1237,23 +1384,25 @@ def _write_probe_cache(
     fresh = [v for v in verdicts if not v.from_cache and v.status != "unreachable"]
     if not fresh:
         return
-    cache = _read_probe_cache()
-    now = time.time()
-    for verdict in fresh:
-        base_url, _ = _resolve_probe_endpoint(
-            normalized, verdict.entry.provider, default_model, session_dir
-        )
-        digest = sha256(
-            f"{verdict.entry.provider}:{base_url}:{verdict.entry.secret}".encode()
-        ).hexdigest()
-        cache[digest] = {
-            "status": verdict.status,
-            "http_status": verdict.http_status,
-            "detail": verdict.detail[:220],
-            "checked_at": now,
-        }
-    with suppress(OSError):
-        write_private_text(_probe_cache_path(), json.dumps(cache, separators=(",", ":")) + "\n")
+    cache_path = _probe_cache_path()
+    lock_file = cache_path.parent / f".{cache_path.name}.lock"
+    with suppress(OSError, TimeoutError), exclusive_file_lock(lock_file):
+        cache = _read_probe_cache()
+        now = time.time()
+        for verdict in fresh:
+            base_url, model = _resolve_probe_endpoint(
+                normalized, verdict.entry.provider, default_model, session_dir
+            )
+            digest = _probe_cache_digest(
+                verdict.entry.provider, base_url, model, verdict.entry.secret
+            )
+            cache[digest] = {
+                "status": verdict.status,
+                "http_status": verdict.http_status,
+                "detail": verdict.detail[:220],
+                "checked_at": now,
+            }
+        write_private_text(cache_path, json.dumps(cache, separators=(",", ":")) + "\n")
 
 
 # -------------------------------------------------------------------------
@@ -1406,10 +1555,13 @@ def _normalize_assignments(raw: object) -> dict[str, int | str]:
     return result
 
 
-def _parse_disabled_keys(raw: object, *, valid_fps: set[str]) -> dict[str, _DisabledKeyRecord]:
+def _parse_disabled_keys(
+    raw: object, *, valid_fps: set[str], now: float | None = None
+) -> dict[str, _DisabledKeyRecord]:
     result: dict[str, _DisabledKeyRecord] = {}
     if not isinstance(raw, Mapping):
         return result
+    base_now = time.time() if now is None else now
     for fp, rec in raw.items():
         if isinstance(fp, str) and fp in valid_fps and isinstance(rec, Mapping):
             raw_status = rec.get("http_status")
@@ -1420,6 +1572,18 @@ def _parse_disabled_keys(raw: object, *, valid_fps: set[str]) -> dict[str, _Disa
                 if raw_kind in ("quota_exhausted", "unauthorized", "forbidden")
                 else "quota_exhausted"
             )
+            disabled_at = (
+                float(raw_ts)
+                if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool)
+                else 0.0
+            )
+            ttl = (
+                _QUOTA_DISABLED_KEY_TTL_SECONDS
+                if kind == "quota_exhausted"
+                else _AUTH_DISABLED_KEY_TTL_SECONDS
+            )
+            if disabled_at <= 0.0 or (base_now - disabled_at) >= ttl:
+                continue
             result[fp] = _DisabledKeyRecord(
                 fingerprint=fp,
                 http_status=int(raw_status)
@@ -1427,9 +1591,7 @@ def _parse_disabled_keys(raw: object, *, valid_fps: set[str]) -> dict[str, _Disa
                 else 429,
                 kind=kind,
                 reason=str(rec.get("reason") or ""),
-                disabled_at=float(raw_ts)
-                if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool)
-                else 0.0,
+                disabled_at=disabled_at,
             )
     return result
 

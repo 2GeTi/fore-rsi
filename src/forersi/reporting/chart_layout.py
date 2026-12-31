@@ -317,10 +317,12 @@ class ChartScale:
                 if self.direction == "higher"
                 else (self.baseline_raw - val)
             )
-            return (delta / self.baseline_raw) * 100.0
-        if self.direction == "lower":
-            return (self.baseline_raw / val) if val > 0.0 else None
-        return (val / self.baseline_raw) if val >= 0.0 else None
+            mapped = (delta / self.baseline_raw) * 100.0
+        elif self.direction == "lower":
+            mapped = (self.baseline_raw / val) if val > 0.0 else None
+        else:
+            mapped = (val / self.baseline_raw) if val >= 0.0 else None
+        return mapped if (mapped is not None and math.isfinite(mapped)) else None
 
     def format_tick(self, y_value: float) -> str:
         if not math.isfinite(y_value):
@@ -328,12 +330,16 @@ class ChartScale:
         if self.y_mode == "gain_pct":
             if abs(y_value) < 1e-9:
                 return "0%"
+            if abs(y_value) >= 1e9:
+                return f"{y_value:+.2e}%"
             if abs(y_value - round(y_value)) < 1e-5:
                 return f"{round(y_value):+,d}%"
             return f"{y_value:+,.2f}".rstrip("0").rstrip(".") + "%"
         if self.y_mode == "multiple":
             if abs(y_value) < 1e-9:
                 return "0×"
+            if abs(y_value) >= 1e9:
+                return f"{y_value:.2e}×"
             if abs(y_value) >= 10.0 and abs(y_value - round(y_value)) < 1e-5:
                 return f"{round(y_value):,}×"
             if abs(y_value * 10.0 - round(y_value * 10.0)) < 1e-4:
@@ -342,18 +348,24 @@ class ChartScale:
         return format_plain_axis_number(y_value)
 
     def badge_text(self, raw_value: float, *, mathtext: bool = True) -> str:
+        if not math.isfinite(raw_value):
+            return ""
         mapped = self.transform(raw_value)
         if mapped is None:
             return self.raw_badge_text(raw_value, mathtext=mathtext)
         if self.y_mode == "gain_pct":
             if abs(mapped) < 0.005:
                 return "0%"
+            if abs(mapped) >= 1e9:
+                return f"{mapped:+.2e}%"
             if abs(mapped) >= 100.0:
                 return f"{mapped:+,.0f}%"
             if abs(mapped) >= 10.0:
                 return f"{mapped:+.1f}%"
             return f"{mapped:+.2f}".rstrip("0").rstrip(".") + "%"
         if self.y_mode == "multiple":
+            if mapped >= 1e9:
+                return f"{mapped:.2e}×"
             if mapped >= 100.0:
                 return f"{mapped:,.0f}×"
             return f"{mapped:.1f}×" if mapped >= 10.0 else f"{mapped:.2f}×"
@@ -619,6 +631,7 @@ def select_milestone_chain(
             r
             for r in observations
             if r.stage is None
+            and r.adopted
             and r.measurement.status == "valid"
             and r.measurement.value is not None
             and math.isfinite(r.measurement.value)
@@ -667,38 +680,20 @@ def select_milestone_chain(
         best_raw = float(baseline.value)
 
     def _better(a: float, b: float) -> bool:
-        return (a > b + 1e-9) if scale.direction == "higher" else (a < b - 1e-9)
+        eps = max(1e-15, 1e-9 * max(abs(a), abs(b)))
+        return (a > b + eps) if scale.direction == "higher" else (a < b - eps)
 
-    has_adopted_gain = any(
-        r.adopted
-        and r.measurement.value is not None
-        and (best_raw is None or _better(float(r.measurement.value), best_raw))
-        for r in valid
-    )
     flat_streak = 0
-    for pos, row in enumerate(valid):
+    for row in valid:
         assert row.measurement.value is not None
         cand = float(row.measurement.value)
-        if scale.transform(cand) is None:
+        if (cand_y := scale.transform(cand)) is None:
             continue
-        if best_raw is None:
-            accept = not has_adopted_gain or row.adopted
-        elif _better(cand, best_raw):
-            accept = (
-                row.adopted
-                or not has_adopted_gain
-                or all(
-                    not _better(float(lat.measurement.value), cand)
-                    and not (lat.adopted and abs(float(lat.measurement.value) - cand) <= 1e-6)
-                    for lat in valid[pos + 1 :]
-                    if lat.measurement.value is not None
-                )
-            )
-            if accept:
-                flat_streak = 0
+        if best_raw is None or _better(cand, best_raw):
+            accept = True
+            flat_streak = 0
         elif (
             flat_streak < 2
-            and row.adopted
             and len(row.parent_ids) >= 2
             and (
                 (cand >= best_raw - abs(best_raw) * 0.002)
@@ -712,22 +707,19 @@ def select_milestone_chain(
         if accept:
             if best_raw is None or _better(cand, best_raw):
                 best_raw = cand
-            if (my := scale.transform(best_raw)) is not None:
-                stops.append(
-                    MilestoneStop(
-                        row.exploration_id,
-                        cand,
-                        my,
-                        f"节点 #{row.exploration_id}"
-                        if meta.is_zh
-                        else f"Node #{row.exploration_id}",
-                        tuple(row.parent_ids),
-                        False,
-                        row.measured_at_seconds,
-                        row.node_duration_seconds,
-                        row.reused_from,
-                    )
+            stops.append(
+                MilestoneStop(
+                    row.exploration_id,
+                    cand,
+                    cand_y,
+                    f"节点 #{row.exploration_id}" if meta.is_zh else f"Node #{row.exploration_id}",
+                    tuple(row.parent_ids),
+                    False,
+                    row.measured_at_seconds,
+                    row.node_duration_seconds,
+                    row.reused_from,
                 )
+            )
     return stops
 
 
@@ -769,10 +761,10 @@ def compute_search_frontier(
     best_y: float | None = None
     for x in sorted(by_x):
         top_y, top_raw, top_row = (max if maximize else min)(by_x[x], key=lambda item: item[0])
-        if best_y is not None and not (
-            (top_y > best_y + 1e-9) if maximize else (top_y < best_y - 1e-9)
-        ):
-            continue
+        if best_y is not None:
+            eps = max(1e-15, 1e-9 * max(abs(top_y), abs(best_y)))
+            if not ((top_y > best_y + eps) if maximize else (top_y < best_y - eps)):
+                continue
         delta = 0.0 if best_y is None else abs(top_y - best_y)
         best_y = top_y
         step_xs.append(x)
@@ -1116,23 +1108,31 @@ def clip_by_visual_units(text: str, max_units: float) -> str:
 
 
 def format_mathtext_scientific(value: float, *, max_decimals: int = 2) -> str:
+    if not math.isfinite(value):
+        return ""
     if abs(value) < 1e-15:
         return "0"
     exp = math.floor(math.log10(abs(value)))
-    mant = value / (10.0**exp)
+    scale = 10.0**exp
+    if scale == 0.0 or not math.isfinite(scale):
+        return f"{value:.{max_decimals}e}"
+    mant = value / scale
     if round(abs(mant), max_decimals) >= 10.0:
         mant, exp = mant / 10.0, exp + 1
     return f"${f'{mant:.{max_decimals}f}'.rstrip('0').rstrip('.')}\\times 10^{{{exp}}}$"
 
 
 def format_plain_axis_number(val: float) -> str:
-    if abs(val) < 1e-9:
+    if not math.isfinite(val):
+        return ""
+    if abs(val) < 1e-12:
         return "0"
     if abs(val) >= 1_000_000 or (0.0 < abs(val) < 1e-3):
         return format_mathtext_scientific(val, max_decimals=2)
-    return (
-        f"{round(val):,}" if abs(val - round(val)) < 1e-5 else f"{val:.2f}".rstrip("0").rstrip(".")
-    )
+    if abs(val - round(val)) < 1e-5:
+        return f"{round(val):,}"
+    decimals = 4 if abs(val) < 10.0 else 2
+    return f"{val:.{decimals}f}".rstrip("0").rstrip(".")
 
 
 def format_compact_number(value: float) -> str:

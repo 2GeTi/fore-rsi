@@ -114,7 +114,10 @@ __all__ = [
     "WorkflowCheckDecision",
     "allocate_workflow_candidate",
     "commit_supervision_turn",
+    "is_disallowed_inner_workflow_class",
+    "is_disallowed_inner_workflow_name",
     "pause_inner_session",
+    "read_inner_previous_workflow_dir",
     "read_inner_workflow_dir",
     "reload_inner_session_with_workflow",
     "run_detached_inner_cli",
@@ -126,6 +129,39 @@ __all__ = [
 ]
 
 _ACTIVE_WORKFLOW_FILE = "active_workflow.json"
+_DISALLOWED_INNER_WORKFLOW_NAMES: frozenset[str] = frozenset({"rsi-default", "forersi-maintain"})
+
+
+def is_disallowed_inner_workflow_name(name: str) -> bool:
+    """Return `True` when `name` targets Layer-2 `rsi-default`, Layer-3 `forersi-maintain`, or a sidecar."""
+    cleaned = name.strip().lower()
+    return cleaned in _DISALLOWED_INNER_WORKFLOW_NAMES or cleaned.startswith("sidecar-")
+
+
+def is_disallowed_inner_workflow_class(workflow_cls: type[object]) -> bool:
+    """Return `True` when `workflow_cls` is not a valid Layer-1 Task workflow target."""
+    from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
+
+    from .workflow import RsiDefaultWorkflow
+
+    wf_name = str(getattr(workflow_cls, "workflow_name", "") or "").strip()
+    return is_disallowed_inner_workflow_name(wf_name) or issubclass(
+        workflow_cls, (RsiDefaultWorkflow, ForersiMaintainWorkflow)
+    )
+
+
+def _reject_disallowed_inner_workflow_spec(spec: str, *, field_name: str) -> None:
+    if is_disallowed_inner_workflow_name(spec):
+        raise ToolError(f"`{field_name}` must be a Task-layer workflow, never `{spec}`.")
+    candidate_path = Path(spec).expanduser()
+    if candidate_path.is_dir():
+        try:
+            loaded_cls = load_workflow_class_from_directory(candidate_path.resolve())
+        except Exception:
+            return
+        if is_disallowed_inner_workflow_class(loaded_cls):
+            wf_name = str(getattr(loaded_cls, "workflow_name", "") or spec).strip()
+            raise ToolError(f"`{field_name}` must be a Task-layer workflow, never `{wf_name}`.")
 
 
 class InnerRoleAllocation(BaseModel):
@@ -204,10 +240,8 @@ class CoordinatorAgent(BaseCoordinatorAgent):
     ) -> dict[str, object]:
         """Submit or revise the combined outer + managed inner task declaration."""
         clean_wf = inner_workflow.strip() if inner_workflow and inner_workflow.strip() else None
-        if clean_wf is not None and (
-            clean_wf == workflow.workflow_name or clean_wf.startswith("sidecar-")
-        ):
-            raise ToolError(f"`inner_workflow` must be a Task-layer workflow, never `{clean_wf}`.")
+        if clean_wf is not None:
+            _reject_disallowed_inner_workflow_spec(clean_wf, field_name="inner_workflow")
         raw_attach = (
             attach_inner_session.strip()
             if attach_inner_session and attach_inner_session.strip()
@@ -285,6 +319,9 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         if auto_launch_inner_session is not None:
             workflow.checkpoint.auto_launch_inner_session = bool(auto_launch_inner_session)
         workflow.save_checkpoint()
+        for existing_inner in workflow.list_existing_managed_inner_directories():
+            with suppress(OSError, ValueError):
+                workflow.clear_coupled_inner_local_budgets(existing_inner)
         workflow.sync_outer_operator_intent_to_inner()
         return dict(result)
 
@@ -691,10 +728,8 @@ async def allocate_workflow_candidate(
     clean_source = source_workflow.strip() if source_workflow and source_workflow.strip() else None
     is_empty = workflow.exploration_pool.is_empty()
     seeding_v0 = is_empty and clean_source is not None
-    if seeding_v0 and (
-        clean_source == workflow.workflow_name or str(clean_source).startswith("sidecar-")
-    ):
-        raise ToolError(f"`source_workflow` must be a Task-layer workflow, not `{clean_source}`.")
+    if seeding_v0 and clean_source is not None:
+        _reject_disallowed_inner_workflow_spec(clean_source, field_name="source_workflow")
     try:
         parent_ids, chosen_parent = (
             ([], None)
@@ -804,6 +839,22 @@ def read_inner_workflow_dir(inner_dir: Path) -> str | None:
     return str(resolved) if resolved is not None else None
 
 
+def read_inner_previous_workflow_dir(inner_dir: Path) -> Path | None:
+    """Read `previous_workflow_dir` from `<inner>/runtime/active_workflow.json` when present on disk."""
+    active_file = WorkflowRunner.runtime_directory(inner_dir) / _ACTIVE_WORKFLOW_FILE
+    if not active_file.is_file():
+        return None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        payload = json.loads(active_file.read_text(encoding="utf-8"))
+        if isinstance(payload, Mapping):
+            raw_prev = payload.get("previous_workflow_dir")
+            if isinstance(raw_prev, str) and raw_prev.strip():
+                candidate = Path(raw_prev.strip()).expanduser().resolve()
+                if candidate.is_dir():
+                    return candidate
+    return None
+
+
 async def pause_inner_session(
     inner_dir: Path,
     *,
@@ -837,6 +888,17 @@ async def pause_inner_session(
     return paused
 
 
+def _read_launch_log_tail(log_path: Path, *, max_bytes: int = 4096) -> str:
+    if not log_path.is_file():
+        return ""
+    with suppress(OSError):
+        data = log_path.read_bytes()
+        if len(data) > max_bytes:
+            data = data[-max_bytes:]
+        return data.decode("utf-8", errors="replace").strip()
+    return ""
+
+
 async def run_detached_inner_cli(
     inner_dir: Path, cmd: Sequence[str], *, cwd: Path
 ) -> tuple[bool, str]:
@@ -851,27 +913,58 @@ async def run_detached_inner_cli(
             str(record.get("workflow_spec") or "").strip(),
         )
 
-    pre_launch_identity = _host_identity(WorkflowRunner.read_workflow_session(inner_dir))
+    pre_launch_identity = _host_identity(
+        await asyncio.to_thread(WorkflowRunner.read_workflow_session, inner_dir)
+    )
+    rt_dir = WorkflowRunner.runtime_directory(inner_dir)
+    launch_log_path = rt_dir / "inner_launch.log"
     proc: asyncio.subprocess.Process | None = None
     succeeded = False
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(cwd),
-            env=detached_recovery_process_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=(os.name != "nt"),
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        log_handle = None
+        try:
+            rt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            log_fd = os.open(
+                launch_log_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o600,
+            )
+            log_handle = os.fdopen(log_fd, "wb")
+            stdio_target: int | object = log_handle
+        except OSError:
+            if log_handle is not None:
+                with suppress(OSError):
+                    log_handle.close()
+                log_handle = None
+            stdio_target = subprocess.DEVNULL
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(cwd),
+                env=detached_recovery_process_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=stdio_target,  # type: ignore[arg-type]
+                stderr=stdio_target,  # type: ignore[arg-type]
+                start_new_session=(os.name != "nt"),
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+        finally:
+            if log_handle is not None:
+                with suppress(OSError):
+                    log_handle.close()
+
         deadline = monotonic() + HOST_STARTUP_TIMEOUT_SECONDS
         while monotonic() < deadline:
-            rec = WorkflowRunner.read_workflow_session(inner_dir)
+            rec = await asyncio.to_thread(WorkflowRunner.read_workflow_session, inner_dir)
             if isinstance(rec, Mapping):
                 st = str(rec.get("state") or "").strip().lower()
-                if st == WorkflowState.RUNNING.value and (
-                    _host_identity(rec) != pre_launch_identity or proc.returncode == 0
+                has_valid_pid = WorkflowRunner.has_valid_process_identity(
+                    rec.get("pid"), rec.get("process_created_at")
+                )
+                if (
+                    st == WorkflowState.RUNNING.value
+                    and has_valid_pid
+                    and (_host_identity(rec) != pre_launch_identity or proc.returncode == 0)
                 ):
                     succeeded = True
                     return True, ""
@@ -883,19 +976,24 @@ async def run_detached_inner_cli(
             if proc.returncode is not None and proc.returncode != 0:
                 break
             await asyncio.sleep(1.0)
-        out_b, err_b = (b"", b"")
-        if proc.returncode is not None:
-            with suppress(Exception):
-                out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=2.0)
-        return False, (err_b or out_b).decode(
-            "utf-8", errors="replace"
-        ).strip() or "Inner session failed to reach RUNNING."
+        if proc.returncode is None:
+            with suppress(TimeoutError, ProcessLookupError, OSError):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+        err_text = await asyncio.to_thread(_read_launch_log_tail, launch_log_path)
+        return False, err_text or "Inner session failed to reach RUNNING."
     except Exception as error:
         return False, str(error)
     finally:
         if not succeeded and proc is not None and proc.returncode is None:
             with suppress(ProcessLookupError, OSError):
                 proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:
+                with suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                with suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
 
 
 async def reload_inner_session_with_workflow(
@@ -906,15 +1004,19 @@ async def reload_inner_session_with_workflow(
         target_workflow_dir.resolve(),
         previous_workflow_dir.resolve() if previous_workflow_dir else None,
     )
-    elapsed = float(
-        (await asyncio.to_thread(collect_session_telemetry_metrics, inner_dir)).get(
-            "elapsed_seconds"
-        )
-        or 0.0
-    )
     rt = WorkflowRunner.runtime_directory(inner_dir)
 
-    def write_rec(status: str, *, err: str | None = None, fb: Path | None = None) -> None:
+    async def read_elapsed_seconds() -> float:
+        return float(
+            (await asyncio.to_thread(collect_session_telemetry_metrics, inner_dir)).get(
+                "elapsed_seconds"
+            )
+            or 0.0
+        )
+
+    def write_rec(
+        status: str, *, elapsed_seconds: float, err: str | None = None, fb: Path | None = None
+    ) -> None:
         rt.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(
             rt / _ACTIVE_WORKFLOW_FILE,
@@ -924,7 +1026,7 @@ async def reload_inner_session_with_workflow(
                     "workflow_dir": str(target),
                     "previous_workflow_dir": str(prev) if prev else None,
                     "fallback_dir": str(fb) if fb else None,
-                    "switched_at_elapsed_seconds": round(elapsed, 3),
+                    "switched_at_elapsed_seconds": round(elapsed_seconds, 3),
                     "error": err,
                 },
                 indent=2,
@@ -935,7 +1037,8 @@ async def reload_inner_session_with_workflow(
             snapshot_active_workflow_overlay(inner_dir)
 
     if not (rt / WorkflowConfig.SESSION_RECORD_NAME).is_file():
-        await asyncio.to_thread(write_rec, "active")
+        initial_elapsed = await read_elapsed_seconds()
+        await asyncio.to_thread(write_rec, "active", elapsed_seconds=initial_elapsed)
         return True, ""
     if not await pause_inner_session(inner_dir):
         return (
@@ -943,6 +1046,8 @@ async def reload_inner_session_with_workflow(
             "Timed out waiting for inner session to pause at clean step boundary "
             "(removed any unread `.stop-request`; check inner session status before retrying).",
         )
+    # Read fresh post-pause elapsed telemetry after the inner host has flushed its final clock/usage.
+    elapsed = await read_elapsed_seconds()
     with suppress(OSError):
         await asyncio.to_thread(
             archive_prior_session_workflow,
@@ -967,7 +1072,7 @@ async def reload_inner_session_with_workflow(
         inner_dir, [*base_cmd, str(target)], cwd=inner_dir.parent.resolve()
     )
     if ok:
-        await asyncio.to_thread(write_rec, "active")
+        await asyncio.to_thread(write_rec, "active", elapsed_seconds=elapsed)
         return True, ""
     rb_ok = False
     rb_err = "No previous workflow directory available for rollback."
@@ -985,10 +1090,12 @@ async def reload_inner_session_with_workflow(
             switched_at_elapsed_seconds=elapsed,
         )
     if rb_ok:
-        await asyncio.to_thread(write_rec, "rolled_back", err=err, fb=prev)
+        await asyncio.to_thread(write_rec, "rolled_back", elapsed_seconds=elapsed, err=err, fb=prev)
         return False, f"{err} (rolled back to `{prev}`)"
     full_err = f"{err} (rollback_failed to `{prev}`: {rb_err})"
-    await asyncio.to_thread(write_rec, "rollback_failed", err=full_err, fb=prev)
+    await asyncio.to_thread(
+        write_rec, "rollback_failed", elapsed_seconds=elapsed, err=full_err, fb=prev
+    )
     return False, full_err
 
 
@@ -1000,10 +1107,8 @@ def validate_candidate_workflow_directory(cand_dir: Path, *, label: str) -> None
         loaded_cls = load_workflow_class_from_directory(cand_dir)
     except Exception as error:
         raise ToolError(f"{label} failed syntax/import load: {error}") from error
-    from .workflow import RsiDefaultWorkflow
-
     wf_name = str(getattr(loaded_cls, "workflow_name", "") or "").strip()
-    if issubclass(loaded_cls, RsiDefaultWorkflow) or wf_name.startswith("sidecar-"):
+    if is_disallowed_inner_workflow_class(loaded_cls):
         raise ToolError(f"{label} must be a Task-layer workflow, not `{wf_name}`.")
     if (prompts_root := cand_dir / "prompts").is_dir():
         candidate_prompt_dirs = tuple(
@@ -1269,15 +1374,18 @@ async def validate_non_recursive_inner_session(
             f"Inner session `{inner_ref.strip()}` has no `runtime/workflow.json` on disk."
         )
     inferred = WorkflowRunner.infer_saved_workflow_name(resolved, raw_rec) if raw_rec else ""
-    if inferred.startswith("sidecar-"):
+    raw_spec = str((raw_rec or {}).get("workflow_spec") or "").strip()
+    if inferred.startswith("sidecar-") or raw_spec.startswith("sidecar-"):
         raise ToolError(
-            f"Inner session `{resolved.name}` uses sidecar workflow `{inferred}`; "
+            f"Inner session `{resolved.name}` uses sidecar workflow `{inferred or raw_spec}`; "
             "attach a Task-layer session instead."
         )
-    if (
-        inferred == workflow.workflow_name
-        or str((raw_rec or {}).get("workflow_spec") or "").strip() == workflow.workflow_name
-    ):
+    if inferred == "forersi-maintain" or raw_spec == "forersi-maintain":
+        raise ToolError(
+            f"Inner session `{resolved.name}` uses Layer-3 workflow `forersi-maintain`; "
+            "attach a Task-layer session instead."
+        )
+    if inferred == workflow.workflow_name or raw_spec == workflow.workflow_name:
         if rec_file.is_file():
             with suppress(Exception):
                 await stop_workflow_and_terminal(
@@ -1290,4 +1398,13 @@ async def validate_non_recursive_inner_session(
         raise ToolError(
             f"Inner session `{resolved.name}` is recursive `rsi-default` and was stopped."
         )
+    if raw_rec is not None:
+        with suppress(Exception):
+            saved_cls = WorkflowRunner.resolve_saved_workflow_class(resolved, raw_rec)
+            if is_disallowed_inner_workflow_class(saved_cls):
+                saved_name = str(getattr(saved_cls, "workflow_name", "") or inferred or raw_spec)
+                raise ToolError(
+                    f"Inner session `{resolved.name}` uses non-Task workflow `{saved_name}`; "
+                    "attach a Task-layer session instead."
+                )
     return resolved, (inferred or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK)

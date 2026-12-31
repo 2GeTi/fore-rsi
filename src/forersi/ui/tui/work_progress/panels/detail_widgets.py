@@ -783,9 +783,36 @@ def _check_contained(path: Path, root: Path | None, msg: str) -> None:
         raise PermissionError(msg)
 
 
-def read_document(path: Path, report_directory: Path | None) -> str:
+MAX_DOCUMENT_BYTES = 262_144
+
+
+def read_document(
+    path: Path,
+    report_directory: Path | None,
+    *,
+    max_bytes: int = MAX_DOCUMENT_BYTES,
+    tail: bool = True,
+) -> str:
     _check_contained(path, report_directory, "Report is no longer at its published location.")
-    return path.read_text(encoding="utf-8")
+    size = path.stat().st_size
+    if size <= max_bytes:
+        return path.read_text(encoding="utf-8")
+    with path.open("rb") as handle:
+        if tail:
+            handle.seek(max(0, size - max_bytes))
+            chunk = handle.read(max_bytes)
+            text = chunk.decode("utf-8", errors="replace")
+            if "\n" in text:
+                text = text.split("\n", 1)[1]
+            omitted_kb = max(1, (size - len(chunk)) // 1024)
+            return (
+                f"*… (earlier {omitted_kb:,} KB omitted; showing latest {max_bytes // 1024:,} KB)*"
+                f"\n\n{text}"
+            )
+        chunk = handle.read(max_bytes)
+        text = chunk.decode("utf-8", errors="replace")
+        omitted_kb = max(1, (size - len(chunk)) // 1024)
+        return f"{text}\n\n*… (truncated; {omitted_kb:,} KB omitted)*"
 
 
 def read_companion_preview(

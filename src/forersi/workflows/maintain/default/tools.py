@@ -29,6 +29,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
+from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
@@ -38,6 +39,7 @@ from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.change_ledger import run_git_query
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
+from forersi.workflow_runtimes.workspaces.reclamation import provision_workspace_from_parent
 
 from .worktree import (
     compute_candidate_change_ledger,
@@ -70,9 +72,9 @@ __all__ = [
 ]
 
 REMOTE_PR_COMMAND_RE = re.compile(
-    r"(?:^|[;&|]\s*|\s)(?:git\s+(?:\S+\s+)*push\b"
-    r"|gh\s+pr\s+(?:create|edit|merge|review|comment|close|reopen|ready)\b"
-    r"|gh\s+api\b[^\n]*\s(?:-X|--method)\s*(?:POST|PUT|PATCH|DELETE)\b)",
+    r"(?:^|[;&|]\s*+|\s)(?:git\s++(?:(?!push\b|git\b)\S++\s++)*+push\b"
+    r"|gh\s++pr\s++(?:create|edit|merge|review|comment|close|reopen|ready)\b"
+    r"|gh\s++api\b[^\n]*?\s(?:-X|--method)\s*+(?:POST|PUT|PATCH|DELETE)\b)",
     re.IGNORECASE,
 )
 
@@ -345,19 +347,52 @@ async def create_maintenance_candidate(
     ).resolve()
     wf.workspaces_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent = require_maintenance_candidate_item(wf, chosen_primary)
-    parent_ws = (
+    parent_live_ws = (
         Path(parent.code_workspace_path).resolve()
         if parent.code_workspace_path and Path(parent.code_workspace_path).is_dir()
-        else repo_root
+        else None
     )
-    await asyncio.to_thread(
-        provision_candidate_git_worktree,
-        repository_root=repo_root,
-        worktree_dir=wt_dir,
-        git_revision=clean_rev,
-        chosen_primary=chosen_primary,
-        parent_workspace=parent_ws,
-    )
+    restored_reclaimed_parent = False
+    reclaimed_parent_base_sha: str | None = None
+    if clean_rev == "HEAD" and chosen_primary != BASELINE_ID and parent_live_ws is None:
+        restored_reclaimed_parent = await asyncio.to_thread(
+            provision_workspace_from_parent,
+            wf.exploration_pool,
+            chosen_primary,
+            wt_dir,
+            overwrite_non_empty=True,
+        )
+        if not restored_reclaimed_parent:
+            raise ToolError(
+                f"Parent candidate #{chosen_primary} worktree is missing on disk and could not be "
+                "restored from its Git snapshot ref or archived patch; choose another mature "
+                "parent or pass an explicit `git_revision`."
+            )
+        parent_snap = await asyncio.to_thread(
+            resolve_node_snapshot_ref,
+            wf.exploration_pool,
+            chosen_primary,
+            exclude_workspace=wt_dir,
+        )
+        if parent_snap is not None:
+            verified_sha = (
+                await asyncio.to_thread(
+                    run_git_query,
+                    wt_dir,
+                    ["rev-parse", "--verify", f"{parent_snap.commit_sha}^{{commit}}"],
+                )
+            ).strip()
+            if verified_sha:
+                reclaimed_parent_base_sha = verified_sha
+    else:
+        await asyncio.to_thread(
+            provision_candidate_git_worktree,
+            repository_root=repo_root,
+            worktree_dir=wt_dir,
+            git_revision=clean_rev,
+            chosen_primary=chosen_primary,
+            parent_workspace=parent_live_ws or repo_root,
+        )
     cid = wf.exploration_pool.add(
         ExplorationItem(
             exploration_id=next_id,
@@ -374,17 +409,24 @@ async def create_maintenance_candidate(
         task_revision_number=rev.revision_number,
         record_entry=f"# Candidate #{next_id}: {submission.name}\n\n{submission.description}\n",
     )
-    if head_sha := (await asyncio.to_thread(run_git_query, wt_dir, ["rev-parse", "HEAD"])).strip():
-        wf.checkpoint.candidate_base_revisions[cid] = head_sha
+    base_sha = (
+        reclaimed_parent_base_sha
+        or (await asyncio.to_thread(run_git_query, wt_dir, ["rev-parse", "HEAD"])).strip()
+    )
+    if base_sha:
+        wf.checkpoint.candidate_base_revisions[cid] = base_sha
     maintainer.active_candidate_id = wf.checkpoint.active_candidate_id = cid
     wf.save_checkpoint()
-    return {
+    result: dict[str, object] = {
         "candidate_id": cid,
         "provisioned_from_parent_id": chosen_primary,
         "worktree_path": str(wt_dir),
         "repository_root": str(repo_root),
         "allow_remote_pr_actions": wf.checkpoint.allow_remote_pr_actions,
     }
+    if restored_reclaimed_parent:
+        result["restored_reclaimed_parent_workspace"] = True
+    return result
 
 
 async def prune_upstream_issue(

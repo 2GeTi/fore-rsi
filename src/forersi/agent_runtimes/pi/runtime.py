@@ -31,7 +31,6 @@ from forersi.agent_runtimes.account_profiles import (
     harness_launch_environment_overrides,
     has_local_pi_credentials,
     ordered_session_oauth_profiles_for_auth,
-    resolve_profile_config_dir,
     session_key_launch_overrides,
 )
 from forersi.agent_runtimes.authentication import (
@@ -139,6 +138,7 @@ class PiAgentRuntime(AgentRuntime):
         self.session_id: str | None = None
         self.live_auto_compact_tokens: int | None = None
         self.launched_auto_compact_tokens: int = agent_config.auto_compact_tokens
+        self.launched_max_subagents: int | None = agent_config.max_subagents
         self.launched_system_prompt: str | None = None
         self.launched_skill_directories: tuple[Path, ...] = ()
         self.headless_process: asyncio.subprocess.Process | None = None
@@ -383,13 +383,26 @@ class PiAgentRuntime(AgentRuntime):
         stage_runtime_asset(integrations / "context_window.ts", "pi")
         ipc_extension = stage_runtime_asset(integrations / "ipc.ts", "pi")
         self.launched_auto_compact_tokens = self.agent_config.auto_compact_tokens
+        self.launched_max_subagents = self.agent_config.max_subagents
         self.launched_system_prompt = system_prompt
         self.launched_skill_directories = self.skill_directories
+        excluded_tools = [
+            "ask_question",
+            "ask_user",
+            "ask_user_question",
+            "question",
+            "questionnaire",
+            "request_user_input",
+            "enter_plan_mode",
+            "exit_plan_mode",
+        ]
+        if self.agent_config.max_subagents == 0:
+            excluded_tools.append("subagent")
         launch_arguments = [
             "--name",
             self.session_display_name,
             "--exclude-tools",
-            "ask_question,ask_user,ask_user_question,question,questionnaire,request_user_input,enter_plan_mode,exit_plan_mode",
+            ",".join(excluded_tools),
             "--extension",
             str(ipc_extension),
             "--forersi-auto-compact-tokens",
@@ -409,17 +422,9 @@ class PiAgentRuntime(AgentRuntime):
         if headless:
             launch_arguments.extend(["--mode", "rpc"])
         else:
-            # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
-            hook = (
-                Path(
-                    effective_env.get("PI_CODING_AGENT_DIR")
-                    or resolve_profile_config_dir("pi", member_profile_id)
-                ).resolve()
-                / "extensions"
-                / "herdr-agent-state.ts"
-            )
-            if not hook.is_file():
-                hook = stage_runtime_asset(integrations / "herdr-agent-state.ts", "pi")
+            # `--no-extensions` blocks host extension auto-discovery; always stage ForeRSI's
+            # bundled terminal state hook instead of reusing a potentially outdated user copy.
+            hook = stage_runtime_asset(integrations / "herdr-agent-state.ts", "pi")
             launch_arguments.extend(["--extension", str(hook)])
 
         # Pi's native session picker scans `--session-dir`; isolate each member's directory
@@ -581,9 +586,13 @@ class PiAgentRuntime(AgentRuntime):
                             self.pending_settled_seq = min(self.pending_settled_seq, after)
                         return True
                 except (OSError, TimeoutError, httpx2.HTTPError):
+                    if self.closed:
+                        raise RuntimeError("Pi member closed during preemption.") from None
                     if not self.headless_active:
                         raise
 
+            if self.closed:
+                raise RuntimeError("Pi member closed during preemption.")
             if not self.headless_active:
                 raise RuntimeError("Pi TUI IPC endpoint is unavailable for preemption.")
             restart_gate = asyncio.Event()
@@ -591,14 +600,25 @@ class PiAgentRuntime(AgentRuntime):
             try:
                 await self.stop_headless_process()
                 self.cleanup_ipc_endpoint()
+                if self.closed or not self.headless_active:
+                    raise RuntimeError("Pi member closed during preemption.")
                 await self.open_headless_turn()
+                if self.closed or not self.headless_active:
+                    await self.stop_headless_process()
+                    self.cleanup_ipc_endpoint()
+                    raise RuntimeError("Pi member closed during preemption.")
                 async with self.ipc_client() as client:
                     response = await client.post(
                         "/message",
                         json={"message": message, "mode": "queue"},
                     )
                     response.raise_for_status()
-                    self.pending_settled_seq = int(response.json()["after"])
+                    after = int(response.json()["after"])
+                if self.closed or not self.headless_active:
+                    await self.stop_headless_process()
+                    self.cleanup_ipc_endpoint()
+                    raise RuntimeError("Pi member closed during preemption.")
+                self.pending_settled_seq = after
             finally:
                 self.preempt_restart_event = None
                 restart_gate.set()
@@ -633,8 +653,10 @@ class PiAgentRuntime(AgentRuntime):
         prompt = self.effective_system_prompt()
         if instructions.is_file() and not self.has_saved_conversation() and prompt is not None:
             write_private_text(instructions, prompt)
-        if self.launched_skill_directories != self.skill_directories or (
-            self.headless_active and self.launched_system_prompt != prompt
+        if (
+            self.launched_skill_directories != self.skill_directories
+            or (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0)
+            or (self.headless_active and self.launched_system_prompt != prompt)
         ):
             self.config_restart_pending = True
         if self.launched_auto_compact_tokens != self.agent_config.auto_compact_tokens:
@@ -669,6 +691,8 @@ class PiAgentRuntime(AgentRuntime):
             and raw_editor_ms > 0
         ):
             self.last_editor_change_unix_ms = raw_editor_ms
+        if self.headless_active:
+            self.record_stream_activity(assistant_output=not self.remote_idle)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether Pi is actively running a foreground tool or context compaction."""
@@ -1366,11 +1390,11 @@ class PiAgentRuntime(AgentRuntime):
                     process.stdin.close()
             try:
                 await asyncio.shield(terminate_ephemeral_tree(process, job))
-                with suppress(BaseException):
+                with suppress(OSError, ProcessLookupError, RuntimeError):
                     async with asyncio.timeout(1.0):
                         await process.wait()
                 if process.stdin is not None:
-                    with suppress(BaseException):
+                    with suppress(OSError, ProcessLookupError, RuntimeError):
                         async with asyncio.timeout(0.5):
                             await process.stdin.wait_closed()
             finally:

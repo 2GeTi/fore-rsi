@@ -1438,19 +1438,47 @@ fn top_region_count(spec: &str) -> Option<usize> {
         .filter(|count| *count <= MAX_TOP_REGION_LINE_COUNT)
 }
 
+struct LineSpan<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+}
+
+fn strip_line_ending(raw: &str) -> &str {
+    raw.strip_suffix('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .unwrap_or(raw)
+}
+
+fn line_spans(content: &str) -> Vec<LineSpan<'_>> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    for raw in content.split_inclusive('\n') {
+        let start = offset;
+        let end = start + raw.len();
+        spans.push(LineSpan {
+            text: strip_line_ending(raw),
+            start,
+            end,
+        });
+        offset = end;
+    }
+    spans
+}
+
 fn bottom_lines(content: &str, count: usize) -> &str {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     let start = lines.len().saturating_sub(count);
     slice_from_line_index(content, &lines, start)
 }
 
 fn bottom_non_empty_lines(content: &str, count: usize) -> &str {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     let Some(start_index) = lines
         .iter()
         .enumerate()
         .rev()
-        .filter(|(_, line)| !line.trim().is_empty())
+        .filter(|(_, line)| !line.text.trim().is_empty())
         .take(count)
         .last()
         .map(|(index, _)| index)
@@ -1461,43 +1489,38 @@ fn bottom_non_empty_lines(content: &str, count: usize) -> &str {
 }
 
 fn top_non_empty_lines(content: &str, count: usize) -> &str {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     let Some(end_index) = lines
         .iter()
         .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
+        .filter(|(_, line)| !line.text.trim().is_empty())
         .take(count)
         .last()
         .map(|(index, _)| index)
     else {
         return "";
     };
-    let byte_offset = line_start_offset(content, &lines, end_index + 1);
-    &content[..byte_offset]
+    &content[..lines[end_index].end]
 }
 
 fn after_last_prompt_marker(content: &str) -> &str {
-    let lines: Vec<&str> = content.lines().collect();
-    let Some(index) = lines.iter().rposition(|line| codex_prompt_line(line)) else {
+    let lines = line_spans(content);
+    let Some(index) = lines.iter().rposition(|line| codex_prompt_line(line.text)) else {
         return content;
     };
     slice_from_line_index(content, &lines, index + 1)
 }
 
 fn before_current_prompt_marker(content: &str) -> &str {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     let Some(index) = current_codex_prompt_index(&lines) else {
         return content;
     };
-    let byte_offset = lines[..index]
-        .iter()
-        .map(|line| line.len() + 1)
-        .sum::<usize>();
-    &content[..byte_offset.min(content.len())]
+    &content[..lines[index].start]
 }
 
 fn whole_recent_without_current_prompt_marker(content: &str) -> &str {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     if current_codex_prompt_index(&lines).is_some() {
         ""
     } else {
@@ -1506,29 +1529,31 @@ fn whole_recent_without_current_prompt_marker(content: &str) -> &str {
 }
 
 fn current_prompt_block_marker(content: &str) -> Option<&str> {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     let prompt_index = current_codex_prompt_index(&lines)?;
     lines[..prompt_index]
         .iter()
         .rev()
-        .find(|line| codex_block_marker_line(line))
-        .copied()
+        .find(|line| codex_block_marker_line(line.text))
+        .map(|line| line.text)
 }
 
 fn after_current_prompt_block_marker(content: &str) -> Option<&str> {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     let prompt_index = current_codex_prompt_index(&lines)?;
     let block_index = lines[..prompt_index]
         .iter()
-        .rposition(|line| codex_block_marker_line(line))?;
+        .rposition(|line| codex_block_marker_line(line.text))?;
     Some(slice_from_line_index(content, &lines, block_index))
 }
 
-fn current_codex_prompt_index(lines: &[&str]) -> Option<usize> {
-    let prompt_index = lines.iter().rposition(|line| codex_prompt_line(line))?;
+fn current_codex_prompt_index(lines: &[LineSpan<'_>]) -> Option<usize> {
+    let prompt_index = lines
+        .iter()
+        .rposition(|line| codex_prompt_line(line.text))?;
     if lines[prompt_index + 1..]
         .iter()
-        .any(|line| codex_block_marker_line(line))
+        .any(|line| codex_block_marker_line(line.text))
     {
         return None;
     }
@@ -1544,34 +1569,33 @@ fn codex_block_marker_line(line: &str) -> bool {
 }
 
 fn prompt_box_body(content: &str) -> Option<&str> {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     let top = prompt_box_top_border_index(&lines)?;
     let start = line_start_offset(content, &lines, top + 1);
     let end_index = lines[top + 1..]
         .iter()
-        .position(|line| is_horizontal_rule(line))
+        .position(|line| is_horizontal_rule(line.text))
         .map(|relative| top + 1 + relative)
         .unwrap_or(lines.len());
     let end = line_start_offset(content, &lines, end_index);
-    Some(&content[start.min(content.len())..end.min(content.len())])
+    Some(&content[start..end])
 }
 
 fn above_prompt_box(content: &str) -> &str {
-    let lines: Vec<&str> = content.lines().collect();
+    let lines = line_spans(content);
     let Some(top) = prompt_box_top_border_index(&lines) else {
         return content;
     };
-    let end = line_start_offset(content, &lines, top);
-    &content[..end.min(content.len())]
+    &content[..lines[top].start]
 }
 
 fn after_last_horizontal_rule(content: &str) -> &str {
     let mut last_rule_end = 0usize;
     let mut offset = 0usize;
-    for line in content.lines() {
-        let next_offset = offset + line.len() + 1;
-        if is_horizontal_rule(line) {
-            last_rule_end = next_offset.min(content.len());
+    for raw in content.split_inclusive('\n') {
+        let next_offset = offset + raw.len();
+        if is_horizontal_rule(strip_line_ending(raw)) {
+            last_rule_end = next_offset;
         }
         offset = next_offset;
     }
@@ -1586,10 +1610,10 @@ fn last_non_empty_line(content: &str) -> &str {
         .unwrap_or("")
 }
 
-fn prompt_box_top_border_index(lines: &[&str]) -> Option<usize> {
+fn prompt_box_top_border_index(lines: &[LineSpan<'_>]) -> Option<usize> {
     let mut border_count = 0;
     for index in (0..lines.len()).rev() {
-        if is_horizontal_rule(lines[index]) {
+        if is_horizontal_rule(lines[index].text) {
             border_count += 1;
             if border_count == 2 {
                 return Some(index);
@@ -1620,18 +1644,162 @@ fn is_horizontal_rule(line: &str) -> bool {
     suffix.is_empty() || rule_chars >= 3
 }
 
-fn slice_from_line_index<'a>(content: &'a str, lines: &[&str], index: usize) -> &'a str {
+fn slice_from_line_index<'a>(content: &'a str, lines: &[LineSpan<'_>], index: usize) -> &'a str {
     let byte_offset = line_start_offset(content, lines, index);
-    &content[byte_offset.min(content.len())..]
+    &content[byte_offset..]
 }
 
-fn line_start_offset(content: &str, lines: &[&str], index: usize) -> usize {
-    lines[..index.min(lines.len())]
-        .iter()
-        .map(|line| line.len() + 1)
-        .sum::<usize>()
-        .min(content.len())
+fn line_start_offset(content: &str, lines: &[LineSpan<'_>], index: usize) -> usize {
+    lines.get(index).map_or(content.len(), |line| line.start)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod crlf_and_bundled_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn screen_regions_handle_crlf_and_multibyte_utf8_without_panicking() {
+        let prompt_screen =
+            "中文前缀\r\n• ⠋ 处理进度\r\n■ 最新状态\r\n› 输入测试\r\n后续输出 ⣿\r\n";
+        let input = DetectionInput {
+            screen: prompt_screen,
+            osc_title: "",
+            osc_progress: "",
+        };
+
+        assert_eq!(
+            region(input, "bottom_lines(2)"),
+            "› 输入测试\r\n后续输出 ⣿\r\n"
+        );
+        assert_eq!(
+            region(input, "bottom_non_empty_lines(2)"),
+            "› 输入测试\r\n后续输出 ⣿\r\n"
+        );
+        assert_eq!(
+            region(input, "top_non_empty_lines(2)"),
+            "中文前缀\r\n• ⠋ 处理进度\r\n"
+        );
+        assert_eq!(region(input, "after_last_prompt_marker"), "后续输出 ⣿\r\n");
+        assert_eq!(
+            region(input, "before_current_prompt_marker"),
+            "中文前缀\r\n• ⠋ 处理进度\r\n■ 最新状态\r\n"
+        );
+        assert_eq!(region(input, "current_prompt_block_marker"), "■ 最新状态");
+        assert_eq!(
+            region(input, "after_current_prompt_block_marker"),
+            "■ 最新状态\r\n› 输入测试\r\n后续输出 ⣿\r\n"
+        );
+
+        let box_screen = "⠋ 正在思考\r\n\r\n─────\r\n❯ 中文输入\r\n─────\r\n底部 ⣿ 状态\r\n";
+        let box_input = DetectionInput {
+            screen: box_screen,
+            osc_title: "",
+            osc_progress: "",
+        };
+
+        assert_eq!(region(box_input, "above_prompt_box"), "⠋ 正在思考\r\n\r\n");
+        assert_eq!(
+            region(box_input, "last_non_empty_above_prompt_box"),
+            "⠋ 正在思考"
+        );
+        assert_eq!(region(box_input, "prompt_box_body"), "❯ 中文输入\r\n");
+        assert_eq!(
+            region(box_input, "after_last_horizontal_rule"),
+            "底部 ⣿ 状态\r\n"
+        );
+    }
+
+    #[test]
+    fn bundled_pi_manifest_ignores_working_literal_in_code_and_logs() {
+        let manifest = bundled_manifest(Agent::Pi).expect("bundled pi manifest");
+        let rules = compile_manifest(&manifest).expect("compile pi manifest");
+
+        let evaluate = |screen: &str| {
+            let input = DetectionInput {
+                screen,
+                osc_title: "",
+                osc_progress: "",
+            };
+            rules
+                .iter()
+                .zip(&manifest.rules)
+                .find(|(compiled, rule)| {
+                    compiled_rule_matches(compiled, region(input, &rule.region))
+                })
+                .map(|(_, rule)| {
+                    rule.state
+                        .map(AgentState::from)
+                        .unwrap_or(AgentState::Unknown)
+                })
+                .unwrap_or(AgentState::Idle)
+        };
+
+        // Live working chrome in bottom region still matches.
+        assert_eq!(evaluate("starting\nWorking...\n"), AgentState::Working);
+        assert_eq!(evaluate("output\n⠋ Working...\n"), AgentState::Working);
+        assert_eq!(
+            evaluate("output\n── ⠙ Working ────────\n"),
+            AgentState::Working
+        );
+
+        // Code/logs mentioning "working..." must not lock pi in Working.
+        let code_in_scrollback = format!(
+            "println!(\"Working...\");\n{}",
+            (0..15).map(|i| format!("line {i}\n")).collect::<String>()
+        );
+        assert_eq!(evaluate(&code_in_scrollback), AgentState::Idle);
+        assert_eq!(
+            evaluate("// still working...\nconst status = \"Working...\";\n"),
+            AgentState::Idle
+        );
+    }
+
+    #[test]
+    fn bundled_antigravity_manifest_ignores_braille_charts_bullets_and_idle_footer() {
+        let manifest = bundled_manifest(Agent::Antigravity).expect("bundled agy manifest");
+        let rules = compile_manifest(&manifest).expect("compile agy manifest");
+
+        let evaluate = |screen: &str| {
+            let input = DetectionInput {
+                screen,
+                osc_title: "",
+                osc_progress: "",
+            };
+            rules
+                .iter()
+                .zip(&manifest.rules)
+                .find(|(compiled, rule)| {
+                    compiled_rule_matches(compiled, region(input, &rule.region))
+                })
+                .map(|(_, rule)| {
+                    rule.state
+                        .map(AgentState::from)
+                        .unwrap_or(AgentState::Unknown)
+                })
+                .unwrap_or(AgentState::Idle)
+        };
+
+        // Live working states match.
+        assert_eq!(
+            evaluate("⠋ Thinking...\n─────\n❯ \n─────\n─── esc to cancel\n"),
+            AgentState::Working
+        );
+        assert_eq!(
+            evaluate("output\n⠹ Reading codebase\n"),
+            AgentState::Working
+        );
+
+        // Braille charts, bars, bullets, numeric metrics, and idle footer must not lock agy busy.
+        assert_eq!(evaluate("⣀⣤⣶⣿ latency 12ms\n"), AgentState::Idle);
+        assert_eq!(evaluate("⣿⣿⣿ 100%\n"), AgentState::Idle);
+        assert_eq!(evaluate("⠂ bullet item\n"), AgentState::Idle);
+        assert_eq!(evaluate("⠋ 42%\n"), AgentState::Idle);
+        assert_eq!(
+            evaluate("⠋ Previous step summary\n─────\n❯ \n─────\n? for shortcuts\n"),
+            AgentState::Idle
+        );
+    }
+}

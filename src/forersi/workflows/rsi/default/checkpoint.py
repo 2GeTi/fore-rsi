@@ -64,7 +64,6 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     staged_inner_task_file: str | None = None
     auto_launch_inner_session: bool | None = None
     last_reviewed_issues_bytes: int = 0
-    pause_cost_baseline_usd: float = 0.0
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod

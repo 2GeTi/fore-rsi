@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -52,30 +54,44 @@ async def get_or_install_cli(
     if environment is not None:
         installer_environment.update(environment)
 
+    shell_name = "powershell.exe" if os.name == "nt" else shell
+    env_path = installer_environment.get("PATH")
+    shell_executable = shutil.which(shell_name, path=env_path)
+    if shell_executable is None:
+        raise FileNotFoundError(
+            f"Cannot install {command_name}: required shell {shell_name!r} was not found on PATH. "
+            f"Install {shell_name!r} or install {command_name} manually from {installer_url}."
+        )
+    curl_name = "curl.exe" if os.name == "nt" else "curl"
+    curl_executable = shutil.which(curl_name, path=env_path)
+
     # Download to a private temporary directory before executing so partial network failures
     # never feed truncated script text into the shell interpreter.
     with TemporaryDirectory(prefix=f"forersi-{command_name}-install-") as directory:
         installer = Path(directory) / ("install.ps1" if os.name == "nt" else "install.sh")
-        await _run_installation_command(
-            [
-                "curl.exe" if os.name == "nt" else "curl",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--connect-timeout",
-                str(INSTALLER_CONNECT_TIMEOUT_SECONDS),
-                "--max-time",
-                str(INSTALLER_MAX_DOWNLOAD_SECONDS),
-                "--output",
-                str(installer),
-                installer_url,
-            ],
-            installer_environment,
-        )
+        if curl_executable is not None:
+            await _run_installation_command(
+                [
+                    curl_executable,
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--location",
+                    "--connect-timeout",
+                    str(INSTALLER_CONNECT_TIMEOUT_SECONDS),
+                    "--max-time",
+                    str(INSTALLER_MAX_DOWNLOAD_SECONDS),
+                    "--output",
+                    str(installer),
+                    installer_url,
+                ],
+                installer_environment,
+            )
+        else:
+            await asyncio.to_thread(_download_installer_urllib, installer_url, installer)
         command = (
             [
-                "powershell.exe",
+                shell_executable,
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
@@ -84,7 +100,7 @@ async def get_or_install_cli(
                 str(installer),
             ]
             if os.name == "nt"
-            else [shell, str(installer)]
+            else [shell_executable, str(installer)]
         )
         await _run_installation_command(command, installer_environment)
 
@@ -157,6 +173,24 @@ def resolve_cli_executable(target: str) -> Path | None:
             if candidate.is_file():
                 return candidate.absolute()
     return None
+
+
+def _download_installer_urllib(installer_url: str, destination: Path) -> None:
+    """Download `installer_url` to `destination` via stdlib `urllib.request` when `curl` is absent."""
+    request = urllib.request.Request(
+        installer_url,
+        headers={"User-Agent": "forersi-installer"},
+    )
+    try:
+        with (
+            urllib.request.urlopen(request, timeout=INSTALLER_CONNECT_TIMEOUT_SECONDS) as response,
+            destination.open("wb") as handle,
+        ):
+            shutil.copyfileobj(response, handle)
+    except (urllib.error.URLError, OSError) as error:
+        raise RuntimeError(
+            f"Failed to download installer for {installer_url} (curl is not installed on PATH): {error}"
+        ) from error
 
 
 async def _run_installation_command(command: Sequence[str], environment: Mapping[str, str]) -> None:

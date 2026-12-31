@@ -2199,12 +2199,7 @@ def _agy_launch_overrides(
 
 
 def _macos_host_home(resolved_home: Path) -> Path | None:
-    if (
-        sys.platform != "darwin"
-        or os.environ.get("FORERSI_SANDBOX_ID")
-        or os.environ.get("FORERSI_TEST_SANDBOX_ID")
-        or os.environ.get("FORERSI_VERIFY_LOCAL_ONLY") == "1"
-    ):
+    if sys.platform != "darwin" or os.environ.get("FORERSI_TEST_SANDBOX_ID"):
         return None
     import pwd
 
@@ -2247,6 +2242,8 @@ def _read_macos_keychain(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env={**os.environ, "HOME": str(real_host)},
                 timeout=1.5,
                 check=False,

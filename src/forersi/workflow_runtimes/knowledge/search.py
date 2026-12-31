@@ -46,12 +46,12 @@ __all__ = [
     "tokenize_bilingual",
 ]
 
-_SCHEMA_VERSION = "3"
+_SCHEMA_VERSION = "4"
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _AUTO_FAST_SYNC_DOC_THRESHOLD = 2000
-_MAX_APPLICABILITY_CHARS = 1000
-_MAX_BOUNDARIES_CHARS = 1200
-_MAX_BODY_EXCERPT_CHARS = 1600
+_MAX_APPLICABILITY_CHARS = 4000
+_MAX_BOUNDARIES_CHARS = 8000
+_MAX_BODY_EXCERPT_CHARS = 18000
 _MAX_SNIPPET_CHARS = 260
 _MAX_QUERY_TOKENS = 24
 
@@ -515,8 +515,54 @@ def _sync_single_root(
             elif not cand.exists():
                 deleted_dir_prefixes.add(rel.strip("/"))
 
+        idx_mtime, idx_size = _stat_root_index(root)
+        sorted_dir_prefixes = sorted(deleted_dir_prefixes)
+        sorted_candidate_rels = sorted(candidate_card_rels)
+        needs_write = False
+        pre_unchanged = 0
+        root_row = conn.execute(
+            "SELECT index_mtime_ns, index_size FROM kb_roots WHERE root_path = ?",
+            (root_str,),
+        ).fetchone()
+        if root_row is None or int(root_row[0]) != idx_mtime or int(root_row[1]) != idx_size:
+            needs_write = True
+        if not needs_write:
+            for dir_prefix in sorted_dir_prefixes:
+                escaped = _escape_like_prefix(dir_prefix)
+                if conn.execute(
+                    "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path LIKE ? ESCAPE '\\' LIMIT 1",
+                    (root_str, f"{escaped}/%"),
+                ).fetchone():
+                    needs_write = True
+                    break
+        if not needs_write:
+            for rel in sorted_candidate_rels:
+                row = conn.execute(
+                    "SELECT mtime_ns, size_bytes FROM kb_docs WHERE root_path = ? AND rel_path = ?",
+                    (root_str, rel),
+                ).fetchone()
+                card_file = root / rel
+                if card_file.is_file() and not card_file.is_symlink():
+                    escaped_stem = _escape_like_prefix(rel.removesuffix(".md"))
+                    if conn.execute(
+                        "SELECT 1 FROM kb_docs WHERE root_path = ? AND rel_path LIKE ? ESCAPE '\\' LIMIT 1",
+                        (root_str, f"{escaped_stem}/%"),
+                    ).fetchone():
+                        needs_write = True
+                        break
+                    st = card_file.stat(follow_symlinks=False)
+                    if row is None or int(row[0]) != st.st_mtime_ns or int(row[1]) != st.st_size:
+                        needs_write = True
+                        break
+                    pre_unchanged += 1
+                elif row is not None:
+                    needs_write = True
+                    break
+        if not needs_write:
+            return 0, 0, 0, pre_unchanged
+
         with _write_tx(conn):
-            for dir_prefix in sorted(deleted_dir_prefixes):
+            for dir_prefix in sorted_dir_prefixes:
                 escaped = _escape_like_prefix(dir_prefix)
                 stale_rows = conn.execute(
                     "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path LIKE ? ESCAPE '\\'",
@@ -527,13 +573,22 @@ def _sync_single_root(
                     conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (int(doc_id),))
                     removed += 1
 
-            for rel in sorted(candidate_card_rels):
+            for rel in sorted_candidate_rels:
                 row = conn.execute(
                     "SELECT doc_id, mtime_ns, size_bytes FROM kb_docs WHERE root_path = ? AND rel_path = ?",
                     (root_str, rel),
                 ).fetchone()
                 card_file = root / rel
                 if card_file.is_file() and not card_file.is_symlink():
+                    escaped_stem = _escape_like_prefix(rel.removesuffix(".md"))
+                    ghost_rows = conn.execute(
+                        "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path LIKE ? ESCAPE '\\'",
+                        (root_str, f"{escaped_stem}/%"),
+                    ).fetchall()
+                    for (ghost_id,) in ghost_rows:
+                        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (int(ghost_id),))
+                        conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (int(ghost_id),))
+                        removed += 1
                     st = card_file.stat(follow_symlinks=False)
                     if row is not None and row[1] == st.st_mtime_ns and row[2] == st.st_size:
                         unchanged += 1
@@ -558,7 +613,6 @@ def _sync_single_root(
                     conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
                     removed += 1
 
-            idx_mtime, idx_size = _stat_root_index(root)
             doc_count = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM kb_docs WHERE root_path = ?",
@@ -575,6 +629,30 @@ def _sync_single_root(
         return added, updated, removed, unchanged
 
     live_cards = _scan_card_files(root)
+    idx_mtime, idx_size = _stat_root_index(root)
+    ro_existing = conn.execute(
+        "SELECT rel_path, mtime_ns, size_bytes FROM kb_docs WHERE root_path = ?",
+        (root_str,),
+    ).fetchall()
+    ro_root = conn.execute(
+        "SELECT index_mtime_ns, index_size, doc_count FROM kb_roots WHERE root_path = ?",
+        (root_str,),
+    ).fetchone()
+    if (
+        ro_root is not None
+        and int(ro_root[0]) == idx_mtime
+        and int(ro_root[1]) == idx_size
+        and int(ro_root[2]) == len(live_cards)
+        and len(ro_existing) == len(live_cards)
+        and all(
+            (live := live_cards.get(str(rel))) is not None
+            and live[0] == int(mtime)
+            and live[1] == int(size)
+            for rel, mtime, size in ro_existing
+        )
+    ):
+        return 0, 0, 0, len(live_cards)
+
     with _write_tx(conn):
         existing_rows = conn.execute(
             "SELECT doc_id, rel_path, mtime_ns, size_bytes FROM kb_docs WHERE root_path = ?",
@@ -623,7 +701,6 @@ def _sync_single_root(
                 added += 1
             else:
                 updated += 1
-        idx_mtime, idx_size = _stat_root_index(root)
         conn.execute(
             """
             INSERT OR REPLACE INTO kb_roots(root_path, index_mtime_ns, index_size, doc_count)

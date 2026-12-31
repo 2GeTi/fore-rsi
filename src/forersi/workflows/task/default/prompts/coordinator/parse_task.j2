@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% if global_situation_snapshot is defined and global_situation_snapshot %}
 {{ global_situation_snapshot }}
 
-{% endif %}Read `{{ startup_task_file }}` in full, state the goal and evaluation criteria plainly in visible prose, and publish `{{ operator_intent_path }}` via `submit_task` in this same turn.
+{% endif %}Use the verbatim contents of `{{ startup_task_file }}` inlined below (only call `read_file` on `{{ startup_task_file }}` if it was not inlined), state the goal and evaluation criteria plainly in visible prose, and publish `{{ operator_intent_path }}` via `submit_task` in this same turn.
 
 Keep intake fast and direct:
 - Skip exploratory codebase or host shell commands during intake when `{{ startup_task_file }}` is self-contained; leave codebase and environment setup to `Explorer` and `Experimenter`. CLI `--budget` / `--timeout`, the active backend, and the healthy cross-family default role skeleton are pre-filled at 0 tokens (pass `agent_team.roles={}` and omit `effort` and cadence overrides unless the user explicitly requested custom models, slot counts, or fixed intervals).

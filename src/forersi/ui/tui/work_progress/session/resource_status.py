@@ -163,8 +163,9 @@ def build_resource_telemetry(
     raw_ckpt: Mapping[str, object] | None,
     fallback_items: Sequence[ExplorationItem],
     host: HostResourceSnapshot,
+    live: bool = True,
 ) -> ResourceTelemetrySnapshot:
-    leased, unmapped = _extract_unit_leases(raw_ckpt, fallback_items)
+    leased, unmapped = _extract_unit_leases(raw_ckpt, fallback_items) if live else ({}, [])
     specs = {
         **configured_units,
         **{u: s or configured_units.get(u, "") for u, s in online_units.items()},
@@ -227,6 +228,8 @@ def read_resource_telemetry(
         host = parse_host_resource_snapshot(raw_h, remote_ssh_target=remote_ssh)
     else:
         host = parse_host_resource_snapshot(sample_host_resources(tdir))
+    wf_rec = _sw.read_json_object(rt / "workflow.json")
+    target_live = wf_rec is None or wf_rec.get("state") == "running"
     return build_resource_telemetry(
         tdir,
         delegated=delegated,
@@ -236,6 +239,7 @@ def read_resource_telemetry(
         raw_ckpt=ckpt,
         fallback_items=fb,
         host=host,
+        live=target_live,
     )
 
 
@@ -343,30 +347,31 @@ def _frontier_row(
 ) -> InnerFrontierMetricRow | None:
     cond, metric, unit, direction = key
     base_v = float(base.value) if base is not None else None
-    b_obs, b_gain, b_new = None, None, None
+    b_obs, b_gain, b_oriented = None, None, None
+    b_new, b_new_oriented = None, None
     for obs in obs_l:
+        own = by_id.get(obs.exploration_id)
         if (
             obs.exploration_id == _rep.BASELINE_ID
             or obs.measurement.status != "valid"
             or obs.measurement.value is None
+            or (own is not None and own.status in ("retired", "rejected"))
         ):
             continue
         v = float(obs.measurement.value)
-        if (
-            b_new is None
-            or b_new.measurement.value is None
-            or (
-                v > float(b_new.measurement.value)
-                if direction == "higher"
-                else v < float(b_new.measurement.value)
-            )
-        ):
-            b_new = obs
-        g = _rep.improvement_percent(obs.measurement, base)
-        if (g is not None and g > 0.0 and (b_gain is None or g > b_gain)) or (
-            base_v is None and b_obs is None
-        ):
-            b_obs, b_gain = obs, g
+        oriented = v if direction == "higher" else -v
+        if b_new_oriented is None or oriented > b_new_oriented:
+            b_new, b_new_oriented = obs, oriented
+        if base_v is None:
+            if b_oriented is None or oriented > b_oriented:
+                b_obs, b_gain, b_oriented = obs, None, oriented
+        elif base_v == 0.0:
+            if oriented > 0.0 and (b_oriented is None or oriented > b_oriented):
+                b_obs, b_gain, b_oriented = obs, None, oriented
+        else:
+            g = _rep.improvement_percent(obs.measurement, base)
+            if g is not None and g > 0.0 and (b_gain is None or g > b_gain):
+                b_obs, b_gain = obs, g
 
     if b_obs is not None and b_obs.measurement.value is not None:
         v, own = float(b_obs.measurement.value), by_id.get(b_obs.exploration_id)

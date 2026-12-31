@@ -390,16 +390,18 @@ async def has_agy_account_login(
     watched = (*agy_profile_credential_paths(cli_dir, is_default=is_def), cli_dir / "settings.json")
 
     async def probe() -> bool:
-        rc, out, err = await run_auth_probe([str(executable), "models"], environment=clean)
-        parsed = (
-            parse_agy_models_table(out)
-            if (rc == 0 and "Error:" not in out and "Error:" not in err)
-            else ()
+        status_rc, _, _ = await run_auth_probe(
+            [str(executable), "login", "--status"], environment=clean
         )
-        if parsed:
-            write_agy_auth_stamp(executable, status="ok", environment=clean, models=parsed)
-            return True
-        return False
+        if status_rc != 0:
+            return False
+        parsed: tuple[tuple[str, str], ...] = ()
+        with suppress(OSError, TimeoutError):
+            rc, out, err = await run_auth_probe([str(executable), "models"], environment=clean)
+            if rc == 0 and "Error:" not in out and "Error:" not in err:
+                parsed = parse_agy_models_table(out)
+        write_agy_auth_stamp(executable, status="ok", environment=clean, models=parsed)
+        return True
 
     return await cached_account_auth_probe(
         "agy:default" if is_def else f"agy:{cli_dir.name}", executable, watched, probe
@@ -509,22 +511,29 @@ async def run_agy_interactive_sign_in(executable: Path, *, environment: dict[str
 async def _probe_agy_models(
     executable: Path, environment: Mapping[str, str]
 ) -> tuple[Literal["ok", "unauthenticated", "timeout"], tuple[tuple[str, str], ...]]:
+    probe_env = build_isolated_harness_env("antigravity", mode="quota_probe", base_env=environment)
     try:
-        rc, out, err = await run_auth_probe(
-            [str(executable), "models"],
-            environment=build_isolated_harness_env(
-                "antigravity", mode="quota_probe", base_env=environment
-            ),
+        status_rc, _, _ = await run_auth_probe(
+            [str(executable), "login", "--status"],
+            environment=probe_env,
             timeout_seconds=AGY_AUTH_PROBE_TIMEOUT_SECONDS,
         )
     except TimeoutError:
         return "timeout", ()
     except OSError:
         return "unauthenticated", ()
-    if rc != 0 or "Error:" in out or "Error:" in err:
+    if status_rc != 0:
         return "unauthenticated", ()
-    parsed = parse_agy_models_table(out)
-    return ("ok", parsed) if parsed else ("unauthenticated", ())
+    parsed: tuple[tuple[str, str], ...] = ()
+    with suppress(OSError, TimeoutError):
+        rc, out, err = await run_auth_probe(
+            [str(executable), "models"],
+            environment=probe_env,
+            timeout_seconds=AGY_AUTH_PROBE_TIMEOUT_SECONDS,
+        )
+        if rc == 0 and "Error:" not in out and "Error:" not in err:
+            parsed = parse_agy_models_table(out)
+    return "ok", parsed
 
 
 @asynccontextmanager

@@ -10,6 +10,7 @@ plus sole settlement gate `WORK -> BLIND_CHECK -> (SELECT_DIRECTION | WORK | STU
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,6 +23,7 @@ from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
 )
 from forersi.workflow_runtimes.exploration_pool import task_state as _ts
@@ -62,9 +64,46 @@ class ExplorerPoolDriver:
         self._slot_tasks: dict[int, asyncio.Task[None]] = {}
         self._slot_locks: dict[int, asyncio.Lock] = {}
         self._direction_selection_event = asyncio.Event()
+        self._direction_selection_epoch: int = 0
         self._direction_selection_inflight: int = 0
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._auto_allocate_lock = asyncio.Lock()
         self._checker_fault_streaks: dict[str, int] = {}
+
+    def _capture_loop(self) -> asyncio.AbstractEventLoop | None:
+        with suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            if not loop.is_closed():
+                self._loop = loop
+                return loop
+        return self._loop
+
+    def _run_on_loop_threadsafe(self, callback: Callable[[], object]) -> None:
+        running: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            running = asyncio.get_running_loop()
+        if running is not None:
+            if not running.is_closed():
+                self._loop = running
+            callback()
+            return
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(callback)
+            return
+        callback()
+
+    def _signal_direction_selection_waiters(self) -> None:
+        def _do_signal() -> None:
+            self._direction_selection_epoch += 1
+            prior, self._direction_selection_event = (
+                self._direction_selection_event,
+                asyncio.Event(),
+            )
+            prior.set()
+
+        self._run_on_loop_threadsafe(_do_signal)
 
     def slot_has_committed_direction(self, slot: ExplorerSlot) -> bool:
         """Return `True` when `slot` owns an active node whose direction is already committed."""
@@ -128,21 +167,28 @@ class ExplorerPoolDriver:
 
     def notify_direction_selection_limit_changed(self) -> None:
         """Wake slots waiting to enter `SELECT_DIRECTION` after Coordinator/Watchdog tunes the cap."""
-        self._direction_selection_event.set()
+        self._signal_direction_selection_waiters()
 
     async def _acquire_direction_selection_slot(
         self, slot: ExplorerSlot, agent: ExplorerAgent | None = None
     ) -> bool:
         """Wait until concurrent `SELECT_DIRECTION` turns stay within the live dynamic cap (default 2)."""
+        self._capture_loop()
         wf = self.workflow
         queued_marked = False
         try:
             while True:
                 if wf.should_stop_execution() or slot not in self.slots:
                     return False
-                limit = max(
+                base_limit = max(
                     1,
                     wf.effective_exploration_policy().max_concurrent_direction_selections,
+                )
+                # Gently scale the default 2-slot cap with team size (3 on 12 seats) while respecting explicit overrides.
+                limit = (
+                    max(base_limit, (wf.authorized_explorer_slots() + 3) // 4)
+                    if base_limit == 2
+                    else base_limit
                 )
                 if self._direction_selection_inflight < limit:
                     self._direction_selection_inflight += 1
@@ -155,9 +201,11 @@ class ExplorerPoolDriver:
                 ):
                     await agent.set_state(AgentState.QUEUED)
                     queued_marked = True
-                self._direction_selection_event.clear()
+                    # Re-check stop/membership/capacity immediately after yielding across set_state.
+                    continue
+                wait_event = self._direction_selection_event
                 await wf.wait_for_first_signal(
-                    self._direction_selection_event.wait(),
+                    wait_event.wait(),
                     wf.stop_requested.wait(),
                     wf.task.wait_for_stop(),
                 )
@@ -172,61 +220,84 @@ class ExplorerPoolDriver:
 
     def _release_direction_selection_slot(self) -> None:
         self._direction_selection_inflight = max(0, self._direction_selection_inflight - 1)
-        self._direction_selection_event.set()
+        self._signal_direction_selection_waiters()
 
     # Primary 6-step slot loop
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT` and `BLIND_CHECK`."""
+        self._capture_loop()
         wf, guard = self.workflow, _te.MemberTurnFaultGuard()
-        while not wf.should_stop_execution() and slot in self.slots:
-            if await self._sleep_if_ineligible(slot, wake=self._slot_wake):
-                continue
-            if slot.state == ExplorerStep.AWAIT_EXPERIMENT:
-                await self._run_await_experiment_step(slot)
-                continue
-            if (agent := await self._acquire_runnable_agent(slot, workspace_id)) is None:
-                continue
-            agent.bound_slot, agent.step_next_state = slot, None
-            if slot.state == ExplorerStep.BLIND_CHECK:
-                wf.publish_agent_states()
-                await self.execute_blind_check_step(slot, agent)
-                wf.save_checkpoint()
-                wf.publish_agent_states()
-                await self._rotate_slot_agent_if_needed(slot, agent)
-            elif slot.state == ExplorerStep.SELECT_DIRECTION:
-                if not await self._acquire_direction_selection_slot(slot, agent):
-                    break
-                try:
-                    if wf.should_stop_execution() or slot not in self.slots:
+        try:
+            while not wf.should_stop_execution() and slot in self.slots:
+                if await self._sleep_if_ineligible(slot, wake=self._slot_wake):
+                    continue
+                if slot.state == ExplorerStep.AWAIT_EXPERIMENT:
+                    await self._run_await_experiment_step(slot)
+                    continue
+                if (agent := await self._acquire_runnable_agent(slot, workspace_id)) is None:
+                    continue
+                agent.bound_slot, agent.step_next_state = slot, None
+                if slot.state == ExplorerStep.BLIND_CHECK:
+                    wf.publish_agent_states()
+                    await self.execute_blind_check_step(slot, agent)
+                    wf.save_checkpoint()
+                    wf.publish_agent_states()
+                    await self._rotate_slot_agent_if_needed(slot, agent)
+                elif slot.state == ExplorerStep.SELECT_DIRECTION:
+                    if not await self._acquire_direction_selection_slot(slot, agent):
                         break
-                    if (
-                        slot.agent is not agent
-                        or agent.agent_runtime.closed
-                        or agent.state.is_terminal
+                    try:
+                        if wf.should_stop_execution() or slot not in self.slots:
+                            break
+                        if (
+                            slot.agent is not agent
+                            or agent.agent_runtime.closed
+                            or agent.state.is_terminal
+                        ):
+                            continue
+                        if (
+                            not self.slot_has_committed_direction(slot)
+                            and slot.suggested_direction is None
+                            and wf.checkpoint.requested_directions
+                        ):
+                            claimed_dirs = {
+                                s.suggested_direction
+                                for s in self.slots
+                                if s is not slot
+                                and not self.slot_has_committed_direction(s)
+                                and s.suggested_direction
+                            }
+                            next_dir = next(
+                                (
+                                    d
+                                    for d in wf.checkpoint.requested_directions
+                                    if d not in claimed_dirs
+                                ),
+                                None,
+                            )
+                            if next_dir is not None:
+                                slot.suggested_direction = next_dir
+                        if slot.active_item_id is None:
+                            await self._maybe_auto_allocate_node(slot, agent)
+                        await self._run_llm_step_turn(slot, agent, fault_guard=guard)
+                    finally:
+                        if agent.state == AgentState.QUEUED:
+                            await agent.set_state(agent.idle_state)
+                        self._release_direction_selection_slot()
+                else:
+                    if slot.active_item_id is None and slot.state in (
+                        ExplorerStep.STUDY,
+                        ExplorerStep.REFLECT,
                     ):
-                        continue
-                    if (
-                        not self.slot_has_committed_direction(slot)
-                        and slot.suggested_direction is None
-                        and wf.checkpoint.requested_directions
-                    ):
-                        slot.suggested_direction = wf.checkpoint.requested_directions.pop(0)
-                        wf.save_checkpoint()
-                    if slot.active_item_id is None:
                         await self._maybe_auto_allocate_node(slot, agent)
                     await self._run_llm_step_turn(slot, agent, fault_guard=guard)
-                finally:
-                    if agent.state == AgentState.QUEUED:
-                        await agent.set_state(agent.idle_state)
-                    self._release_direction_selection_slot()
-            else:
-                if slot.active_item_id is None and slot.state in (
-                    ExplorerStep.STUDY,
-                    ExplorerStep.REFLECT,
-                ):
-                    await self._maybe_auto_allocate_node(slot, agent)
-                await self._run_llm_step_turn(slot, agent, fault_guard=guard)
+        finally:
+            returned_dir = not self.slot_has_committed_direction(slot) and self._return_direction(
+                slot
+            )
+            if returned_dir and not wf.should_stop_execution():
+                self.wake_all()
 
     async def _sleep_if_ineligible(self, slot: ExplorerSlot, *, wake: asyncio.Event) -> bool:
         """Park `slot` at 0 tokens when over cap or awaiting closeout."""
@@ -396,10 +467,25 @@ class ExplorerPoolDriver:
         if wf.should_stop_execution():
             return
         if slot.state == ExplorerStep.AWAIT_EXPERIMENT and slot.active_item_id == wid:
-            item = wf.exploration_pool.get(wid)
-            retired = item.status == "retired"
-            if retired:
+            item: ExplorationItem | None = None
+            with suppress(FileNotFoundError):
+                item = wf.exploration_pool.get(wid)
+            settled_externally = item is None or item.status in SETTLED_EXPLORATION_STATUSES
+            if settled_externally:
+                wf.experiments.pop_returned_reason(wid)
+                stop_reason = (item.branch_stop_reason or "").strip() if item is not None else ""
+                checker_note = (item.checker_conclusion or "").strip() if item is not None else ""
+                detail = stop_reason or checker_note
+                if item is None:
+                    slot.feedback = f"Node #{wid} was removed from the exploration pool while awaiting experiment."
+                elif detail:
+                    slot.feedback = f"Node #{wid} ({item.status}): {detail}"
+                else:
+                    slot.feedback = (
+                        f"Node #{wid} became `{item.status}` externally while awaiting experiment."
+                    )
                 slot.active_item_id = None
+                slot.pending_check = None
                 origins = EXPLORER_STATE_GRAPH.reset_origins
                 nxt = (
                     slot.kick_reset_target
@@ -407,7 +493,14 @@ class ExplorerPoolDriver:
                     else ExplorerStep.SELECT_DIRECTION
                 )
             else:
-                if not item.experiment_result and item.experiment_summary:
+                assert item is not None
+                returned_reason = wf.experiments.pop_returned_reason(wid)
+                if returned_reason:
+                    slot.feedback = f"Experimenter returned #{wid}: {returned_reason}"
+                elif item.experiment_summary and (
+                    not item.experiment_result
+                    or item.experiment_summary.lower().startswith("returned:")
+                ):
                     slot.feedback = item.experiment_summary
                 if not item.direction_committed:
                     nxt = (
@@ -423,10 +516,12 @@ class ExplorerPoolDriver:
             EXPLORER_STATE_GRAPH.validate_transition(
                 slot.state,
                 nxt,
-                is_kick_reset=(retired and nxt in EXPLORER_STATE_GRAPH.reset_origins),
+                is_kick_reset=(settled_externally and nxt in EXPLORER_STATE_GRAPH.reset_origins),
             )
             slot.state = nxt
             wf.save_checkpoint()
+            if settled_externally:
+                self.wake_all()
         if slot.agent:
             await self._rotate_slot_agent_if_needed(slot, slot.agent)
 
@@ -464,21 +559,78 @@ class ExplorerPoolDriver:
             raise
         except _te.AgentTurnError as err:
             streak = self._checker_fault_streaks[eid] = self._checker_fault_streaks.get(eid, 0) + 1
+            max_faults = max(2, wf.config.max_attempts)
+            live_err_item: ExplorationItem | None = None
+            with suppress(FileNotFoundError):
+                live_err_item = pool.get(eid)
+            if live_err_item is None or live_err_item.status in SETTLED_EXPLORATION_STATUSES:
+                self._checker_fault_streaks.pop(eid, None)
+                live_status = live_err_item.status if live_err_item is not None else "retired"
+                slot.active_item_id = None
+                slot.pending_check = None
+                slot.experiment_return_step = None
+                slot.feedback = f"Node #{eid} became `{live_status}` during blind check."
+                EXPLORER_STATE_GRAPH.validate_transition(
+                    ExplorerStep.BLIND_CHECK, ExplorerStep.SELECT_DIRECTION
+                )
+                slot.state = ExplorerStep.SELECT_DIRECTION
+                wf.save_checkpoint()
+                self.wake_all()
+                return
+            if streak >= max_faults:
+                self._checker_fault_streaks.pop(eid, None)
+                if live_err_item.status == "pending_confirmation":
+                    pool.update(
+                        eid,
+                        status="exploring" if live_err_item.direction_committed else "selecting",
+                    )
+                slot.pending_check = None
+                slot.feedback = (
+                    f"Blind Checker failed {streak} consecutive times on #{eid} ({err}); "
+                    "returning branch so you can simplify/verify artifacts or retry submission."
+                )
+                nxt = (
+                    ExplorerStep.WORK
+                    if live_err_item.direction_committed
+                    else ExplorerStep.SELECT_DIRECTION
+                )
+                EXPLORER_STATE_GRAPH.validate_transition(ExplorerStep.BLIND_CHECK, nxt)
+                slot.state = nxt
+                wf.save_checkpoint()
+                wf.request_watchdog_review(
+                    f"blind_checker_turn_fault_exhausted(node=#{eid},streak={streak})",
+                    urgent=True,
+                )
+                logger.error(
+                    "Blind Checker turn fault exhausted on #{} after {} consecutive attempts; returning branch to {}: {}",
+                    eid,
+                    streak,
+                    nxt,
+                    err,
+                )
+                return
             slot.active_item_id, slot.pending_check = eid, pending
             slot.state = ExplorerStep.BLIND_CHECK
             wf.save_checkpoint()
             wf.request_watchdog_review(
-                f"blind_checker_turn_fault(node=#{eid},streak={streak})", urgent=True
+                f"blind_checker_turn_fault(node=#{eid},streak={streak}/{max_faults})",
+                urgent=True,
             )
             backoff_s = min(30.0, 2.0 * (2 ** min(streak - 1, 4)))
             logger.warning(
-                "Blind Checker turn fault on #{} (streak={}); isolating without crashing workflow and retrying in {:.0f}s: {}",
+                "Blind Checker turn fault on #{} (streak={}/{}); isolating without crashing workflow and retrying in {:.0f}s: {}",
                 eid,
                 streak,
+                max_faults,
                 backoff_s,
                 err,
             )
-            await asyncio.sleep(backoff_s)
+            if not wf.should_stop_execution():
+                await wf.wait_for_first_signal(
+                    asyncio.sleep(backoff_s),
+                    wf.stop_requested.wait(),
+                    wf.task.wait_for_stop(),
+                )
             return
 
         verdict = check.verdicts[0]
@@ -502,12 +654,26 @@ class ExplorerPoolDriver:
             if concise:
                 meta["name"] = concise[:72].rstrip(" ,;:-") if len(concise) > 72 else concise
 
-        if is_mature:
+        live_item: ExplorationItem | None = None
+        with suppress(FileNotFoundError):
+            live_item = pool.get(eid)
+        if live_item is None or live_item.status in SETTLED_EXPLORATION_STATUSES:
+            live_status = live_item.status if live_item is not None else "retired"
+            if live_item is not None:
+                if live_status == "retired":
+                    await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, live_item)
+                pool.update(eid, meta)
+                existing_stop = (live_item.branch_stop_reason or "").strip()
+                if existing_stop and existing_stop not in feedback:
+                    feedback = f"{existing_stop} | {feedback}".strip(" |")
+            is_mature, is_reference, is_ret, settled = False, False, False, True
+            raw_out = live_status
+        elif is_mature:
             pool.update(eid, {**meta, "status": "mature"})
             wf.checkpoint.baseline_settled = wf.checkpoint.baseline_settled or is_base
             await wf.handle_approved_candidate_closeout(
                 eid,
-                item,
+                live_item,
                 is_base=is_base,
                 stop_confirmation=check.stop_confirmation,
                 reason=verdict.reason,
@@ -515,26 +681,43 @@ class ExplorerPoolDriver:
         elif is_reference:
             pool.update(eid, {**meta, "status": "reference"})
         elif is_ret:
-            await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, item)
+            await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, live_item)
             meta["status"] = "retired"
             meta["branch_stop_reason"] = verdict.reason.strip()
             pool.update(eid, meta)
-            await asyncio.to_thread(
-                _reclaim.reclaim_retired_workspaces,
-                pool,
-                wf.workspaces_directory,
-                protected_parent_ids=wf.live_protected_workspace_ids(),
-                shared_cache=wf.shared_cache,
-            )
         else:
             revise_updates: dict[str, Any] = {
                 **meta,
-                "status": "exploring" if item.direction_committed else "selecting",
+                "status": "exploring" if live_item.direction_committed else "selecting",
             }
             pool.update(eid, revise_updates)
             slot.pending_check, slot.feedback = None, feedback
 
         if settled:
+            if verdict.falsified_landmark_labels:
+                from forersi.workflow_runtimes.exploration_pool.task_state import (
+                    mark_landmarks_falsified_by_checker,
+                )
+
+                marked = await asyncio.to_thread(
+                    mark_landmarks_falsified_by_checker,
+                    wf.session_directory,
+                    verdict.falsified_landmark_labels,
+                    node_id=eid,
+                )
+                if marked > 0:
+                    wf.request_report_refresh()
+            if verdict.recalibration_targets:
+                targets_str = ", ".join(
+                    f"#{t.strip().lstrip('#')}"
+                    for t in verdict.recalibration_targets
+                    if t.strip().lstrip("#")
+                )
+                if targets_str:
+                    wf.request_watchdog_review(
+                        reason=f"Checker #{eid} ({raw_out}) flagged recalibration targets: {targets_str}",
+                        urgent=True,
+                    )
             wf.notify_knowledge_curation_progress()
             slot.active_item_id, slot.pending_check, slot.experiment_return_step = None, None, None
             slot.feedback = (
@@ -575,13 +758,7 @@ class ExplorerPoolDriver:
         ]
         for item in pool.list():
             eid = item.exploration_id
-            if not eid or item.status not in (
-                "selecting",
-                "exploring",
-                "queued_for_experiment",
-                "experimenting",
-                "pending_confirmation",
-            ):
+            if not eid or item.status not in ACTIVE_EXPLORATION_STATUSES:
                 continue
             saved_pending = (
                 wf.checkpoint.pending_checks.get(eid)
@@ -632,6 +809,8 @@ class ExplorerPoolDriver:
                     if (eid == BASELINE_ID and wf.checkpoint.study_rounds == 0)
                     else ExplorerStep.SELECT_DIRECTION
                 )
+            elif item.status == "approved" and not item.direction_committed:
+                step = ExplorerStep.SELECT_DIRECTION
             else:
                 step = ExplorerStep.WORK
             free = [s for s in self.slots if s.active_item_id is None]
@@ -653,26 +832,39 @@ class ExplorerPoolDriver:
         self._trim_idle_slots(wf.authorized_explorer_slots())
 
     def snapshot_experiment_return_steps(self) -> dict[str, str]:
-        """Serialize active `AWAIT_EXPERIMENT` return steps for pause/resume continuity."""
+        """Serialize active and mid-turn `AWAIT_EXPERIMENT` return steps for pause/resume continuity."""
         out: dict[str, str] = {}
         for slot in self.slots:
             if (
                 slot.active_item_id is not None
-                and slot.state == ExplorerStep.AWAIT_EXPERIMENT
                 and slot.experiment_return_step is not None
+                and (
+                    slot.state == ExplorerStep.AWAIT_EXPERIMENT
+                    or (
+                        slot.agent is not None
+                        and slot.agent.step_next_state == ExplorerStep.AWAIT_EXPERIMENT
+                    )
+                )
             ):
                 out[slot.active_item_id] = str(slot.experiment_return_step)
         return out
 
     def snapshot_pending_checks(self) -> dict[str, PendingCheckCheckpoint]:
-        """Serialize active in-flight `BLIND_CHECK` submissions for pause/resume continuity."""
+        """Serialize active and mid-turn `BLIND_CHECK` submissions for pause/resume continuity."""
         out: dict[str, PendingCheckCheckpoint] = {}
         for slot in self.slots:
             pending = slot.pending_check
             if (
                 pending is None
                 or slot.active_item_id is None
-                or slot.state != ExplorerStep.BLIND_CHECK
+                or pending.exploration_id != slot.active_item_id
+                or (
+                    slot.state != ExplorerStep.BLIND_CHECK
+                    and not (
+                        slot.agent is not None
+                        and slot.agent.step_next_state == ExplorerStep.BLIND_CHECK
+                    )
+                )
             ):
                 continue
             out[pending.exploration_id] = PendingCheckCheckpoint(
@@ -761,9 +953,19 @@ class ExplorerPoolDriver:
         self._slot_tasks.clear()
 
     def wake_all(self) -> None:
-        """Wake waiting `ExplorerSlot` coroutines."""
-        prior, self._slot_wake = self._slot_wake, asyncio.Event()
-        prior.set()
+        """Wake waiting `ExplorerSlot` coroutines and direction-selection waiters safely across threads."""
+
+        def _do_wake() -> None:
+            prior, self._slot_wake = self._slot_wake, asyncio.Event()
+            prior.set()
+            self._direction_selection_epoch += 1
+            prior_dir, self._direction_selection_event = (
+                self._direction_selection_event,
+                asyncio.Event(),
+            )
+            prior_dir.set()
+
+        self._run_on_loop_threadsafe(_do_wake)
 
     async def build_slot_step_prompt(
         self, slot: ExplorerSlot, agent: ExplorerAgent, *, template: str
@@ -773,9 +975,6 @@ class ExplorerPoolDriver:
         if not wf.checkpoint.network_reachability:
             wf.checkpoint.network_reachability = await asyncio.to_thread(probe_network_reachability)
         items = pool.list()
-        lit, repos = await asyncio.to_thread(
-            _list_recent_cache_entries, wf.shared_cache.literature_dir, wf.shared_cache.repos_dir
-        )
         hdr = {
             "viewer_workgroup": agent.workgroup.workgroup_name,
             "viewer_member": agent.get_full_name(),
@@ -784,11 +983,10 @@ class ExplorerPoolDriver:
         reanchor_due, compaction_due = agent.reanchor_due, agent.compaction_reanchor_due
         agent.dispatched_step_turns += 1
         reanchor = [
-            wf.operator_intent_path,
-            *resolve_principle_paths(("eval", "oversight", "code_style", "ui_copy")),
+            *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
         if wf.reference_landmarks_path.is_file():
-            reanchor.insert(1, wf.reference_landmarks_path)
+            reanchor.insert(0, wf.reference_landmarks_path)
         active = next((i for i in items if i.exploration_id == slot.active_item_id), None)
         is_opening_baseline = (not wf.has_baseline_item()) or (
             slot.active_item_id == BASELINE_ID
@@ -804,8 +1002,6 @@ class ExplorerPoolDriver:
                 self.slots, items, viewer_slot_index=slot.slot_index
             ),
             "reference_directories": [str(r.directory.resolve()) for r in wf.reference_sessions],
-            "cached_literature_names": list(lit),
-            "cached_repo_names": list(repos),
             "time_budget_seconds": _ts.resolve_effective_time_budget(wf.session_directory),
             "is_greenfield": wf.is_greenfield_task(),
             "has_baseline": not is_opening_baseline,
@@ -1066,11 +1262,11 @@ class ExplorerPoolDriver:
             )
 
     def _pending_directions_count(self) -> int:
-        return len(self.workflow.checkpoint.requested_directions) + sum(
-            1
-            for s in self.slots
-            if not self.slot_has_committed_direction(s) and bool(s.suggested_direction)
-        )
+        pending = set(self.workflow.checkpoint.requested_directions)
+        for s in self.slots:
+            if not self.slot_has_committed_direction(s) and s.suggested_direction:
+                pending.add(s.suggested_direction)
+        return len(pending)
 
     def _return_direction(self, slot: ExplorerSlot) -> bool:
         if not (direction := slot.suggested_direction):
@@ -1234,23 +1430,3 @@ class ExplorerPoolDriver:
                     default_model=cfg.model,
                 )
             return True
-
-
-def _list_recent_cache_entries(
-    lit_dir: Path | None, repos_dir: Path | None, *, limit: int = 10
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """List `SharedCache` literature and repos sorted by newest modification time first."""
-
-    def _recent(d: Path | None, *, dirs_only: bool) -> tuple[str, ...]:
-        if not d or not d.is_dir():
-            return ()
-        ranked: list[tuple[float, str]] = []
-        with suppress(OSError):
-            for e in d.iterdir():
-                if not e.name.startswith(".") and (not dirs_only or e.is_dir()):
-                    with suppress(OSError):
-                        ranked.append((e.stat().st_mtime, e.name))
-        ranked.sort(key=lambda pair: (-pair[0], pair[1]))
-        return tuple(name for _, name in ranked[:limit])
-
-    return _recent(lit_dir, dirs_only=False), _recent(repos_dir, dirs_only=True)

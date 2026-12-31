@@ -12,10 +12,12 @@ import os
 import re
 import subprocess
 import sys
+import sysconfig
 from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import suppress
 from functools import cache
-from importlib.metadata import distribution
+from importlib.metadata import PackageNotFoundError, distribution
 from itertools import count
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
@@ -129,9 +131,9 @@ class _TerminalRpcConnection:
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        self.writer.write(payload.encode("utf-8") + b"\n")
+        self.writer.write(payload.encode("utf-8", errors="replace") + b"\n")
         await self.writer.drain()
-        raw_line = await read_stream_line(self.reader)
+        raw_line = await read_stream_line(self.reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
         if not raw_line:
             raise ConnectionResetError("Terminal control socket closed before replying.")
         parsed = json.loads(raw_line)
@@ -286,7 +288,7 @@ async def submit_terminal_agent_prompt(
             {"id": "r0", "method": "agent.prompt", "params": params},
             ensure_ascii=False,
             separators=(",", ":"),
-        ).encode("utf-8")
+        ).encode("utf-8", errors="replace")
     )
     if payload_bytes >= MAX_RPC_REQUEST_BYTES:
         raise ValueError(
@@ -407,7 +409,7 @@ async def subscribe_terminal_events(
             {"subscriptions": [dict(entry) for entry in subscriptions]},
         )
         while True:
-            raw_line = await read_stream_line(reader)
+            raw_line = await read_stream_line(reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
             if not raw_line:
                 break
             parsed = json.loads(raw_line)
@@ -529,7 +531,7 @@ async def run_terminal(
         await _close_terminal_rpc_session(arguments[-1])
 
     command = terminal_command(arguments, session)
-    stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    stdin_bytes = stdin_text.encode("utf-8", errors="replace") if stdin_text is not None else None
     stdin_stream = (
         asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL
     )
@@ -548,12 +550,18 @@ async def run_terminal(
     except (Exception, asyncio.CancelledError):
         # Control subcommands never own interactive TTY state; kill and drain pipes before propagating.
         if process.returncode is None:
-            process.kill()
-        await process.communicate()
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
+        try:
+            await asyncio.wait_for(process.communicate(), timeout=2.5)
+        except (TimeoutError, OSError):
+            with suppress(TimeoutError, OSError):
+                await asyncio.wait_for(process.wait(), timeout=0.5)
         raise
     finally:
         if process.returncode is None:
-            process.kill()
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
 
     result = subprocess.CompletedProcess(
         command,
@@ -688,11 +696,28 @@ def terminal_executable() -> Path:
     Also used as the `libexec/forersi/` fallback root by `stage_runtime_asset()` and
     `AgentRuntime.tool_stdio_server()` for packaged companion scripts.
     """
-    package = distribution("forersi")
-    for record in package.files or ():
-        if record.parts[-3:] == ("libexec", "forersi", Config.TERMINAL_EXECUTABLE_NAME):
-            installed = Path(str(package.locate_file(record)))
-            return installed.parent.resolve() / installed.name
+    with suppress(PackageNotFoundError, OSError):
+        package = distribution("forersi")
+        for record in package.files or ():
+            if record.parts[-3:] == ("libexec", "forersi", Config.TERMINAL_EXECUTABLE_NAME):
+                located = Path(str(package.locate_file(record)))
+                installed = located.parent.resolve() / located.name
+                if installed.is_file():
+                    return installed
+
+    data_prefixes: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
+    if data_path := sysconfig.get_path("data"):
+        data_prefixes.append(Path(data_path))
+    seen_prefixes: set[Path] = set()
+    for prefix in data_prefixes:
+        resolved_prefix = prefix.resolve()
+        if resolved_prefix in seen_prefixes:
+            continue
+        seen_prefixes.add(resolved_prefix)
+        candidate = resolved_prefix / "libexec" / "forersi" / Config.TERMINAL_EXECUTABLE_NAME
+        if candidate.is_file():
+            return candidate.parent.resolve() / candidate.name
+
     raise FileNotFoundError(
         "The ForeRSI installation does not include its terminal executable. Reinstall ForeRSI."
     )

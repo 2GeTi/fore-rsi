@@ -71,6 +71,7 @@ CODEX_ROLLOUT_UUID_RE = re.compile(
 )
 CODEX_ROLLOUT_INDEX_LOCK = threading.Lock()
 MAX_CACHED_CODEX_DIR_INDEXES = 128
+_INITIALIZED_CODEX_THREAD_INDEXES_LOCK = threading.Lock()
 INITIALIZED_CODEX_THREAD_INDEXES: set[Path] = set()
 
 type DirStatEntry = tuple[Path, int, int, int]
@@ -349,9 +350,7 @@ def _purge_codex_native_sqlite_threads(
             except OSError:
                 continue
             try:
-                with closing(
-                    sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
-                ) as conn:
+                with closing(sqlite3.connect(db_path, timeout=5.0, isolation_level=None)) as conn:
                     conn.execute("PRAGMA busy_timeout = 5000")
                     conn.execute("PRAGMA foreign_keys = ON")
                     with closing(
@@ -1187,10 +1186,11 @@ def resolve_recorded_codex_home(codex_home: str, sqlite_home: str | None = None)
 def open_thread_index(*, write: bool = False) -> Generator[sqlite3.Connection]:
     """Open a WAL-backed SQLite connection on Codex thread tables inside `sessions.sqlite3`."""
     resolved_index = session_index_path().resolve()
-    needs_init = (
-        resolved_index not in INITIALIZED_CODEX_THREAD_INDEXES or not resolved_index.is_file()
-    )
-    with open_session_index(write=write) as index:
+    with _INITIALIZED_CODEX_THREAD_INDEXES_LOCK:
+        needs_init = (
+            resolved_index not in INITIALIZED_CODEX_THREAD_INDEXES or not resolved_index.is_file()
+        )
+    with open_session_index(write=False) as index:
         if needs_init:
             with immediate_sqlite_transaction(index):
                 with closing(
@@ -1226,8 +1226,13 @@ def open_thread_index(*, write: bool = False) -> Generator[sqlite3.Connection]:
                             f"Codex thread table {table!r} in ForeRSI's session index uses an "
                             "incompatible schema; remove the outdated index database and retry."
                         )
-            INITIALIZED_CODEX_THREAD_INDEXES.add(resolved_index)
-        yield index
+            with _INITIALIZED_CODEX_THREAD_INDEXES_LOCK:
+                INITIALIZED_CODEX_THREAD_INDEXES.add(resolved_index)
+        if write:
+            with immediate_sqlite_transaction(index):
+                yield index
+        else:
+            yield index
 
 
 def find_mirrored_codex_rollouts(

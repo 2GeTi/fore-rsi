@@ -13,12 +13,13 @@ Work on node `#{{ exploration_item.exploration_id }}` ({{ exploration_item.name 
 {% endif %}{% if feedback is defined and feedback %}- Feedback from Checker / Experimenter / Watchdog: {{ feedback }}
 {% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores vs `#0` and landmarks: {{ comparison_catalog | human_catalog }}.
 {% endif %}{% if exploration_item.target_metrics %}- Declared target metrics: {{ exploration_item.target_metrics | human_metrics }}.
-{% endif %}{% if exploration_item.experiment_result or experiment_results %}
+{% endif %}{% if exploration_item.experiment_result or exploration_item.experiment_summary or experiment_results %}
 Latest objective evaluation evidence (inspect raw `{{ artifacts_directory }}` firsthand):
 {% if exploration_item.experiment_summary %}- Experimenter note: {{ exploration_item.experiment_summary }}
 {% endif %}{% if exploration_item.measurements %}- Recorded measurements: {{ exploration_item.measurements | human_metrics }}.
-{% endif %}{% if experiment_results %}- Submitted label runs: {% for rec in experiment_results %}`{{ rec.label }}` ({{ rec.summary or 'ok' }}){% if not loop.last %}, {% endif %}{% endfor %}.
-{% endif %}{% endif %}
+{% endif %}{% if experiment_results %}- Submitted label runs:
+{% for rec in experiment_results %}{% set failed_checks = rec.checks.items() | rejectattr(1) | map(attribute=0) | list %}  - `{{ rec.label }}{% if rec.early_stopped %} | early_stopped{% endif %}`: {{ rec.summary or ('early_stopped' if rec.early_stopped else ('checks failed' if failed_checks else 'ok')) }}{% if failed_checks %}; failed checks: {{ failed_checks | join(', ') }}{% endif %}{% if rec.artifacts %}; artifacts: {% for ap in rec.artifacts %}`{{ ap }}`{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}
+{% endfor %}{% endif %}{% endif %}
 {% if exploration_item.exploration_id == "0" %}
 {% if is_greenfield | default(false) %}- Greenfield `#0`: write the smallest clean runnable baseline inside `{{ exploration_item.code_workspace_path }}`, verify it runs cleanly, queue it via `submit_experiment`{% if has_experimenter | default(true) %} to `Experimenter`{% endif %}, and once measured submit `#0` via `submit_for_check(exploration_id="0", ...)`.
 {% else %}- Brownfield `#0`: keep the baseline checkout unmodified inside `{{ exploration_item.code_workspace_path }}`, queue canonical `#0` evaluation via `submit_experiment`, inspect raw `artifacts/`, and submit `#0` via `submit_for_check(exploration_id="0", ...)`.

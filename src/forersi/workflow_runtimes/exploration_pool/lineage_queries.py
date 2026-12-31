@@ -341,10 +341,14 @@ def build_comparison_catalog(
         best_obs: Observation | None = None
         best_oriented: float | None = None
         for obs in observations:
+            item_status = status_by_id.get(obs.exploration_id)
+            is_settled_or_baseline = item_status in ("mature", "reference") or (
+                obs.exploration_id == BASELINE_ID and item_status not in ("retired", "rejected")
+            )
             if (
                 obs.measurement.status != "valid"
                 or obs.measurement.value is None
-                or status_by_id.get(obs.exploration_id) in ("retired", "rejected")
+                or not is_settled_or_baseline
             ):
                 continue
             val = obs.measurement.value

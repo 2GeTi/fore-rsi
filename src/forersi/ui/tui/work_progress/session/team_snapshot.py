@@ -106,7 +106,6 @@ _SUBPHASE_KEYS: dict[_i18n.LiveItemSubphase, str] = {
 }
 _COMPACT_FAM = {
     "Gemini": "Gem",
-    "Gemini Flash": "Flash",
     "Claude": "Cla",
     "Claude Sonnet": "Son",
     "Claude Opus": "Opu",

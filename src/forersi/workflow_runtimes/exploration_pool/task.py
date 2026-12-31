@@ -74,6 +74,8 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
+MAX_ACTIVE_CLOCK_WINDOWS = 512
+_ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS = 1.0
 
 __all__ = [
     "DEFAULT_IMPASSE_RESTUDY_STREAK",
@@ -383,7 +385,7 @@ class ReferenceBenchmark(BaseModel):
     )
     source_ref: str = Field(
         default="",
-        description="Optional primary source path, cloned repo directory (e.g. 'cache/repos/...'), or citation.",
+        description="Optional primary source path, cloned repo directory (e.g. 'research/repos/...'), or citation.",
     )
     reproducible_in_env: bool | None = Field(
         default=None,
@@ -966,13 +968,14 @@ class Task:
                 else max(0.0, now_wall - max(0.0, now_elapsed - win_start))
             )
             if now_elapsed > win_start:
-                self.active_windows.append(
+                self.active_windows = _append_active_clock_window(
+                    self.active_windows,
                     ActiveClockWindow(
                         start_elapsed=round(win_start, 3),
                         end_elapsed=round(now_elapsed, 3),
                         wall_start=round(wall_start, 3),
                         wall_end=round(max(wall_start, now_wall), 3),
-                    )
+                    ),
                 )
             self.base_elapsed_seconds = now_elapsed
             self.active_since = None
@@ -992,13 +995,14 @@ class Task:
             and self.active_window_wall_start is not None
         ):
             now_wall = round(max(self.active_window_wall_start, time()), 3)
-            windows_out.append(
+            windows_out = _append_active_clock_window(
+                windows_out,
                 ActiveClockWindow(
                     start_elapsed=round(self.active_window_start_elapsed, 3),
                     end_elapsed=max(round(self.active_window_start_elapsed, 3), now_elapsed),
                     wall_start=round(self.active_window_wall_start, 3),
                     wall_end=now_wall,
-                )
+                ),
             )
         payload: dict[str, object] = {"elapsed_seconds": now_elapsed}
         if windows_out:
@@ -1512,8 +1516,67 @@ def load_persisted_task_submission(path: Path) -> TaskSubmission:
     return TaskSubmission.model_validate_json(raw_text)
 
 
+def _merge_adjacent_clock_windows(
+    left: ActiveClockWindow,
+    right: ActiveClockWindow,
+) -> ActiveClockWindow:
+    """Merge two consecutive `ActiveClockWindow` entries preserving outer elapsed and wall bounds."""
+    return ActiveClockWindow(
+        start_elapsed=min(left.start_elapsed, right.start_elapsed),
+        end_elapsed=max(left.end_elapsed, right.end_elapsed),
+        wall_start=min(left.wall_start, right.wall_start),
+        wall_end=max(left.wall_end, right.wall_end),
+    )
+
+
+def _window_wall_active_drift(window: ActiveClockWindow) -> float:
+    """Return total accumulated wall-vs-active pause gap inside `window`."""
+    return abs((window.wall_end - window.wall_start) - (window.end_elapsed - window.start_elapsed))
+
+
+def _compact_active_clock_windows(
+    windows: Sequence[ActiveClockWindow],
+    *,
+    max_windows: int = MAX_ACTIVE_CLOCK_WINDOWS,
+) -> list[ActiveClockWindow]:
+    """Coalesce contiguous zero/sub-second-gap windows and bound length while preserving major pause gaps."""
+    compacted: list[ActiveClockWindow] = []
+    for win in windows:
+        if compacted:
+            prev = compacted[-1]
+            if win.start_elapsed >= prev.end_elapsed - 0.002:
+                candidate = _merge_adjacent_clock_windows(prev, win)
+                if _window_wall_active_drift(candidate) <= _ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS:
+                    compacted[-1] = candidate
+                    continue
+        compacted.append(win)
+    while len(compacted) > max_windows:
+        best_idx = 0
+        best_drift = float("inf")
+        for idx in range(len(compacted) - 1):
+            merged = _merge_adjacent_clock_windows(compacted[idx], compacted[idx + 1])
+            drift = _window_wall_active_drift(merged)
+            if drift < best_drift:
+                best_drift = drift
+                best_idx = idx
+                if drift <= 0.001:
+                    break
+        compacted[best_idx : best_idx + 2] = [
+            _merge_adjacent_clock_windows(compacted[best_idx], compacted[best_idx + 1])
+        ]
+    return compacted
+
+
+def _append_active_clock_window(
+    windows: Sequence[ActiveClockWindow],
+    new_window: ActiveClockWindow,
+) -> list[ActiveClockWindow]:
+    """Append `new_window`, coalescing contiguous sub-second spans and enforcing `MAX_ACTIVE_CLOCK_WINDOWS`."""
+    return _compact_active_clock_windows([*windows, new_window])
+
+
 def parse_active_clock_windows(raw: object) -> list[ActiveClockWindow]:
-    """Parse persisted `active_windows` from `elapsed.json`, ignoring malformed rows."""
+    """Parse persisted `active_windows` from `elapsed.json`, coalescing contiguous runs and ignoring malformed rows."""
     if not isinstance(raw, list):
         return []
     windows: list[ActiveClockWindow] = []
@@ -1540,7 +1603,7 @@ def parse_active_clock_windows(raw: object) -> list[ActiveClockWindow]:
                     wall_end=float(we),
                 )
             )
-    return windows
+    return _compact_active_clock_windows(windows)
 
 
 def read_task_active_windows(

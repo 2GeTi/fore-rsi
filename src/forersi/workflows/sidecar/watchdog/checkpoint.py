@@ -25,7 +25,7 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import SessionSnapsho
 
 WATCHDOGS_WORKGROUP_NAME = "watchdogs"
 WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
-DEFAULT_PATROL_INTERVAL_SECONDS = 300
+DEFAULT_PATROL_INTERVAL_SECONDS = 1800
 MIN_PATROL_INTERVAL_SECONDS = 60
 MAX_PATROL_INTERVAL_SECONDS = 1800
 MAX_BACKOFF_PATROL_INTERVAL_SECONDS = 3600
@@ -64,17 +64,17 @@ def compute_adaptive_patrol_interval_seconds(
     consecutive_clean_patrols: int,
 ) -> int:
     """Apply smooth bounded backoff to `base_interval_seconds` across consecutive clean patrols."""
-    base = max(
-        MIN_PATROL_INTERVAL_SECONDS,
-        min(MAX_PATROL_INTERVAL_SECONDS, int(base_interval_seconds)),
-    )
+    base = max(MIN_PATROL_INTERVAL_SECONDS, int(base_interval_seconds))
     streak = max(0, int(consecutive_clean_patrols))
     if streak == 0:
         return base
     multiplier = min(3.0, 1.0 + 0.5 * streak)
-    ceiling = min(
-        float(MAX_BACKOFF_PATROL_INTERVAL_SECONDS),
-        max(base * 3.0, float(MAX_PATROL_INTERVAL_SECONDS)),
+    ceiling = max(
+        float(base),
+        min(
+            float(MAX_BACKOFF_PATROL_INTERVAL_SECONDS),
+            max(base * 3.0, float(MAX_PATROL_INTERVAL_SECONDS)),
+        ),
     )
     return max(
         MIN_PATROL_INTERVAL_SECONDS,
@@ -174,6 +174,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     opening_reality_check_done: bool = False
     next_check_after_seconds: int = DEFAULT_PATROL_INTERVAL_SECONDS
     next_check_at_epoch: float | None = None
+    fault_backoff_until_epoch: float | None = None
     consecutive_clean_patrols: int = 0
     last_activity_settled_count: int | None = None
     last_activity_submitted_count: int | None = None
@@ -224,6 +225,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         self.observed_node_ids.clear()
         self.pending_interventions.clear()
         self.pending_wake_reasons.clear()
+        self.fault_backoff_until_epoch = None
         self.consecutive_clean_patrols = 0
         self.last_activity_settled_count = None
         self.last_activity_submitted_count = None

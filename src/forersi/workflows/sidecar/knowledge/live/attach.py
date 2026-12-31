@@ -116,9 +116,10 @@ class AttachedKnowledgeLiveSidecar:
         if not cleaned:
             return False
         sub_wf = self.subworkflow
+        note_reason = "watchdog_guidance" if sender.startswith("watchdogs/") else "team_message"
         if sub_wf is not None and not sub_wf.shutting_down:
             await sub_wf.wake_lead_member(
-                "watchdog_guidance",
+                note_reason,
                 cleaned,
                 steer=urgent,
                 sender=sender,
@@ -143,7 +144,8 @@ class AttachedKnowledgeLiveSidecar:
         queued = list(self._pending_watchdog_notes)
         self._pending_watchdog_notes.clear()
         for msg, urgent, sender in queued:
-            await sub_wf.wake_lead_member("watchdog_guidance", msg, steer=urgent, sender=sender)
+            note_reason = "watchdog_guidance" if sender.startswith("watchdogs/") else "team_message"
+            await sub_wf.wake_lead_member(note_reason, msg, steer=urgent, sender=sender)
 
     def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
         return (
@@ -184,13 +186,17 @@ class AttachedKnowledgeLiveSidecar:
                 and self.subworkflow is not None
                 and self.subworkflow.checkpoint.last_turn_epoch > 0.0
             ):
-                elapsed = time.time() - self.subworkflow.checkpoint.last_turn_epoch
-                wait_timeout = max(1.0, self._periodic_wait_interval_seconds - elapsed)
+                elapsed = max(0.0, time.time() - self.subworkflow.checkpoint.last_turn_epoch)
+                wait_timeout = min(
+                    self._periodic_wait_interval_seconds,
+                    max(1.0, self._periodic_wait_interval_seconds - elapsed),
+                )
 
             waiter = self.parent.wait_for_first_signal(
                 self.wake_event.wait(),
                 self.parent.stop_requested.wait(),
                 self.parent.task.wait_for_stop(),
+                self._closing_event.wait(),
             )
             if wait_timeout is not None:
                 with suppress(TimeoutError):
@@ -211,10 +217,16 @@ class AttachedKnowledgeLiveSidecar:
                 raise
             except Exception:
                 consecutive_errors += 1
-                backoff = min(300.0, 15.0 * (2 ** (consecutive_errors - 1)))
+                backoff = (
+                    600.0
+                    if consecutive_errors > 5
+                    else min(300.0, 15.0 * (2 ** (consecutive_errors - 1)))
+                )
                 logger.opt(exception=True).warning(
-                    "Background `sidecar-knowledge-live` pass failed on {} (cooling down {:.0f}s)",
+                    "Background `sidecar-knowledge-live` pass failed on {} "
+                    "(streak={}, cooling down {:.0f}s)",
                     self.parent.session_directory,
+                    consecutive_errors,
                     backoff,
                 )
                 if self._is_stopping():
@@ -224,9 +236,14 @@ class AttachedKnowledgeLiveSidecar:
                         self.parent.wait_for_first_signal(
                             self.parent.stop_requested.wait(),
                             self.parent.task.wait_for_stop(),
+                            self._closing_event.wait(),
                         ),
                         timeout=backoff,
                     )
+                if not self._is_stopping():
+                    if explicit:
+                        self.flush_event.set()
+                    self.wake_event.set()
 
     def _parent_blocked_by_budget_quota_or_stop(self) -> bool:
         if (
@@ -393,6 +410,7 @@ class AttachedKnowledgeLiveSidecar:
                 kb_interval=kb_interval,
                 require_interval_for_positive_when_unbounded=True,
                 allow_proactive_scouting=eff_proactive,
+                seen_disproved_node_ids=sub_wf.checkpoint.seen_disproved_node_ids,
             )
             has_new_settled = wake_eval.settled_delta > 0
             msg_debounce = (
@@ -461,6 +479,7 @@ class AttachedKnowledgeLiveSidecar:
                 is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
                 network_reachability=net_state,
                 baseline_settled=baseline_settled,
+                disproved_node_ids=wake_eval.pending_disproved_node_ids,
             )
             # Re-wake immediately on urgent Watchdog/Coordinator steers, or arm debounce for routine chat.
             post_msg_ready, post_msg_wait = sub_wf.classify_pending_live_messages(

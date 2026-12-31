@@ -16,7 +16,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Thread
 from time import monotonic
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, cast
 
 import psutil
 from loguru import logger
@@ -44,7 +44,7 @@ from forersi.sessions.manager import (
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
-from forersi.utils.process import process_create_time
+from forersi.utils.process import process_create_time, terminate_local_pid_tree_sync
 from forersi.utils.terminal import (
     run_terminal,
     terminal_attached_clients,
@@ -400,6 +400,21 @@ async def mount_saved_member_panes(
     )
 
 
+def _open_private_binary_log(path: Path, *, append: bool) -> IO[bytes]:
+    """Open a binary host log file with `0o600` permissions on POSIX."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    flags |= int(getattr(os, "O_BINARY", 0))
+    fd = os.open(path, flags, 0o600)
+    try:
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(path, 0o600)
+        return os.fdopen(fd, "ab" if append else "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 async def start_interactive_host(
     config: Config,
     record: Path,
@@ -419,7 +434,7 @@ async def start_interactive_host(
         extra={HOST_CONFIG_ENV_VAR: _serialize_host_config(config)}
     )
     sanitized_args = strip_pause_after_cost_args(arguments)
-    with boot_log_path.open("wb") as boot_diagnostics:
+    with _open_private_binary_log(boot_log_path, append=False) as boot_diagnostics:
         host = subprocess.Popen(
             [sys.executable, "-P", "-m", __name__, mode, workspace_id, *sanitized_args],
             stdin=subprocess.DEVNULL,
@@ -482,15 +497,8 @@ async def start_interactive_host(
 
     async def terminate_unstarted_host() -> None:
         if host.poll() is None:
-            with suppress(OSError):
-                host.terminate()
-            try:
-                await asyncio.wait_for(asyncio.to_thread(host.wait), timeout=2.0)
-            except TimeoutError:
-                with suppress(OSError):
-                    host.kill()
-                await asyncio.to_thread(host.wait)
-        else:
+            await asyncio.to_thread(terminate_local_pid_tree_sync, host.pid, grace_seconds=2.0)
+        with suppress(OSError):
             await asyncio.to_thread(host.wait)
 
     published = timed_out = False
@@ -513,7 +521,7 @@ async def start_interactive_host(
     if timed_out or not published or (status is not None and status != 0):
         with suppress(OSError):
             if boot_log_path.is_file() and (boot_bytes := boot_log_path.read_bytes()):
-                with log_path.open("ab") as log_stream:
+                with _open_private_binary_log(log_path, append=True) as log_stream:
                     log_stream.write(boot_bytes)
             boot_log_path.unlink(missing_ok=True)
         if timed_out:

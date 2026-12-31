@@ -117,20 +117,28 @@ class ToolMcpHost:
         """Mount `server` on a capability URL, optionally write `address_file`, and return the URL.
 
         Called by `AgentRuntime.start()` before launching the member's CLI pane. Serialized by
-        `self.host_lock`; idempotent if `server` is already published.
+        `self.host_lock`; idempotent if `server` is already published and healthy. If `server` is
+        mid-`unpublish()`, waits for the dying endpoint to finish closing before publishing fresh.
         """
-        async with self.host_lock:
-            if self.task_group is None:
-                raise RuntimeError("The workflow's MCP host is not running.")
-            if server in self.tool_endpoints:
-                return self.tool_endpoints[server].url
-            if self.server_origin is None:
-                self.server_origin = await self.task_group.start(
-                    create_local_mcp_server(self.mcp_router).listen
-                )
-            return await self.task_group.start(
-                self.serve_tools, server, self.server_origin, address_file
-            )
+        while True:
+            dying_endpoint: ToolServerEndpoint | None = None
+            async with self.host_lock:
+                if self.task_group is None:
+                    raise RuntimeError("The workflow's MCP host is not running.")
+                existing = self.tool_endpoints.get(server)
+                if existing is not None:
+                    if not existing.stop_event.is_set():
+                        return existing.url
+                    dying_endpoint = existing
+                else:
+                    if self.server_origin is None:
+                        self.server_origin = await self.task_group.start(
+                            create_local_mcp_server(self.mcp_router).listen
+                        )
+                    return await self.task_group.start(
+                        self.serve_tools, server, self.server_origin, address_file
+                    )
+            await dying_endpoint.closed_event.wait()
 
     async def unpublish(self, server: MCPServer) -> None:
         """Unmount `server`'s route and wait for its MCP session manager to close cleanly.
@@ -422,6 +430,7 @@ def create_local_mcp_server(router: Router) -> LoopbackListener:
         ws="none",
         access_log=False,
         log_config=None,
+        timeout_graceful_shutdown=3,
     )
     server_cls = local_mcp_server_class()
     return server_cls(config)

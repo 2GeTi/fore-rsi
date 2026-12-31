@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -130,6 +131,8 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
         revision := workflow.task.current_task
     ):
         maintainer = await workflow.ensure_lead_member(workspace_id)
+        if maintainer.active_candidate_id != workflow.checkpoint.active_candidate_id:
+            maintainer.active_candidate_id = workflow.checkpoint.active_candidate_id
         if queued := tuple(workflow.checkpoint.pending_wake_reasons):
             wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
             workflow.checkpoint.pending_wake_reasons.clear()
@@ -168,7 +171,6 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 ),
                 retry_prompt=f"Call `{MaintenanceTurnDecision.tool_name}` directly now.",
             )
-            transient_failures = 0
             workflow.checkpoint.review_number += 1
             workflow.save_checkpoint()
             workflow.request_report_refresh()
@@ -179,6 +181,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 workspace_id=workspace_id,
                 maintainer=maintainer,
             )
+            transient_failures = 0
             completed_turn = True
         except AgentKickedTurnError:
             workflow.save_checkpoint()
@@ -189,7 +192,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
             if transient_failures >= workflow.config.max_attempts:
                 raise
             logger.warning(
-                "Maintainer transient error ({}/{}): {}",
+                "Maintenance cycle transient error ({}/{}): {}",
                 transient_failures,
                 workflow.config.max_attempts,
                 err,
@@ -348,10 +351,14 @@ async def execute_maintenance_decision(
                 )
     except BaseException:
         if decision.action == "promote_candidate":
-            workflow.exploration_pool.update(
-                target_cid,
-                status=prior_status if prior_status != "pending_confirmation" else "exploring",
-            )
+            with suppress(FileNotFoundError):
+                if workflow.exploration_pool.get(target_cid).status == "pending_confirmation":
+                    workflow.exploration_pool.update(
+                        target_cid,
+                        status=prior_status
+                        if prior_status != "pending_confirmation"
+                        else "exploring",
+                    )
         raise
     finally:
         workflow.checkpoint.blind_check_candidate_id, workflow.checkpoint.current_stage = (
@@ -362,6 +369,19 @@ async def execute_maintenance_decision(
         if maintainer is not None:
             maintainer.awaiting_blind_check, maintainer.blind_check_candidate_id = False, None
         workflow.publish_agent_states()
+
+    current_cand: ExplorationItem | None = None
+    with suppress(FileNotFoundError):
+        current_cand = workflow.exploration_pool.get(target_cid)
+    if current_cand is None or current_cand.status == "retired":
+        if workflow.checkpoint.active_candidate_id == target_cid:
+            workflow.checkpoint.active_candidate_id = None
+        if maintainer is not None and maintainer.active_candidate_id == target_cid:
+            maintainer.active_candidate_id = None
+        workflow.checkpoint.pending_feedback = (
+            f"Candidate #{target_cid} was retired during blind review; start a fresh candidate."
+        )
+        return False, ("candidate_retired_continue",)
 
     if not verdict.approved:
         if decision.action == "promote_candidate":

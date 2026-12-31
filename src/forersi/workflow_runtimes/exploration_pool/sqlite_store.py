@@ -653,6 +653,8 @@ def sync_record_file(
         before_text = ""
 
     parsed_before = parse_exploration_record(before_text, before_item)
+    if not parsed_before.is_structured and after_item != before_item:
+        parsed_before = parse_exploration_record(before_text, after_item)
     new_supplement = _normalize_supplemental_entry(after_item, extra_entry)
     if parsed_before.is_structured:
         parts: list[str] = []

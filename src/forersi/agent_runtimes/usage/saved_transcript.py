@@ -45,12 +45,11 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.agent_runtimes.usage.transcript_heritage import (
     TranscriptTurnRecord,
-    extract_human_dialogue_heritage,
-    extract_settled_step_heritage,
     inspect_transcript_principle_reads,
     is_synthetic_api_error_record,
     parse_transcript_turn_records,
     resolve_logical_seat_identity,
+    strip_codex_synthetic_user_boilerplate,
 )
 from forersi.agent_runtimes.usage.turn_attribution import (
     TurnAttributionIndex,
@@ -89,8 +88,6 @@ __all__ = [
     "count_member_tool_calls",
     "discover_saved_members",
     "encode_dormant_fold_marker",
-    "extract_human_dialogue_heritage",
-    "extract_settled_step_heritage",
     "format_cached_transcript_segment",
     "format_dormant_member_header",
     "format_dormant_member_transcript",
@@ -1688,6 +1685,14 @@ def format_jsonl_messages(
                         tool_outputs_by_id[call_id] = clip_fold_tool_output(raw_out_str)
                     continue
                 msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
+                if (msg.get("role") or rec_type) == "toolResult":
+                    tool_call_id = str(
+                        msg.get("toolCallId") or msg.get("tool_use_id") or ""
+                    ).strip()
+                    out_txt = extract_plain_tool_output(msg.get("content"))
+                    if tool_call_id and out_txt:
+                        tool_outputs_by_id[tool_call_id] = clip_fold_tool_output(out_txt)
+                    continue
                 content_list = msg.get("content")
                 if isinstance(content_list, list):
                     kept_blocks: list[object] = []
@@ -1725,6 +1730,8 @@ def format_jsonl_messages(
                 ptype = payload.get("type")
                 if ptype == "message":
                     role = payload.get("role")
+                    if role not in ("user", "assistant", "agent"):
+                        continue
                     is_assistant = role in ("assistant", "agent")
                     text = extract_content_text(
                         payload.get("content"),
@@ -1732,6 +1739,8 @@ def format_jsonl_messages(
                         make_fold=next_fold,
                         render_prose_math=is_assistant,
                     )
+                    if role == "user":
+                        text = strip_codex_synthetic_user_boilerplate(text)
                     if not text:
                         continue
                     if role == "user":
@@ -1794,9 +1803,9 @@ def format_jsonl_messages(
 
             msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
             role = msg.get("role") or entry.get("type")
-            raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
-            if role == "toolResult" and isinstance(msg.get("toolCallId"), str):
+            if role not in ("user", "assistant", "agent"):
                 continue
+            raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
             is_assistant = role in ("assistant", "agent")
             text = extract_content_text(
                 raw_content,
@@ -2115,20 +2124,44 @@ def _iter_line_tool_calls(lines: Sequence[str]) -> Iterator[tuple[str, object]]:
             entry.get("name"), str
         ):
             yield entry["name"], entry.get("arguments") or entry.get("input")
+        if entry.get("type") == "PLANNER_RESPONSE":
+            for tc in entry.get("tool_calls") or entry.get("toolCalls") or ():
+                if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+                    yield (
+                        tc["name"],
+                        tc.get("arguments") or tc.get("argumentsJson") or tc.get("args"),
+                    )
         for key in ("toolCall", "tool_info", "payload"):
             obj = entry.get(key)
             if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                if key == "payload":
+                    payload_type = obj.get("type")
+                    if payload_type is not None and payload_type not in (
+                        "function_call",
+                        "custom_tool_call",
+                        "tool_call",
+                    ):
+                        continue
                 yield (
                     obj["name"],
                     obj.get("parameters") or obj.get("arguments") or obj.get("input"),
                 )
+        planner = entry.get("plannerResponse") or entry.get("planner_response")
+        if isinstance(planner, dict):
+            for tc in planner.get("toolCalls") or planner.get("tool_calls") or ():
+                if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+                    yield (
+                        tc["name"],
+                        tc.get("arguments") or tc.get("argumentsJson") or tc.get("args"),
+                    )
         msg = entry.get("message")
         blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
         if isinstance(blocks, list):
             for blk in blocks:
                 if (
                     isinstance(blk, dict)
-                    and blk.get("type") in {"tool_use", "toolCall", "function_call"}
+                    and blk.get("type")
+                    in {"tool_use", "server_tool_use", "toolCall", "function_call"}
                     and isinstance(blk.get("name"), str)
                 ):
                     yield blk["name"], blk.get("input") or blk.get("arguments")
@@ -2151,7 +2184,8 @@ def _count_tool_calls_in_text(text: str) -> tuple[int, int]:
     non_mcp = 0
     for name, _ in _iter_line_tool_calls(text.splitlines()):
         total += 1
-        if not name.lower().startswith(("mcp__", "forersi")):
+        lowered = name.lower()
+        if lowered != "call_mcp_tool" and not lowered.startswith(("mcp__", "mcp_frsi_", "forersi")):
             non_mcp += 1
     return total, non_mcp
 

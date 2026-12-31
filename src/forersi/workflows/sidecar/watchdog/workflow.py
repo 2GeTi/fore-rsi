@@ -95,6 +95,11 @@ class SidecarWatchdogWorkflow(
         self.synced_parent_revision: int = -1
         self.synced_watchdog_allocations: tuple[AgentAllocation, ...] = ()
         self.synced_parent_prompts: tuple[Path, ...] = ()
+        self._synced_exhaustion_signature: (
+            tuple[frozenset[tuple[str, str | None]], tuple[tuple[str, str], ...]] | None
+        ) = None
+        self._synced_agent_state_signature: tuple[tuple[str, str], ...] | None = None
+        self._initial_parent_sync_done: bool = False
         self.attached_close_event = asyncio.Event()
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -334,14 +339,6 @@ class SidecarWatchdogWorkflow(
         if prompts_changed:
             self.parent_prompts_dirs = prompts_dirs
             self.synced_parent_prompts = prompts_dirs
-        for member in (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        ):
-            if isinstance(member, WatchdogAgent) and member.state != AgentState.RUNNING:
-                member.sync_extra_role_tools(self.extra_role_tools(member))
-                if prompts_changed:
-                    member.refresh_system_prompt()
 
         active_submission = build_watchdog_sidecar_submission(parent, parent_revision)
         disabled_on_parent = active_submission is None
@@ -354,10 +351,11 @@ class SidecarWatchdogWorkflow(
         next_watchdog_allocs = tuple(
             new_submission.agent_team.roles.get(WatchdogAgent.role_name, ())
         )
-        if (
+        submission_changed = (
             parent_revision.revision_number != self.synced_parent_revision
             or next_watchdog_allocs != self.synced_watchdog_allocations
-        ):
+        )
+        if submission_changed:
             had_synced_revision = self.synced_parent_revision >= 0
             revision_bumped = parent_revision.revision_number != self.synced_parent_revision
             previous_parent_rev = (
@@ -393,10 +391,65 @@ class SidecarWatchdogWorkflow(
             ):
                 self.checkpoint.pending_wake_reasons.append("task_revision_updated")
 
-        await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
-        await self.retire_over_quota_workgroup_seats(self.lead_workgroup_name, WatchdogAgent)
-        self.publish_agent_states()
-        await sync_workflow_sidebar_panes(self)
+        exhaustion_changed = await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
+        exhaustion_sig = (
+            frozenset(self.agent_scheduler.exhausted_models),
+            tuple(sorted(self.agent_scheduler.exhausted_harnesses.items())),
+        )
+        exhaustion_updated = exhaustion_changed or (
+            exhaustion_sig != self._synced_exhaustion_signature
+        )
+        members_snapshot = (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        )
+        member_sig = tuple(sorted((m.get_full_name(), m.state.value) for m in members_snapshot))
+        members_changed = member_sig != self._synced_agent_state_signature
+
+        if (
+            prompts_changed
+            or submission_changed
+            or members_changed
+            or not self._initial_parent_sync_done
+        ):
+            for member in members_snapshot:
+                if isinstance(member, WatchdogAgent) and member.state != AgentState.RUNNING:
+                    member.sync_extra_role_tools(self.extra_role_tools(member))
+                    if prompts_changed:
+                        member.refresh_system_prompt()
+
+        retired = False
+        if submission_changed or exhaustion_updated or not self._initial_parent_sync_done:
+            retired = await self.retire_over_quota_workgroup_seats(
+                self.lead_workgroup_name,
+                WatchdogAgent,
+            )
+
+        if (
+            prompts_changed
+            or submission_changed
+            or exhaustion_updated
+            or members_changed
+            or retired
+            or disabled_on_parent
+            or not self._initial_parent_sync_done
+        ):
+            self._synced_exhaustion_signature = exhaustion_sig
+            if retired:
+                member_sig = tuple(
+                    sorted(
+                        (m.get_full_name(), m.state.value)
+                        for m in (
+                            *tuple(self.agent_scheduler.active_agents),
+                            *tuple(self.agent_scheduler.dormant_agents),
+                        )
+                    )
+                )
+            self._synced_agent_state_signature = member_sig
+            self._initial_parent_sync_done = True
+            self.publish_agent_states()
+            await sync_workflow_sidebar_panes(self)
+
         if disabled_on_parent:
             self.request_operator_stop("Watchdog disabled on parent session")
             self.attached_close_event.set()

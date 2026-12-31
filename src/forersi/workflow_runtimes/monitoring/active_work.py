@@ -236,7 +236,9 @@ class TurnActiveWorkTracker:
         now = workflow.sample_active_work_clock()
         pre_clock_seconds = 0.0
         if self.started_before_clock and self.attempt_started_clock == 0.0:
-            wall_elapsed = max(0.0, _sample_suspend_free_monotonic() - self.attempt_started_monotonic)
+            wall_elapsed = max(
+                0.0, _sample_suspend_free_monotonic() - self.attempt_started_monotonic
+            )
             clock_elapsed = max(0.0, now - self.attempt_started_clock)
             pre_clock_seconds = max(0.0, wall_elapsed - clock_elapsed)
         if now > self.activity_slice_start or pre_clock_seconds > 0.0:

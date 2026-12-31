@@ -6,8 +6,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -57,6 +57,7 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 from forersi.workflow_runtimes.workspaces.reclamation import (
     ensure_pool_item_workspace_git_metadata,
+    provision_workspace_from_parent,
     reclaim_retired_workspaces,
 )
 
@@ -283,6 +284,7 @@ class ExplorerAgent(BaseAgent):
         self.workflow = workflow
         self.bound_slot: ExplorerSlot | None = None
         self.step_next_state: ExplorerStep | None = None
+        self._step_exit_in_flight: str | None = None
 
         tools = [
             register_agent_tool(self.complete_study),
@@ -335,6 +337,23 @@ class ExplorerAgent(BaseAgent):
         _ = sender
         self.workflow.explorers.wake_all()
 
+    @asynccontextmanager
+    async def _claim_step_exit(self, tool_name: str) -> AsyncGenerator[None]:
+        """Reject concurrent or re-entrant step-exit tool calls within the same turn."""
+        self.require_tool_submission(tool_name)
+        if self.step_next_state is not None or self._step_exit_in_flight is not None:
+            active = self._step_exit_in_flight or str(self.step_next_state)
+            raise ToolError(
+                f"Another step exit ({active}) is already claimed in this turn; "
+                f"do not call `{tool_name}` concurrently or after an exit tool succeeded."
+            )
+        self._step_exit_in_flight = tool_name
+        try:
+            yield
+        finally:
+            if self._step_exit_in_flight == tool_name:
+                self._step_exit_in_flight = None
+
     # ------------------------------------------------------------------
     # Step 1: STUDY (lock-free, carries any active workspace)
     # ------------------------------------------------------------------
@@ -351,114 +370,107 @@ class ExplorerAgent(BaseAgent):
         no_external_benchmarks: bool = False,
     ) -> dict[str, object]:
         """Complete or continue a lock-free `STUDY` turn and transition to `SELECT_DIRECTION`, `WORK`, or `STUDY`."""
-        self.require_tool_submission("complete_study")
-        slot = self.bound_slot
-        assert slot is not None
-        cleaned_summary = summary.strip()
-        if not cleaned_summary:
-            raise ToolError(
-                "Record the firsthand sources inspected and concrete mechanism insights in `summary`."
-            )
-        if discovered_landmarks and no_external_benchmarks:
-            raise ToolError(
-                "Pass either `discovered_landmarks=[...]` or `no_external_benchmarks=True`, not both."
-            )
-        has_committed = self.workflow.explorers.slot_has_committed_direction(slot)
-        resolved_next = next_step or ("work" if has_committed else "select_direction")
-        if has_committed and resolved_next == "select_direction":
-            raise ToolError(
-                f"Active node `#{slot.active_item_id}` already committed its direction; return to `next_step='work'` "
-                "(and call `submit_for_check` if retiring or settling this branch)."
-            )
-        if not has_committed and resolved_next == "work":
-            raise ToolError(
-                "No committed direction is open yet; use `next_step='select_direction'` and call `submit_exploration_item` first."
-            )
+        async with self._claim_step_exit("complete_study"):
+            slot = self.bound_slot
+            assert slot is not None
+            cleaned_summary = summary.strip()
+            if not cleaned_summary:
+                raise ToolError(
+                    "Record the firsthand sources inspected and concrete mechanism insights in `summary`."
+                )
+            if discovered_landmarks and no_external_benchmarks:
+                raise ToolError(
+                    "Pass either `discovered_landmarks=[...]` or `no_external_benchmarks=True`, not both."
+                )
+            has_committed = self.workflow.explorers.slot_has_committed_direction(slot)
+            resolved_next = next_step or ("work" if has_committed else "select_direction")
+            if has_committed and resolved_next == "select_direction":
+                raise ToolError(
+                    f"Active node `#{slot.active_item_id}` already committed its direction; return to `next_step='work'` "
+                    "(and call `submit_for_check` if retiring or settling this branch)."
+                )
+            if not has_committed and resolved_next == "work":
+                raise ToolError(
+                    "No committed direction is open yet; use `next_step='select_direction'` and call `submit_exploration_item` first."
+                )
 
-        if not self.workflow.checkpoint.network_reachability:
-            self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
-                probe_network_reachability
-            )
-        landmarks_count: int | None = None
-        if discovered_landmarks is not None or superseded_landmark_labels or no_external_benchmarks:
-            seed_landmarks = (
-                discovered_landmarks
-                if discovered_landmarks is not None
-                else list(read_reference_landmarks(self.workflow.session_directory))
-            )
-            _, landmarks_count = persist_discovered_reference_landmarks(
-                self.workflow.session_directory,
-                seed_landmarks,
-                superseded_landmark_labels,
-                no_external_benchmarks=no_external_benchmarks,
-            )
-            self.workflow.request_report_refresh()
+            if not self.workflow.checkpoint.network_reachability:
+                self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
+                    probe_network_reachability
+                )
+            landmarks_count: int | None = None
+            if (
+                discovered_landmarks is not None
+                or superseded_landmark_labels
+                or no_external_benchmarks
+            ):
+                seed_landmarks = discovered_landmarks if discovered_landmarks is not None else ()
+                _, landmarks_count = persist_discovered_reference_landmarks(
+                    self.workflow.session_directory,
+                    seed_landmarks,
+                    superseded_landmark_labels,
+                    no_external_benchmarks=no_external_benchmarks,
+                )
+                self.workflow.request_report_refresh()
 
-        self.workflow.checkpoint.study_rounds += 1
-        if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
-            self.workflow.checkpoint.suggested_orthogonal_tracks = int(orthogonal_parallel_tracks)
+            self.workflow.checkpoint.study_rounds += 1
+            if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
+                self.workflow.checkpoint.suggested_orthogonal_tracks = int(
+                    orthogonal_parallel_tracks
+                )
 
-        clean_sources = _normalize_external_refs(primary_sources)
-        if slot.active_item_id is not None and clean_sources:
-            with suppress(FileNotFoundError):
-                cur = self.workflow.exploration_pool.get(slot.active_item_id)
-                merged_refs = list(dict.fromkeys([*cur.external_refs, *clean_sources]))
-                if merged_refs != cur.external_refs:
-                    self.workflow.exploration_pool.update(
-                        slot.active_item_id,
-                        external_refs=merged_refs,
-                    )
+            clean_sources = _normalize_external_refs(primary_sources)
 
-        slot.feedback = None
-        self.step_next_state = ExplorerStep(resolved_next)
-        self.workflow.save_checkpoint()
-        if resolved_next != "study":
-            self.workflow.notify_knowledge_curation_progress()
-            self.workflow.explorers.wake_all()
-        out: dict[str, object] = {
-            "study_rounds": self.workflow.checkpoint.study_rounds,
-            "next_step": resolved_next,
-            "primary_sources": clean_sources,
-            "summary": cleaned_summary,
-        }
-        if landmarks_count is not None:
-            out["reference_landmarks_path"] = str(self.workflow.reference_landmarks_path)
-            out["landmarks_recorded"] = landmarks_count
-        return out
+            slot.feedback = None
+            self.step_next_state = ExplorerStep(resolved_next)
+            self.workflow.save_checkpoint()
+            if resolved_next != "study":
+                self.workflow.notify_knowledge_curation_progress()
+                self.workflow.explorers.wake_all()
+            out: dict[str, object] = {
+                "study_rounds": self.workflow.checkpoint.study_rounds,
+                "next_step": resolved_next,
+                "primary_sources": clean_sources,
+                "summary": cleaned_summary,
+            }
+            if landmarks_count is not None:
+                out["reference_landmarks_path"] = str(self.workflow.reference_landmarks_path)
+                out["landmarks_recorded"] = landmarks_count
+            return out
 
     async def enter_study(self, focus: str) -> dict[str, object]:
         """Enter lock-free `STUDY` from `SELECT_DIRECTION` or `WORK` (carrying any active workspace)."""
-        self.require_tool_submission("enter_study")
-        cleaned = focus.strip()
-        if not cleaned:
-            raise ToolError(
-                "State what primary papers, source code, or bottleneck gap to study in `focus`."
-            )
-        if self.bound_slot is not None:
-            self.bound_slot.feedback = cleaned
-        self.step_next_state = ExplorerStep.STUDY
-        return {
-            "next_step": str(ExplorerStep.STUDY),
-            "active_item_id": self.bound_slot.active_item_id if self.bound_slot else None,
-            "focus": cleaned,
-        }
+        async with self._claim_step_exit("enter_study"):
+            cleaned = focus.strip()
+            if not cleaned:
+                raise ToolError(
+                    "State what primary papers, source code, or bottleneck gap to study in `focus`."
+                )
+            if self.bound_slot is not None:
+                self.bound_slot.feedback = cleaned
+            self.step_next_state = ExplorerStep.STUDY
+            return {
+                "next_step": str(ExplorerStep.STUDY),
+                "active_item_id": self.bound_slot.active_item_id if self.bound_slot else None,
+                "focus": cleaned,
+            }
 
     async def enter_reflect(self, focus: str) -> dict[str, object]:
         """Enter lock-free `REFLECT` on demand from `SELECT_DIRECTION` or `WORK`."""
-        self.require_tool_submission("enter_reflect")
-        cleaned = focus.strip()
-        if not cleaned:
-            raise ToolError(
-                "State concisely what expectation gap, surprise, or assumption to reflect on in `focus`."
-            )
-        if self.bound_slot is not None:
-            self.bound_slot.feedback = cleaned
-        self.step_next_state = ExplorerStep.REFLECT
-        return {
-            "next_step": str(ExplorerStep.REFLECT),
-            "active_item_id": self.bound_slot.active_item_id if self.bound_slot else None,
-            "focus": cleaned,
-        }
+        async with self._claim_step_exit("enter_reflect"):
+            cleaned = focus.strip()
+            if not cleaned:
+                raise ToolError(
+                    "State concisely what expectation gap, surprise, or assumption to reflect on in `focus`."
+                )
+            if self.bound_slot is not None:
+                self.bound_slot.feedback = cleaned
+            self.step_next_state = ExplorerStep.REFLECT
+            return {
+                "next_step": str(ExplorerStep.REFLECT),
+                "active_item_id": self.bound_slot.active_item_id if self.bound_slot else None,
+                "focus": cleaned,
+            }
 
     async def complete_reflection(
         self,
@@ -466,31 +478,31 @@ class ExplorerAgent(BaseAgent):
         next_step: Literal["select_direction", "work", "study"],
     ) -> dict[str, object]:
         """Conclude a lock-free `REFLECT` turn and carry the updated takeaway into the next step."""
-        self.require_tool_submission("complete_reflection")
-        slot = self.bound_slot
-        assert slot is not None
-        cleaned_summary = summary.strip()
-        if not cleaned_summary:
-            raise ToolError(
-                "Provide a concise plain-language reflection `summary` (what changed in your understanding and what you will do differently next)."
-            )
-        has_committed = self.workflow.explorers.slot_has_committed_direction(slot)
-        if next_step == "work" and not has_committed:
-            raise ToolError(
-                "No committed exploration branch is open yet; pass `next_step='select_direction'` or `'study'`."
-            )
-        if next_step == "select_direction" and has_committed:
-            raise ToolError(
-                f"Active branch `#{slot.active_item_id}` already committed its direction; return to `'work'` (to revise or call `submit_for_check`) or `'study'`."
-            )
-        slot.feedback = f"Reflection takeaway: {cleaned_summary}"
-        self.step_next_state = ExplorerStep(next_step)
-        self.workflow.save_checkpoint()
-        return {
-            "next_step": next_step,
-            "active_item_id": slot.active_item_id,
-            "summary": cleaned_summary,
-        }
+        async with self._claim_step_exit("complete_reflection"):
+            slot = self.bound_slot
+            assert slot is not None
+            cleaned_summary = summary.strip()
+            if not cleaned_summary:
+                raise ToolError(
+                    "Provide a concise plain-language reflection `summary` (what changed in your understanding and what you will do differently next)."
+                )
+            has_committed = self.workflow.explorers.slot_has_committed_direction(slot)
+            if next_step == "work" and not has_committed:
+                raise ToolError(
+                    "No committed exploration branch is open yet; pass `next_step='select_direction'` or `'study'`."
+                )
+            if next_step == "select_direction" and has_committed:
+                raise ToolError(
+                    f"Active branch `#{slot.active_item_id}` already committed its direction; return to `'work'` (to revise or call `submit_for_check`) or `'study'`."
+                )
+            slot.feedback = f"Reflection takeaway: {cleaned_summary}"
+            self.step_next_state = ExplorerStep(next_step)
+            self.workflow.save_checkpoint()
+            return {
+                "next_step": next_step,
+                "active_item_id": slot.active_item_id,
+                "summary": cleaned_summary,
+            }
 
     # ------------------------------------------------------------------
     # Step 2: SELECT_DIRECTION (metadata-only `set_parents` + direction commit)
@@ -628,9 +640,49 @@ class ExplorerAgent(BaseAgent):
         knowledge_refs: list[str] | None = None,
         experiment_spec: str | None = None,
         supersede_queued_ids: list[str] | None = None,
+        queue_experiment: bool = False,
     ) -> dict[str, object]:
         """Commit direction on `#N` (`selecting` -> `exploring`) and enter `WORK`."""
-        self.require_tool_submission("submit_exploration_item")
+        async with self._claim_step_exit("submit_exploration_item"):
+            return await self._execute_submit_exploration_item(
+                name=name,
+                description=description,
+                parent_exploration_ids=parent_exploration_ids,
+                expected_outcome=expected_outcome,
+                code_workspace_path=code_workspace_path,
+                required_units=required_units,
+                expected_duration_seconds=expected_duration_seconds,
+                target_metrics=target_metrics,
+                primary_parent_id=primary_parent_id,
+                orthogonal_parallel_tracks=orthogonal_parallel_tracks,
+                mechanism_family=mechanism_family,
+                external_refs=external_refs,
+                knowledge_refs=knowledge_refs,
+                experiment_spec=experiment_spec,
+                supersede_queued_ids=supersede_queued_ids,
+                queue_experiment=queue_experiment,
+            )
+
+    async def _execute_submit_exploration_item(
+        self,
+        *,
+        name: ExplorationNameInput,
+        description: str,
+        parent_exploration_ids: list[str] | None,
+        expected_outcome: str,
+        code_workspace_path: str | None,
+        required_units: int,
+        expected_duration_seconds: int | None,
+        target_metrics: list[MetricTarget] | None,
+        primary_parent_id: str | None,
+        orthogonal_parallel_tracks: int | None,
+        mechanism_family: str,
+        external_refs: list[str] | None,
+        knowledge_refs: list[str] | None,
+        experiment_spec: str | None,
+        supersede_queued_ids: list[str] | None,
+        queue_experiment: bool,
+    ) -> dict[str, object]:
         slot = self.bound_slot
         assert slot is not None
         existing_eid = slot.active_item_id
@@ -811,6 +863,31 @@ class ExplorerAgent(BaseAgent):
                 target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
             self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
 
+        restored_reclaimed_parent = False
+        if not is_baseline and chosen_parent is not None:
+            primary_parent_id_resolved = chosen_parent
+
+            def _maybe_restore_reclaimed_parent() -> bool:
+                if target_ws.is_dir() and any(target_ws.iterdir()):
+                    return False
+                try:
+                    parent_item = self.workflow.exploration_pool.get(primary_parent_id_resolved)
+                except FileNotFoundError:
+                    return False
+                parent_ws = parent_item.code_workspace_path
+                if parent_ws and Path(parent_ws).is_dir():
+                    return False
+                restored = provision_workspace_from_parent(
+                    self.workflow.exploration_pool,
+                    primary_parent_id_resolved,
+                    target_ws,
+                    overwrite_non_empty=False,
+                )
+                target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+                return restored
+
+            restored_reclaimed_parent = await asyncio.to_thread(_maybe_restore_reclaimed_parent)
+
         if validated_supersede_ids:
             await self._retire_superseded_queued_items(
                 validated_supersede_ids, superseded_by_id=eid
@@ -821,16 +898,57 @@ class ExplorerAgent(BaseAgent):
                 int(orthogonal_parallel_tracks),
             )
         slot.active_item_id = eid
+        consumed_direction = False
+        if (
+            slot.suggested_direction
+            and slot.suggested_direction in self.workflow.checkpoint.requested_directions
+        ):
+            self.workflow.checkpoint.requested_directions.remove(slot.suggested_direction)
+            consumed_direction = True
         slot.suggested_direction = None
         slot.feedback = None
+        if (
+            queue_experiment
+            and self.workflow.has_team_experimenter()
+            and ((sub.experiment_spec or "").strip() or sub.target_metrics)
+        ):
+            fp = (
+                await asyncio.to_thread(compute_workspace_fingerprint, target_ws)
+                if target_ws.is_dir()
+                else None
+            )
+            self.workflow.exploration_pool.update(
+                eid,
+                status="queued_for_experiment",
+                submitted_workspace_fingerprint=fp,
+            )
+            slot.experiment_return_step = ExplorerStep.WORK
+            self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
+            self.workflow.explorers.wake_all()
+            out_queued: dict[str, object] = {
+                "exploration_id": eid,
+                "provisioned_from_parent_id": chosen_parent,
+                "code_workspace_path": str(target_ws),
+                "queued_for_experiment": True,
+                "next_step": str(ExplorerStep.AWAIT_EXPERIMENT),
+            }
+            if restored_reclaimed_parent:
+                out_queued["restored_reclaimed_parent_workspace"] = True
+            return out_queued
         self.step_next_state = ExplorerStep.WORK
+        if consumed_direction:
+            self.workflow.save_checkpoint()
         self.workflow.explorers.wake_all()
-        return {
+        out_work: dict[str, object] = {
             "exploration_id": eid,
             "provisioned_from_parent_id": chosen_parent,
             "code_workspace_path": str(target_ws),
             "next_step": str(ExplorerStep.WORK),
         }
+        if restored_reclaimed_parent:
+            out_work["restored_reclaimed_parent_workspace"] = True
+        return out_work
 
     # ------------------------------------------------------------------
     # Step 3: WORK & pre-commit evaluation / blind check
@@ -857,7 +975,46 @@ class ExplorerAgent(BaseAgent):
         reusable_contributions: list[str] | None = None,
     ) -> dict[str, object]:
         """Queue `#N` to `Experimenter` (from `WORK`, `SELECT_DIRECTION`, or `STUDY`) and enter `AWAIT_EXPERIMENT`."""
-        self.require_tool_submission("submit_experiment")
+        async with self._claim_step_exit("submit_experiment"):
+            return await self._execute_submit_experiment(
+                exploration_id=exploration_id,
+                evaluation_mode=evaluation_mode,
+                experiment_spec=experiment_spec,
+                required_units=required_units,
+                expected_duration_seconds=expected_duration_seconds,
+                target_metrics=target_metrics,
+                probe_command=probe_command,
+                probe_summary=probe_summary,
+                parent_notes=parent_notes,
+                supersede_queued_ids=supersede_queued_ids,
+                parent_exploration_ids=parent_exploration_ids,
+                causal_notes=causal_notes,
+                mechanism_family=mechanism_family,
+                external_refs=external_refs,
+                knowledge_refs=knowledge_refs,
+                reusable_contributions=reusable_contributions,
+            )
+
+    async def _execute_submit_experiment(
+        self,
+        *,
+        exploration_id: str | None,
+        evaluation_mode: EvaluationMode,
+        experiment_spec: str | None,
+        required_units: int,
+        expected_duration_seconds: int | None,
+        target_metrics: list[MetricTarget] | None,
+        probe_command: str | None,
+        probe_summary: str | None,
+        parent_notes: list[ParentExplorationNote] | None,
+        supersede_queued_ids: list[str] | None,
+        parent_exploration_ids: list[str] | None,
+        causal_notes: str | None,
+        mechanism_family: str | None,
+        external_refs: list[str] | None,
+        knowledge_refs: list[str] | None,
+        reusable_contributions: list[str] | None,
+    ) -> dict[str, object]:
         if not self.workflow.has_team_experimenter():
             raise ToolError(
                 "No `Experimenter` is configured on this team; evaluate locally and call `submit_for_check`."
@@ -875,9 +1032,9 @@ class ExplorerAgent(BaseAgent):
             item = self.workflow.exploration_pool.get(eid)
         except FileNotFoundError as error:
             raise ToolError(str(error)) from error
-        if item.status not in ("exploring", "selecting"):
+        if item.status not in ("exploring", "selecting", "approved"):
             raise ToolError(
-                f"Exploration `#{eid}` has status `{item.status}`; only `exploring` or `selecting` nodes can be submitted for experiment."
+                f"Exploration `#{eid}` has status `{item.status}`; only `exploring`, `selecting`, or `approved` nodes can be submitted for experiment."
             )
         spec_md = (
             (experiment_spec.strip() or None)
@@ -992,11 +1149,10 @@ class ExplorerAgent(BaseAgent):
             self.workflow.exploration_pool.update(eid, updates, reset_experiment=archive_mode)
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
-        self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
-        if slot is not None:
-            slot.experiment_return_step = slot.state
-            slot.feedback = None
+        slot.experiment_return_step = slot.state
+        slot.feedback = None
         self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+        self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
         return {
             "exploration_id": eid,
             "status": "queued_for_experiment",
@@ -1018,7 +1174,32 @@ class ExplorerAgent(BaseAgent):
         orthogonal_parallel_tracks: int | None = None,
     ) -> dict[str, object]:
         """Submit `#N` to `BLIND_CHECK` (from `WORK`, `SELECT_DIRECTION`, or `STUDY`); blind `Checker` settles `mature`, `reference`, `retire`, or `revise`."""
-        self.require_tool_submission("submit_for_check")
+        async with self._claim_step_exit("submit_for_check"):
+            return await self._execute_submit_for_check(
+                exploration_id=exploration_id,
+                summary=summary,
+                causal_notes=causal_notes,
+                probe_command=probe_command,
+                probe_summary=probe_summary,
+                external_refs=external_refs,
+                knowledge_refs=knowledge_refs,
+                reusable_contributions=reusable_contributions,
+                orthogonal_parallel_tracks=orthogonal_parallel_tracks,
+            )
+
+    async def _execute_submit_for_check(
+        self,
+        *,
+        exploration_id: str | None,
+        summary: str,
+        causal_notes: str,
+        probe_command: str | None,
+        probe_summary: str | None,
+        external_refs: list[str] | None,
+        knowledge_refs: list[str] | None,
+        reusable_contributions: list[str] | None,
+        orthogonal_parallel_tracks: int | None,
+    ) -> dict[str, object]:
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
             raise ToolError("No active exploration node is bound to this slot.")
@@ -1032,9 +1213,9 @@ class ExplorerAgent(BaseAgent):
             item = self.workflow.exploration_pool.get(eid)
         except FileNotFoundError as error:
             raise ToolError(str(error)) from error
-        if item.status not in ("exploring", "selecting"):
+        if item.status not in ("exploring", "selecting", "approved"):
             raise ToolError(
-                f"Exploration `#{eid}` has status `{item.status}`; only `exploring` or `selecting` nodes can be submitted for check."
+                f"Exploration `#{eid}` has status `{item.status}`; only `exploring`, `selecting`, or `approved` nodes can be submitted for check."
             )
         cleaned_summary = summary.strip()
         clean_reusable = (
@@ -1047,17 +1228,28 @@ class ExplorerAgent(BaseAgent):
         if cleaned_summary:
             updates["analysis_summary"] = cleaned_summary
         if causal_notes.strip():
-            updates["causal_notes"] = causal_notes.strip()
+            clean_causal = causal_notes.strip()
+            if item.causal_notes and clean_causal not in item.causal_notes:
+                updates["causal_notes"] = f"{item.causal_notes}\n\n{clean_causal}"
+            else:
+                updates["causal_notes"] = clean_causal
         if probe_command is not None:
             updates["probe_command"] = probe_command.strip()
         if probe_summary is not None:
             updates["probe_summary"] = probe_summary.strip()
         if external_refs is not None:
-            updates["external_refs"] = _normalize_external_refs(external_refs)
+            updates["external_refs"] = list(
+                dict.fromkeys([*item.external_refs, *_normalize_external_refs(external_refs)])
+            )
         if knowledge_refs is not None:
-            updates["knowledge_refs"] = [
-                " ".join(r.split()) for r in knowledge_refs if str(r).strip()
-            ]
+            updates["knowledge_refs"] = list(
+                dict.fromkeys(
+                    [
+                        *item.knowledge_refs,
+                        *(" ".join(r.split()) for r in knowledge_refs if str(r).strip()),
+                    ]
+                )
+            )
         if clean_reusable is not None:
             updates["reusable_contributions"] = list(clean_reusable)
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
@@ -1142,6 +1334,7 @@ class ExplorerAgent(BaseAgent):
         )
         slot.feedback = None
         self.step_next_state = ExplorerStep.BLIND_CHECK
+        self.workflow.save_checkpoint()
         return {
             "exploration_id": eid,
             "next_step": str(ExplorerStep.BLIND_CHECK),
@@ -1199,11 +1392,18 @@ class ExplorerAgent(BaseAgent):
         if mechanism_family is not None:
             updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
         if external_refs is not None:
-            updates["external_refs"] = _normalize_external_refs(external_refs)
+            updates["external_refs"] = list(
+                dict.fromkeys([*item.external_refs, *_normalize_external_refs(external_refs)])
+            )
         if knowledge_refs is not None:
-            updates["knowledge_refs"] = [
-                " ".join(r.split()) for r in knowledge_refs if str(r).strip()
-            ]
+            updates["knowledge_refs"] = list(
+                dict.fromkeys(
+                    [
+                        *item.knowledge_refs,
+                        *(" ".join(r.split()) for r in knowledge_refs if str(r).strip()),
+                    ]
+                )
+            )
         if reusable_contributions is not None:
             updates["reusable_contributions"] = [
                 " ".join(e.split()) for e in reusable_contributions if str(e).strip()
@@ -1540,15 +1740,16 @@ class ExperimenterAgent(BaseAgent):
         self,
         result: ExperimentResultRecord | None = None,
         results: list[ExperimentResultRecord] | None = None,
+        *,
+        keep_queued: bool = False,
     ) -> dict[str, object]:
-        """Submit one or a batch of pure objective `ExperimentResultRecord` entries and wake Explorers immediately.
+        """Submit one or a batch of pure objective `ExperimentResultRecord` entries.
 
-        Pass either `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
-        Keep each `summary` to one short factual sentence (longer logs or breakdowns belong in
-        `artifacts`).
-        Use `label` to distinguish protocol slices or faster harnesses (re-running `#0` under the
-        same `label` when needed for fair comparison). Never decides promotion; every submitted
-        candidate wakes its Explorer immediately.
+        Pass `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
+        Set `keep_queued=True` when reporting an intermediate fast-screen / stage result and
+        immediately continuing a follow-up full evaluation on the same checkout without waking
+        or bouncing back to the Explorer. Default `keep_queued=False` settles the queue entry
+        and wakes the Explorer immediately.
         """
         self.require_tool_submission("submit_result", allow_multiple=True)
         batch: list[ExperimentResultRecord] = []
@@ -1568,12 +1769,13 @@ class ExperimenterAgent(BaseAgent):
                     entry,
                     experimenter_name=self.agent_name,
                     experimenter_model=self.agent_runtime.agent_config.model,
+                    keep_queued=keep_queued,
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
             settled.append(outcome)
         self.made_progress_in_turn = True
-        return {"submitted": len(settled), "results": settled}
+        return {"submitted": len(settled), "keep_queued": keep_queued, "results": settled}
 
     async def schedule_checkin(
         self,
