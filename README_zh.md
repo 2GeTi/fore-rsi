@@ -32,6 +32,8 @@ forersi --session my-task --harness claude
 
 若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。默认后端为 `pi`，通过 `--harness` 与 `--model` 可切换为 `claude`、`codex` 或 `agy`（`agy` 默认 `gemini-4-neon` 与 `high` 推理强度，其余后端默认 `medium`）。
 
+没有内置网页抓取能力的后端（`agy` 与 `pi`）在装有 Node.js 时会自动共享一个会话级无头 `@playwright/mcp` 浏览器。ForeRSI 首次使用时会自动将其安装到本地状态缓存，并复用系统 Chrome、Chromium、Edge、Brave 或 Playwright Chromium；离线或 HPC 环境可提前运行 `npm install -g @playwright/mcp` 实现秒级启动。
+
 <details>
 <summary>更多安装方式（pip、源码可编辑安装、更新卸载与 HTTP 代理）</summary>
 

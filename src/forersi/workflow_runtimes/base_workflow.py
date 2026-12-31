@@ -1022,6 +1022,11 @@ class BaseWorkflow(ABC):
     def save_checkpoint(self) -> None:
         """Persist workflow-specific checkpoint state to disk (overridden by stateful subclasses)."""
 
+    @property
+    def workers_paused_awaiting_resume(self) -> bool:
+        """Return `True` when non-Coordinator workers are paused while Coordinator stays live."""
+        return False
+
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
         return set()

@@ -31,6 +31,7 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
+    COLOR_ROSE,
     COLOR_SKY,
     DisplayStatus,
     PauseDiagnostic,
@@ -914,6 +915,62 @@ def render_masthead_cost_badge(
             return formatted[:-3]
         return formatted
 
+    cost_exhausted = (
+        task_budgets.cost_budget is not None and tot.cost_usd >= task_budgets.cost_budget
+    )
+    cost_warning = (
+        not cost_exhausted
+        and task_budgets.cost_budget is not None
+        and task_budgets.cost_budget > 0.0
+        and tot.cost_usd >= 0.9 * task_budgets.cost_budget
+    )
+    token_exhausted = (
+        task_budgets.token_budget is not None and tot.total_tokens >= task_budgets.token_budget
+    )
+    token_warning = (
+        not token_exhausted
+        and task_budgets.token_budget is not None
+        and task_budgets.token_budget > 0
+        and tot.total_tokens >= 0.9 * task_budgets.token_budget
+    )
+    time_exhausted = task_budgets.time_budget is not None and act_s >= task_budgets.time_budget
+    time_warning = (
+        not time_exhausted
+        and task_budgets.time_budget is not None
+        and task_budgets.time_budget > 0.0
+        and act_s >= 0.9 * task_budgets.time_budget
+    )
+    any_exhausted = cost_exhausted or token_exhausted or time_exhausted
+    bracket_style = (
+        Style(color=COLOR_ROSE, bold=True, meta=ck)
+        if any_exhausted
+        else Style(color=COLOR_BLUE, dim=True, meta=ck)
+    )
+    cost_val_style = Style(
+        color=COLOR_ROSE if cost_exhausted else (COLOR_AMBER if cost_warning else COLOR_GREEN),
+        bold=True,
+        meta=ck,
+    )
+    cost_cap_style = (
+        Style(color=COLOR_ROSE, bold=True, meta=ck) if cost_exhausted else Style(dim=True, meta=ck)
+    )
+    tok_val_style = Style(
+        color=COLOR_ROSE if token_exhausted else (COLOR_AMBER if token_warning else COLOR_SKY),
+        bold=True,
+        meta=ck,
+    )
+    tok_cap_style = (
+        Style(color=COLOR_ROSE, bold=True, meta=ck) if token_exhausted else Style(dim=True, meta=ck)
+    )
+    time_val_style = Style(
+        color=COLOR_ROSE if time_exhausted else (COLOR_AMBER if time_warning else COLOR_SKY),
+        bold=True,
+        meta=ck,
+    )
+    time_cap_style = (
+        Style(color=COLOR_ROSE, bold=True, meta=ck) if time_exhausted else Style(dim=True, meta=ck)
+    )
+
     def _cand(
         *,
         show_pause: bool,
@@ -922,7 +979,7 @@ def render_masthead_cost_badge(
         show_rt: bool,
         compact: bool = False,
     ) -> Text:
-        out, wrote = Text("[", Style(color=COLOR_BLUE, dim=True, meta=ck), no_wrap=True), False
+        out, wrote = Text("[", bracket_style, no_wrap=True), False
         unlim = "∞" if (compact or narrow) else translate("Unlimited", language)
         show_pause_active = show_pause and pause_at_cost_usd is not None and seg_cap > 0.0
         if show_pause_active:
@@ -947,14 +1004,19 @@ def render_masthead_cost_badge(
                     Style(dim=True, meta=ck),
                 )
             cs = _usd_clean(tot.cost_usd, compact, partial=bool(usage_summary.unpriced_models))
-            out.append(cs, Style(color=COLOR_GREEN, bold=True, meta=ck))
+            out.append(cs, cost_val_style)
             if show_ccap:
                 cap_s = (
                     _usd_clean(task_budgets.cost_budget, compact, strip_zero=True)
                     if task_budgets.cost_budget is not None
                     else unlim
                 )
-                out.append(f" / {cap_s}", Style(dim=True, meta=ck))
+                out.append(
+                    f" / {cap_s}",
+                    cost_cap_style
+                    if task_budgets.cost_budget is not None
+                    else Style(dim=True, meta=ck),
+                )
             wrote = True
         elif tot.total_tokens > 0 or task_budgets.token_budget is not None:
             if wrote:
@@ -966,14 +1028,19 @@ def render_masthead_cost_badge(
                     tokens=format_token_count(tot.total_tokens)
                 )
             )
-            out.append(base_tok, Style(color=COLOR_SKY, bold=True, meta=ck))
+            out.append(base_tok, tok_val_style)
             if show_ccap:
                 tcap_s = (
                     format_token_count(task_budgets.token_budget)
                     if task_budgets.token_budget is not None
                     else unlim
                 )
-                out.append(f" / {tcap_s}", Style(dim=True, meta=ck))
+                out.append(
+                    f" / {tcap_s}",
+                    tok_cap_style
+                    if task_budgets.token_budget is not None
+                    else Style(dim=True, meta=ck),
+                )
             wrote = True
         elif not has_rt:
             ed = format_seconds(usage_summary.experiment_seconds)
@@ -986,18 +1053,17 @@ def render_masthead_cost_badge(
             if wrote:
                 out.append(" " if compact else "  ", Style(dim=True, meta=ck))
             rs = format_seconds(round(act_s))
-            out.append(
-                rs.replace(" ", "") if compact else rs, Style(color=COLOR_SKY, bold=True, meta=ck)
-            )
+            out.append(rs.replace(" ", "") if compact else rs, time_val_style)
             if show_tcap:
                 if task_budgets.time_budget is not None:
                     cs = format_seconds(round(task_budgets.time_budget))
                     out.append(
-                        f" / {cs.replace(' ', '') if compact else cs}", Style(dim=True, meta=ck)
+                        f" / {cs.replace(' ', '') if compact else cs}",
+                        time_cap_style,
                     )
                 else:
                     out.append(f" / {unlim}", Style(dim=True, meta=ck))
-        out.append("]", Style(color=COLOR_BLUE, dim=True, meta=ck))
+        out.append("]", bracket_style)
         return out
 
     cands = (

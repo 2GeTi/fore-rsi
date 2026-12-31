@@ -201,6 +201,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.coordinator_open_watchpoints: list[str] = []
         self.active_event = asyncio.Event()
         self.was_activated = False
+        self.awaiting_operator_update = False
         self.stop_requested = asyncio.Event()
         self.operator_pause_reason: str | None = None
         self._silent_operator_pause: bool = False
@@ -236,6 +237,16 @@ class TaskPoolWorkflow(BaseWorkflow):
         if self.owns_exploration_pool and not self.exploration_pool.read_only:
             self.exploration_pool.on_settled = self.request_workspace_reclamation
         self.knowledge_store.on_update = self.request_report_refresh
+
+    @property
+    def workers_paused_awaiting_resume(self) -> bool:
+        """Return `True` when non-Coordinator workers are paused while Coordinator stays live."""
+        if self.standby:
+            return True
+        if not self.active_event.is_set() and self.awaiting_operator_update:
+            return True
+        recorded_stop = self.task.recorded_stop
+        return recorded_stop is not None and recorded_stop.is_budget_limit
 
     def has_owned_exploration_pool(self) -> bool:
         """Return `True` when this workflow owns its local session `ExplorationPool` and reports."""
@@ -364,25 +375,49 @@ class TaskPoolWorkflow(BaseWorkflow):
                 initial_state=None,
             )
             if self.resume:
-                live_states = self.saved_live_member_states()
-                fallback_state = (
-                    "retired" if (live_states or self.paused_checkpoint_members()) else "sleeping"
-                )
-                await mount_saved_member_panes(
-                    self.terminal_session_name,
-                    self.session_directory,
-                    workspace_id,
-                    member_states=live_states,
-                    default_state=fallback_state,
-                    role_configs=self.saved_standby_role_configs(),
-                    skip_members=(
-                        (
-                            self.workgroups.global_workgroup.workgroup_name,
-                            coordinator.agent_name,
+                if self.workers_paused_awaiting_resume:
+                    active_paused = self.paused_checkpoint_members()
+                    preserved_states = read_preserved_pause_member_states(
+                        self.runtime_directory,
+                        active_paused_members=active_paused,
+                    )
+                    await mount_saved_member_panes(
+                        self.terminal_session_name,
+                        self.session_directory,
+                        workspace_id,
+                        paused_members=active_paused,
+                        member_states=preserved_states or None,
+                        role_configs=self.saved_standby_role_configs(),
+                        skip_members=(
+                            (
+                                self.workgroups.global_workgroup.workgroup_name,
+                                coordinator.agent_name,
+                            ),
                         ),
-                    ),
-                    inner_session_name=self.subworkflow_pane_prefix,
-                )
+                        inner_session_name=self.subworkflow_pane_prefix,
+                    )
+                else:
+                    live_states = self.saved_live_member_states()
+                    fallback_state = (
+                        "retired"
+                        if (live_states or self.paused_checkpoint_members())
+                        else "sleeping"
+                    )
+                    await mount_saved_member_panes(
+                        self.terminal_session_name,
+                        self.session_directory,
+                        workspace_id,
+                        member_states=live_states,
+                        default_state=fallback_state,
+                        role_configs=self.saved_standby_role_configs(),
+                        skip_members=(
+                            (
+                                self.workgroups.global_workgroup.workgroup_name,
+                                coordinator.agent_name,
+                            ),
+                        ),
+                        inner_session_name=self.subworkflow_pane_prefix,
+                    )
         self.coordinator = coordinator
         self.workgroups.global_workgroup.saved_agent_names[coordinator_class.role_name] = (
             coordinator.agent_name
@@ -1552,6 +1587,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.set_harness_auth_required(self.coordinator.agent_runtime.harness_name, False)
             await self.coordinator.set_state(AgentState.READY)
         self.was_activated = True
+        self.awaiting_operator_update = False
         self.active_event.set()
         self.request_workspace_reclamation()
         self.save_checkpoint()

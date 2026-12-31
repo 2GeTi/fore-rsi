@@ -316,6 +316,8 @@ output = 2.19
 | `pi` | Sets the session model window to `min(capacity, target + reserveTokens)` so Pi's native `contextWindow - reserveTokens` compaction fires at the task token target (or near physical capacity on smaller models) | Set custom windows in `$PI_CODING_AGENT_DIR/models.json` under `modelOverrides.<id>.contextWindow`, or customize `compaction.reserveTokens` in `settings.json` |
 | `agy` | Writes per-member runtime settings under `<session>/runtime/harnesses/agy/` and sets the auto-compaction trigger to the task token target (clamped near capacity on smaller models) | Export `AGY_CLI_AUTO_COMPACT_OVERRIDE` to override the compaction token limit explicitly |
 
+For `agy` and `pi`, which lack built-in web fetch, ForeRSI starts one shared headless `@playwright/mcp` server per session when Node.js is available. On first use it installs `@playwright/mcp` once into ForeRSI's local state cache and automatically detects cached Playwright Chromium or system Chrome, Chromium, Edge, and Brave (downloading Playwright Chromium once on headless servers with no browser). Run `npm install -g @playwright/mcp` ahead of time for instant offline or HPC startup, or set `PLAYWRIGHT_BROWSERS_PATH` to reuse an existing browser cache.
+
 </details>
 
 ## Monitor quota, pause, resume, and migrate

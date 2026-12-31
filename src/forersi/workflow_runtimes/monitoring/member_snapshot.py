@@ -97,6 +97,8 @@ def resolve_effective_member_state(workflow: BaseWorkflow, agent: BaseAgent) -> 
         return raw
     if is_entry_or_coord:
         return "ready" if raw in ("sleeping", "waiting") else raw
+    if workflow.workers_paused_awaiting_resume and raw not in PRESERVED_PAUSE_MEMBER_STATES:
+        return "paused"
     if agent.active_step_name is not None:
         return "running" if raw == "ready" else raw
     if raw in ("sleeping", "waiting") or (raw == "ready" and agent.has_inflight_external_wait()):
@@ -524,7 +526,8 @@ def list_workflow_team_members(
             else {}
         )
         for saved_entry in owner_wf.uninstantiated_member_state_entries(
-            paused_all=owner_wf.standby and not is_completed_standby
+            paused_all=(owner_wf.standby or owner_wf.workers_paused_awaiting_resume)
+            and not is_completed_standby
         ):
             wg_val = str(saved_entry.get("workgroup") or "")
             ag_val = str(saved_entry.get("agent") or "")
@@ -575,6 +578,9 @@ def publish_workflow_agent_states(
     )
     effective_completed = completed_all or is_completed_standby
     effective_paused = (paused_all or workflow.standby) and not effective_completed
+    workers_paused = (
+        effective_paused or workflow.workers_paused_awaiting_resume
+    ) and not effective_completed
     inactive_all = effective_paused or effective_completed
     if workflow.storage_abandoned or (workflow.shutting_down and not inactive_all):
         return
@@ -584,7 +590,7 @@ def publish_workflow_agent_states(
     prior_entries = _read_preserved_member_entries_map(states_file)
     active_paused_pairs = (
         workflow.paused_checkpoint_members()
-        if ((inactive_all or workflow.standby) and not effective_completed)
+        if ((inactive_all or workers_paused or workflow.standby) and not effective_completed)
         else set()
     )
     preserved_on_disk = (
@@ -592,7 +598,7 @@ def publish_workflow_agent_states(
             workflow.runtime_directory,
             active_paused_members=active_paused_pairs,
         )
-        if (inactive_all or workflow.standby)
+        if (inactive_all or workers_paused or workflow.standby)
         else {}
     )
     if effective_completed:
@@ -603,7 +609,7 @@ def publish_workflow_agent_states(
         for agent in tuple(group.agents.values()):
             runtime = agent.agent_runtime
             is_entry_or_coord = runtime.is_entry_pane or agent.role_name == "Coordinator"
-            if not inactive_all and not workflow.shutting_down:
+            if not inactive_all and not workers_paused and not workflow.shutting_down:
                 is_resting_worker = (
                     not is_entry_or_coord
                     and agent.active_step_name is None
@@ -633,11 +639,16 @@ def publish_workflow_agent_states(
                     or agent.state in (AgentState.READY, AgentState.RUNNING, AgentState.QUEUED)
                 )
             )
+            member_paused = (
+                (False if is_woken_standby_entry else effective_paused)
+                if is_entry_or_coord
+                else workers_paused
+            )
             members.append(
                 build_live_member_state_entry(
                     workflow,
                     agent,
-                    paused_all=False if is_woken_standby_entry else effective_paused,
+                    paused_all=member_paused,
                     completed_all=False if is_woken_standby_entry else effective_completed,
                     prior_entries=prior_entries,
                 )
@@ -647,9 +658,7 @@ def publish_workflow_agent_states(
         _schedule_pane_badge_updates(workflow, pane_badge_updates)
 
     live_keys = {(str(m["workgroup"]), str(m["agent"])) for m in members}
-    for extra_entry in workflow.uninstantiated_member_state_entries(
-        paused_all=(effective_paused or workflow.standby) and not effective_completed
-    ):
+    for extra_entry in workflow.uninstantiated_member_state_entries(paused_all=workers_paused):
         extra_key = (
             str(extra_entry.get("workgroup") or ""),
             str(extra_entry.get("agent") or ""),

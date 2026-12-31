@@ -678,6 +678,7 @@ class LeadCheckerPoolWorkflow[
                 or (self.task.current_task is None and self.config.task is None)
             )
         )
+        self.awaiting_operator_update = needs_operator_update
         self.can_clear_task_stop = bool(self.resume or self.standby)
 
         has_interactive_subworkflow_coordinator = bool(
@@ -774,6 +775,7 @@ class LeadCheckerPoolWorkflow[
             return WorkflowState.STOPPED
 
         self.was_activated = True
+        self.awaiting_operator_update = False
         self.can_clear_task_stop = False
         self.task.start_clock()
         for wg_name, role_cls in dict.fromkeys(
@@ -1784,7 +1786,8 @@ class LeadCheckerPoolWorkflow[
         states: dict[tuple[str, str], str] = {}
         if self.checkpoint.coordinator_name:
             states[self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name] = "ready"
-        lead_idle = self.lead_saved_idle_state()
+        worker_paused = self.workers_paused_awaiting_resume
+        lead_idle = "paused" if worker_paused else self.lead_saved_idle_state()
         for lead_name in self._effective_active_role_member_names(
             self.lead_workgroup_name,
             self.lead_role_cls,
@@ -1795,11 +1798,12 @@ class LeadCheckerPoolWorkflow[
             self.lead_workgroup_name,
             self.lead_role_cls,
         ):
+            checker_idle = "paused" if worker_paused else "sleeping"
             for checker_name in self._effective_active_role_member_names(
                 self.checker_workgroup_name,
                 self.checker_role_cls,
             ):
-                states.setdefault((self.checker_workgroup_name, checker_name), "sleeping")
+                states.setdefault((self.checker_workgroup_name, checker_name), checker_idle)
         return states
 
     def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
@@ -2085,6 +2089,9 @@ class LeadCheckerPoolWorkflow[
                 completed=False,
                 report_outcome=outcome_text,
             )
+            if task_stop is not None and task_stop.is_budget_limit:
+                self.mark_session_stopping_mode("pause")
+                self.publish_agent_states(paused_all=True)
             return
         outcome_text = (
             (

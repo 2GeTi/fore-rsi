@@ -243,6 +243,7 @@ _AUDIT_NODES_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
 _IDX_SFX_RE = re.compile(r"^(.+?)((?:[-_]\d+)+)$")
 _AUTO_WG_RE = re.compile(r"^workgroup-\d+$")
 _FAULT_SPLIT_RE = re.compile(r"(?m)^(?=\[\d+/\d+\]\s)")
+_BUDGET_FIGURES_RE = re.compile(r"\(([^()]*\d[^()]*)\)")
 _ACTOR_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])([a-z][a-z0-9_-]{1,31})/([a-z][a-z0-9_]*(?:-\d+)*)(?![A-Za-z0-9_./-])"
 )
@@ -779,7 +780,7 @@ def summarize_pause_reason(
     zh = language == "zh"
     if ssh_disconnect_error and (ss := ssh_disconnect_error.strip()):
         return _diagnose_ssh(ss, zh)
-    if state_value in (None, "running", "unknown"):
+    if task_stop_cause is None and state_value in (None, "running", "unknown"):
         return None
 
     prim = task_stop_reason or stop_reason or ""
@@ -841,25 +842,30 @@ def summarize_pause_reason(
         )
 
     if task_stop_cause == "deadline":
+        figs = _extract_budget_figures(clean_raw)
         t = "运行时间已达上限" if zh else "Time budget reached"
-        return _mk(
-            "deadline",
-            "stopped_deadline",
-            t,
-            t,
-            "已达到设定的运行时间上限。" if zh else (clean_raw or "Configured time limit reached."),
-        )
-    if task_stop_cause == "budget":
-        t = "预算已达上限" if zh else "Cost / token budget reached"
-        return _mk(
-            "budget",
-            "stopped_budget",
-            "预算已达上限" if zh else "Budget limit reached",
-            t,
-            "已达到设定的费用或 Token 上限。"
+        sh = f"{t} ({figs})" if figs else t
+        dt = (
+            (f"已达到设定的运行时间上限（{figs}）。" if figs else "已达到设定的运行时间上限。")
             if zh
-            else (clean_raw or "Configured cost or token budget reached."),
+            else (clean_raw or "Configured time limit reached.")
         )
+        return _mk("deadline", "stopped_deadline", sh, t, dt)
+    if task_stop_cause == "budget":
+        figs = _extract_budget_figures(clean_raw)
+        t = "预算已达上限" if zh else "Cost / token budget reached"
+        base_sh = "预算已达上限" if zh else "Budget limit reached"
+        sh = f"{base_sh} ({figs})" if figs else base_sh
+        dt = (
+            (
+                f"已达到设定的费用或 Token 上限（{figs}）。"
+                if figs
+                else "已达到设定的费用或 Token 上限。"
+            )
+            if zh
+            else (clean_raw or "Configured cost or token budget reached.")
+        )
+        return _mk("budget", "stopped_budget", sh, t, dt)
     if task_stop_cause == "condition":
         t = "已达标停止" if zh else "Stop condition met"
         return _mk("condition", "stopped_condition", t, t, clean_raw or t)
@@ -1225,6 +1231,13 @@ def _actor_zh(raw_member: str) -> str:
     rt = _store.infer_role_name(raw_member, {})
     rz = _store.localize_role_noun(rt, "zh")
     return f"{rz} {ag}" if (rz and rz != rt) else ag
+
+
+def _extract_budget_figures(clean_raw: str) -> str:
+    if not clean_raw:
+        return ""
+    match = _BUDGET_FIGURES_RE.search(clean_raw)
+    return match.group(1).strip() if match else ""
 
 
 def strip_raw_json_diagnostics(raw: str) -> str:

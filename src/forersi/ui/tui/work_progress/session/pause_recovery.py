@@ -121,10 +121,10 @@ def diagnose_session_pause(
     ssh_disconnect_error: str | None = None,
     operator_pause_state: _bp.OperatorPauseState | None = None,
 ) -> _i18n.PauseDiagnostic | None:
-    if not (ssh_disconnect_error and ssh_disconnect_error.strip()) and state_value in (
-        None,
-        "running",
-        "unknown",
+    if (
+        not (ssh_disconnect_error and ssh_disconnect_error.strip())
+        and task_stop is None
+        and state_value in (None, "running", "unknown")
     ):
         return None
     paused_at = _qr.read_saved_paused_at_epoch(session_directory) if session_directory else None
@@ -337,14 +337,15 @@ def _child_pause(
 ) -> tuple[Path, _i18n.PauseDiagnostic, bool] | None:
     sub_r = (root_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
     for ch in inners:
-        if (
-            not ch.actionable
-            or ch.live
-            or ch.state not in ("stopped", "paused", "failed", "interrupted")
-        ):
+        if not ch.actionable:
             continue
         cdir = ch.directory.resolve()
         if cdir.parent == sub_r:
+            continue
+        cstop = read_task_stop(cdir)
+        if cstop is None and (
+            ch.live or ch.state not in ("stopped", "paused", "failed", "interrupted")
+        ):
             continue
         cwf = WorkflowRunner.read_workflow_session(cdir) or {}
         cauto = _qr.effective_quota_auto_resume_enabled(
@@ -357,7 +358,7 @@ def _child_pause(
             cdir,
             state_value=str(cwf.get("state") or ch.state or "") or None,
             stop_reason=cast("str | None", cwf.get("stop_reason")),
-            task_stop=read_task_stop(cdir),
+            task_stop=cstop,
             workflow_signature=sig,
             language=lang,
             auto_resume_enabled=cauto,

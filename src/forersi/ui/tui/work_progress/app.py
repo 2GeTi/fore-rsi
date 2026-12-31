@@ -362,10 +362,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         return not self.view_stack
 
     @property
+    def effective_viewed_stopping_mode(self) -> Literal["pause", "finish"] | None:
+        if self.is_root_view and self.stopping_mode is not None:
+            return self.stopping_mode
+        return self.viewed_stopping_mode
+
+    @property
     def show_live_progress(self) -> bool:
         return (
             self.task_stop is None
             and self.ssh_disconnect_error is None
+            and self.effective_viewed_stopping_mode is None
             and self.workflow_state in (None, WorkflowState.RUNNING)
         )
 
@@ -379,6 +386,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     @property
     def can_resume_session(self) -> bool:
+        stop = self.effective_root_task_stop
+        if (
+            self.effective_root_workflow_state == WorkflowState.RUNNING
+            and stop is not None
+            and stop.is_budget_limit
+        ):
+            return True
         return self.effective_root_workflow_state in {
             WorkflowState.STOPPED,
             WorkflowState.COMPLETED,
@@ -686,6 +700,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.supports_progress_charts = self.standby_live = self.has_task_report = False
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
+        self.viewed_stopping_mode: Literal["pause", "finish"] | None = None
         self.ssh_disconnect_error = None
         self.last_workflow_sig: tuple[int, int] | None = None
         self.published_controls: SidebarControlTuple | None = None
@@ -843,6 +858,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             snap.standby_live,
             snap.stop_reason,
         )
+        self.viewed_stopping_mode = snap.stopping_mode
         self.report_paths = list(snap.report_paths)
         self.report_timestamps = dict(snap.report_timestamps)
         self.item_record_paths = dict(snap.item_record_paths)
@@ -974,6 +990,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.stopping_mode = None
             changed = True
 
+        if self._sync_node_projection_for_live_state():
+            changed = True
+
         if snap.root_inner_sessions != self.root_inner_sessions:
             self.root_inner_sessions = snap.root_inner_sessions
             if self.is_root_view:
@@ -1100,6 +1119,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if not nodes_equal(sel, self.selected):
             self.details.reset_node_state()
         self.selected = sel
+        self._sync_node_projection_for_live_state()
         self.render_active_upper_graph(
             selection=sel, allow_auto_fallback=not self.user_selected_graph_tab
         )
@@ -1775,13 +1795,23 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if outcome.message:
                 self.notify(outcome.message, timeout=7.0)
             return
+        was_budget_stop = (
+            self.effective_root_task_stop is not None
+            and self.effective_root_task_stop.is_budget_limit
+        ) or (
+            self.pause_diagnostic is not None
+            and self.pause_diagnostic.kind in ("budget", "deadline")
+        )
         self.read_model.invalidate_task_metadata()
         self.read_model.invalidate_team_cache()
         await self.refresh_items()
         if outcome.message:
             self.notify(outcome.message)
         if outcome.resume_requested:
-            await self.resume_target_session(outcome.target_session_dir or self.session_directory)
+            await self.resume_target_session(
+                outcome.target_session_dir or self.session_directory,
+                wake_running_host=was_budget_stop,
+            )
 
     async def execute_pause_recovery(self, target: PauseAlertTarget | None) -> None:
         if target is None:
@@ -1791,8 +1821,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if target.diagnostic.kind == "auth":
             await self.action_open_budget_settings(tdir)
             return
+        is_budget_stop = target.diagnostic.kind in ("deadline", "budget")
         if (
-            target.diagnostic.kind in ("deadline", "budget")
+            is_budget_stop
             and (
                 err := await extend_paused_session_budget(
                     tdir,
@@ -1805,7 +1836,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         ):
             self.notify(err, severity="error", timeout=6.0)
             return
-        await self.resume_target_session(tdir)
+        await self.resume_target_session(tdir, wake_running_host=is_budget_stop)
 
     def _active_pause_detail_target(self) -> PauseAlertTarget | None:
         return resolve_pause_detail_target(
@@ -1874,16 +1905,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         t = self.pause_alerts.active_bar_target
         await self.action_open_budget_settings(t.session_directory if t else None)
 
-    async def resume_target_session(self, target_dir: Path) -> None:
+    async def resume_target_session(
+        self, target_dir: Path, *, wake_running_host: bool = False
+    ) -> None:
         rt = target_dir.resolve()
         if rt == self.root_session_directory:
-            await self.action_resume_session()
+            await self.action_resume_session(wake_running_host=wake_running_host)
             return
         if not self.is_independently_actionable_session(rt):
             return
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
-        if await resume_child_session(rt):
+        if await resume_child_session(rt, wake_running_host=wake_running_host):
             self._schedule_refresh(0.8)
 
     async def action_resume_viewed_session(self) -> None:
@@ -1963,7 +1996,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
 
     async def watch_sidebar_resume_request(self) -> None:
-        if not self.can_resume_session or self.root_standby_live or self.resuming_session:
+        if (
+            not self.can_resume_session
+            or self.root_standby_live
+            or self.effective_root_workflow_state == WorkflowState.RUNNING
+            or self.resuming_session
+        ):
             return
         req = WorkflowRunner.resume_request_path(self.root_session_directory)
         if await asyncio.to_thread(consume_sidebar_request_file, req):
@@ -1994,15 +2032,24 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 await self.sync_sidebar_resume_metadata()
                 self.notify(str(exc), severity="error")
 
-    async def action_resume_session(self) -> None:
-        if not self.can_resume_session or self.resuming_session or self.stopping_mode is not None:
+    async def action_resume_session(self, *, wake_running_host: bool = False) -> None:
+        can_wake_live = (
+            wake_running_host and self.effective_root_workflow_state == WorkflowState.RUNNING
+        )
+        if (
+            (not self.can_resume_session and not can_wake_live)
+            or self.resuming_session
+            or self.stopping_mode is not None
+        ):
             return
         self.resuming_session = True
         await self.sync_sidebar_resume_metadata()
         self.notify(self.tr("Resuming workflow…"))
         try:
             delay = await resume_root_session(
-                self.root_session_directory, root_standby_live=self.root_standby_live
+                self.root_session_directory,
+                root_standby_live=self.root_standby_live,
+                wake_running_host=wake_running_host,
             )
             self._schedule_refresh(delay)
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
@@ -2011,7 +2058,40 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.resuming_session = False
             await self.sync_sidebar_resume_metadata()
 
+    def _rebuild_node_projection(self) -> None:
+        terminal_stopped = (
+            self.task_stop is not None and not self.task_stop.is_budget_limit
+        ) or self.effective_viewed_stopping_mode == "finish"
+        self.node_projection = build_node_status_projection(
+            self.items,
+            team_snapshot=self.team_snapshot,
+            phase_timing_context=self.phase_timing_context,
+            session_progress=self.session_progress,
+            baselines=self.effective_baselines,
+            live=self.show_live_progress,
+            completed=self.is_completed_session,
+            terminal_stopped=terminal_stopped,
+            language=self.language,
+        )
+        self._node_visuals_by_id = self.node_projection.status_map()
+
+    def _sync_node_projection_for_live_state(self) -> bool:
+        expected_terminal = (
+            self.task_stop is not None and not self.task_stop.is_budget_limit
+        ) or self.effective_viewed_stopping_mode == "finish"
+        if (
+            self.node_projection.live == self.show_live_progress
+            and self.node_projection.terminal_stopped == expected_terminal
+        ):
+            return False
+        self._rebuild_node_projection()
+        self._last_dag_render_sig = None
+        self._last_team_render_sig = None
+        return True
+
     def show_session_status(self) -> None:
+        if self._sync_node_projection_for_live_state() and self.initial_redraw_done:
+            self.render_active_upper_graph(selection=self.selected, allow_auto_fallback=False)
         render_pause_action_bar(
             self.query_one("#pause-bar", Horizontal),
             target=self.pause_alerts.active_bar_target,
@@ -2061,18 +2141,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.language = language
         with suppress(NoMatches, WrongType):
             self.query_one("#toggle-details", Button).label = self._details_toggle_label()
-        self.node_projection = build_node_status_projection(
-            self.items,
-            team_snapshot=self.team_snapshot,
-            phase_timing_context=self.phase_timing_context,
-            session_progress=self.session_progress,
-            baselines=self.effective_baselines,
-            live=self.show_live_progress,
-            completed=self.is_completed_session,
-            terminal_stopped=(self.task_stop is not None and not self.task_stop.is_budget_limit),
-            language=self.language,
-        )
-        self._node_visuals_by_id = self.node_projection.status_map()
+        self._rebuild_node_projection()
         self.redraw()
         if self.initial_redraw_done:
             self._schedule_refresh(0.0)

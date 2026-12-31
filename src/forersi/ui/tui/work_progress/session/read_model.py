@@ -131,6 +131,7 @@ class SessionViewSnapshot:
     standby_live: bool
     stop_reason: str | None
     workflow_signature: tuple[int, int] | None
+    stopping_mode: Literal["pause", "finish"] | None
     has_task_report: bool
     usage_summary: SessionUsageSummary
     knowledge_entries: tuple[KnowledgeEntry, ...]
@@ -179,6 +180,7 @@ class SessionViewSnapshot:
             self.workflow_state,
             self.standby_live,
             self.stop_reason,
+            self.stopping_mode,
             self.pause_at_cost_usd,
             self.pause_segment_usd,
             self.report_paths,
@@ -557,6 +559,11 @@ class SessionReadModel:
         resource_telemetry = self._poll_resources(tick_bag, checkpoint)
         _, _, root_state, root_standby_live, root_stop_reason = _parse_wf(root_workflow, False)
         root_stopping_mode = _stopping_mode(root_workflow, root_state, root_dir)
+        viewed_stopping_mode = (
+            root_stopping_mode
+            if is_root_view
+            else _stopping_mode(workflow_record, workflow_state, session_dir)
+        )
         ssh_error = _ssh_err(session_dir)
         root_ssh_error = ssh_error if is_root_view else _ssh_err(root_dir)
         root_auto_resume = effective_quota_auto_resume_enabled(root_dir)
@@ -635,6 +642,7 @@ class SessionReadModel:
         viewed_live = (
             task_stop is None
             and ssh_error is None
+            and viewed_stopping_mode is None
             and workflow_state in (None, WorkflowState.RUNNING)
         )
         viewed_completed = workflow_state == WorkflowState.COMPLETED or bool(
@@ -648,13 +656,16 @@ class SessionReadModel:
             baselines=self.baselines,
             live=viewed_live,
             completed=viewed_completed,
-            terminal_stopped=bool(task_stop and not task_stop.is_budget_limit),
+            terminal_stopped=bool(
+                (task_stop and not task_stop.is_budget_limit) or viewed_stopping_mode == "finish"
+            ),
             language=language,
         )
         root_live = (
             root_state in (None, WorkflowState.RUNNING)
             and root_task_stop is None
             and root_ssh_error is None
+            and root_stopping_mode is None
         )
         pause_alerts = _pr.resolve_pause_alert_targets(
             viewed_directory=session_dir,
@@ -707,6 +718,7 @@ class SessionReadModel:
             standby_live,
             stop_reason,
             workflow_sig,
+            viewed_stopping_mode,
             has_task_report,
             usage_summary,
             knowledge_entries,

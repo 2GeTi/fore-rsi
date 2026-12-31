@@ -32,6 +32,8 @@ forersi --session my-task --harness claude
 
 ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and opens the agent panes beside `Work progress`. Sessions run on the default `pi` backend; pass `--harness` and `--model` to select `claude`, `codex`, or `agy` instead (`agy` defaults to `gemini-4-neon` at `high` effort; other backends default to `medium`).
 
+Backends without built-in web fetch (`agy` and `pi`) automatically share one session-scoped headless browser via `@playwright/mcp` whenever Node.js is available. ForeRSI installs it once into its local state cache and reuses system Chrome, Chromium, Edge, Brave, or Playwright Chromium; pre-install `npm install -g @playwright/mcp` for instant offline or HPC startup.
+
 <details>
 <summary>More install options (pip, editable source build, update, HTTP proxy)</summary>
 

@@ -310,6 +310,8 @@ output = 2.19
 | `pi` | 将会话模型窗口设为 `min(物理容量, 目标阈值 + reserveTokens)`，使 Pi 原生 `contextWindow - reserveTokens` 在任务目标 Token 数处触发压缩（小窗口模型在接近自身物理上限处压缩） | 在 `$PI_CODING_AGENT_DIR/models.json` 中配置 `modelOverrides.<id>.contextWindow` 或在 `settings.json` 中调整 `compaction.reserveTokens` 可自定义阈值 |
 | `agy` | 成员运行时配置写入会话 `runtime/harnesses/agy/`，将自动压缩阈值设为任务目标 Token 数（小窗口模型按物理容量封顶） | 导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 可显式覆盖自动压缩 Token 阈值 |
 
+对于缺少内置网页抓取能力的 `agy` 与 `pi`，只要本机装有 Node.js，ForeRSI 就会按会话拉起一个共享的无头 `@playwright/mcp` 服务。首次使用时会自动将其安装到 ForeRSI 本地状态缓存，并自动识别已缓存的 Playwright Chromium 或系统 Chrome、Chromium、Edge 和 Brave（无浏览器的无头服务器会自动下载一次 Playwright Chromium）。离线或 HPC 环境可提前运行 `npm install -g @playwright/mcp` 实现秒级启动，或通过 `PLAYWRIGHT_BROWSERS_PATH` 复用已有浏览器缓存。
+
 </details>
 
 ## 监控额度、暂停恢复与跨机迁移

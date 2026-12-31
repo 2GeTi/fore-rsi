@@ -78,8 +78,13 @@ async def sync_workflow_sidebar_panes(
 
     if not workflow.active_workspace_id or workflow.shutting_down:
         return
-    if workflow.standby:
-        if workflow.prior_state is not None and workflow.prior_state.value == "completed":
+    workers_paused = workflow.standby or workflow.workers_paused_awaiting_resume
+    if workers_paused:
+        if (
+            workflow.standby
+            and workflow.prior_state is not None
+            and workflow.prior_state.value == "completed"
+        ):
             saved_standby_pairs = await asyncio.to_thread(
                 discover_saved_members,
                 workflow.session_directory,
@@ -103,7 +108,7 @@ async def sync_workflow_sidebar_panes(
     inner_prefix = workflow.subworkflow_pane_prefix or ""
     uninstantiated_by_pair: dict[tuple[str, str], Mapping[str, object]] = {
         (str(entry.get("workgroup") or ""), str(entry.get("agent") or "")): entry
-        for entry in workflow.uninstantiated_member_state_entries(paused_all=workflow.standby)
+        for entry in workflow.uninstantiated_member_state_entries(paused_all=workers_paused)
         if entry.get("workgroup") and entry.get("agent")
     }
     desired_by_key: dict[str, tuple[str, str, str]] = {}

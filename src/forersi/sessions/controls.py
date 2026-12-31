@@ -31,6 +31,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskRevision,
     TaskSubmission,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.quota_recovery import (
     set_quota_auto_resume_enabled,
     spawn_detached_host_guardian,
@@ -100,13 +101,27 @@ def write_operator_pause_state(
     )
 
 
-async def resume_child_session(target_directory: Path) -> bool:
+async def resume_child_session(
+    target_directory: Path,
+    *,
+    wake_running_host: bool = False,
+) -> bool:
     """Resume an independently actionable inner session via `.resume-request` or detached spawn."""
     resolved_target = target_directory.resolve()
     if resolve_enclosing_parent_session_dir(resolved_target) is not None:
         return False
     rec = await asyncio.to_thread(WorkflowRunner.read_workflow_session, resolved_target)
     if rec is not None and rec.get("state") == WorkflowState.RUNNING.value:
+        stop = (
+            None if wake_running_host else await asyncio.to_thread(read_task_stop, resolved_target)
+        )
+        if wake_running_host or (stop is not None and stop.is_budget_limit):
+            await asyncio.to_thread(
+                write_private_text,
+                WorkflowRunner.resume_request_path(resolved_target),
+                "resume\n",
+            )
+            return True
         return False
     if rec is not None and (rec.get("remote_ssh_target") or rec.get("standby_live")):
         await asyncio.to_thread(
@@ -123,10 +138,31 @@ async def resume_child_session(target_directory: Path) -> bool:
     return True
 
 
-async def resume_root_session(root_session_directory: Path, *, root_standby_live: bool) -> float:
+async def resume_root_session(
+    root_session_directory: Path,
+    *,
+    root_standby_live: bool,
+    wake_running_host: bool = False,
+) -> float:
     """Resume a paused or standby root workflow session and return the UI refresh delay in seconds."""
     existing = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
-    if root_standby_live or (existing is not None and bool(existing.get("remote_ssh_target"))):
+    existing_running = existing is not None and existing.get("state") == WorkflowState.RUNNING.value
+    existing_task_stop = (
+        await asyncio.to_thread(read_task_stop, root_session_directory)
+        if existing_running and not wake_running_host
+        else None
+    )
+    if (
+        root_standby_live
+        or (existing is not None and bool(existing.get("remote_ssh_target")))
+        or (
+            existing_running
+            and (
+                wake_running_host
+                or (existing_task_stop is not None and existing_task_stop.is_budget_limit)
+            )
+        )
+    ):
         await asyncio.to_thread(
             write_private_text,
             WorkflowRunner.resume_request_path(root_session_directory),

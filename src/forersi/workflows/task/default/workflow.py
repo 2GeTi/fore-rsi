@@ -234,6 +234,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             and not self.standby
             and (self.task.recorded_stop is not None or self.prior_state == WorkflowState.COMPLETED)
         )
+        self.awaiting_operator_update = needs_operator_update
         self.can_clear_task_stop = bool(self.resume or self.standby)
 
         coordinator = await self.start_coordinator_or_standby(
@@ -302,6 +303,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return WorkflowState.STOPPED
 
         self.was_activated = True
+        self.awaiting_operator_update = False
         self.can_clear_task_stop = False
         clear_eval_cleanup_marker(self.session_directory)
         if not self.subworkflow_reparse_task:
@@ -412,6 +414,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 completed=False,
                 report_outcome=task_stop.reason,
             )
+            self.mark_session_stopping_mode("pause")
+            self.publish_agent_states(paused_all=True)
             return
         outcome_text = (
             f"{task_stop.reason}\n\n{task_stop.evidence}"
@@ -910,8 +914,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         if coord_name:
             states[self.config.GLOBAL_WORKGROUP_NAME, coord_name] = "ready"
+        worker_paused = self.workers_paused_awaiting_resume
         for wg_name, ag_name, _, live_state, _, _ in self._iter_active_saved_member_specs():
-            states[wg_name, ag_name] = live_state
+            states[wg_name, ag_name] = "paused" if worker_paused else live_state
         return states
 
     def uninstantiated_member_state_entries(
