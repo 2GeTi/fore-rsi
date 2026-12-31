@@ -12,6 +12,7 @@ import time
 from collections.abc import Coroutine
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 from loguru import logger
 
@@ -26,8 +27,6 @@ if TYPE_CHECKING:
     from forersi.agent_runtimes.base_runtime import AgentRuntime
 
 __all__ = [
-    "MAX_CONCURRENT_HEADLESS_TURNS",
-    "MAX_CONCURRENT_RUNTIME_PROCESSES",
     "PaneActivationManager",
     "get_pane_activation_manager",
 ]
@@ -117,9 +116,26 @@ class PaneActivationManager:
         if runtime.pane_id is not None:
             self.viewed_pane_ids.discard(runtime.pane_id)
             self.dormant_text_loaded_by_pane.pop(runtime.pane_id, None)
-        if not self.runtimes_by_pane and self.listener_task is not None:
-            self.listener_task.cancel()
-            self.listener_task = None
+        if (
+            not self.runtimes_by_pane
+            and not self.turn_permit_holders
+            and not self.headless_permit_holders
+        ):
+            self.close()
+
+    def close(self) -> None:
+        """Mark this manager closed and cancel its focus listener and pending background tasks."""
+        self.closed = True
+        listener, self.listener_task = self.listener_task, None
+        if listener is not None and not listener.done():
+            listener.cancel()
+        for task in list(self.background_tasks):
+            if not task.done():
+                task.cancel()
+        self.background_tasks.clear()
+        self.runtimes_by_pane.clear()
+        self.viewed_pane_ids.clear()
+        self.dormant_text_loaded_by_pane.clear()
 
     async def acquire_turn_permit(self, runtime: AgentRuntime) -> None:
         """Acquire one interactive PTY `turn_process_semaphore` slot held until the turn settles."""
@@ -280,13 +296,18 @@ class PaneActivationManager:
             logger.debug("Background pane lifecycle transition skipped: {}", error)
 
 
-MANAGERS: dict[tuple[int, str], PaneActivationManager] = {}
+_MANAGERS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, PaneActivationManager]] = (
+    WeakKeyDictionary()
+)
 
 
 def get_pane_activation_manager(terminal_session_name: str) -> PaneActivationManager:
     """Return the event-loop-scoped `PaneActivationManager` for `terminal_session_name`."""
-    key = (id(asyncio.get_running_loop()), terminal_session_name)
-    manager = MANAGERS.get(key)
+    loop = asyncio.get_running_loop()
+    loop_managers = _MANAGERS.setdefault(loop, {})
+    manager = loop_managers.get(terminal_session_name)
     if manager is None or manager.closed:
-        manager = MANAGERS[key] = PaneActivationManager(terminal_session_name)
+        manager = loop_managers[terminal_session_name] = PaneActivationManager(
+            terminal_session_name
+        )
     return manager

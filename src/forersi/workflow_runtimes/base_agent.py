@@ -10,6 +10,7 @@ import sqlite3
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import wraps
 from pathlib import Path
@@ -136,10 +137,6 @@ __all__ = [
     "AgentState",
     "BaseAgent",
     "ExpectedToolCalls",
-    "InboxMessage",
-    "RoleActivityKind",
-    "StepToolCalls",
-    "TurnActiveWorkTracker",
 ]
 
 
@@ -187,6 +184,33 @@ class AgentState(StrEnum):
 
 class _TurnWallClockTimeoutError(TimeoutError):
     """Internal marker raised when a turn attempt exceeds its wall-clock `turn_timeout_seconds`."""
+
+
+@dataclass(slots=True)
+class _SubmissionLoopState:
+    """Mutable per-step submission and recovery state threaded across `execute_locked_submission`."""
+
+    initial_prompt: str
+    active_prompt: str
+    settled_prompt_after_turn: str
+    step_label: str
+    effective_limit: int
+    active_generation: int
+    expected: ExpectedToolCalls | None = None
+    is_step_complete: Callable[[], bool] | None = None
+    post_turn_check: Callable[[], Awaitable[None]] | None = None
+    prompt_accepted: bool = False
+    sent_this_attempt: bool = False
+    transient_failures: int = 0
+    credential_failovers: int = 0
+    overflow_recoveries: int = 0
+    missing_session_recoveries: int = 0
+    local_self_heals: int = 0
+    loop_iterations: int = 0
+    status: ToolSubmissionStatus = "not_submitted"
+    turn_started_epoch: float = field(default_factory=time.time)
+    turn_profile: str | None = None
+    dispatched_inbox_for_overflow: list[InboxMessage] = field(default_factory=list)
 
 
 class BaseAgent:
@@ -927,54 +951,38 @@ class BaseAgent:
 
         step_label = expected.step if expected is not None else (step or "study")
         started = time.monotonic()
-        effective_limit = limit
-        active_prompt = prompt
-        settled_prompt_after_turn = prompt
-        prompt_accepted = False
-        transient_failures = 0
-        credential_failovers = 0
-        loop_iterations = 0
-        sent_this_attempt = False
-        overflow_recoveries = 0
-        missing_session_recoveries = 0
-        local_self_heals = 0
-        dispatched_inbox_for_overflow: list[InboxMessage] = []
-        status: ToolSubmissionStatus = "not_submitted"
         self.active_step_name = step_label
         self.turn_attempt_generation += 1
-        active_generation = self.turn_attempt_generation
+        loop_state = _SubmissionLoopState(
+            initial_prompt=prompt,
+            active_prompt=prompt,
+            settled_prompt_after_turn=prompt,
+            step_label=step_label,
+            effective_limit=limit,
+            active_generation=self.turn_attempt_generation,
+            expected=expected,
+            is_step_complete=is_step_complete,
+            post_turn_check=post_turn_check,
+        )
         self.base_workflow.publish_agent_states()
         try:
             with self.track_step_active_work():
-                turn_started_epoch = time.time()
-                turn_profile: str | None = None
-                while status == "not_submitted":
-                    loop_iterations += 1
-                    if loop_iterations > self.MAX_SUBMISSION_LOOP_ITERATIONS:
+                while loop_state.status == "not_submitted":
+                    loop_state.loop_iterations += 1
+                    if loop_state.loop_iterations > self.MAX_SUBMISSION_LOOP_ITERATIONS:
                         raise AgentNonRetryableTurnError(
                             f"{self.get_full_name()} exceeded maximum submission loop iterations "
                             f"({self.MAX_SUBMISSION_LOOP_ITERATIONS}) during `{step_label}`."
                         )
-                    await self.raise_if_turn_kicked(active_generation)
+                    await self.raise_if_turn_kicked(loop_state.active_generation)
                     attempt_started = time.monotonic()
                     had_saved_conversation = self.agent_runtime.has_saved_conversation()
                     try:
-                        (
-                            sent_this_attempt,
-                            turn_started_epoch,
-                            turn_profile,
-                        ) = await self.run_single_turn_attempt(
-                            active_prompt,
-                            active_generation=active_generation,
-                            sent_this_attempt=sent_this_attempt,
-                            turn_started_epoch=turn_started_epoch,
-                            turn_profile=turn_profile,
-                            dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
-                            expected_tool_calls=expected,
-                            completion_check=is_step_complete,
+                        await self.run_single_turn_attempt(
+                            loop_state,
                             turn_timeout_seconds=turn_timeout_seconds,
                         )
-                        prompt_accepted = True
+                        loop_state.prompt_accepted = True
                         if expected is None:
                             return True
                     except AgentKickedTurnError:
@@ -982,48 +990,22 @@ class BaseAgent:
                             await self.set_state(self.idle_state)
                         raise
                     except TURN_RUNTIME_EXCEPTIONS as error:
-                        sent_this_attempt = sent_this_attempt or self._last_attempt_dispatched
-                        await self.raise_if_turn_kicked(active_generation, cause=error)
-                        (
-                            already_completed,
-                            transient_failures,
-                            credential_failovers,
-                            overflow_recoveries,
-                            missing_session_recoveries,
-                            local_self_heals,
-                            effective_limit,
-                            sent_this_attempt,
-                            prompt_accepted,
-                            active_prompt,
-                            settled_prompt_after_turn,
-                        ) = await self.handle_submission_turn_error(
-                            error,
-                            initial_prompt=prompt,
-                            active_prompt=active_prompt,
-                            settled_prompt_after_turn=settled_prompt_after_turn,
-                            expected=expected,
-                            step_label=step_label,
-                            is_step_complete=is_step_complete,
-                            post_turn_check=post_turn_check,
-                            sent_this_attempt=sent_this_attempt,
-                            prompt_accepted=prompt_accepted,
-                            had_saved_conversation=had_saved_conversation,
-                            transient_failures=transient_failures,
-                            credential_failovers=credential_failovers,
-                            overflow_recoveries=overflow_recoveries,
-                            missing_session_recoveries=missing_session_recoveries,
-                            local_self_heals=local_self_heals,
-                            effective_limit=effective_limit,
-                            dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
-                            active_generation=active_generation,
+                        loop_state.sent_this_attempt = (
+                            loop_state.sent_this_attempt or self._last_attempt_dispatched
                         )
-                        await self.raise_if_turn_kicked(active_generation, cause=error)
+                        await self.raise_if_turn_kicked(loop_state.active_generation, cause=error)
+                        already_completed = await self.handle_submission_turn_error(
+                            error,
+                            loop_state,
+                            had_saved_conversation=had_saved_conversation,
+                        )
+                        await self.raise_if_turn_kicked(loop_state.active_generation, cause=error)
                         if already_completed:
                             return True
                         continue
 
-                    transient_failures = 0
-                    sent_this_attempt = False
+                    loop_state.transient_failures = 0
+                    loop_state.sent_this_attempt = False
                     with suppress(OSError, ValueError, sqlite3.Error):
                         await asyncio.to_thread(
                             self.base_workflow.record_member_turn_usage,
@@ -1055,19 +1037,19 @@ class BaseAgent:
                     )
                     if post_turn_check is not None:
                         await post_turn_check()
-                    status = self.tool_submission_status(
-                        max_attempts=effective_limit,
+                    loop_state.status = self.tool_submission_status(
+                        max_attempts=loop_state.effective_limit,
                         current_workspace_sig=current_ws_sig,
                         current_non_mcp_tools=live_non_mcp_tools,
                     )
                     self.log_step_attempt(
                         expected,
-                        status=status,
-                        limit=effective_limit,
+                        status=loop_state.status,
+                        limit=loop_state.effective_limit,
                         attempt_elapsed=time.monotonic() - attempt_started,
                         total_elapsed=time.monotonic() - started,
                     )
-                    if status == "not_submitted":
+                    if loop_state.status == "not_submitted":
                         if retry_prompt is None:
                             resolved_retry: str | None = None
                         elif isinstance(retry_prompt, str):
@@ -1092,55 +1074,44 @@ class BaseAgent:
                                 next_prompt = resolved_retry
                         else:
                             next_prompt = build_step_retry_prompt(expected, self.step_tool_calls)
-                        settled_prompt_after_turn = next_prompt
-                        prompt_accepted = False
-                        active_prompt = next_prompt
+                        loop_state.settled_prompt_after_turn = next_prompt
+                        loop_state.prompt_accepted = False
+                        loop_state.active_prompt = next_prompt
                     elif (
-                        status == "exceed_limit_try"
+                        loop_state.status == "exceed_limit_try"
                         and await self._try_self_heal_local_submission_fault(
                             reason=f"missing_step_submission:{expected.step}",
-                            recoveries=local_self_heals,
+                            recoveries=loop_state.local_self_heals,
                             step=expected.step,
                         )
                     ):
-                        await self.raise_if_turn_kicked(active_generation)
-                        local_self_heals += 1
-                        effective_limit = limit
+                        await self.raise_if_turn_kicked(loop_state.active_generation)
+                        loop_state.local_self_heals += 1
+                        loop_state.effective_limit = limit
                         self.step_tool_calls = None
-                        status = "not_submitted"
-                        prompt_accepted = False
-                        active_prompt = prompt
-                        settled_prompt_after_turn = prompt
-                    await self.raise_if_turn_kicked(active_generation)
-                await self.raise_if_turn_kicked(active_generation)
-                return status == "submitted"
+                        loop_state.status = "not_submitted"
+                        loop_state.prompt_accepted = False
+                        loop_state.active_prompt = prompt
+                        loop_state.settled_prompt_after_turn = prompt
+                    await self.raise_if_turn_kicked(loop_state.active_generation)
+                await self.raise_if_turn_kicked(loop_state.active_generation)
+                return loop_state.status == "submitted"
         finally:
-            self.finalize_foreground_turn(step_label, active_generation, expected=expected)
+            self.finalize_foreground_turn(
+                step_label, loop_state.active_generation, expected=expected
+            )
 
     async def handle_submission_turn_error(
         self,
         error: BaseException,
+        state: _SubmissionLoopState,
         *,
-        initial_prompt: str,
-        active_prompt: str,
-        settled_prompt_after_turn: str,
-        expected: ExpectedToolCalls | None,
-        step_label: str = "",
-        is_step_complete: Callable[[], bool] | None,
-        post_turn_check: Callable[[], Awaitable[None]] | None,
-        sent_this_attempt: bool,
-        prompt_accepted: bool,
         had_saved_conversation: bool,
-        transient_failures: int,
-        credential_failovers: int = 0,
-        overflow_recoveries: int,
-        missing_session_recoveries: int,
-        local_self_heals: int,
-        effective_limit: int,
-        dispatched_inbox_for_overflow: list[InboxMessage],
-        active_generation: int = 0,
-    ) -> tuple[bool, int, int, int, int, int, int, bool, bool, str, str]:
-        """Recover from a runtime error during `execute_locked_submission` and return next loop state."""
+    ) -> bool:
+        """Recover from a runtime error during `execute_locked_submission`, updating `state` in place.
+
+        Returns `True` when the expected step submission already completed before the error.
+        """
         # Flush partial-turn token/cost accounting before recovery or purge so tail-turn 429s never leak billing.
         with suppress(OSError, ValueError, sqlite3.Error):
             await asyncio.to_thread(
@@ -1148,24 +1119,28 @@ class BaseAgent:
                 self,
                 node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
             )
-        eff_step = expected.step if expected is not None else (step_label or "study")
+        expected = state.expected
+        eff_step = expected.step if expected is not None else (state.step_label or "study")
         calls = self.step_tool_calls if expected is not None else None
         if (
             expected is not None
-            and sent_this_attempt
+            and state.sent_this_attempt
             and calls is not None
             and calls.outcome is None
             and calls.expected is expected
-            and post_turn_check is not None
+            and state.post_turn_check is not None
         ):
-            await post_turn_check()
+            await state.post_turn_check()
         if (
             expected is not None
-            and sent_this_attempt
+            and state.sent_this_attempt
             and calls is not None
             and calls.outcome is None
             and calls.expected is expected
-            and (calls.is_step_complete() or (is_step_complete is not None and is_step_complete()))
+            and (
+                calls.is_step_complete()
+                or (state.is_step_complete is not None and state.is_step_complete())
+            )
         ):
             calls.outcome = "submitted"
             self.model_verified = True
@@ -1228,22 +1203,11 @@ class BaseAgent:
             self.collect_undelivered_messages()
             if self.state == AgentState.RUNNING:
                 await self.set_state(target_idle)
-            return (
-                True,
-                transient_failures,
-                credential_failovers,
-                overflow_recoveries,
-                missing_session_recoveries,
-                local_self_heals,
-                effective_limit,
-                False,
-                prompt_accepted,
-                active_prompt,
-                settled_prompt_after_turn,
-            )
+            state.sent_this_attempt = False
+            return True
         if (
             self._pending_preempt_steer is not None
-            and self._pending_preempt_steer[0] == active_generation
+            and self._pending_preempt_steer[0] == state.active_generation
             and not self.agent_runtime.closed
             and not is_closed_runtime_turn_race(
                 error,
@@ -1266,7 +1230,7 @@ class BaseAgent:
             )
             if is_preempt_interruption_error(typed_preempt):
                 if (
-                    sent_this_attempt
+                    state.sent_this_attempt
                     and calls is not None
                     and calls.expected is expected
                     and calls.outcome is None
@@ -1284,17 +1248,17 @@ class BaseAgent:
                 )
                 has_saved_after = self.agent_runtime.has_saved_conversation()
                 accepted_before_preempt = has_saved_after and (
-                    prompt_accepted
-                    or (sent_this_attempt and self.agent_runtime.last_prompt_accepted)
+                    state.prompt_accepted
+                    or (state.sent_this_attempt and self.agent_runtime.last_prompt_accepted)
                 )
                 if accepted_before_preempt:
-                    dispatched_inbox_for_overflow.clear()
+                    state.dispatched_inbox_for_overflow.clear()
                     next_prompt = steer_continuation
                     next_prompt_accepted = True
                 else:
-                    self.restore_overflow_inbox(dispatched_inbox_for_overflow)
-                    dispatched_inbox_for_overflow.clear()
-                    base_prompt = active_prompt if has_saved_after else initial_prompt
+                    self.restore_overflow_inbox(state.dispatched_inbox_for_overflow)
+                    state.dispatched_inbox_for_overflow.clear()
+                    base_prompt = state.active_prompt if has_saved_after else state.initial_prompt
                     next_prompt = (
                         base_prompt
                         if steer_continuation in base_prompt
@@ -1308,168 +1272,122 @@ class BaseAgent:
                     step=eff_step,
                     error=error,
                 )
-                return (
-                    False,
-                    transient_failures,
-                    credential_failovers,
-                    overflow_recoveries,
-                    missing_session_recoveries,
-                    local_self_heals,
-                    effective_limit,
-                    False,
-                    next_prompt_accepted,
-                    next_prompt,
-                    settled_prompt_after_turn,
-                )
+                state.sent_this_attempt = False
+                state.prompt_accepted = next_prompt_accepted
+                state.active_prompt = next_prompt
+                return False
         if await self.try_recover_missing_native_session(
             error,
-            recoveries=missing_session_recoveries,
+            recoveries=state.missing_session_recoveries,
             had_saved_conversation=(
                 had_saved_conversation or self.agent_runtime.has_saved_conversation()
             ),
             step=eff_step,
         ):
             if (
-                sent_this_attempt
+                state.sent_this_attempt
                 and calls is not None
                 and calls.expected is expected
                 and calls.outcome is None
             ):
                 calls.outcome = "interrupted"
-            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
-            dispatched_inbox_for_overflow.clear()
-            return (
-                False,
-                0,
-                credential_failovers,
-                overflow_recoveries,
-                missing_session_recoveries + 1,
-                local_self_heals,
-                effective_limit,
-                False,
-                False,
-                initial_prompt,
-                initial_prompt,
-            )
+            self.restore_overflow_inbox(state.dispatched_inbox_for_overflow)
+            state.dispatched_inbox_for_overflow.clear()
+            state.transient_failures = 0
+            state.missing_session_recoveries += 1
+            state.sent_this_attempt = False
+            state.prompt_accepted = False
+            state.active_prompt = state.initial_prompt
+            state.settled_prompt_after_turn = state.initial_prompt
+            return False
         is_wall_clock_timeout = isinstance(error, _TurnWallClockTimeoutError)
         if is_wall_clock_timeout:
-            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+            self.restore_overflow_inbox(state.dispatched_inbox_for_overflow)
         retry_limit = (
             self.turn_timeout_retry_limit
             if is_wall_clock_timeout
             else self.TRANSIENT_TURN_RETRY_LIMIT
         )
         try:
-            transient_failures, resume, credential_failovers = await self.recover_after_turn_error(
+            (
+                state.transient_failures,
+                resume,
+                state.credential_failovers,
+            ) = await self.recover_after_turn_error(
                 error,
-                attempt=transient_failures + 1,
+                attempt=state.transient_failures + 1,
                 limit=retry_limit,
                 step=eff_step,
-                credential_failovers=credential_failovers,
+                credential_failovers=state.credential_failovers,
             )
         except AgentContextOverflowError as overflow_error:
             if (
-                sent_this_attempt
+                state.sent_this_attempt
                 and calls is not None
                 and calls.expected is expected
                 and calls.outcome is None
             ):
                 calls.outcome = "interrupted"
-            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+            self.restore_overflow_inbox(state.dispatched_inbox_for_overflow)
             if await self.try_recover_context_overflow(
                 overflow_error,
-                recoveries=overflow_recoveries,
+                recoveries=state.overflow_recoveries,
                 step=eff_step,
             ):
-                return (
-                    False,
-                    0,
-                    credential_failovers,
-                    overflow_recoveries + 1,
-                    missing_session_recoveries,
-                    local_self_heals,
-                    effective_limit,
-                    False,
-                    False,
-                    initial_prompt,
-                    initial_prompt,
-                )
+                state.transient_failures = 0
+                state.overflow_recoveries += 1
+                state.sent_this_attempt = False
+                state.prompt_accepted = False
+                state.active_prompt = state.initial_prompt
+                state.settled_prompt_after_turn = state.initial_prompt
+                return False
             raise
         except AgentNonRetryableTurnError as non_retryable_err:
             if is_conversation_local_turn_fault(
                 non_retryable_err,
                 model_verified=self.ensure_model_verified_from_history(),
             ):
-                self.restore_overflow_inbox(dispatched_inbox_for_overflow)
-                dispatched_inbox_for_overflow.clear()
+                self.restore_overflow_inbox(state.dispatched_inbox_for_overflow)
+                state.dispatched_inbox_for_overflow.clear()
                 if await self._try_self_heal_local_submission_fault(
                     reason=f"local_turn_abort:{eff_step}",
-                    recoveries=local_self_heals,
+                    recoveries=state.local_self_heals,
                     step=eff_step,
                     error=non_retryable_err,
                 ):
                     if expected is not None:
                         self.step_tool_calls = None
-                    return (
-                        False,
-                        0,
-                        credential_failovers,
-                        overflow_recoveries,
-                        missing_session_recoveries,
-                        local_self_heals + 1,
-                        effective_limit,
-                        False,
-                        False,
-                        initial_prompt,
-                        initial_prompt,
-                    )
+                    state.transient_failures = 0
+                    state.local_self_heals += 1
+                    state.sent_this_attempt = False
+                    state.prompt_accepted = False
+                    state.active_prompt = state.initial_prompt
+                    state.settled_prompt_after_turn = state.initial_prompt
+                    return False
             raise
-        if sent_this_attempt and resume:
-            return (
-                False,
-                transient_failures,
-                credential_failovers,
-                overflow_recoveries,
-                missing_session_recoveries,
-                local_self_heals,
-                effective_limit,
-                True,
-                prompt_accepted,
-                active_prompt,
-                settled_prompt_after_turn,
-            )
+        if state.sent_this_attempt and resume:
+            return False
         if (
-            sent_this_attempt
+            state.sent_this_attempt
             and calls is not None
             and calls.expected is expected
             and calls.outcome is None
         ):
             calls.outcome = "interrupted"
-        if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
-            prompt_accepted = True
+        if state.sent_this_attempt and self.agent_runtime.last_prompt_accepted:
+            state.prompt_accepted = True
         has_saved_after = self.agent_runtime.has_saved_conversation()
-        if not prompt_accepted or not has_saved_after:
-            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
-        dispatched_inbox_for_overflow.clear()
+        if not state.prompt_accepted or not has_saved_after:
+            self.restore_overflow_inbox(state.dispatched_inbox_for_overflow)
+        state.dispatched_inbox_for_overflow.clear()
         if not has_saved_after:
-            prompt_accepted = False
-            active_prompt = initial_prompt
-            settled_prompt_after_turn = initial_prompt
-        elif prompt_accepted and active_prompt == settled_prompt_after_turn:
-            active_prompt = TRANSIENT_CONTINUATION_PROMPT
-        return (
-            False,
-            transient_failures,
-            credential_failovers,
-            overflow_recoveries,
-            missing_session_recoveries,
-            local_self_heals,
-            effective_limit,
-            False,
-            prompt_accepted,
-            active_prompt,
-            settled_prompt_after_turn,
-        )
+            state.prompt_accepted = False
+            state.active_prompt = state.initial_prompt
+            state.settled_prompt_after_turn = state.initial_prompt
+        elif state.prompt_accepted and state.active_prompt == state.settled_prompt_after_turn:
+            state.active_prompt = TRANSIENT_CONTINUATION_PROMPT
+        state.sent_this_attempt = False
+        return False
 
     async def run_unstructured_turn(
         self,
@@ -1489,53 +1407,45 @@ class BaseAgent:
 
     async def run_single_turn_attempt(
         self,
-        active_prompt: str,
+        state: _SubmissionLoopState,
         *,
-        active_generation: int,
-        sent_this_attempt: bool,
-        turn_started_epoch: float,
-        turn_profile: str | None,
-        dispatched_inbox_for_overflow: list[InboxMessage],
-        expected_tool_calls: ExpectedToolCalls | None = None,
-        completion_check: Callable[[], bool] | None = None,
         turn_timeout_seconds: float | None = None,
-    ) -> tuple[bool, float, str | None]:
-        """Dispatch `active_prompt` (unless resuming a late start), await settle, and mark quota healthy."""
-        self._last_attempt_dispatched = sent_this_attempt
+    ) -> None:
+        """Dispatch `state.active_prompt` (unless resuming a late start), await settle, and mark quota healthy."""
+        self._last_attempt_dispatched = state.sent_this_attempt
         with self.track_turn_active_work():
-            if not sent_this_attempt:
-                turn_started_epoch = time.time()
+            if not state.sent_this_attempt:
+                state.turn_started_epoch = time.time()
                 prior_stamp = self.agent_runtime.launched_profile_stamp
                 await self.send_message(
-                    active_prompt,
-                    expected_tool_calls=expected_tool_calls,
-                    completion_check=completion_check,
+                    state.active_prompt,
+                    expected_tool_calls=state.expected,
+                    completion_check=state.is_step_complete,
                 )
-                dispatched_inbox_for_overflow[:] = self.last_dispatched_inbox
-                sent_this_attempt = True
+                state.dispatched_inbox_for_overflow[:] = self.last_dispatched_inbox
+                state.sent_this_attempt = True
                 self._last_attempt_dispatched = True
                 stamp = self.agent_runtime.launched_profile_stamp
-                turn_profile = stamp[0] if stamp is not None else None
+                state.turn_profile = stamp[0] if stamp is not None else None
                 if stamp != prior_stamp:
-                    turn_started_epoch = time.time()
+                    state.turn_started_epoch = time.time()
             await self.wait_for_settle(timeout_seconds=turn_timeout_seconds)
         if (
             self._pending_preempt_steer is not None
-            and self._pending_preempt_steer[0] == active_generation
+            and self._pending_preempt_steer[0] == state.active_generation
         ):
             self._pending_preempt_steer = None
-        await self.raise_if_turn_kicked(active_generation)
-        dispatched_inbox_for_overflow.clear()
+        await self.raise_if_turn_kicked(state.active_generation)
+        state.dispatched_inbox_for_overflow.clear()
         self.model_verified = True
         self._turns_settled_in_window += 1
         await self.agent_scheduler.record_turn_quota_healthy(
             self,
-            turn_started_at=turn_started_epoch,
-            profile_id=turn_profile,
+            turn_started_at=state.turn_started_epoch,
+            profile_id=state.turn_profile,
         )
-        await self.raise_if_turn_kicked(active_generation)
+        await self.raise_if_turn_kicked(state.active_generation)
         self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
-        return sent_this_attempt, turn_started_epoch, turn_profile
 
     async def send_message(
         self,
@@ -3164,12 +3074,6 @@ class BaseAgent:
                 self.active_ephemeral_subagents = max(0, self.active_ephemeral_subagents - 1)
                 self.subagent_condition.notify_all()
             self.base_workflow.publish_agent_states()
-
-    @contextmanager
-    def track_cycle_active_work(self) -> Generator[None]:
-        """Preserve unbound investigation and companion challenge segments across a multi-step cycle."""
-        with self.track_step_active_work():
-            yield
 
     @contextmanager
     def track_step_active_work(self) -> Generator[None]:

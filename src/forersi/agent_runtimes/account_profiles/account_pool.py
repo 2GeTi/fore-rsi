@@ -106,6 +106,10 @@ _SPEC_HARNESS_ALIASES = {
     "pi": "pi",
 }
 _POST_IGNITION_GRACE_SECONDS = 30.0
+_EDF_DEADLINE_WAVE_SECONDS = 6 * 3600.0
+_SHORT_PRESSURE_THRESHOLD = 0.35
+_PREEMPT_SHORT_HYSTERESIS_FLOOR = 0.45
+_PREEMPT_SHORT_RELIEF_DELTA = 0.30
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,7 +447,7 @@ def _rank_candidates(
     home: Path | None,
     now: float,
 ) -> list[ProfileRunwayAssessment]:
-    """Waterfall drain: earliest `min(weekly_reset_at, membership_expires_at)` 24h wave first, balancing same-wave seats, non-desktop first."""
+    """Waterfall drain: healthy 5h headroom first, then earliest `min(weekly_reset_at, membership_expires_at)` 6h wave, balancing same-wave weighted load, non-desktop first."""
     desktop_identity = (
         _desktop_agy_identity_fingerprint(home=home) if normalized == "antigravity" else ("", "")
     )
@@ -468,40 +472,45 @@ def _rank_candidates(
         return []
     count = max(1, len(assessed))
     order_index = {item.profile.profile_id: index for index, item in enumerate(assessed)}
-    finite_deadlines = [
-        item.effective_deadline_at
-        for item in assessed
-        if item.effective_deadline_at is not None and not item.is_desktop_active
-    ] or [
-        item.effective_deadline_at for item in assessed if item.effective_deadline_at is not None
-    ]
-    earliest_deadline = min(finite_deadlines) if finite_deadlines else None
 
-    def sort_key(item: ProfileRunwayAssessment) -> tuple[object, ...]:
-        deadline = (
-            item.effective_deadline_at if item.effective_deadline_at is not None else float("inf")
-        )
-        deadline_wave: float = (
-            float(int(max(0.0, deadline - earliest_deadline) // 86400))
-            if (math.isfinite(deadline) and earliest_deadline is not None)
-            else float("inf")
-        )
-        low_short_pressure = (
+    def low_short_bucket(item: ProfileRunwayAssessment) -> int:
+        return (
             1
             if (
                 item.short_remaining_fraction is not None
-                and item.short_remaining_fraction < 0.35
+                and item.short_remaining_fraction < _SHORT_PRESSURE_THRESHOLD
             )
             else 0
+        )
+
+    # Anchor 6h wave 0 per (desktop, 5h-pressure) tier so pressured earlier-deadline accounts
+    # never shift wave boundaries for healthy later-deadline spillover accounts.
+    earliest_by_bucket: dict[tuple[bool, int], float] = {}
+    for item in assessed:
+        if item.effective_deadline_at is not None:
+            bucket = (item.is_desktop_active, low_short_bucket(item))
+            previous = earliest_by_bucket.get(bucket)
+            if previous is None or item.effective_deadline_at < previous:
+                earliest_by_bucket[bucket] = item.effective_deadline_at
+
+    def sort_key(item: ProfileRunwayAssessment) -> tuple[object, ...]:
+        low_short_pressure = low_short_bucket(item)
+        deadline = (
+            item.effective_deadline_at if item.effective_deadline_at is not None else float("inf")
+        )
+        earliest_deadline = earliest_by_bucket.get((item.is_desktop_active, low_short_pressure))
+        deadline_wave: float = (
+            float(int(max(0.0, deadline - earliest_deadline) // _EDF_DEADLINE_WAVE_SECONDS))
+            if (math.isfinite(deadline) and earliest_deadline is not None)
+            else float("inf")
         )
         return (
             item.pi_tier,
             0 if (item.needs_long_ignition or item.needs_urgent_short_ignition) else 1,
             1 if item.is_desktop_active else 0,
-            deadline_wave,
             low_short_pressure,
-            int(item.active_seat_count),
-            item.active_seat_count,
+            deadline_wave,
+            round(item.active_seat_count, 4),
             deadline,
             -(item.long_remaining_fraction or item.short_remaining_fraction or 0.0),
             (order_index[item.profile.profile_id] - (slot_hash % count)) % count,
@@ -515,27 +524,42 @@ def _should_preempt_warm_lease(
     current: ProfileRunwayAssessment,
     best: ProfileRunwayAssessment,
 ) -> bool:
-    """Yield a warm lease at turn end for a >=24h earlier wave or >=2-seat skew inside the same 24h wave."""
+    """Yield a warm lease at turn end for 5h pressure spillover, a >=6h earlier healthy wave, or >=2-seat skew inside the same 6h wave."""
     if best.profile.profile_id == current.profile.profile_id:
         return False
     if best.pi_tier > current.pi_tier:
         return False
     if best.is_desktop_active and not current.is_desktop_active:
         return False
+    current_short = current.short_remaining_fraction
+    best_short = best.short_remaining_fraction
+    current_low_short = current_short is not None and current_short < _SHORT_PRESSURE_THRESHOLD
+    best_low_short = best_short is not None and best_short < _SHORT_PRESSURE_THRESHOLD
+    if best_low_short and not current_low_short:
+        return False
+    # Spill warm seats off a 5h-pressured account (<35%) onto a healthy account (>=45% with >=30%
+    # headroom) even across later deadline waves so the earliest wave avoids 5h cooldown lockout.
+    if (
+        current_low_short
+        and current_short is not None
+        and best_short is not None
+        and best_short >= _PREEMPT_SHORT_HYSTERESIS_FLOOR
+        and (best_short - current_short) >= _PREEMPT_SHORT_RELIEF_DELTA
+    ):
+        return True
     if current.effective_deadline_at is None or best.effective_deadline_at is None:
         return False
     delta_deadline = current.effective_deadline_at - best.effective_deadline_at
-    if delta_deadline >= 86400.0:
-        return True
-    if delta_deadline <= -86400.0:
+    if delta_deadline >= _EDF_DEADLINE_WAVE_SECONDS:
+        return best_short is None or best_short >= _PREEMPT_SHORT_HYSTERESIS_FLOOR
+    if delta_deadline <= -_EDF_DEADLINE_WAVE_SECONDS:
         return False
     if (
-        current.short_remaining_fraction is not None
-        and best.short_remaining_fraction is not None
-        and current.short_remaining_fraction < 0.35
-        and (best.short_remaining_fraction - current.short_remaining_fraction) >= 0.30
+        not current_low_short
+        and best_short is not None
+        and best_short < _PREEMPT_SHORT_HYSTERESIS_FLOOR
     ):
-        return True
+        return False
     # Both counts are computed with `exclude_seat=base_full`, so `>= 1.0` equals a real >=2-seat skew.
     return (current.active_seat_count - best.active_seat_count) >= 1.0
 
@@ -598,8 +622,8 @@ def _desired_seat_profile(
     if not ranked:
         return (None, None, False)
 
-    # Preserve prompt cache on an active healthy lease unless a clean conversation boundary or
-    # strictly earlier-expiring deadline day (e.g. current profile just reset to a new weekly cycle)
+    # Preserve prompt cache on an active healthy lease unless a clean conversation boundary,
+    # 5h pressure spillover, a >=6h earlier healthy deadline wave, or same-wave load skew
     # warrants yielding.
     if (
         not allow_switch

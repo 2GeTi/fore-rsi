@@ -18,7 +18,7 @@ from functools import cache
 from importlib.metadata import distribution
 from itertools import count
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 
 from forersi.config import Config, read_ui_language, ui_language_path, user_state_dir
@@ -29,6 +29,7 @@ __all__ = [
     "MAX_RPC_REQUEST_BYTES",
     "PANE_FOCUS_EVENTS",
     "PANE_FOCUS_SUBSCRIPTIONS",
+    "OuterPaneView",
     "PaneLocation",
     "call_terminal_rpc",
     "call_terminal_rpc_or_stdin",
@@ -38,6 +39,7 @@ __all__ = [
     "is_forersi_socket_path",
     "json_wire_byte_len",
     "list_terminal_panes",
+    "query_outer_pane_views",
     "read_terminal_agent",
     "remove_terminal_pane",
     "report_terminal_metadata",
@@ -83,6 +85,15 @@ class PaneLocation(TypedDict):
     workspace_id: str
     terminal_id: str
     created: NotRequired[bool]
+
+
+class OuterPaneView(NamedTuple):
+    """Authoritative outer terminal pane state returned by `query_outer_pane_views`."""
+
+    pane_id: str
+    terminal_id: str
+    dormant: bool
+    dormant_text_loaded: bool
 
 
 def _format_rpc_error(err: object) -> str:
@@ -445,6 +456,43 @@ async def terminal_attached_clients(session: str) -> int | None:
         return None
     raw_count = snapshot.get("attached_clients")
     return int(raw_count) if isinstance(raw_count, int) else 0
+
+
+async def query_outer_pane_views(
+    terminal_session: str,
+) -> tuple[frozenset[str], dict[str, OuterPaneView]]:
+    """Return `(active_viewed_pane_ids, panes_by_key)` for `terminal_session`."""
+    snapshot = await terminal_session_snapshot(terminal_session)
+    viewed_ids: set[str] = set()
+    raw_panes: list[object] | None = None
+    if isinstance(snapshot, Mapping):
+        rc = snapshot.get("attached_clients")
+        clients = (
+            int(rc)
+            if (isinstance(rc, (int, float, str)) and not isinstance(rc, bool) and rc != "")
+            else 0
+        )
+        rv = snapshot.get("viewed_pane_ids")
+        if clients > 0 and isinstance(rv, list):
+            viewed_ids = {str(x) for x in rv if x}
+        if isinstance(cp := snapshot.get("panes"), list):
+            raw_panes = cp
+    if raw_panes is None:
+        raw_panes = list(await list_terminal_panes(terminal_session) or ())
+    panes_by_key: dict[str, OuterPaneView] = {}
+    for entry in raw_panes:
+        if not isinstance(entry, Mapping):
+            continue
+        mk = str(entry.get("managed_key") or entry.get("key") or "").strip()
+        tid = str(entry.get("terminal_id") or "").strip()
+        if mk and tid:
+            panes_by_key[mk] = OuterPaneView(
+                pane_id=str(entry.get("pane_id") or "").strip(),
+                terminal_id=tid,
+                dormant=bool(entry.get("dormant")),
+                dormant_text_loaded=bool(entry.get("dormant_text_loaded")),
+            )
+    return frozenset(viewed_ids), panes_by_key
 
 
 async def run_terminal(

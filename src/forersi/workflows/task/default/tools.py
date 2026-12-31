@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -34,6 +35,7 @@ from forersi.workflow_runtimes.evaluation.report import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationNameInput,
     ExplorationSubmission,
@@ -54,6 +56,7 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 from forersi.workflow_runtimes.workspaces.reclamation import (
+    ensure_pool_item_workspace_git_metadata,
     reclaim_retired_workspaces,
 )
 
@@ -524,7 +527,7 @@ class ExplorerAgent(BaseAgent):
         self,
         parent_exploration_ids: list[str],
     ) -> dict[str, object]:
-        """Update parent metadata on the slot's pre-commit `selecting` `#N` without copying or cloning files."""
+        """Update parent metadata on the slot's active non-settled `#N` without copying or cloning files."""
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
             raise ToolError("No active exploration node is bound to this slot yet.")
@@ -533,13 +536,20 @@ class ExplorerAgent(BaseAgent):
             item = self.workflow.exploration_pool.get(eid)
         except FileNotFoundError as error:
             raise ToolError(str(error)) from error
-        if item.direction_committed or item.status != "selecting":
+        if item.status in SETTLED_EXPLORATION_STATUSES or item.status == "pending_confirmation":
             raise ToolError(
-                f"Parents of `#{eid}` are frozen after `submit_exploration_item` "
-                f"(status=`{item.status}`)."
+                f"Parents of `#{eid}` cannot be updated while `status={item.status!r}`."
             )
         if eid == BASELINE_ID and parent_exploration_ids:
             raise ToolError("Baseline `#0` has no parents; pass `parent_exploration_ids=[]`.")
+
+        cleaned_raw = [
+            cleaned
+            for raw in parent_exploration_ids
+            if isinstance(raw, str) and (cleaned := raw.strip().lstrip("#"))
+        ]
+        if eid in cleaned_raw:
+            raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
 
         if not parent_exploration_ids:
             parents: list[str] = []
@@ -588,7 +598,7 @@ class ExplorerAgent(BaseAgent):
         experiment_spec: str | None = None,
         supersede_queued_ids: list[str] | None = None,
     ) -> dict[str, object]:
-        """Commit direction & freeze parents on `#N` (`selecting` -> `exploring`) and enter `WORK`."""
+        """Commit direction on `#N` (`selecting` -> `exploring`) and enter `WORK`."""
         self.require_tool_submission("submit_exploration_item")
         slot = self.bound_slot
         assert slot is not None
@@ -950,6 +960,12 @@ class ExplorerAgent(BaseAgent):
         if clean_reusable is not None:
             updates["reusable_contributions"] = list(clean_reusable)
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            if not (item.verified_workspace_fingerprint or "").startswith("tree:"):
+                await asyncio.to_thread(
+                    ensure_pool_item_workspace_git_metadata,
+                    self.workflow.exploration_pool,
+                    item,
+                )
             updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
                 compute_workspace_fingerprint,
                 Path(item.code_workspace_path),
@@ -983,6 +999,7 @@ class ExplorerAgent(BaseAgent):
             exploration_id=eid,
             summary=cleaned_summary,
             reusable_contributions=clean_reusable,
+            submission_token=uuid4().hex[:16],
         )
         slot.feedback = None
         self.step_next_state = ExplorerStep.BLIND_CHECK
@@ -1053,23 +1070,37 @@ class ExplorerAgent(BaseAgent):
             updates["reusable_contributions"] = [
                 " ".join(e.split()) for e in reusable_contributions if str(e).strip()
             ]
-        if parent_exploration_ids is not None and eid != BASELINE_ID:
-            if len(parent_exploration_ids) == 0:
-                updated_parents: list[str] = []
-            else:
-                try:
-                    updated_parents, _ = validate_and_select_parent_anchors(
-                        self.workflow.exploration_pool,
-                        parent_exploration_ids,
+        if parent_exploration_ids is not None:
+            if eid == BASELINE_ID:
+                if parent_exploration_ids:
+                    raise ToolError(
+                        "Baseline `#0` has no parents; pass `parent_exploration_ids=[]`."
                     )
-                except ValueError as error:
-                    raise ToolError(str(error)) from error
-            if item.direction_committed and updated_parents != list(item.parent_exploration_ids):
-                raise ToolError(
-                    f"Parents of `#{eid}` are frozen after `submit_exploration_item` "
-                    f"(current parents: {list(item.parent_exploration_ids)})."
-                )
-            if not item.direction_committed:
+            else:
+                if (
+                    item.status in SETTLED_EXPLORATION_STATUSES
+                    or item.status == "pending_confirmation"
+                ):
+                    raise ToolError(
+                        f"Parents of `#{eid}` cannot be updated while `status={item.status!r}`."
+                    )
+                cleaned_raw = [
+                    cleaned
+                    for raw in parent_exploration_ids
+                    if isinstance(raw, str) and (cleaned := raw.strip().lstrip("#"))
+                ]
+                if eid in cleaned_raw:
+                    raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
+                if len(parent_exploration_ids) == 0:
+                    updated_parents: list[str] = []
+                else:
+                    try:
+                        updated_parents, _ = validate_and_select_parent_anchors(
+                            self.workflow.exploration_pool,
+                            parent_exploration_ids,
+                        )
+                    except ValueError as error:
+                        raise ToolError(str(error)) from error
                 if eid in updated_parents:
                     raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
                 updates["parent_exploration_ids"] = updated_parents
@@ -1077,6 +1108,11 @@ class ExplorerAgent(BaseAgent):
                     updated_parents[0] if updated_parents else None
                 )
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            await asyncio.to_thread(
+                ensure_pool_item_workspace_git_metadata,
+                self.workflow.exploration_pool,
+                item,
+            )
             current_fp = await asyncio.to_thread(
                 compute_workspace_fingerprint,
                 Path(item.code_workspace_path),

@@ -31,6 +31,7 @@ from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
+from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -235,11 +236,46 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             if inner_dir
             else {}
         )
+        base_dir = workflow.baseline_workspace_path()
+        live_inner_wf_raw = (
+            await asyncio.to_thread(read_inner_workflow_dir, inner_dir) if inner_dir else None
+        )
+        live_inner_wf_dir = Path(live_inner_wf_raw).resolve() if live_inner_wf_raw else None
+        live_v0_ledger_headline: str | None = None
+        if (
+            live_inner_wf_dir
+            and base_dir
+            and live_inner_wf_dir.is_dir()
+            and live_inner_wf_dir != base_dir
+        ):
+            live_v0_ledger_headline = (
+                await asyncio.to_thread(
+                    compute_directory_overlay_ledger, live_inner_wf_dir, base_dir
+                )
+            ).format_headline()
         prompt_ctx: dict[str, Any] = {
             "revision": rev.revision_number,
             "task_file": rev.revision_file_path.resolve(),
             "output_directory": workflow.session_directory.parent.resolve(),
             "active_inner_session": workflow.checkpoint.active_inner_session,
+            "inner_session_directory": inner_dir,
+            "inner_exploration_map_path": (
+                (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME).resolve()
+                if inner_dir
+                else None
+            ),
+            "inner_checkpoint_path": (
+                (
+                    inner_dir
+                    / WorkflowConfig.RUNTIME_DIR_NAME
+                    / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+                    / "checkpoint.json"
+                ).resolve()
+                if inner_dir
+                else None
+            ),
+            "live_inner_workflow_dir": str(live_inner_wf_dir) if live_inner_wf_dir else None,
+            "live_v0_ledger_headline": live_v0_ledger_headline,
             "managed_inner_sessions": workflow.checkpoint.managed_inner_sessions,
             "inner_launch_defaults": _inner_launch_defaults(workflow),
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
@@ -539,9 +575,7 @@ async def _run_blind_checker(
     headline = "Objective change ledger vs clean v0: session finish review"
     if cand_dir and base_dir and cand_dir != base_dir:
         headline = (
-            await asyncio.to_thread(
-                compute_directory_overlay_ledger, cand_dir, base_dir, effective_j2_delta_bytes=None
-            )
+            await asyncio.to_thread(compute_directory_overlay_ledger, cand_dir, base_dir)
         ).format_headline()
     inner_dir = _resolve_active_inner_dir(workflow)
     inner_header = (

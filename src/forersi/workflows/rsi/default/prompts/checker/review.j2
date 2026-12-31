@@ -21,7 +21,7 @@ Zero-history blind Workflow-layer review for task revision {{ revision }} (`{{ t
 {% endif %}
 
 1. Inspect firsthand candidate `.py`/`.j2`/`README.md` files alongside clean `v0` (`#0`) FIRST (`inspected_files`): verify superseded rules were deleted before rewriting, no patch tower or ban wall accumulated, no platform-bug workarounds leaked into workflow code, and syntax/templates load cleanly.
-2. Inspect raw inner trajectories (`<inner>/runtime/harnesses/`), `lineage.sqlite3`, `runtime/active_workflow.json`, `workflow_archive/history.jsonl`, and raw `artifacts/` directly to verify real behavioral change and proposed measurements (if any).
+2. Inspect `<inner>/explorations/exploration_map.md`, `<inner>/runtime/workflow/checkpoint.json`, raw inner trajectories (`<inner>/runtime/harnesses/`), `lineage.sqlite3`, `runtime/active_workflow.json`, `workflow_archive/history.jsonl`, and raw `artifacts/` directly to verify real behavioral change and proposed measurements (if any).
 {% if author_summary is defined and author_summary %}
 Author claim list (treat strictly as unverified claims to check against the firsthand files above):
 {{ author_summary }}

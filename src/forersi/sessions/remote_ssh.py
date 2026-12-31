@@ -16,7 +16,12 @@ from contextlib import suppress
 from forersi.config import Config
 from forersi.logging import setup_logging
 from forersi.sessions.host import reset_stopped_terminal_session
-from forersi.sessions.manager import bind_session_storage, session_startup, unbind_session_storage
+from forersi.sessions.manager import (
+    SessionLockedError,
+    bind_session_storage,
+    session_startup,
+    unbind_session_storage,
+)
 from forersi.sessions.remote_mirror import (
     RemoteSessionMirror,
     prune_stale_remote_mirrors,
@@ -85,6 +90,8 @@ async def _view_remote_ssh_session(
             mirror.entry_archive_path = terminal.progress_archive
         sync_task = asyncio.create_task(mirror.run_sync_loop())
         await terminal.run(progress=True, live=False)
+    except SessionLockedError as error:
+        raise SystemExit(f"forersi: {error}") from None
     finally:
         if sync_task is not None:
             sync_task.cancel()

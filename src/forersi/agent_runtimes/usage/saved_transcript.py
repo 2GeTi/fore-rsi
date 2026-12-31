@@ -336,7 +336,7 @@ async def mount_saved_member_panes(
 
 async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
     """Hydrate focused dormant saved member panes on demand and evict oldest LRU panes back to stubs."""
-    from forersi.ui.tui.coordinator_attach import query_outer_pane_views
+    from forersi.utils.terminal import query_outer_pane_views
 
     hydrated_lru: OrderedDict[str, None] = OrderedDict()
 

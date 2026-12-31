@@ -436,7 +436,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 )
             if len(item.measurements) > meas_cap:
                 m_lines.append(
-                    f"- (+{len(item.measurements) - meas_cap} more measurements in `experiment_report.json`)"
+                    f"- (+{len(item.measurements) - meas_cap} more measurements in `lineage.sqlite3`)"
                 )
             prog_parts.append("\n".join(m_lines))
         if item.experiment_summary:

@@ -60,9 +60,12 @@ from .checkpoint import (
     MIN_PATROL_INTERVAL_SECONDS,
     WATCHDOG_CAUSAL_RESET_FILENAME,
     InvalidatedNodeBackup,
+    SidecarWatchdogCheckpoint,
     WatchdogInterventionRecord,
+    compute_adaptive_patrol_interval_seconds,
     format_watchdog_self_telemetry,
     reconcile_pending_interventions,
+    snapshot_activity_counts,
 )
 from .tools import WatchdogAgent, WatchdogDecision, resolve_target_task_declaration_path
 
@@ -133,8 +136,11 @@ async def _wait_for_watchdog_patrol(
             ):
                 return []
 
+        workflow.operator_interrupt.clear()
         reasons: list[str] = list(ckpt.pending_wake_reasons)
         ckpt.pending_wake_reasons.clear()
+        if ckpt.pending_feedback and "operator_steering" not in reasons:
+            reasons.append("operator_steering")
         if parent is not None:
             if callable(consume_fn := getattr(parent, "consume_watchdog_wake_reasons", None)):
                 reasons.extend(consume_fn())
@@ -179,11 +185,12 @@ async def _wait_for_watchdog_patrol(
 
 
 async def _sleep_until_signal(workflow: SidecarWatchdogWorkflow, *, timeout: float) -> None:
-    """Block cleanly until `timeout`, parent wake event, or stop signal."""
+    """Block cleanly until `timeout`, operator/inbox interrupt, parent wake event, or stop signal."""
     waiters = [
         workflow.stop_requested.wait(),
         workflow.attached_close_event.wait(),
         workflow.task.wait_for_stop(),
+        workflow.operator_interrupt.wait(),
     ]
     parent = workflow.attached_parent
     if parent is not None:
@@ -193,6 +200,44 @@ async def _sleep_until_signal(workflow: SidecarWatchdogWorkflow, *, timeout: flo
             waiters.append(parent.watchdog_wake.wait())
     with suppress(TimeoutError):
         await asyncio.wait_for(workflow.wait_for_first_signal(*waiters), timeout=max(0.1, timeout))
+
+
+def _update_activity_and_detect_spike(
+    ckpt: SidecarWatchdogCheckpoint,
+    *,
+    snapshot: SessionSnapshot,
+    inner_snapshot: SessionSnapshot | None,
+) -> bool:
+    """Record current activity watermarks and return `True` on a new settled/submitted spike."""
+    outer_settled, outer_submitted = snapshot_activity_counts(snapshot)
+    prev_outer_settled = ckpt.last_activity_settled_count
+    prev_outer_submitted = ckpt.last_activity_submitted_count
+    ckpt.last_activity_settled_count = outer_settled
+    ckpt.last_activity_submitted_count = outer_submitted
+
+    spike = False
+    if prev_outer_settled is not None and prev_outer_submitted is not None:
+        delta_outer_settled = max(0, outer_settled - prev_outer_settled)
+        delta_outer_submitted = max(0, outer_submitted - prev_outer_submitted)
+        outer_threshold = 1 if inner_snapshot is not None else 2
+        if delta_outer_settled >= outer_threshold or delta_outer_submitted >= outer_threshold:
+            spike = True
+
+    if inner_snapshot is not None:
+        inner_settled, inner_submitted = snapshot_activity_counts(inner_snapshot)
+        prev_inner_settled = ckpt.last_inner_activity_settled_count
+        prev_inner_submitted = ckpt.last_inner_activity_submitted_count
+        ckpt.last_inner_activity_settled_count = inner_settled
+        ckpt.last_inner_activity_submitted_count = inner_submitted
+        if prev_inner_settled is not None and prev_inner_submitted is not None:
+            delta_inner_settled = max(0, inner_settled - prev_inner_settled)
+            delta_inner_submitted = max(0, inner_submitted - prev_inner_submitted)
+            if delta_inner_settled >= 2 or delta_inner_submitted >= 2:
+                spike = True
+        elif inner_settled > 0 or inner_submitted > 0:
+            spike = True
+
+    return spike
 
 
 async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str) -> None:
@@ -256,6 +301,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 workspace_id=workspace_id,
             )
             dispatched_feedback = workflow.checkpoint.pending_feedback
+            had_unread_inbox = bool(watchdog.inbox)
             if dispatched_feedback:
                 watchdog.add_to_inbox(
                     format_direct_speaker_note("coordinator", dispatched_feedback),
@@ -437,7 +483,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
 
             now_wall = time.time()
-            next_interval = max(
+            base_interval = max(
                 MIN_PATROL_INTERVAL_SECONDS,
                 min(
                     MAX_PATROL_INTERVAL_SECONDS,
@@ -445,6 +491,27 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 ),
             )
             ckpt = workflow.checkpoint
+            activity_spike = _update_activity_and_detect_spike(
+                ckpt,
+                snapshot=snapshot,
+                inner_snapshot=inner_snap,
+            )
+            had_non_scheduled_wake = any(reason != "scheduled_patrol" for reason in wake_reasons)
+            should_reset_backoff = (
+                decision.has_intervention
+                or had_non_scheduled_wake
+                or bool(dispatched_feedback)
+                or had_unread_inbox
+                or activity_spike
+            )
+            if should_reset_backoff:
+                ckpt.consecutive_clean_patrols = 0
+            else:
+                ckpt.consecutive_clean_patrols += 1
+            next_interval = compute_adaptive_patrol_interval_seconds(
+                base_interval,
+                consecutive_clean_patrols=ckpt.consecutive_clean_patrols,
+            )
             ckpt.review_number = rev_num
             is_rsi_outer = (
                 getattr(workflow.attached_parent, "workflow_name", "") == "rsi-default"
@@ -980,11 +1047,22 @@ async def _deliver_watchdog_message_on_workflow(
                 and await parent.coordinator.preempt_and_steer(plain_text, sender=sender)
             ):
                 return True
+            effective_key = coalesce_key or "watchdog_message"
             parent.coordinator.deliver_inbox_message(
                 plain_text,
                 sender=sender,
-                coalesce_key=coalesce_key,
+                coalesce_key=effective_key,
             )
+            if (
+                parent.coordinator.state != AgentState.RUNNING
+                and parent.is_resident_coordinator_enabled()
+            ):
+                parent.emit_coordinator_event(
+                    kind="escalation_request",
+                    source=sender,
+                    coalesce_key=effective_key,
+                    summary=plain_text,
+                )
             return True
         parent.notify_intent_ambiguity(plain_text, source=sender)
         return True

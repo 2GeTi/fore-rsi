@@ -322,7 +322,7 @@ class ExplorationItem(ExplorationSubmission):
     direction_committed: bool = Field(
         default=True,
         description=(
-            "True once `submit_exploration_item` commits the direction and freezes parent anchors; "
+            "True once `submit_exploration_item` commits the direction into `WORK`; "
             "False while auto-allocated in `selecting`."
         ),
     )

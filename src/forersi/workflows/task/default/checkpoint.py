@@ -58,6 +58,7 @@ class PendingCheckCheckpoint(BaseModel):
     exploration_id: str
     summary: str = ""
     reusable_contributions: list[str] | None = None
+    submission_token: str = ""
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):

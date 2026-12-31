@@ -491,7 +491,7 @@ class SessionReadModel:
             pulse = None
 
         usage = self._poll_usage(raw_st, pool_changed, st_changed)
-        res_tel = self._poll_resources(bag, ckpt, states)
+        res_tel = self._poll_resources(bag, ckpt)
         _, _, r_st, r_sb, r_sr = _parse_wf(rwf, False)
         r_stopping = _stopping_mode(rwf, r_st, rdir)
         ssh_e = _ssh_err(sdir)
@@ -723,7 +723,7 @@ class SessionReadModel:
         return self._timing_ctx
 
     def _poll_resources(
-        self, bag: _TickBag, ckpt: Mapping[str, object] | None, own_st: Mapping[str, object] | None
+        self, bag: _TickBag, ckpt: Mapping[str, object] | None
     ) -> _rs.ResourceTelemetrySnapshot:
         tdir, delegated = _rs.resolve_compute_owner_directory(
             self.session_directory, outer_ckpt=ckpt
@@ -739,7 +739,6 @@ class SessionReadModel:
             tdir,
             delegated,
             rssh,
-            _sw.file_stat_signature(t_rt / "agent_states.json"),
             _sw.file_stat_signature(t_rt / "workflow" / "checkpoint.json"),
             _sw.file_stat_signature(tdir / "explorations" / "lineage.sqlite3"),
             rsigs,
@@ -753,14 +752,9 @@ class SessionReadModel:
         if self._res_cache and self._res_cache[0] == sig and (rssh is not None or fresh_h):
             return self._res_cache[1]
         conf, online, dep = _rs.read_revision_resource_pools(tdir)
-        tst = own_st if not delegated else bag.json_obj(t_rt / "agent_states.json")
         tck = ckpt if not delegated else bag.json_obj(t_rt / "workflow" / "checkpoint.json")
         fb: Sequence[ExplorationItem] = () if delegated else self.items
-        if (
-            not fb
-            and not (isinstance(tst, Mapping) and isinstance(tst.get("hardware_leases"), list))
-            and (tdir / "explorations" / "lineage.sqlite3").is_file()
-        ):
+        if not fb and (tdir / "explorations" / "lineage.sqlite3").is_file():
             with suppress(OSError, sqlite3.Error, ValueError, TypeError):
                 fb = ExplorationPool(tdir, read_only=True).list()
         if rssh is not None:
@@ -779,7 +773,6 @@ class SessionReadModel:
             configured_units=conf,
             online_units=online,
             deployment_summary=dep,
-            raw_states=tst,
             raw_ckpt=tck,
             fallback_items=fb,
             host=host,

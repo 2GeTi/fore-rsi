@@ -190,6 +190,33 @@ def terminate_local_pid_tree_sync(
     return not is_pid_alive(pid)
 
 
+async def _reap_process_shielded(
+    process: asyncio.subprocess.Process,
+    *,
+    timeout: float = 5.0,
+) -> None:
+    """Reap `process` with a bounded shielded wait while preserving external `CancelledError`."""
+    if process.returncode is not None:
+        return
+    wait_task = asyncio.create_task(process.wait())
+    cancelled = False
+    try:
+        await asyncio.shield(asyncio.wait_for(wait_task, timeout=timeout))
+    except asyncio.CancelledError:
+        cancelled = True
+        with suppress(TimeoutError, OSError):
+            await asyncio.wait_for(wait_task, timeout=min(timeout, 2.0))
+    except (TimeoutError, OSError):
+        pass
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+            with suppress(asyncio.CancelledError, OSError):
+                await wait_task
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 async def terminate_process_tree(
     process: asyncio.subprocess.Process,
     *,
@@ -222,8 +249,7 @@ async def terminate_process_tree(
         if process.returncode is None:
             with suppress(ProcessLookupError, OSError):
                 process.kill()
-        with suppress(BaseException):
-            await asyncio.shield(asyncio.wait_for(process.wait(), timeout=5.0))
+        await _reap_process_shielded(process, timeout=5.0)
         return
 
     seen_children: dict[int, psutil.Process] = {}
@@ -278,17 +304,23 @@ async def terminate_process_tree(
         if process.returncode is None:
             with suppress(ProcessLookupError, OSError):
                 process.kill()
-        with suppress(BaseException):
-            await asyncio.shield(asyncio.wait_for(process.wait(), timeout=5.0))
+        reap_cancelled = False
+        try:
+            await _reap_process_shielded(process, timeout=5.0)
+        except asyncio.CancelledError:
+            reap_cancelled = True
         if seen_children:
-            with suppress(psutil.Error, OSError):
-                await asyncio.to_thread(
-                    psutil.wait_procs,
-                    list(seen_children.values()),
-                    timeout=1.0,
-                )
+            if not reap_cancelled:
+                with suppress(psutil.Error, OSError):
+                    await asyncio.to_thread(
+                        psutil.wait_procs,
+                        list(seen_children.values()),
+                        timeout=1.0,
+                    )
             for cid in seen_children:
                 _reap_direct_posix_child(cid)
+        if reap_cancelled:
+            raise asyncio.CancelledError
 
 
 def process_create_time(process: psutil.Process) -> float:

@@ -27,7 +27,7 @@ from jinja2.loaders import split_template_path
 from loguru import logger
 from pydantic import BaseModel
 
-from forersi.utils.paths import expand_user_path
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     scan_workflow_file_name,
@@ -86,7 +86,7 @@ class _TemplateSnapshotStore:
 
     def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
         """Return the cached snapshot for `directory`, capturing it from disk on first access."""
-        resolved = expand_user_path(directory).resolve()
+        resolved = safe_expanduser(directory).resolve()
         with self._lock:
             cached = self._snapshots.get(resolved)
             if cached is not None:
@@ -129,7 +129,7 @@ class _TemplateSnapshotStore:
 
     def has_snapshot(self, directory: Path) -> bool:
         """Return `True` when `directory` already has an active in-memory template snapshot."""
-        resolved = expand_user_path(directory).resolve()
+        resolved = safe_expanduser(directory).resolve()
         with self._lock:
             return resolved in self._snapshots
 
@@ -148,7 +148,7 @@ class _TemplateSnapshotStore:
                 if evicted > 0:
                     self._generation += 1
                 return evicted
-            targets = [expand_user_path(p).resolve() for p in paths]
+            targets = [safe_expanduser(p).resolve() for p in paths]
             if not targets:
                 return 0
             to_drop = [
@@ -224,7 +224,7 @@ class _SnapshotFileSystemLoader(BaseLoader):
     """Jinja2 loader serving all templates exclusively from `_TEMPLATE_SNAPSHOT_STORE`."""
 
     def __init__(self, search_paths: Sequence[Path]) -> None:
-        self.searchpath = tuple(expand_user_path(path).resolve() for path in search_paths)
+        self.searchpath = tuple(safe_expanduser(path).resolve() for path in search_paths)
 
     def get_source(self, environment: Environment, template: str):
         _ = environment
@@ -253,10 +253,10 @@ class _SnapshotFileSystemLoader(BaseLoader):
 def build_prompt_environment(search_dirs: Sequence[str | Path]) -> Environment:
     """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
     paths = [
-        expand_user_path(directory).resolve()
+        safe_expanduser(directory).resolve()
         for directory in search_dirs
-        if expand_user_path(directory).is_dir()
-        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(expand_user_path(directory))
+        if safe_expanduser(directory).is_dir()
+        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(safe_expanduser(directory))
     ]
     prefixed: dict[str, BaseLoader] = {}
     for path in paths:

@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     materialize_snapshot_ref_readonly,
     provision_workspace_from_git_ref,
     read_session_snapshot_namespace,
+    repair_settled_workspaces_git_metadata,
     resolve_git_ref_commit,
     resolve_node_snapshot_ref,
     save_snapshot_cache,
@@ -58,6 +59,7 @@ from forersi.workflow_runtimes.workspaces.patches import (
 )
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
+    ensure_workspace_git_metadata,
     frontier_leader_exploration_ids,
     has_nested_git_marker,
     inside_directory,
@@ -80,6 +82,7 @@ if TYPE_CHECKING:
 __all__ = [
     "WorkspaceReplacement",
     "archive_pool_item_workspace",
+    "ensure_pool_item_workspace_git_metadata",
     "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
     "resolve_parent_checkout_source",
@@ -252,6 +255,46 @@ class WorkspaceReplacement:
 # ------------------------------------------------------------------
 
 
+def ensure_pool_item_workspace_git_metadata(pool: ExplorationPool, item: ExplorationItem) -> bool:
+    """Repair missing `.git` metadata on `item`'s populated workspace using its parent or pool repo."""
+    if not is_populated_checkout_directory(item.code_workspace_path):
+        return False
+    assert item.code_workspace_path is not None
+    resolved_ws = Path(item.code_workspace_path).resolve()
+    if (resolved_ws / ".git").exists():
+        return resolve_git_common_dir(resolved_ws) is not None
+
+    candidate_parent_ids = (
+        *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else ()),
+        *item.parent_exploration_ids,
+    )
+    parent_ws: Path | None = None
+    for cand_pid in dict.fromkeys(candidate_parent_ids):
+        live_cand = resolve_live_item_checkout(pool, cand_pid, exclude_workspace=resolved_ws)
+        if live_cand is not None and (live_cand / ".git").exists():
+            parent_ws = live_cand
+            break
+
+    repo_checkout: Path | None = None
+    baseline_live = resolve_live_item_checkout(pool, BASELINE_ID, exclude_workspace=resolved_ws)
+    if baseline_live is not None and (baseline_live / ".git").exists():
+        repo_checkout = baseline_live
+    elif parent_ws is None:
+        repos = iter_pool_git_repositories(
+            pool,
+            preferred_item_id=BASELINE_ID,
+            exclude_workspace=resolved_ws,
+        )
+        if repos:
+            repo_checkout = repos[0][1]
+
+    return ensure_workspace_git_metadata(
+        resolved_ws,
+        parent_workspace=parent_ws,
+        repo_checkout=repo_checkout,
+    )
+
+
 def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) -> Path:
     """Resolve `item`'s live parent checkout and archive its diff to `<item_dir>/workspace.patch`."""
     assert item.exploration_id is not None
@@ -272,6 +315,8 @@ def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) ->
         ) is not None:
             base_live, base_pid = live_cand, cand_pid
             break
+    if is_populated_checkout_directory(resolved_ws) and not (resolved_ws / ".git").exists():
+        ensure_pool_item_workspace_git_metadata(pool, item)
     with suppress(OSError, subprocess.SubprocessError, ValueError):
         archive_retired_workspace(
             resolved_ws,
@@ -571,6 +616,7 @@ def reclaim_retired_workspaces(
                     LOW_DISK_MATURE_WORKSPACE_RETENTION,
                 )
 
+        repair_settled_workspaces_git_metadata(items)
         existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
         session_namespace_read = read_session_snapshot_namespace(pool)
         existing_refs_by_common: dict[Path, dict[str, str]] = {}
@@ -1168,6 +1214,7 @@ def execute_reclaim_targets(
                 existing_meta is not None
                 and (
                     existing_meta.is_clean_checkout
+                    or existing_meta.is_unpopulated_workspace
                     or extract_archived_patch_diff(member_patch) is not None
                 )
                 and (

@@ -452,24 +452,6 @@ class PiAgentRuntime(AgentRuntime):
         self.acknowledge_profile_reload()
         return [str(executable), *launch_arguments, *self.tool_mcp_args()]
 
-    def read_persisted_system_prompt_prefix(self) -> str | None:
-        """Return existing `.instructions.md` contents when present on disk."""
-        instructions = self.get_agent_file_path(".instructions.md")
-        if not instructions.is_file():
-            return None
-        with suppress(OSError, UnicodeDecodeError):
-            return instructions.read_text(encoding="utf-8", errors="replace").strip()
-        return None
-
-    def _write_instructions_unless_frozen(self, system_prompt: str | None) -> Path:
-        """Write `.instructions.md` unless a saved conversation already froze its prefix on disk."""
-        instructions = self.get_agent_file_path(".instructions.md")
-        if system_prompt is not None and not (
-            instructions.is_file() and self.has_saved_conversation()
-        ):
-            write_private_text(instructions, system_prompt)
-        return instructions
-
     def has_live_headless_process(self) -> bool:
         """Return whether the pi daemon can accept another turn."""
         return self.headless_process is not None and self.headless_process.returncode is None
@@ -546,8 +528,6 @@ class PiAgentRuntime(AgentRuntime):
                 async with asyncio.timeout(0.5):
                     await process.wait()
         await terminate_ephemeral_tree(process, job)
-        with suppress(BaseException):
-            await process.wait()
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Persist `.instructions.md` (unless frozen) and session directory before dormant mount."""

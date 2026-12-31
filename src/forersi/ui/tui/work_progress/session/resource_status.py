@@ -160,12 +160,11 @@ def build_resource_telemetry(
     configured_units: Mapping[str, str],
     online_units: Mapping[str, str],
     deployment_summary: str,
-    raw_states: Mapping[str, object] | None,
     raw_ckpt: Mapping[str, object] | None,
     fallback_items: Sequence[ExplorationItem],
     host: HostResourceSnapshot,
 ) -> ResourceTelemetrySnapshot:
-    leased, unmapped = _extract_unit_leases(raw_states, raw_ckpt, fallback_items)
+    leased, unmapped = _extract_unit_leases(raw_ckpt, fallback_items)
     specs = {
         **configured_units,
         **{u: s or configured_units.get(u, "") for u, s in online_units.items()},
@@ -204,7 +203,6 @@ def read_resource_telemetry(
     items: Sequence[ExplorationItem] = (),
     *,
     outer_ckpt: Mapping[str, Any] | None = None,
-    raw_states: Mapping[str, object] | None = None,
     raw_ckpt: Mapping[str, object] | None = None,
     cached_host: HostResourceSnapshot | None = None,
 ) -> ResourceTelemetrySnapshot:
@@ -213,19 +211,13 @@ def read_resource_telemetry(
     rt = tdir / WorkflowConfig.RUNTIME_DIR_NAME
     remote_ssh, mirror = resolve_remote_ssh_mirror(root)
     conf, online, deploy = read_revision_resource_pools(tdir)
-    states = (
-        raw_states
-        if (raw_states is not None and not delegated)
-        else _sw.read_json_object(rt / "agent_states.json")
-    )
     ckpt = (
         raw_ckpt
         if (raw_ckpt is not None and not delegated)
         else _sw.read_json_object(rt / "workflow" / "checkpoint.json")
     )
     fb: Sequence[ExplorationItem] = () if delegated else items
-    has_auth = isinstance(states, Mapping) and isinstance(states.get("hardware_leases"), list)
-    if not fb and not has_auth and (tdir / "explorations" / "lineage.sqlite3").is_file():
+    if not fb and (tdir / "explorations" / "lineage.sqlite3").is_file():
         with suppress(OSError, sqlite3.Error, ValueError, TypeError):
             fb = ExplorationPool(tdir, read_only=True).list()
     if cached_host is not None:
@@ -241,7 +233,6 @@ def read_resource_telemetry(
         configured_units=conf,
         online_units=online,
         deployment_summary=deploy,
-        raw_states=states,
         raw_ckpt=ckpt,
         fallback_items=fb,
         host=host,
@@ -527,13 +518,12 @@ def _extract_revision_units(rev_path: Path) -> tuple[dict[str, str], str]:
 
 
 def _extract_unit_leases(
-    raw_states: Mapping[str, object] | None,
     raw_ckpt: Mapping[str, object] | None,
     fallback_items: Sequence[ExplorationItem],
 ) -> tuple[dict[str, tuple[str, str]], list[tuple[str, str]]]:
     leased: dict[str, tuple[str, str]] = {}
     unmapped: list[tuple[str, str]] = []
-    leases = _nt.extract_active_leases_from_snapshots(raw_states, raw_ckpt)
+    leases = _nt.extract_active_leases_from_snapshots(raw_ckpt)
     ordered = sorted(
         leases.items(),
         key=lambda kv: (1 if _nt.is_active_lease_standby(kv[0], leases) else 0, kv[1].order_index),
@@ -544,9 +534,7 @@ def _extract_unit_leases(
                 leased.setdefault(uid, (iid, lse.owner))
         elif not _nt.is_active_lease_standby(iid, leases):
             unmapped.append((iid, lse.owner))
-    if not leases and not (
-        isinstance(raw_states, Mapping) and isinstance(raw_states.get("hardware_leases"), list)
-    ):
+    if not leases:
         unmapped.extend(
             (it.exploration_id, it.experimenter_name or "")
             for it in fallback_items

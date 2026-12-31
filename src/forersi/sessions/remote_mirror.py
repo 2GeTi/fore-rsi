@@ -48,13 +48,19 @@ from forersi.sessions.remote_responder import (
     REMOTE_OPERATOR_PAUSE_RELATIVE_PATH,
     REMOTE_PROTOCOL_PREFIX,
 )
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
+from forersi.utils.paths import (
+    exclusive_file_lock,
+    remove_directory_tree,
+    replace_path,
+    write_private_bytes,
+)
 from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import (
     PANE_FOCUS_EVENTS,
     PANE_FOCUS_SUBSCRIPTIONS,
     can_subscribe_terminal_events,
     ensure_terminal_pane,
+    query_outer_pane_views,
     remove_terminal_pane,
     subscribe_terminal_events,
 )
@@ -450,7 +456,11 @@ class RemoteSessionMirror:
             if completed_initial and initial_paths is not None and op_rel not in initial_paths:
                 with suppress(OSError):
                     operator_pause_state_path(target_root).unlink(missing_ok=True)
-            if completed_initial or op_rel in changed_paths or scope not in self.synced_operator_pause:
+            if (
+                completed_initial
+                or op_rel in changed_paths
+                or scope not in self.synced_operator_pause
+            ):
                 self.synced_operator_pause[scope] = _read_local_operator_pause_bytes(target_root)
         return changed_paths
 
@@ -471,10 +481,8 @@ class RemoteSessionMirror:
             ignore_broken_pipe=True,
         )
 
-    async def forward_local_controls(self) -> None:
-        """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume."""
-        if self.batch_in_progress:
-            return
+    def _collect_local_control_commands(self) -> list[dict[str, object]]:
+        commands: list[dict[str, object]] = []
         workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
         for scope, target_root in workflow_roots:
             prefix = _workflow_scope_prefix(scope)
@@ -487,7 +495,7 @@ class RemoteSessionMirror:
                     with suppress(OSError):
                         content_b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
                         self.synced_task_files[rel_key] = None
-                        await self.send_command(
+                        commands.append(
                             {
                                 "cmd": "push_task_revision",
                                 "subworkflow": scope,
@@ -503,7 +511,7 @@ class RemoteSessionMirror:
                 clear_cmd: dict[str, object] = {"cmd": "clear_task_stop", "subworkflow": scope}
                 if stop_summary is not None:
                     clear_cmd["cause"], clear_cmd["revision_number"] = stop_summary
-                await self.send_command(clear_cmd)
+                commands.append(clear_cmd)
 
             cur_prefs = _read_local_workflow_preferences(target_root)
             prev_prefs = self.synced_preferences.get(scope)
@@ -518,13 +526,13 @@ class RemoteSessionMirror:
                 }
                 if auto_res is not None:
                     pref_cmd["auto_resume_on_quota_reset"] = auto_res
-                await self.send_command(pref_cmd)
+                commands.append(pref_cmd)
 
             if scope in self.synced_operator_pause:
                 cur_op = _read_local_operator_pause_bytes(target_root)
                 if cur_op != self.synced_operator_pause[scope]:
                     self.synced_operator_pause[scope] = cur_op
-                    await self.send_command(
+                    commands.append(
                         {
                             "cmd": "set_operator_pause",
                             "subworkflow": scope,
@@ -544,7 +552,7 @@ class RemoteSessionMirror:
                 except OSError:
                     mode = "pause"
                 stop_file.unlink(missing_ok=True)
-                await self.send_command(
+                commands.append(
                     {
                         "cmd": "stop_request",
                         "subworkflow": scope,
@@ -554,25 +562,39 @@ class RemoteSessionMirror:
             resume_file = WorkflowRunner.resume_request_path(target_root)
             if resume_file.is_file():
                 resume_file.unlink(missing_ok=True)
-                await self.send_command({"cmd": "resume_request", "subworkflow": scope})
+                commands.append({"cmd": "resume_request", "subworkflow": scope})
             acct_outbox = (
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
             )
             if acct_outbox.is_file():
-                with suppress(OSError):
-                    lines = acct_outbox.read_text(encoding="utf-8", errors="replace").splitlines()
-                    acct_outbox.unlink(missing_ok=True)
-                    for raw_line in lines:
-                        if cleaned := raw_line.strip():
-                            await self.send_command(
-                                {
-                                    "cmd": "account_control",
-                                    "subworkflow": scope,
-                                    "payload_b64": base64.b64encode(cleaned.encode("utf-8")).decode(
-                                        "ascii"
-                                    ),
-                                }
-                            )
+                lock_file = acct_outbox.parent / f".{acct_outbox.name}.lock"
+                lines: list[str] = []
+                with suppress(OSError, TimeoutError), exclusive_file_lock(lock_file):
+                    if acct_outbox.is_file():
+                        lines = acct_outbox.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines()
+                        acct_outbox.unlink(missing_ok=True)
+                for raw_line in lines:
+                    if cleaned := raw_line.strip():
+                        commands.append(
+                            {
+                                "cmd": "account_control",
+                                "subworkflow": scope,
+                                "payload_b64": base64.b64encode(cleaned.encode("utf-8")).decode(
+                                    "ascii"
+                                ),
+                            }
+                        )
+        return commands
+
+    async def forward_local_controls(self) -> None:
+        """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume."""
+        if self.batch_in_progress:
+            return
+        commands = await asyncio.to_thread(self._collect_local_control_commands)
+        for command in commands:
+            await self.send_command(command)
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
         """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
@@ -598,8 +620,6 @@ class RemoteSessionMirror:
             self.pane_focus_task = asyncio.create_task(self._watch_member_pane_focus())
 
     async def _watch_member_pane_focus(self) -> None:
-        from forersi.ui.tui.coordinator_attach import query_outer_pane_views
-
         prior_viewed: frozenset[str] | None = None
         while self.mounted_workspace_id is not None and self.process is not None:
             try:
@@ -638,10 +658,7 @@ class RemoteSessionMirror:
 
     async def synchronize_member_panes(self) -> None:
         """Mount lightweight stubs at startup and lazily hydrate focused panes with bounded LRU (#109)."""
-        from forersi.ui.tui.coordinator_attach import (
-            build_coordinator_attach_command,
-            query_outer_pane_views,
-        )
+        from forersi.ui.tui.coordinator_attach import build_coordinator_attach_command
 
         if self.mounted_workspace_id is None:
             return

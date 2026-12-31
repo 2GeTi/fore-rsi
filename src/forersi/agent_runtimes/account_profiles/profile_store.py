@@ -2110,15 +2110,16 @@ def _observed_fingerprint_ns(
         normalized, config_dir, is_default=is_default, home=home
     ).fingerprint
     cache_key = (normalized, os.path.normcase(str(config_dir)))
-    if (prior := _FINGERPRINT_STAMP.get(cache_key)) is None:
-        initial = marker_ns if marker_ns > 0 else (latest_mtime if fingerprint else 0)
-        _FINGERPRINT_STAMP[cache_key] = (fingerprint, initial)
-        return initial
-    if fingerprint == prior[0]:
-        return max(marker_ns, prior[1])
-    changed = max(marker_ns, latest_mtime, time.time_ns())
-    _FINGERPRINT_STAMP[cache_key] = (fingerprint, changed)
-    return changed
+    with _STAT_LOCK:
+        if (prior := _FINGERPRINT_STAMP.get(cache_key)) is None:
+            initial = marker_ns if marker_ns > 0 else (latest_mtime if fingerprint else 0)
+            _FINGERPRINT_STAMP[cache_key] = (fingerprint, initial)
+            return initial
+        if fingerprint == prior[0]:
+            return max(marker_ns, prior[1])
+        changed = max(marker_ns, latest_mtime, time.time_ns())
+        _FINGERPRINT_STAMP[cache_key] = (fingerprint, changed)
+        return changed
 
 
 def _clear_raw_quota_entry(
@@ -2219,8 +2220,10 @@ def _read_macos_keychain(
 ) -> tuple[bytes, dict[str, object]] | None:
     global _KEYCHAIN_CACHE
     now_monotonic = time.monotonic()
-    if use_cache and _KEYCHAIN_CACHE is not None and (now_monotonic - _KEYCHAIN_CACHE[0]) < 1.5:
-        return _KEYCHAIN_CACHE[1]
+    with _STAT_LOCK:
+        cached_keychain = _KEYCHAIN_CACHE
+    if use_cache and cached_keychain is not None and (now_monotonic - cached_keychain[0]) < 1.5:
+        return cached_keychain[1]
     security = "/usr/bin/security" if Path("/usr/bin/security").is_file() else "security"
     base_cmd = [
         security,
@@ -2270,7 +2273,8 @@ def _read_macos_keychain(
                             parsed,
                         )
                         break
-    _KEYCHAIN_CACHE = (now_monotonic, payload)
+    with _STAT_LOCK:
+        _KEYCHAIN_CACHE = (now_monotonic, payload)
     return payload
 
 

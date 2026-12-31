@@ -18,7 +18,7 @@ Distill durable 9-section knowledge from `--reference` session(s) {{ reference_s
   - External primary cache: `{{ shared_cache.repos_dir }}`, `{{ shared_cache.literature_dir }}`
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
-1. Inspect primary workspace modules, patches, raw `artifacts/`, `experiment_report.json`, transcripts, and cached repos/papers FIRST alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.
+1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers FIRST alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.
 2. Execute write-time maintenance first: merge or rewrite same-mechanism updates in place (pruning superseded trial chronicles), split distinct sub-mechanisms, paradigms, or failure families into focused single-topic sibling cards cross-linked via `Related Work` instead of packing one catch-all card per subdomain, overwrite `<category>/<slug>/code_refs.md` in place (NEVER append), actively delete or update disproved/obsolete cards and repair `../<category>/<slug>.md` links, keep `<category>/<slug>/` optional for real long code examples, and state all failure boundaries strictly as conditioned hypotheses (never permanent dead walls).
 3. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
 {% if reference_knowledge_dirs or record_claim_lines %}

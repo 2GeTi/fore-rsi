@@ -34,7 +34,13 @@ from forersi.agent_runtimes.authentication import (
 )
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.summary import format_usd
-from forersi.config import AgentConfig, CanonicalHarness, WorkflowConfig, user_pricing_path
+from forersi.config import (
+    AgentConfig,
+    CanonicalHarness,
+    ReasoningEffort,
+    WorkflowConfig,
+    user_pricing_path,
+)
 from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
@@ -54,6 +60,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     CADENCE_DEFAULT_VALUES,
+    ExplorationCadencePolicy,
     read_latest_task_revision_with_number,
     resolve_exploration_cadence_policy,
 )
@@ -245,7 +252,6 @@ class BaseCoordinatorAgent(BaseAgent):
         write_coordinator_register(
             self.workflow,
             active_state=step,
-            recent_decisions=tuple(self.workflow.coordinator_decision_log),
             open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
         self.workflow.save_checkpoint()
@@ -351,7 +357,6 @@ class BaseCoordinatorAgent(BaseAgent):
         write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.VERIFY_CLOSEOUT,
-            recent_decisions=tuple(self.workflow.coordinator_decision_log),
             open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
         self.workflow.save_checkpoint()
@@ -435,14 +440,13 @@ class BaseCoordinatorAgent(BaseAgent):
         coord_reg = write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
-            recent_decisions=tuple(self.workflow.coordinator_decision_log),
             open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
         if coord_reg.is_file():
             verified.append(
                 VerifiedFact(
                     source=str(coord_reg),
-                    fact="Persistent Coordinator working register across shifts (charter, budget, decisions, open watchpoints).",
+                    fact="Persistent Coordinator working register across shifts (charter, budget, exploration map pointer, open watchpoints).",
                 )
             )
         return Turn1Briefing(
@@ -741,12 +745,43 @@ def build_default_healthy_role_skeleton(
         (primary_harness, primary_model),
     )
     cross_role_set = set(cross_family_roles)
+    high_reasoning_roles = frozenset(
+        str(role) for role in getattr(type(workflow), "default_high_reasoning_roles", ())
+    )
+    allowed_entry_models = (entry_model,) if entry_model else ()
+
+    def _resolve_skeleton_effort(
+        role_name: str,
+        target_harness: CanonicalHarness,
+        target_model: str | None,
+    ) -> ReasoningEffort | None:
+        if (
+            entry_effort is not None
+            and target_harness == default_harness
+            and target_model == entry_model
+        ):
+            return entry_effort
+        if role_name not in high_reasoning_roles:
+            return None
+        try:
+            _, resolved_effort = normalize_and_validate_harness_model_effort(
+                target_harness,
+                target_model,
+                None,
+                default_effort="high",
+                allowed_models=allowed_entry_models,
+                session_directory=workflow.session_directory,
+            )
+        except ValueError:
+            return None
+        return resolved_effort
+
     return {
         role_name: [
             AgentAllocation(
                 harness=(th := cross_harness if role_name in cross_role_set else primary_harness),
                 model=(tm := cross_model if role_name in cross_role_set else primary_model),
-                effort=entry_effort if (th == default_harness and tm == entry_model) else None,
+                effort=_resolve_skeleton_effort(role_name, th, tm),
                 quota=quota,
             )
         ]
@@ -774,7 +809,8 @@ def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | N
     if not skeleton:
         return None
     parts = [
-        f"{role}=`{allocs[0].harness}:{allocs[0].model or 'native-default'}` (q={allocs[0].quota})"
+        f"{role}=`{allocs[0].harness}:{allocs[0].model or 'native-default'}"
+        f"{f'@{allocs[0].effort}' if allocs[0].effort else ''}` (q={allocs[0].quota})"
         for role, allocs in skeleton.items()
         if allocs
     ]
@@ -1137,11 +1173,12 @@ async def commit_coordinator_task_submission(
             )
 
     disk_auto_resume = (
-        quota_auto_resume_preference(workflow.session_directory)
+        await asyncio.to_thread(quota_auto_resume_preference, workflow.session_directory)
         if workflow.task.current_task is None
         else (True if workflow.config.auto_resume_on_quota_reset else None)
     )
-    task_submission, effective_roles = scrub_unauthorized_quota_switches(
+    task_submission, effective_roles = await asyncio.to_thread(
+        scrub_unauthorized_quota_switches,
         workflow,
         task_submission,
         effective_roles,
@@ -1186,7 +1223,7 @@ async def commit_coordinator_task_submission(
                     )
                 }
             )
-    usage_summary = workflow.collect_usage()
+    usage_summary = await asyncio.to_thread(workflow.collect_usage)
     workflow.task.sync_usage(
         total_tokens=usage_summary.total.total_tokens,
         cost_usd=usage_summary.total.cost_usd,
@@ -1195,7 +1232,7 @@ async def commit_coordinator_task_submission(
         unpriced_tokens=usage_summary.total.unpriced_tokens,
     )
     parent_outer_dir = (
-        read_parent_outer_session_dir(workflow.session_directory)
+        await asyncio.to_thread(read_parent_outer_session_dir, workflow.session_directory)
         if workflow.task.current_task is None
         else None
     )
@@ -1222,8 +1259,13 @@ async def commit_coordinator_task_submission(
                     )
                 }
             )
-    requires_priced_models = task_submission.constraints.cost_budget is not None or (
-        parent_outer_dir is not None and read_task_budgets(parent_outer_dir).cost_budget is not None
+    parent_cost_budget = (
+        (await asyncio.to_thread(read_task_budgets, parent_outer_dir)).cost_budget
+        if parent_outer_dir is not None
+        else None
+    )
+    requires_priced_models = (
+        task_submission.constraints.cost_budget is not None or parent_cost_budget is not None
     )
     if requires_priced_models and (
         unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)
@@ -1236,9 +1278,12 @@ async def commit_coordinator_task_submission(
         )
     if parent_outer_dir is not None:
         inherited_cadence: dict[str, object] = {}
-        outer_rev_num, outer_rev_payload = read_latest_task_revision_with_number(parent_outer_dir)
+        outer_rev_num, outer_rev_payload = await asyncio.to_thread(
+            read_latest_task_revision_with_number, parent_outer_dir
+        )
         if outer_rev_num > 0:
-            outer_cadence = resolve_exploration_cadence_policy(
+            outer_cadence = await asyncio.to_thread(
+                resolve_exploration_cadence_policy,
                 parent_outer_dir,
                 revision_payload=outer_rev_payload,
                 revision_number=outer_rev_num,
@@ -1294,7 +1339,8 @@ async def commit_coordinator_task_submission(
     ]
     if missing_skills:
         try:
-            workflow.refresh_session_skills(
+            await asyncio.to_thread(
+                workflow.refresh_session_skills,
                 missing_skills,
                 working_directory=workflow.working_directory,
             )
@@ -1332,7 +1378,8 @@ async def commit_coordinator_task_submission(
     kbs_to_snapshot = list(dict.fromkeys([*explicit_extra_kbs, *missing_alloc_kbs]))
     if kbs_to_snapshot:
         try:
-            workflow.refresh_session_knowledge(
+            await asyncio.to_thread(
+                workflow.refresh_session_knowledge,
                 kbs_to_snapshot,
                 working_directory=workflow.working_directory,
             )
@@ -1350,7 +1397,12 @@ async def commit_coordinator_task_submission(
             auto_compact_tokens=team.effective_auto_compact_tokens,
             elastic_slots=team.elastic_slots,
         ):
-            workflow._watchdog_quota_overrides = (0, {})
+            clear_overrides = getattr(workflow, "clear_watchdog_quota_overrides", None)
+            if callable(clear_overrides):
+                clear_overrides()
+            else:
+                # Fallback until `TaskPoolWorkflow` exposes `clear_watchdog_quota_overrides()`.
+                workflow._watchdog_quota_overrides = (0, {})
             previous = workflow.task.current_task
             force_new_revision = False
             if previous is not None and explicit_cadence_fields:
@@ -1360,28 +1412,36 @@ async def commit_coordinator_task_submission(
                     for f in explicit_cadence_fields
                 ):
                     force_new_revision = True
-                if not force_new_revision and callable(
-                    eff_pol_fn := getattr(workflow, "effective_exploration_policy", None)
-                ):
-                    eff_pol = eff_pol_fn()
+                eff_pol_fn: Callable[[], ExplorationCadencePolicy] | None = getattr(
+                    workflow, "effective_exploration_policy", None
+                )
+                if not force_new_revision and callable(eff_pol_fn):
+                    eff_pol = await asyncio.to_thread(eff_pol_fn)
                     if eff_pol.has_overrides or any(
                         getattr(eff_pol, f) != getattr(task_submission.constraints, f)
                         for f in explicit_cadence_fields
                     ):
                         force_new_revision = True
-                if not force_new_revision and callable(
-                    list_inners := getattr(
-                        workflow, "list_existing_managed_inner_directories", None
-                    )
-                ):
-                    for inner_dir in list_inners():
-                        inner_pol = resolve_exploration_cadence_policy(inner_dir)
-                        if inner_pol.has_overrides or any(
-                            getattr(inner_pol, f) != getattr(task_submission.constraints, f)
-                            for f in explicit_cadence_fields
-                        ):
-                            force_new_revision = True
-                            break
+                list_inners: Callable[[], Sequence[Path]] | None = getattr(
+                    workflow, "list_existing_managed_inner_directories", None
+                )
+                if not force_new_revision and callable(list_inners):
+                    inner_dirs = list(await asyncio.to_thread(list_inners))
+                    if inner_dirs:
+
+                        def _has_divergent_inner_cadence() -> bool:
+                            for inner_dir in inner_dirs:
+                                inner_pol = resolve_exploration_cadence_policy(inner_dir)
+                                if inner_pol.has_overrides or any(
+                                    getattr(inner_pol, f) != getattr(task_submission.constraints, f)
+                                    for f in explicit_cadence_fields
+                                ):
+                                    return True
+                            return False
+
+                        force_new_revision = await asyncio.to_thread(_has_divergent_inner_cadence)
+            # `Task.publish_task` calls `notify_observers()` which mutates `asyncio.Event` `self.changed`
+            # and therefore must execute on the event-loop thread.
             revision = workflow.task.publish_task(
                 task_submission,
                 allow_clear_stop=workflow.can_clear_task_stop,
@@ -1403,14 +1463,16 @@ async def commit_coordinator_task_submission(
             if team.elastic_slots is not None:
                 workflow.config.elastic_slots = bool(team.elastic_slots)
             if has_submission_auto_resume or team.elastic_slots is not None:
-                sync_live_session_record_flags(
+                await asyncio.to_thread(
+                    sync_live_session_record_flags,
                     workflow,
                     sync_auto_resume=has_submission_auto_resume,
                     auto_resume_configured=has_submission_auto_resume,
                 )
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
-    record_task_submission_intent(
+    await asyncio.to_thread(
+        record_task_submission_intent,
         workflow.session_directory,
         previous,
         revision,
@@ -1418,7 +1480,8 @@ async def commit_coordinator_task_submission(
     )
     if task_submission.reference_benchmarks:
         try:
-            write_discovered_landmarks(
+            await asyncio.to_thread(
+                write_discovered_landmarks,
                 workflow.session_directory,
                 task_submission.reference_benchmarks,
             )
@@ -1429,10 +1492,10 @@ async def commit_coordinator_task_submission(
                 error,
             )
     try:
-        write_coordinator_register(
+        await asyncio.to_thread(
+            write_coordinator_register,
             workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
-            recent_decisions=tuple(workflow.coordinator_decision_log),
             open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
         )
     except (OSError, sqlite3.Error, ValueError) as error:

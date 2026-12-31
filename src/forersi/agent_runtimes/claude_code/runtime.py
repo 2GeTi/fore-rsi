@@ -66,6 +66,7 @@ from forersi.agent_runtimes.claude_code.record_file import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
     run_headless_cli,
     spawn_headless_tree,
@@ -374,24 +375,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS: ClassVar[float] = 3.0
     HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS: ClassVar[float] = 2.0
     HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS: ClassVar[float] = 2.0
-
-    def read_persisted_system_prompt_prefix(self) -> str | None:
-        """Return existing `.instructions.md` contents when present on disk."""
-        instructions = self.get_agent_file_path(".instructions.md")
-        if not instructions.is_file():
-            return None
-        with suppress(OSError, UnicodeDecodeError):
-            return instructions.read_text(encoding="utf-8", errors="replace").strip()
-        return None
-
-    def _write_instructions_unless_frozen(self, system_prompt: str | None) -> Path:
-        """Write `.instructions.md` unless a saved conversation already froze its prefix on disk."""
-        instructions = self.get_agent_file_path(".instructions.md")
-        if system_prompt is not None and not (
-            instructions.is_file() and self.has_saved_conversation()
-        ):
-            write_private_text(instructions, system_prompt)
-        return instructions
 
     def build_launch_command(
         self,
@@ -1559,11 +1542,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             add_dir_args.extend(["--add-dir", str(directory)])
         if skill_plugin_dir is not None:
             add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
-        permission_flags = role_tool_permission_flags(
-            "claude",
-            writable=writable,
-            extra_disallowed=disallowed,
-        )
+        if read_only and not resolved_extra_dirs:
+            permission_flags: tuple[str, ...] = ("--permission-mode", "dontAsk", "--tools", "")
+        else:
+            permission_flags = role_tool_permission_flags(
+                "claude",
+                writable=writable,
+                extra_disallowed=disallowed,
+            )
         cmd = [
             str(executable),
             "-p",
@@ -1610,6 +1596,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if timed_out:
             try:
                 parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
+            except EphemeralSubagentError as error:
+                parsed = error.partial_result or EphemeralSubagentResult(
+                    harness="claude",
+                    model=effective_fallback,
+                    output=(stdout or stderr).strip(),
+                )
             except ToolError:
                 parsed = EphemeralSubagentResult(
                     harness="claude",
@@ -1620,7 +1612,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
-            raise ToolError(f"Ephemeral `claude -p` failed: {detail}")
+            raise EphemeralSubagentError(
+                f"Ephemeral `claude -p` failed: {detail}",
+                partial_result=parsed,
+            )
         return parsed
 
 
@@ -1646,11 +1641,6 @@ def parse_claude_ephemeral_json(
     if parsed is None:
         return EphemeralSubagentResult(harness="claude", model=fallback_model, output=raw_text)
 
-    if parsed.get("is_error") is True:
-        raise ToolError(
-            f"Ephemeral `claude -p` returned an error: {parsed.get('result') or raw_text}"
-        )
-
     detected_model = fallback_model
     if isinstance(model_usage := parsed.get("modelUsage"), dict) and model_usage:
         first_model = next(iter(model_usage))
@@ -1667,7 +1657,7 @@ def parse_claude_ephemeral_json(
         else None
     )
     result_text = str(parsed.get("result") or "").strip()
-    return EphemeralSubagentResult(
+    result = EphemeralSubagentResult(
         harness="claude",
         model=detected_model,
         output=result_text,
@@ -1677,3 +1667,9 @@ def parse_claude_ephemeral_json(
         output_tokens=int_field(usage, "output_tokens"),
         provider_cost_usd=raw_cost if raw_cost and raw_cost > 0.0 else None,
     )
+    if parsed.get("is_error") is True:
+        raise EphemeralSubagentError(
+            f"Ephemeral `claude -p` returned an error: {parsed.get('result') or raw_text}",
+            partial_result=result,
+        )
+    return result

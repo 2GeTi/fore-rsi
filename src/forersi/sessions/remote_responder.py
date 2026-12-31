@@ -184,24 +184,35 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
 
     if mode in ("stop", "resume_detach"):
         subcmd = ("stop",) if mode == "stop" else ("resume", "--detach")
-        done = subprocess.run(
-            _build_cli_cmd(*subcmd, session_name=session_name, session_directory=session_dir),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            creationflags=_SUBPROCESS_FLAGS,
-        )
-        _emit_frame(
-            {
-                "type": "control_result",
-                "returncode": done.returncode,
-                "stdout": done.stdout,
-                "stderr": done.stderr,
-            }
-        )
+        try:
+            done = subprocess.run(
+                _build_cli_cmd(*subcmd, session_name=session_name, session_directory=session_dir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120.0,
+                check=False,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            _emit_frame(
+                {
+                    "type": "control_result",
+                    "returncode": done.returncode,
+                    "stdout": done.stdout,
+                    "stderr": done.stderr,
+                }
+            )
+        except subprocess.TimeoutExpired as error:
+            _emit_frame(
+                {
+                    "type": "control_result",
+                    "returncode": 124,
+                    "stdout": error.stdout if isinstance(error.stdout, str) else "",
+                    "stderr": f"Remote {mode} timed out after 120s.",
+                }
+            )
         return
 
     record_file = session_dir / "runtime" / "workflow.json"
@@ -217,18 +228,31 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     if mode == "resume_and_stream":
         _, eff_state, _ = _reconcile_record(_read_json(record_file), session_directory=session_dir)
         if eff_state != "running":
-            done = subprocess.run(
-                _build_cli_cmd(
-                    "resume", "--detach", session_name=session_name, session_directory=session_dir
-                ),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                creationflags=_SUBPROCESS_FLAGS,
-            )
+            try:
+                done = subprocess.run(
+                    _build_cli_cmd(
+                        "resume",
+                        "--detach",
+                        session_name=session_name,
+                        session_directory=session_dir,
+                    ),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120.0,
+                    check=False,
+                    creationflags=_SUBPROCESS_FLAGS,
+                )
+            except subprocess.TimeoutExpired:
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "message": "Remote resume timed out after 120s.",
+                    }
+                )
+                return
             if done.returncode != 0:
                 _emit_frame(
                     {
@@ -720,9 +744,7 @@ def _collect_session_delta(
 
 
 def _operator_pause_state_path(target_dir: Path) -> Path:
-    digest = hashlib.sha256(str(target_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[
-        :24
-    ]
+    digest = hashlib.sha256(str(target_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[:24]
     return _user_state_dir() / "operator_pause" / f"{digest}.json"
 
 

@@ -25,6 +25,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     FINGERPRINT_IGNORED_SUFFIXES,
     FINGERPRINT_SKIPPED_DIRS,
     is_git_working_tree_dirty,
+    is_populated_checkout_directory,
     list_non_ignored_workspace_files,
     resolve_git_head,
     run_git,
@@ -45,8 +46,11 @@ _MAX_SPANS_PER_FILE = 8
 _MAX_ARTIFACT_INVENTORY_ENTRIES = 24
 
 __all__ = [
+    "WORKSPACE_PATCH_FILENAME",
     "collect_candidate_diff_coordinates",
+    "collect_git_ref_file_deltas",
     "collect_workspace_numstat_lines",
+    "collect_workspace_tree_file_deltas",
     "resolve_clean_parent_git_commit",
     "summarize_artifacts_inventory",
 ]
@@ -63,6 +67,8 @@ def collect_workspace_file_deltas(
     if workspace_path is None or not workspace_path.is_dir():
         if archived_patch_path is not None and archived_patch_path.is_file():
             return parse_archived_patch_file_deltas(archived_patch_path) or ()
+        return ()
+    if not is_populated_checkout_directory(workspace_path):
         return ()
 
     has_git_checkout = (workspace_path / ".git").exists()
@@ -135,6 +141,8 @@ def collect_workspace_numstat_lines(
                 max_files=max_files,
             )
         return [f"- checkout `{workspace_path}` is not present on disk"]
+    if not is_populated_checkout_directory(workspace_path):
+        return [f"- workspace `{workspace_path}` is unpopulated (0 files vs {baseline_label})"]
 
     has_git_checkout = (workspace_path / ".git").exists()
     is_root_baseline = (
@@ -588,6 +596,8 @@ def parse_archived_patch_file_deltas(
         return None
 
     for raw_line in patch_text.splitlines():
+        if current_file is None and raw_line.strip() == "# unpopulated-workspace: true":
+            return ()
         if raw_line.startswith("diff --git "):
             if current_file is not None:
                 entries.append((current_file, added, deleted))
@@ -718,11 +728,12 @@ def _build_diff_coordinates_against_anchor(
         deltas = tuple(fallback_deltas)
         used_fallback = True
     if not deltas:
-        summary = (
-            f"0 modified or new files in `{checkout}` vs {base_label}"
-            if checkout.is_dir()
-            else f"checkout `{checkout}` unavailable on disk"
-        )
+        if checkout.is_dir() and not is_populated_checkout_directory(checkout):
+            summary = f"unpopulated workspace `{checkout}` (0 files vs {base_label})"
+        elif checkout.is_dir():
+            summary = f"0 modified or new files in `{checkout}` vs {base_label}"
+        else:
+            summary = f"checkout `{checkout}` unavailable on disk"
         return summary, ()
 
     total_added = sum(add for _, add, _ in deltas)

@@ -12,6 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
+from forersi.workflow_runtimes.exploration_pool import SETTLED_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
@@ -27,11 +28,21 @@ WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
 DEFAULT_PATROL_INTERVAL_SECONDS = 300
 MIN_PATROL_INTERVAL_SECONDS = 60
 MAX_PATROL_INTERVAL_SECONDS = 1800
+MAX_BACKOFF_PATROL_INTERVAL_SECONDS = 3600
 _MAX_CHECKIN_HISTORY_SAMPLES = 24
+_SUBMITTED_OR_SETTLED_STATUSES = frozenset(
+    {
+        "queued_for_experiment",
+        "experimenting",
+        "pending_confirmation",
+        *SETTLED_EXPLORATION_STATUSES,
+    }
+)
 
 __all__ = [
     "CHECKPOINT_FILENAME",
     "DEFAULT_PATROL_INTERVAL_SECONDS",
+    "MAX_BACKOFF_PATROL_INTERVAL_SECONDS",
     "MAX_PATROL_INTERVAL_SECONDS",
     "MIN_PATROL_INTERVAL_SECONDS",
     "WATCHDOGS_WORKGROUP_NAME",
@@ -39,10 +50,45 @@ __all__ = [
     "InvalidatedNodeBackup",
     "SidecarWatchdogCheckpoint",
     "WatchdogInterventionRecord",
+    "compute_adaptive_patrol_interval_seconds",
     "format_watchdog_self_telemetry",
     "normalize_watchdog_member_key",
     "reconcile_pending_interventions",
+    "snapshot_activity_counts",
 ]
+
+
+def compute_adaptive_patrol_interval_seconds(
+    base_interval_seconds: int,
+    *,
+    consecutive_clean_patrols: int,
+) -> int:
+    """Apply smooth bounded backoff to `base_interval_seconds` across consecutive clean patrols."""
+    base = max(
+        MIN_PATROL_INTERVAL_SECONDS,
+        min(MAX_PATROL_INTERVAL_SECONDS, int(base_interval_seconds)),
+    )
+    streak = max(0, int(consecutive_clean_patrols))
+    if streak == 0:
+        return base
+    multiplier = min(3.0, 1.0 + 0.5 * streak)
+    ceiling = min(
+        float(MAX_BACKOFF_PATROL_INTERVAL_SECONDS),
+        max(base * 3.0, float(MAX_PATROL_INTERVAL_SECONDS)),
+    )
+    return max(
+        MIN_PATROL_INTERVAL_SECONDS,
+        min(round(ceiling), round(base * multiplier)),
+    )
+
+
+def snapshot_activity_counts(snapshot: SessionSnapshot | None) -> tuple[int, int]:
+    """Return monotonic `(settled_count, submitted_or_settled_count)` from `snapshot`."""
+    if snapshot is None:
+        return 0, 0
+    settled = snapshot.settled_items
+    submitted = sum(1 for node in snapshot.nodes if node.status in _SUBMITTED_OR_SETTLED_STATUSES)
+    return settled, submitted
 
 
 def normalize_watchdog_member_key(raw_key: str) -> str:
@@ -124,6 +170,11 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     opening_reality_check_done: bool = False
     next_check_after_seconds: int = DEFAULT_PATROL_INTERVAL_SECONDS
     next_check_at_epoch: float | None = None
+    consecutive_clean_patrols: int = 0
+    last_activity_settled_count: int | None = None
+    last_activity_submitted_count: int | None = None
+    last_inner_activity_settled_count: int | None = None
+    last_inner_activity_submitted_count: int | None = None
     last_summary: str = ""
     observed_node_ids: list[str] = Field(default_factory=list)
     pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
@@ -169,6 +220,11 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         self.observed_node_ids.clear()
         self.pending_interventions.clear()
         self.pending_wake_reasons.clear()
+        self.consecutive_clean_patrols = 0
+        self.last_activity_settled_count = None
+        self.last_activity_submitted_count = None
+        self.last_inner_activity_settled_count = None
+        self.last_inner_activity_submitted_count = None
 
 
 def reconcile_pending_interventions(
@@ -290,9 +346,14 @@ def format_watchdog_self_telemetry(
         gaps.append(now_ts - window[-1].wall_epoch)
     avg_gap = f"{round(sum(gaps) / len(gaps))}s" if gaps else "first check-in"
 
+    clean_streak_clause = (
+        f", clean_streak={checkpoint.consecutive_clean_patrols}"
+        if checkpoint.consecutive_clean_patrols > 0
+        else ""
+    )
     return (
         f"Watchdog self-audit (check-in #{review_number}): spend {format_usd(watchdog_usage.cost_usd)} "
         f"({format_token_count(watchdog_usage.total_tokens)} tok, {wd_share}% of session "
         f"{format_usd(total_usage.cost_usd)}); recent {len(window)} check-in(s): avg gap {avg_gap}, "
-        f"interventions={interventions}, published reports={reports}."
+        f"interventions={interventions}, published reports={reports}{clean_streak_clause}."
     )

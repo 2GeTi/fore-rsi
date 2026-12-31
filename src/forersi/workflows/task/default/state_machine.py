@@ -140,8 +140,9 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         StepSpec(
             state=ExplorerStep.WORK,
             purpose=(
-                "Implement, run local diagnostics, inspect raw experiment results, then enter "
-                "STUDY or REFLECT, queue an experiment (AWAIT_EXPERIMENT), or submit to BLIND_CHECK."
+                "Implement, run local diagnostics, optionally update parent metadata "
+                "(`set_parents`), inspect raw experiment results, then enter STUDY or REFLECT, "
+                "queue an experiment (AWAIT_EXPERIMENT), or submit to BLIND_CHECK."
             ),
             template="explorer/work.j2",
             exit_tools=frozenset(
@@ -248,6 +249,7 @@ class PendingCheckSubmission:
     exploration_id: str
     summary: str = ""
     reusable_contributions: tuple[str, ...] | None = None
+    submission_token: str = ""
 
 
 @dataclass(slots=True)

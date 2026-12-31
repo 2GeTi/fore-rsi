@@ -447,6 +447,7 @@ class ExplorerPoolDriver:
             exploration_id=eid,
             is_baseline=is_base,
             author_claim_headline=pending.summary,
+            submission_token=pending.submission_token,
         )
         try:
             check, c_name, c_model = await wf.checker_sidecar.review_publication(
@@ -589,6 +590,7 @@ class ExplorerPoolDriver:
                             if saved_pending.reusable_contributions is not None
                             else None
                         ),
+                        submission_token=saved_pending.submission_token,
                     )
                     step = ExplorerStep.BLIND_CHECK
                 else:
@@ -671,6 +673,7 @@ class ExplorerPoolDriver:
                     if pending.reusable_contributions is not None
                     else None
                 ),
+                submission_token=pending.submission_token,
             )
         return out
 
