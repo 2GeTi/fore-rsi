@@ -116,6 +116,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
     from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
     from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
+    from forersi.workflow_runtimes.state_graph import InboxMessage
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
@@ -2060,6 +2061,32 @@ class BaseWorkflow(ABC):
                 candidate.agent_runtime.operator_chat_owned or candidate.role_name == "Coordinator"
             )
 
+        def has_resident_coordinator(owner_wf: BaseWorkflow) -> bool:
+            enabled_fn = getattr(owner_wf, "is_resident_coordinator_enabled", None)
+            return bool(
+                callable(enabled_fn)
+                and enabled_fn()
+                and callable(getattr(owner_wf, "emit_coordinator_event", None))
+            )
+
+        def emit_resident_coordinator_escalation(
+            owner_wf: BaseWorkflow,
+            *,
+            coalesce_key: str,
+        ) -> None:
+            emit_fn = getattr(owner_wf, "emit_coordinator_event", None)
+            if callable(emit_fn):
+                emit_fn(
+                    kind="escalation_request",
+                    source=sender_id,
+                    coalesce_key=coalesce_key,
+                    summary=clean_msg,
+                )
+
+        def coordinator_message_coalesce_key() -> str:
+            digest = hashlib.sha256(" ".join(clean_msg.split()).encode("utf-8")).hexdigest()[:12]
+            return f"team_message:{sender_id}:{digest}"
+
         def is_orchestration_or_oversight(candidate: BaseAgent) -> bool:
             return is_entry_or_coordinator(candidate) or candidate.activity_kind in (
                 "coordinating",
@@ -2264,10 +2291,13 @@ class BaseWorkflow(ABC):
             target_wf, target_agent = target_pair
             if target_agent is sender:
                 raise ValueError("Cannot send a direct message to yourself.")
-            if is_entry_or_coordinator(target_agent):
-                raise ValueError("The user-facing entry pane does not accept peer team messages.")
             if target_agent.role_name == "Checker":
                 raise ValueError("Independent Checker agents do not accept team messages.")
+            target_is_resident_coordinator = (
+                target_agent.role_name == "Coordinator" and has_resident_coordinator(target_wf)
+            )
+            if is_entry_or_coordinator(target_agent) and not target_is_resident_coordinator:
+                raise ValueError("The user-facing entry pane does not accept peer team messages.")
             effective_urgent = bool(urgent) and is_orchestration_or_oversight(sender)
             resolved_audience = target_agent.get_full_name()
             logical_audience = target_agent.logical_seat_full_name
@@ -2277,14 +2307,24 @@ class BaseWorkflow(ABC):
                 audience=logical_audience,
                 message=clean_msg,
             )
+            coord_coalesce_key = (
+                coordinator_message_coalesce_key() if target_is_resident_coordinator else None
+            )
+            was_running = target_agent.state == AgentState.RUNNING
             if await target_wf.deliver_agent_notice(
                 target_agent,
                 clean_msg,
                 sender=sender,
                 steer=effective_urgent,
+                coalesce_key=coord_coalesce_key,
                 recipient=resolved_audience,
             ):
                 delivered_to.append(resolved_audience)
+                if target_is_resident_coordinator and not was_running:
+                    emit_resident_coordinator_escalation(
+                        target_wf,
+                        coalesce_key=coord_coalesce_key or f"team_message:{sender_id}",
+                    )
                 target_wf.notify_team_message_received(
                     direct=True,
                     urgent=effective_urgent,
@@ -2301,6 +2341,15 @@ class BaseWorkflow(ABC):
             saved_wf, saved_workgroup, saved_name = saved_target
             if saved_workgroup.workgroup_name == "checkers":
                 raise ValueError("Independent Checker agents do not accept team messages.")
+            is_saved_coordinator = (
+                saved_workgroup.workgroup_name == saved_wf.config.GLOBAL_WORKGROUP_NAME
+                and (
+                    saved_name.lower() == "coordinator"
+                    or saved_workgroup.saved_agent_names.get("Coordinator") == saved_name
+                )
+            )
+            if is_saved_coordinator and not has_resident_coordinator(saved_wf):
+                raise ValueError("The user-facing entry pane does not accept peer team messages.")
             resolved_audience = f"{saved_workgroup.workgroup_name}/{saved_name}"
             if resolved_audience == sender_id:
                 raise ValueError("Cannot send a direct message to yourself.")
@@ -2319,12 +2368,22 @@ class BaseWorkflow(ABC):
                 audience=logical_saved_audience,
                 message=clean_msg,
             )
-            saved_workgroup.stash_saved_inbox(
-                saved_name,
-                [{"sender": sender_id, "message": clean_msg, "recipient": resolved_audience}],
-            )
+            saved_notice: InboxMessage = {
+                "sender": sender_id,
+                "message": clean_msg,
+                "recipient": resolved_audience,
+            }
+            saved_coord_key = coordinator_message_coalesce_key() if is_saved_coordinator else None
+            if saved_coord_key is not None:
+                saved_notice["coalesce_key"] = saved_coord_key
+            saved_workgroup.stash_saved_inbox(saved_name, [saved_notice])
             saved_wf.save_checkpoint()
             delivered_to.append(resolved_audience)
+            if is_saved_coordinator:
+                emit_resident_coordinator_escalation(
+                    saved_wf,
+                    coalesce_key=saved_coord_key or f"team_message:{sender_id}",
+                )
             saved_wf.notify_team_message_received(
                 direct=True,
                 urgent=effective_urgent_saved,
@@ -2340,7 +2399,9 @@ class BaseWorkflow(ABC):
         known_members = [
             m["member"]
             for m in self.list_team_members(caller=sender, include_retired=True)
-            if not m.get("is_self") and m.get("role") not in ("Coordinator", "Checker")
+            if not m.get("is_self")
+            and m.get("role") != "Checker"
+            and (m.get("role") != "Coordinator" or has_resident_coordinator(root_wf))
         ]
         raise ValueError(f"Unknown team member {raw_member!r} (eligible members: {known_members}).")
 

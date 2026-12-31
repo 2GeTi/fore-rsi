@@ -9,6 +9,39 @@ Run a zero-context blind review on session `{{ target_session_directory }}`. {{ 
 {{ steering_feedback }}
 {% endif %}
 
+{% if all_zero_code_diff | default(false) %}
+### Fast-Path Blind Verification (Host-Verified 0-Diff Candidate{% if candidate_entries | length > 1 %}s{% endif %})
+
+Host fingerprint and diff verification confirmed zero code changes against the primary parent (or an unpopulated workspace) for every candidate below, so no isolated source checkout was provisioned. Perform a genuine, concise 1-turn blind verification (zero hardcoded outcomes):
+1. Skip full-repository source module reads and `private_eval_dir`.
+2. Inspect each candidate's `artifacts/` inventory and raw files, `experiment_report.json` (if present), and author plan/claims file, `record.md`, and prior Checker rounds (if any) directly.
+3. Confirm no hidden salvageable code, profiler, verifier, or reusable diagnostic script was overlooked in the workspace or `artifacts/`, and spot-check the core disproof evidence, profiling metrics, or failure trace firsthand.
+4. Settle in one concise turn via `{{ tool }}`: `retire` for confirmed dead ends or unpopulated shells with no reusable value, `reference` only when `artifacts/` contains genuine high-value profiling or verified disproof findings worth preserving, or `revise` if warranted (for example, when salvageable work or an incomplete check needs follow-up).
+
+{{ snapshot_brief }}
+- Exploration map (for quick parent/sibling context if needed): `{{ exploration_map_path }}`
+{% if concurrent_reviews %}- Concurrent Checker reviews currently in flight (check for symmetric mutual-yield collisions and inspect `Checker verdict history dir` right before submitting): {{ concurrent_reviews | join("; ") }}
+{% endif %}{% for cand in candidate_entries %}
+
+#### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`
+- Review scope: {{ cand.review_kind_label }} (host-verified `0-diff` vs parent; no isolated checkout provisioned)
+- Workspace path: `{{ cand.checkout_path }}` ({{ cand.changed_files_summary }})
+{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
+{% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
+{% for row in cand.experiment_result_lines %}  - {{ row }}
+{% endfor %}{% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
+- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
+- Author plan, expectations & claims: `{{ cand.claim_file_path }}` (node record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior Checker review rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
+{% endfor %}
+
+### Submit Verdict
+
+State your independent firsthand findings briefly in visible prose, then call `{{ tool }}` in this turn with four fields per candidate:
+- `next_step`: `select_direction` (settled cleanly -> open new branch), `reflect` (pause 1 lock-free turn to reconcile missed expectations or retired premises), `work` (only with `outcome="revise"` when actionable follow-up is needed), or `study` (recalibrate underlying understanding when study is shallow).
+- `outcome`: `retire` (confirmed dead end or empty shell with no reusable value), `reference` (high-value verified profiling or disproof findings worth preserving), or `revise`.
+- `feedback`: clear, actionable guidance persisted for the Explorer (zero hidden holdout item/answer leakage).
+- `reason`: this node's sole official progress recap and objective conclusion written to `record.md` and `exploration_map.md` (what was checked firsthand, whether the original expectation held up, and any reusable disproof or profiling value).
+{% else %}
 ### Step 0: Establish Healthy Expectation First
 
 Before reading raw code or artifacts, state clearly what healthy work (or genuine physical falsification, or full finish closure) must look like for this submission, and whether this task carries noticeable stochastic or hardware evaluation variance.
@@ -25,7 +58,7 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 {% endif %}{% for cand in candidate_entries %}
 
 #### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`
-- Review scope: {{ cand.review_kind_label }}
+- Review scope: {{ cand.review_kind_label }}{% if cand.is_zero_code_diff %} (host-verified `0-diff` vs parent; skip full-repo module reads for this candidate and inspect `artifacts/` and claims directly){% endif %}
 {% if cand.is_isolated_checkout %}- Isolated read-only verification checkout: `{{ cand.checkout_path }}`
 {% else %}- Read-only source checkout (put any temp probes under `/tmp`): `{{ cand.checkout_path }}`
 {% endif %}{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
@@ -45,9 +78,9 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 
 ### Step 3: Write Official Conclusion & Submit Verdict
 
-Explain your independent findings plainly in visible prose (never judging from a single score or `git diff` alone: read complete post-edit source modules and upstream/downstream call chains for `mature` and code-bearing `reference` nodes, stay skeptical of special-case overfitting, weigh added complexity against mechanism value, send back noise-band gains or inexplicable untouched-slice jumps for `Experimenter` re-run confirmation, check missed/disproved nodes for verified reusable assets to salvage into `reference` or strip-and-keep via `revise`, use a fast <60s verification path on clear `0-diff` theoretical disproofs or broken `retire` runs—confirm `0-diff`, confirm zero hidden salvageable code, spot-check the core disproof evidence, and settle `retire` promptly without spinning up heavy redundant re-derivations—and supply `stop_confirmation` whenever `outcome="mature"` meets `stop_conditions` with a clean reproducible workspace), then call `{{ tool }}` in this turn with four core fields per candidate:
+Explain your independent findings plainly in visible prose (never judging from a single score or `git diff` alone: read complete post-edit source modules and upstream/downstream call chains for `mature` and code-bearing `reference` nodes, stay skeptical of special-case overfitting, weigh added complexity against mechanism value, send back noise-band gains or inexplicable untouched-slice jumps for `Experimenter` re-run confirmation, check missed/disproved nodes for verified reusable assets to salvage into `reference` or strip-and-keep via `revise`, and supply `stop_confirmation` whenever `outcome="mature"` meets `stop_conditions` with a clean reproducible workspace), then call `{{ tool }}` in this turn with four core fields per candidate:
 - `next_step`: `select_direction` (settled cleanly -> open new branch), `reflect` (pause 1 lock-free turn to reconcile missed expectations, retired premises, or repeated blind spots before acting next), `work` (fix bug/module conflict, strip failed code around a salvageable asset, or keep pushing instead of giving up), or `study` (recalibrate underlying understanding when study is shallow).
 - `outcome`: `mature` (verified trunk win, `#0` baseline, or trunk-ready speedup/foundation), `reference` (preserved settled reference anchor with workspace & `git_lineage` intact: verified reusable kernel/verifier/profiler, clean mechanism-matched complementary slice/domain win, clean runnable higher-ceiling prototype, or high-value profiling/disproof findings; never noise-band luck or broken patches), `retire` (confirmed dead end or broken run with workspace reclaimed), or `revise`.
 - `feedback`: clear, actionable guidance persisted for the Explorer (collaborative attribution on flat/regressed/retire nodes; zero hidden holdout item/answer leakage).
 - `reason`: this node's sole official progress recap and objective conclusion written to `record.md` and `exploration_map.md`: concisely state what the branch actually changed/built and how experiments progressed from firsthand code, full-log, and per-slice evidence, explicitly reconcile whether the author's original plan expectation held up and why any discrepancy happened, and note any reusable assets worth building on.
-{% block extra_publication_verification_guidance %}{% endblock %}
+{% endif %}{% block extra_publication_verification_guidance %}{% endblock %}

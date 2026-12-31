@@ -56,12 +56,23 @@ from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.change_summary import (
+    WORKSPACE_PATCH_FILENAME,
     collect_candidate_diff_coordinates,
+    collect_git_ref_file_deltas,
+    collect_workspace_tree_file_deltas,
+    resolve_clean_parent_git_commit,
     summarize_artifacts_inventory,
 )
+from forersi.workflow_runtimes.workspaces.patches import read_archived_patch_metadata
 from forersi.workflow_runtimes.workspaces.provisioning import (
+    FINGERPRINT_IGNORED_SUFFIXES,
+    FINGERPRINT_SKIPPED_DIRS,
+    compute_workspace_fingerprint,
+    is_populated_checkout_directory,
+    list_non_ignored_workspace_files,
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
+    same_directory,
 )
 
 if TYPE_CHECKING:
@@ -86,6 +97,8 @@ __all__ = [
     "PublicationVerdict",
     "TaskStopConfirmation",
     "extract_inspected_file_clues",
+    "find_persisted_checker_verdict",
+    "is_verified_zero_code_diff_candidate",
     "load_prior_checker_verdicts",
     "persist_checker_verdict",
     "provision_verification_workspace",
@@ -108,6 +121,8 @@ class PublicationCandidateSpec:
     author_claim_headline: str = ""
     verification_workspace: Path | None = None
     previous_checker_feedback: tuple[str, ...] = ()
+    submission_token: str = ""
+    is_zero_code_diff: bool = False
 
 
 class PublicationVerdict(BaseModel):
@@ -548,6 +563,7 @@ class CheckerAgent(BaseAgent):
                     "review_kind_label": review_kind_label,
                     "checkout_path": checkout,
                     "is_isolated_checkout": spec.verification_workspace is not None,
+                    "is_zero_code_diff": bool(spec.is_zero_code_diff and not spec.is_baseline),
                     "parent_coordinates": diff_coords["parent_coordinates"],
                     "changed_files_summary": diff_coords["changed_files_summary"],
                     "changed_file_coordinates": diff_coords["changed_file_coordinates"],
@@ -568,6 +584,9 @@ class CheckerAgent(BaseAgent):
             )
 
         primary_eid = specs[0].exploration_id if len(specs) == 1 else None
+        all_zero_code_diff = bool(candidate_entries) and all(
+            bool(entry["is_zero_code_diff"]) for entry in candidate_entries
+        )
         concurrent_reviews = self.workflow.describe_other_inflight_reviews(
             exclude_ids={s.exploration_id for s in specs}
         )
@@ -589,6 +608,7 @@ class CheckerAgent(BaseAgent):
                 "eval_workers_dir": snapshot.eval_workers_dir,
                 "private_eval_dir": snapshot.private_eval_dir,
                 "candidate_entries": candidate_entries,
+                "all_zero_code_diff": all_zero_code_diff,
                 "tool": "submit_publication_check",
             },
             exploration_id=primary_eid,
@@ -767,19 +787,125 @@ class CheckerAgent(BaseAgent):
         history_dir = self.workflow.workflow_runtime_directory / REVIEW_HISTORY_DIR_NAME
         async with self.workflow._verdict_commit_lock:
             for verdict in normalized_verdicts:
+                spec_for_verdict = active_req.specs.get(verdict.exploration_item_id)
                 await asyncio.to_thread(
                     persist_checker_verdict,
                     history_dir,
                     verdict,
                     checker_name=self.get_full_name(),
                     checker_model=self.agent_runtime.agent_config.model or "",
+                    submission_token=(
+                        spec_for_verdict.submission_token if spec_for_verdict is not None else ""
+                    ),
+                    stop_confirmation=check.stop_confirmation,
                 )
 
             active_req.verdict = PublicationCheck(
                 verdicts=normalized_verdicts,
                 stop_confirmation=check.stop_confirmation,
             )
-        return {"recorded": True, "count": len(normalized_verdicts)}
+        return {
+            "recorded": True,
+            "count": len(normalized_verdicts),
+            "next": "Verdict persisted; conclude immediately in one brief sentence.",
+        }
+
+
+def is_verified_zero_code_diff_candidate(
+    pool: ExplorationPool,
+    item: ExplorationItem,
+    *,
+    is_baseline: bool = False,
+) -> bool:
+    """Return `True` only when host evidence unambiguously confirms zero code diff vs primary parent.
+
+    Never returns `True` for `#0` baseline or populated multi-parent merges. Falls back to `False`
+    (full blind review) whenever parent resolution, fingerprints, or host diffs are ambiguous.
+    """
+    eid = (item.exploration_id or "").strip()
+    if is_baseline or eid == BASELINE_ID:
+        return False
+
+    unique_parents = tuple(
+        dict.fromkeys(
+            clean_pid
+            for raw_pid in item.parent_exploration_ids
+            if raw_pid and (clean_pid := raw_pid.strip().lstrip("#"))
+        )
+    )
+    raw_ws = (item.code_workspace_path or "").strip()
+    ws_path = Path(raw_ws) if raw_ws else None
+
+    if ws_path is not None and ws_path.is_dir():
+        if not is_populated_checkout_directory(ws_path):
+            return True
+    else:
+        if eid:
+            patch_path = pool.item_directory(eid, item.name) / WORKSPACE_PATCH_FILENAME
+            if patch_path.is_file():
+                meta = read_archived_patch_metadata(patch_path)
+                return meta.is_unpopulated_workspace or (
+                    meta.is_clean_checkout and len(unique_parents) <= 1
+                )
+        return item.status not in ("mature", "reference")
+
+    if len(unique_parents) > 1:
+        return False
+
+    if not (ws_path / ".git").exists() and not list_non_ignored_workspace_files(
+        ws_path,
+        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        skip_egg_info=True,
+    ):
+        return True
+
+    primary_parent_id = (
+        unique_parents[0]
+        if unique_parents
+        else (item.provisioned_from_parent_id or "").strip().lstrip("#")
+    )
+    if not primary_parent_id:
+        return False
+    try:
+        parent_item = pool.get(primary_parent_id)
+    except (FileNotFoundError, KeyError):
+        return False
+    if parent_item.status != "mature" and item.results_for_viewer("checker"):
+        return False
+
+    parent_ws = (
+        Path(parent_item.code_workspace_path)
+        if parent_item.code_workspace_path
+        and is_populated_checkout_directory(parent_item.code_workspace_path)
+        else None
+    )
+    parent_fp = (
+        parent_item.verified_workspace_fingerprint
+        or (compute_workspace_fingerprint(parent_ws) if parent_ws is not None else None)
+        or parent_item.submitted_workspace_fingerprint
+    )
+    cand_fp = compute_workspace_fingerprint(ws_path)
+    if cand_fp is not None and parent_fp is not None and cand_fp == parent_fp:
+        return True
+
+    clean_parent_commit = resolve_clean_parent_git_commit(
+        ws_path,
+        baseline_workspace_path=parent_ws,
+        baseline_fingerprint=parent_fp,
+    )
+    if clean_parent_commit is not None:
+        git_deltas = collect_git_ref_file_deltas(ws_path, diff_ref=clean_parent_commit)
+        if git_deltas is None:
+            return False
+        tracked, untracked = git_deltas
+        return len(tracked) == 0 and len(untracked) == 0
+
+    if parent_ws is not None and not same_directory(parent_ws, ws_path):
+        modified, deleted_files, created = collect_workspace_tree_file_deltas(parent_ws, ws_path)
+        return len(modified) == 0 and len(deleted_files) == 0 and len(created) == 0
+
+    return False
 
 
 def _safe_node_token(exploration_id: str) -> str:
@@ -792,13 +918,15 @@ def persist_checker_verdict(
     *,
     checker_name: str,
     checker_model: str = "",
+    submission_token: str = "",
+    stop_confirmation: TaskStopConfirmation | None = None,
 ) -> Path:
     """Atomically append one durable verdict record to `<history_dir>/node-<id>.jsonl`."""
     history_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = (history_dir / f"node-{_safe_node_token(verdict.exploration_item_id)}.jsonl").resolve()
     with _VERDICT_APPEND_LOCK:
         prior = load_prior_checker_verdicts(history_dir, verdict.exploration_item_id)
-        row = {
+        row: dict[str, object] = {
             "round": len(prior) + 1,
             "timestamp_utc": datetime.now(UTC).isoformat(),
             "checker": checker_name,
@@ -808,6 +936,10 @@ def persist_checker_verdict(
             "feedback": verdict.feedback,
             "reason": verdict.reason,
         }
+        if submission_token.strip():
+            row["submission_token"] = submission_token.strip()
+        if stop_confirmation is not None:
+            row["stop_confirmation"] = stop_confirmation.model_dump(mode="json")
         encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
@@ -815,6 +947,43 @@ def persist_checker_verdict(
         finally:
             os.close(fd)
     return path
+
+
+def find_persisted_checker_verdict(
+    history_dir: Path,
+    exploration_id: str,
+    submission_token: str,
+) -> tuple[PublicationVerdict, TaskStopConfirmation | None, str, str | None] | None:
+    """Look up a previously persisted verdict matching `(exploration_id, submission_token)`."""
+    cleaned_token = submission_token.strip()
+    if not cleaned_token:
+        return None
+    for row in reversed(load_prior_checker_verdicts(history_dir, exploration_id)):
+        if str(row.get("submission_token") or "").strip() != cleaned_token:
+            continue
+        with suppress(ValidationError, TypeError, ValueError):
+            verdict = PublicationVerdict.model_validate(
+                {
+                    "exploration_item_id": exploration_id,
+                    "next_step": row.get("next_step"),
+                    "outcome": row.get("outcome"),
+                    "feedback": row.get("feedback"),
+                    "reason": row.get("reason"),
+                }
+            )
+            raw_stop = row.get("stop_confirmation")
+            stop_conf = (
+                TaskStopConfirmation.model_validate(raw_stop)
+                if isinstance(raw_stop, dict)
+                else None
+            )
+            checker_name = (
+                str(row.get("checker") or "checkers/checker-replay").strip()
+                or "checkers/checker-replay"
+            )
+            raw_model = str(row.get("model") or "").strip() or None
+            return verdict, stop_conf, checker_name, raw_model
+    return None
 
 
 def load_prior_checker_verdicts(

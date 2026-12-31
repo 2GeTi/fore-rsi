@@ -41,11 +41,15 @@ from forersi.workflow_runtimes.subworkflows import (
 from forersi.workflow_runtimes.workspaces.provisioning import remove_provisioned_workspace
 
 from .checker import (
+    REVIEW_HISTORY_DIR_NAME,
     CheckerAgent,
     ConclusionValidator,
     PublicationCandidateSpec,
     PublicationCheck,
     PublicationVerdict,
+    TaskStopConfirmation,
+    find_persisted_checker_verdict,
+    is_verified_zero_code_diff_candidate,
     provision_verification_workspace,
 )
 from .workflow import SidecarCheckerWorkflow
@@ -204,12 +208,64 @@ class AttachedCheckerSidecar:
         )
         return fallback, "checkers/checker-fallback", None
 
+    def _review_history_directory(self) -> Path:
+        """Resolve `<sidecar-checker>/runtime/workflow/review_history` even before sidecar startup."""
+        runtime_dir = (
+            self.subworkflow.workflow_runtime_directory
+            if self.subworkflow is not None
+            else (
+                subworkflows_directory(self.parent.session_directory)
+                / ATTACHED_SIDECAR_NAME
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            )
+        )
+        return runtime_dir / REVIEW_HISTORY_DIR_NAME
+
     async def _review_publication_once(
         self,
         specs: Sequence[PublicationCandidateSpec],
         *,
         author: BaseAgent | None = None,
     ) -> tuple[PublicationCheck, str, str | None]:
+        if specs and all(spec.submission_token.strip() for spec in specs):
+            history_dir = self._review_history_directory()
+            replayed_verdicts: list[PublicationVerdict] = []
+            replayed_stop: TaskStopConfirmation | None = None
+            replayed_checker_name = ""
+            replayed_checker_model: str | None = None
+            all_replayed = True
+            for spec in specs:
+                matched = await asyncio.to_thread(
+                    find_persisted_checker_verdict,
+                    history_dir,
+                    spec.exploration_id,
+                    spec.submission_token,
+                )
+                if matched is None:
+                    all_replayed = False
+                    break
+                verdict, stop_conf, c_name, c_model = matched
+                replayed_verdicts.append(verdict)
+                if stop_conf is not None and replayed_stop is None:
+                    replayed_stop = stop_conf
+                if not replayed_checker_name:
+                    replayed_checker_name = c_name
+                    replayed_checker_model = c_model
+            if all_replayed and replayed_verdicts:
+                logger.info(
+                    "Replayed persisted Checker verdict(s) for {} with 0 LLM calls.",
+                    ", ".join(f"#{s.exploration_id}" for s in specs),
+                )
+                return (
+                    PublicationCheck(
+                        verdicts=replayed_verdicts,
+                        stop_confirmation=replayed_stop,
+                    ),
+                    replayed_checker_name or "checkers/checker-replay",
+                    replayed_checker_model,
+                )
+
         queue_started_clock = self.parent.sample_active_work_clock()
         sub_wf = await self.ensure_started()
         await self.sync_with_parent(self.parent.task.current_task)
@@ -221,7 +277,17 @@ class AttachedCheckerSidecar:
             for spec in specs:
                 verify_ws: Path | None = None
                 item = pool.get(spec.exploration_id)
-                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                zero_diff = await asyncio.to_thread(
+                    is_verified_zero_code_diff_candidate,
+                    pool,
+                    item,
+                    is_baseline=spec.is_baseline,
+                )
+                if (
+                    not zero_diff
+                    and item.code_workspace_path
+                    and Path(item.code_workspace_path).is_dir()
+                ):
                     self.verification_seq += 1
                     verify_ws = await asyncio.to_thread(
                         provision_verification_workspace,
@@ -232,7 +298,13 @@ class AttachedCheckerSidecar:
                     )
                     if verify_ws is not None:
                         provisioned_dirs.append(verify_ws)
-                enriched_specs.append(replace(spec, verification_workspace=verify_ws))
+                enriched_specs.append(
+                    replace(
+                        spec,
+                        verification_workspace=verify_ws,
+                        is_zero_code_diff=zero_diff,
+                    )
+                )
 
             checker, check, active_review_s, queue_wait_s = await self.execute_with_failover_timed(
                 author=author,
@@ -582,10 +654,21 @@ class AttachedCheckerSidecar:
         except OSError as error:
             logger.warning("Failed to append Checker review duration to {}: {}", log_path, error)
 
+        spec_by_id = {s.exploration_id: s for s in specs}
+        all_expected_fast_zero_diff = all(
+            (spec := spec_by_id.get(v.exploration_item_id)) is not None
+            and spec.is_zero_code_diff
+            and v.outcome in ("reference", "retire")
+            for v in non_base
+        )
         all_rubber_stampable = all(
             v.outcome in ("mature", "reference", "retire") for v in non_base
         )
-        if all_rubber_stampable and elapsed_seconds < FAST_DECISION_SECONDS_THRESHOLD:
+        if (
+            not all_expected_fast_zero_diff
+            and all_rubber_stampable
+            and elapsed_seconds < FAST_DECISION_SECONDS_THRESHOLD
+        ):
             self.fast_decision_streak += 1
             if self.fast_decision_streak >= FAST_DECISION_DRIFT_STREAK:
                 notify_fn = getattr(self.parent, "request_watchdog_review", None)
@@ -596,7 +679,7 @@ class AttachedCheckerSidecar:
                         "and retired nodes against raw artifacts.",
                         urgent=True,
                     )
-        else:
+        elif not all_expected_fast_zero_diff:
             self.fast_decision_streak = 0
 
 

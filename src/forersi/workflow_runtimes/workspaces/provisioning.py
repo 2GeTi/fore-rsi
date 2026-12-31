@@ -15,12 +15,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from collections import Counter
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
+from uuid import uuid4
 
 from loguru import logger
 
@@ -41,6 +43,7 @@ __all__ = [
     "clean_git_subprocess_env",
     "commit_dirty_git_checkout",
     "compute_workspace_fingerprint",
+    "ensure_workspace_git_metadata",
     "frontier_leader_exploration_ids",
     "has_nested_git_marker",
     "init_standalone_git_from_fetch",
@@ -528,6 +531,112 @@ def commit_dirty_git_checkout(checkout: Path, commit_message: str) -> None:
             timeout=15,
             check=True,
         )
+
+
+def ensure_workspace_git_metadata(
+    workspace: Path,
+    *,
+    parent_workspace: Path | None = None,
+    repo_checkout: Path | None = None,
+) -> bool:
+    """Attach linked `.git` worktree metadata to a populated `workspace` whose `.git` was stripped.
+
+    Called before snapshotting, archiving, or submitting a populated workspace so accidental
+    `cp -a` / `rsync --delete` overwrites recover fast Git lineage without touching any working-tree
+    files. Leaves plain non-Git sessions untouched when neither `parent_workspace` nor `repo_checkout`
+    points to a valid Git checkout.
+
+    Repair flow:
+        validate populated non-symlink `workspace` missing `.git`
+            --> resolve durable `(common_dir, head_rev)` from `parent_workspace` or `repo_checkout`
+            --> lock `common_dir` --> `git worktree prune`
+            --> `git worktree add --no-checkout --detach <tmp_wt> <head_rev>`
+            --> bind `workspace/.git` <-> `<admin_dir>/gitdir` --> `git reset --mixed -q HEAD`
+        [any error] --> unlink `workspace/.git` if newly created & prune `common_dir` (files untouched)
+    """
+    if workspace.is_symlink() or not is_populated_checkout_directory(workspace):
+        return False
+    resolved = workspace.resolve()
+    resolved_git = resolved / ".git"
+    if resolved_git.exists():
+        return resolve_git_common_dir(resolved) is not None
+
+    anchor_common: Path | None = None
+    anchor_head: str | None = None
+    for candidate in (parent_workspace, repo_checkout):
+        if candidate is None or candidate.is_symlink() or not candidate.is_dir():
+            continue
+        resolved_anchor = candidate.resolve()
+        if (
+            same_directory(resolved_anchor, resolved)
+            or inside_directory(resolved_anchor, resolved)
+            or not (resolved_anchor / ".git").exists()
+        ):
+            continue
+        common_dir = resolve_git_common_dir(resolved_anchor)
+        head_rev = resolve_git_head(resolved_anchor)
+        if (
+            common_dir is not None
+            and head_rev is not None
+            and not same_directory(common_dir, resolved)
+            and not inside_directory(common_dir, resolved)
+        ):
+            anchor_common = common_dir
+            anchor_head = head_rev
+            break
+    if anchor_common is None or anchor_head is None:
+        return False
+
+    with acquire_git_worktree_lock(anchor_common):
+        if resolved_git.exists():
+            return resolve_git_common_dir(resolved) is not None
+        created_git_pointer = False
+        try:
+            with tempfile.TemporaryDirectory(prefix="forersi-git-repair-") as temp_root:
+                temp_wt = Path(temp_root) / (resolved.name or f"wt-{uuid4().hex[:8]}")
+                run_git(anchor_common, ["worktree", "prune"], timeout=15)
+                run_git(
+                    anchor_common,
+                    ["worktree", "add", "--no-checkout", "--detach", str(temp_wt), anchor_head],
+                    timeout=30,
+                    check=True,
+                )
+                admin_dir = read_git_worktree_admin_dir(temp_wt, anchor_common)
+                if admin_dir is None:
+                    raise OSError(f"Missing Git worktree admin dir for {temp_wt}")
+                resolved_admin = admin_dir.resolve()
+                write_private_text(
+                    resolved_git,
+                    f"gitdir: {resolved_admin.as_posix()}\n",
+                    newline="\n",
+                )
+                created_git_pointer = True
+                write_private_text(
+                    resolved_admin / "gitdir",
+                    f"{resolved_git.as_posix()}\n",
+                    newline="\n",
+                )
+            run_git(resolved, ["reset", "--mixed", "-q", "HEAD"], timeout=30, check=True)
+            if (
+                resolve_git_head(resolved) != anchor_head
+                or resolve_git_common_dir(resolved) != anchor_common
+            ):
+                raise OSError(f"Repaired Git metadata failed verification for {resolved}")
+            logger.info(
+                "Repaired missing .git worktree metadata for {} from {} (HEAD={}).",
+                resolved,
+                anchor_common,
+                anchor_head[:12],
+            )
+            return True
+        except (OSError, subprocess.SubprocessError) as error:
+            if created_git_pointer:
+                with suppress(OSError):
+                    resolved_git.unlink(missing_ok=True)
+            with suppress(OSError, subprocess.SubprocessError):
+                run_git(anchor_common, ["worktree", "prune"], timeout=15)
+            logger.warning("Could not repair missing .git metadata for {}: {}", resolved, error)
+            return False
 
 
 def frontier_leader_exploration_ids(

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -54,6 +55,7 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 from forersi.workflow_runtimes.workspaces.reclamation import (
+    ensure_pool_item_workspace_git_metadata,
     reclaim_retired_workspaces,
 )
 
@@ -950,6 +952,12 @@ class ExplorerAgent(BaseAgent):
         if clean_reusable is not None:
             updates["reusable_contributions"] = list(clean_reusable)
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            if not (item.verified_workspace_fingerprint or "").startswith("tree:"):
+                await asyncio.to_thread(
+                    ensure_pool_item_workspace_git_metadata,
+                    self.workflow.exploration_pool,
+                    item,
+                )
             updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
                 compute_workspace_fingerprint,
                 Path(item.code_workspace_path),
@@ -983,6 +991,7 @@ class ExplorerAgent(BaseAgent):
             exploration_id=eid,
             summary=cleaned_summary,
             reusable_contributions=clean_reusable,
+            submission_token=uuid4().hex[:16],
         )
         slot.feedback = None
         self.step_next_state = ExplorerStep.BLIND_CHECK
@@ -1077,6 +1086,11 @@ class ExplorerAgent(BaseAgent):
                     updated_parents[0] if updated_parents else None
                 )
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            await asyncio.to_thread(
+                ensure_pool_item_workspace_git_metadata,
+                self.workflow.exploration_pool,
+                item,
+            )
             current_fp = await asyncio.to_thread(
                 compute_workspace_fingerprint,
                 Path(item.code_workspace_path),

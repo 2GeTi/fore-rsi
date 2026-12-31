@@ -749,6 +749,23 @@ async def _dispatch_coordinator_event_turn(
         },
     )
     step_body = workflow.render_role_prompt(template_name, context)
+    # Deduplicate inbox entries already carried in `events` so `take_inbox()` does not repeat
+    # the exact same Watchdog or teammate escalation above `primary_summary`.
+    if coordinator.inbox:
+        event_keys = {ev.coalesce_key.strip() for ev in events if ev.coalesce_key.strip()}
+        event_summaries = {" ".join(ev.summary.split()) for ev in events if ev.summary.strip()}
+        if event_keys or event_summaries:
+            coordinator.inbox = [
+                entry
+                for entry in coordinator.inbox
+                if not (
+                    (
+                        str(entry.get("coalesce_key") or "").strip() in event_keys
+                        and bool(str(entry.get("coalesce_key") or "").strip())
+                    )
+                    or " ".join(str(entry.get("message") or "").split()) in event_summaries
+                )
+            ]
     submitted = await coordinator.request_submission(
         merge_prompts([user_hdr, step_body]),
         expected_tools,

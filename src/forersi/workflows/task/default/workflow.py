@@ -1612,17 +1612,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         urgent: bool,
         target: str | None = None,
     ) -> None:
-        """Wake resting or 0-token `Explorer` / `Experimenter` seats when addressed by a direct message."""
-        _ = urgent
+        """Wake resting `Coordinator`, `Explorer`, or `Experimenter` seats when addressed directly."""
         if not direct:
             return
         wg_part, sep, _ = (target or "").partition("/")
         clean_wg = wg_part.strip() if sep else ""
-        if clean_wg == EXPLORERS_WORKGROUP_NAME:
+        if clean_wg == self.config.GLOBAL_WORKGROUP_NAME:
+            super().notify_team_message_received(direct=direct, urgent=urgent, target=target)
+        elif clean_wg == EXPLORERS_WORKGROUP_NAME:
             self.explorers.wake_all()
         elif clean_wg == EXPERIMENTERS_WORKGROUP_NAME:
             self.experiments.notify_queue()
         else:
+            super().notify_team_message_received(direct=direct, urgent=urgent, target=target)
             self.explorers.wake_all()
             self.experiments.notify_queue()
 

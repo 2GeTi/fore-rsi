@@ -59,6 +59,7 @@ from .checker import (
     CoordinatorAgent,
     PublicationCandidateSpec,
     PublicationVerdict,
+    is_verified_zero_code_diff_candidate,
     provision_verification_workspace,
 )
 from .checkpoint import (
@@ -146,10 +147,8 @@ class SidecarCheckerWorkflow(
                 "or pass `target_session` via `submit_task`, then resume."
             )
             return
-        pool_items = await asyncio.to_thread(
-            lambda td: ExplorationPool(td, read_only=True).list(),
-            target_dir,
-        )
+        target_pool = ExplorationPool(target_dir, read_only=True)
+        pool_items = await asyncio.to_thread(target_pool.list)
         directive_texts = await self._collect_standalone_directive_texts(target_dir)
         candidates = _select_standalone_verification_candidates(pool_items, directive_texts)
         if not candidates:
@@ -210,6 +209,13 @@ class SidecarCheckerWorkflow(
                         for offset, item in enumerate(batch_items, start=1):
                             assert item.exploration_id is not None
                             seq_idx = batch_start + offset
+                            is_base = item.exploration_id == BASELINE_ID
+                            zero_diff = await asyncio.to_thread(
+                                is_verified_zero_code_diff_candidate,
+                                target_pool,
+                                item,
+                                is_baseline=is_base,
+                            )
                             verify_ws = (
                                 await asyncio.to_thread(
                                     provision_verification_workspace,
@@ -218,7 +224,8 @@ class SidecarCheckerWorkflow(
                                     sequence_number=base_review_number * 100 + seq_idx,
                                     exploration_id=item.exploration_id,
                                 )
-                                if item.code_workspace_path
+                                if not zero_diff
+                                and item.code_workspace_path
                                 and Path(item.code_workspace_path).is_dir()
                                 else None
                             )
@@ -227,9 +234,10 @@ class SidecarCheckerWorkflow(
                             specs.append(
                                 PublicationCandidateSpec(
                                     exploration_id=item.exploration_id,
-                                    is_baseline=(item.exploration_id == BASELINE_ID),
+                                    is_baseline=is_base,
                                     author_claim_headline=item.description,
                                     verification_workspace=verify_ws,
+                                    is_zero_code_diff=zero_diff,
                                 )
                             )
                         checker, result = await self.run_resilient_checker_turn(

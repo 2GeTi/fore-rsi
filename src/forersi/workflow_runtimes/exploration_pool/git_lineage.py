@@ -39,11 +39,13 @@ from forersi.utils.paths import (
     write_private_bytes,
     write_private_text,
 )
+from forersi.workflow_runtimes.exploration_pool.models import SETTLED_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspaces.provisioning import (
     acquire_git_worktree_lock,
     clean_git_subprocess_env,
     compute_workspace_fingerprint,
+    ensure_workspace_git_metadata,
     has_nested_git_marker,
     init_standalone_git_from_fetch,
     inside_directory,
@@ -83,6 +85,7 @@ __all__ = [
     "node_snapshot_ref_name",
     "provision_workspace_from_git_ref",
     "read_session_snapshot_namespace",
+    "repair_settled_workspaces_git_metadata",
     "resolve_git_ref_commit",
     "resolve_node_snapshot_ref",
     "restore_snapshot_base_head",
@@ -703,6 +706,7 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
         if not items:
             return True
         try:
+            repair_settled_workspaces_git_metadata(items)
             existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
             if not any(item_id != BASELINE_ID for item_id in git_common_by_id):
                 return True
@@ -1159,6 +1163,57 @@ def save_snapshot_cache(session_root: Path, cache: Mapping[str, Any]) -> bool:
 # ------------------------------------------------------------------
 # Shared lineage topology, checkout discovery, and ancestor BFS helpers
 # ------------------------------------------------------------------
+
+
+def repair_settled_workspaces_git_metadata(items: Sequence[ExplorationItem]) -> int:
+    """Repair missing `.git` pointers on settled populated workspaces when the pool is Git-backed."""
+    git_checkout_by_id: dict[str, Path] = {}
+    missing_git_items: list[tuple[ExplorationItem, Path]] = []
+    for item in items:
+        if item.exploration_id is None or not item.code_workspace_path:
+            continue
+        raw_path = Path(item.code_workspace_path)
+        if not is_populated_checkout_directory(raw_path):
+            continue
+        resolved = raw_path.resolve()
+        if (resolved / ".git").exists():
+            git_checkout_by_id[item.exploration_id] = resolved
+        elif item.status in SETTLED_EXPLORATION_STATUSES and not item.cleanup_pending:
+            missing_git_items.append((item, resolved))
+    if not git_checkout_by_id or not missing_git_items:
+        return 0
+
+    fallback_repo = git_checkout_by_id.get(BASELINE_ID) or next(iter(git_checkout_by_id.values()))
+    items_by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
+
+    def item_parents(node: ExplorationItem) -> list[str]:
+        return [
+            *([node.provisioned_from_parent_id] if node.provisioned_from_parent_id else []),
+            *node.parent_exploration_ids,
+        ]
+
+    repaired = 0
+    for item, resolved_ws in missing_git_items:
+        parent_ws: Path | None = None
+        for ancestor_id in iter_lineage_ancestor_ids(
+            item.exploration_id,
+            item_parents(item),
+            lambda aid: item_parents(anc) if (anc := items_by_id.get(aid)) is not None else (),
+        ):
+            if (cand := git_checkout_by_id.get(ancestor_id)) is not None and not same_directory(
+                cand, resolved_ws
+            ):
+                parent_ws = cand
+                break
+        if ensure_workspace_git_metadata(
+            resolved_ws,
+            parent_workspace=parent_ws,
+            repo_checkout=fallback_repo,
+        ):
+            if item.exploration_id is not None:
+                git_checkout_by_id[item.exploration_id] = resolved_ws
+            repaired += 1
+    return repaired
 
 
 def collect_existing_checkouts(

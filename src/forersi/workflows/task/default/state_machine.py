@@ -248,6 +248,7 @@ class PendingCheckSubmission:
     exploration_id: str
     summary: str = ""
     reusable_contributions: tuple[str, ...] | None = None
+    submission_token: str = ""
 
 
 @dataclass(slots=True)

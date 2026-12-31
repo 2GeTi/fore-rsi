@@ -2098,9 +2098,15 @@ class LeadCheckerPoolWorkflow[
         urgent: bool,
         target: str | None = None,
     ) -> None:
-        """Persist `"team_message_received"` and wake the lead loop when unread mail is queued."""
-        _ = target
-        if not (direct or urgent) or self.lead_role_cls.role_name == "Checker":
+        """Wake resident `Coordinator` on global direct mail, or persist lead wakeup on unread mail."""
+        if not (direct or urgent):
+            return
+        wg_part, sep, _ = (target or "").partition("/")
+        clean_wg = wg_part.strip() if sep else ""
+        if direct and clean_wg == self.config.GLOBAL_WORKGROUP_NAME:
+            super().notify_team_message_received(direct=direct, urgent=urgent, target=target)
+            return
+        if self.lead_role_cls.role_name == "Checker":
             return
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []

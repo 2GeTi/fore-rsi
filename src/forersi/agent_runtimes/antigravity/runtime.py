@@ -43,7 +43,9 @@ if TYPE_CHECKING:
 from forersi.agent_runtimes.antigravity.telemetry.record_file import (
     agy_member_conversations_dir,
     bind_agy_member_conversations,
+    is_link_or_junction,
     iter_agy_profile_store_roots,
+    prune_oversized_agy_step_outputs,
     purge_agy_unsettled_conversation,
     reconcile_agy_relocated_storage,
     remove_agy_workflow_storage,
@@ -727,6 +729,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         if resolved_id is not None:
             self.record_history_id(resolved_id)
         self._clear_active_id_state(self.conversation_files())
+        if resolved_id is not None:
+            archived_dir = agy_member_conversations_dir(self.id_file) / resolved_id
+            if archived_dir.is_dir() and not is_link_or_junction(archived_dir):
+                prune_oversized_agy_step_outputs(archived_dir, skip_recent_seconds=0.0)
         return resolved_id is not None
 
     async def purge_unsettled_conversation_files(self) -> bool:

@@ -834,6 +834,38 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.coordinator_wake_event.set()
         return path
 
+    def notify_team_message_received(
+        self,
+        *,
+        direct: bool,
+        urgent: bool,
+        target: str | None = None,
+    ) -> None:
+        """Wake the resident `Coordinator` event loop when addressed by a direct team message."""
+        _ = urgent
+        if not direct or not self.is_resident_coordinator_enabled():
+            return
+        clean_target = (target or "").strip().lower()
+        if not clean_target:
+            return
+        coord_name = (
+            self.coordinator.agent_name.lower()
+            if self.coordinator is not None
+            else (
+                self.workgroups.global_workgroup.saved_agent_names.get(
+                    "Coordinator", "coordinator"
+                ).lower()
+            )
+        )
+        global_wg = self.config.GLOBAL_WORKGROUP_NAME.lower()
+        if clean_target in (
+            f"{global_wg}/{coord_name}",
+            f"{global_wg}/coordinator",
+            coord_name,
+            "coordinator",
+        ):
+            self.coordinator_wake_event.set()
+
     def has_pending_closeout_request(self) -> bool:
         """Return `True` when a candidate closeout audit is persisted and awaiting Coordinator sign-off."""
         return False

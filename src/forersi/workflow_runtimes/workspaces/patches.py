@@ -81,6 +81,7 @@ class ArchivedPatchMetadata:
     git_parent_ref: str | None = None
     is_git_head_diff: bool = False
     is_clean_checkout: bool = False
+    is_unpopulated_workspace: bool = False
 
 
 # ------------------------------------------------------------------
@@ -99,6 +100,7 @@ def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
     git_parent_ref: str | None = None
     is_git_head_diff = False
     is_clean_checkout = False
+    is_unpopulated_workspace = False
     saw_diff_block = False
     saw_truncation = False
     try:
@@ -125,6 +127,8 @@ def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
                     is_git_head_diff = True
                 elif stripped == "# clean-checkout: true":
                     is_clean_checkout = True
+                elif stripped == "# unpopulated-workspace: true":
+                    is_unpopulated_workspace = True
     except OSError:
         return ArchivedPatchMetadata()
     return ArchivedPatchMetadata(
@@ -135,6 +139,9 @@ def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
         git_parent_ref=git_parent_ref,
         is_git_head_diff=is_git_head_diff,
         is_clean_checkout=is_clean_checkout and not saw_diff_block and not saw_truncation,
+        is_unpopulated_workspace=(
+            is_unpopulated_workspace and not saw_diff_block and not saw_truncation
+        ),
     )
 
 
@@ -212,6 +219,16 @@ def archive_retired_workspace(
             return None
         checkout_is_populated = is_populated_checkout_directory(checkout)
         checkout_root = checkout.resolve()
+        if not checkout_is_populated:
+            base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
+            assemble_and_write_patch(
+                checkout_root,
+                patch_file,
+                status_header=f"{base_prefix}# unpopulated-workspace: true\n",
+                diff_blocks=(),
+                untracked_rel_paths=(),
+            )
+            return None
 
         if (
             exploration_id is not None
@@ -650,16 +667,21 @@ def collect_directory_fallback_diff(
     checkout_is_populated: bool,
 ) -> tuple[str, list[bytes], list[str]]:
     """Collect directory-to-directory unified diffs for non-Git or cross-repo checkouts."""
-    base_files = set(
+    base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
+    if not checkout_is_populated:
+        return f"{base_prefix}# unpopulated-workspace: true\n", [], []
+    current_files = set(
         list_non_ignored_workspace_files(
-            valid_base_checkout,
+            checkout_root,
             skipped_dirs=SKIPPED_ARCHIVE_DIRS,
             ignored_suffixes=IGNORED_MANIFEST_SUFFIXES,
         )
     )
-    current_files = set(
+    if not current_files:
+        return f"{base_prefix}# unpopulated-workspace: true\n", [], []
+    base_files = set(
         list_non_ignored_workspace_files(
-            checkout_root,
+            valid_base_checkout,
             skipped_dirs=SKIPPED_ARCHIVE_DIRS,
             ignored_suffixes=IGNORED_MANIFEST_SUFFIXES,
         )
@@ -714,7 +736,6 @@ def collect_directory_fallback_diff(
             parent_diffs.append(format_workspace_file_diff(rel_str, old_entry, new_entry))
 
     status_header = ""
-    base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
     if status_lines:
         status_header = (
             f"{base_prefix}# workspace diff vs parent\n" + "\n".join(status_lines) + "\n"

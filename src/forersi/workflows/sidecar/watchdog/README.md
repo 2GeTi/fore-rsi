@@ -20,7 +20,7 @@ forersi --session watchdog-forensics \
 ## Patrol lifecycle
 
 - Opening check after `#0`: When attached in-process, `Watchdog` sleeps at zero token cost until `#0` finishes its first run. It then checks baseline authenticity, `runtime/eval/workers/`, and `.private_eval/<session>/` holdout isolation.
-- Quiet routine patrols: Afterward, it wakes on self-scheduled intervals (`next_check_after_seconds`) and skips writing routine reports while work stays healthy. Every N-th check-in runs a strategic reflection and self-audit.
+- Quiet routine patrols: Afterward, it wakes on self-scheduled intervals (`next_check_after_seconds`) with gentle bounded idle backoff across consecutive clean patrols, resetting immediately on any intervention, activity spike, or explicit wakeup (`0s` for urgent signals and operator steering), and skips writing routine reports while work stays healthy. Every N-th check-in runs a strategic reflection and self-audit.
 - Continuous context: `Watchdog` keeps one continuous KV-cached conversation across wakeups and hands off concise shift transcript pointers across post-2-compaction 55% context rotations and model-quota failovers.
 
 ## Oversight actions

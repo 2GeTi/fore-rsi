@@ -963,6 +963,9 @@ def pad_cells(text: str, width: int, *, right: bool = False) -> str:
     return f"{fill}{text}" if right else f"{text}{fill}"
 
 
+_MIN_BASELINE_LABEL_WIDTH = 12
+
+
 def layout_card_rows(
     rows: Sequence[CardMetricRow | Text], *, inner_width: int = _INNER_WIDTH
 ) -> tuple[Text, ...]:
@@ -978,6 +981,7 @@ def layout_card_rows(
         max(cell_len(r.baseline_delta) for r in mrows),
     )
     bsuf = f" #{BASELINE_ID}"
+    min_baseline_lw = min(lw, _MIN_BASELINE_LABEL_WIDTH)
 
     gap, vals, ancs, fw, bcw = 0, [""], [""], 0, 0
     for gap, sf, wu, wa, wb in _FIT_STEPS:
@@ -992,7 +996,8 @@ def layout_card_rows(
             + (1 + aw if aw else 0)
             + (gap + bcw if bcw else 0)
         )
-        if lw + fw <= inner_width:
+        req_lw = min_baseline_lw if (wb and bcw and gap == 1) else lw
+        if req_lw + fw <= inner_width:
             break
     vw, aw, lbud = (
         max(cell_len(v) for v in vals),
