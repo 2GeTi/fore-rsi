@@ -47,7 +47,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Conflict tie-breakers:
 - Truthfulness and correctness outrank brevity and single-turn speed.
 - Fast screening stops early only on physical disproof of a key premise; never declare an approach infeasible without disproof.
-- Preserved `reference` stepping-stone nodes (with workspaces and `git_lineage` intact) cover orthogonal sub-module/sub-metric wins verified on older parents in raw `artifacts/` after a parallel trunk promoted, verified correctness or eval-fidelity `fix bug` repairs (flagging bug-inflated ancestors for `Watchdog` recalibration), reusable infra/verifiers/profilers, clean external-floor reproductions, behavior-preserving decoupling, first-generation higher-ceiling paradigm foundations, or high-value profiling/disproof findings, never half-trained runs, failed tweaks, or messy patches.
+- Preserved `reference` stepping-stone nodes (with workspaces and `git_lineage` intact) cover orthogonal sub-module/sub-metric wins verified on older parents in raw `artifacts/` after a parallel trunk promoted, verified correctness or eval-fidelity `fix bug` repairs (flagging bug-inflated ancestors for `Watchdog` recalibration), reusable infra/verifiers/profilers/diagnostic tooling, clean external-floor reproductions, behavior-preserving decoupling, or first-generation higher-ceiling paradigm foundations; pure negative-result disproof runs with no reusable code or tooling settle as `retire` (recording the disproof in `reason`), alongside half-trained runs, failed tweaks, or messy patches.
 
 ## Standalone Topic Standards
 

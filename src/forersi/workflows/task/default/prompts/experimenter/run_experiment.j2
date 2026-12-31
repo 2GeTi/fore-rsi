@@ -7,7 +7,8 @@ Your working directory: `{{ eval_worker_dir }}`.
 {% if peer_experimenters %}- Peer Experimenters (coordinate via `send_team_message(scope="member", target="experimenters/<seat>")`): {% for p in peer_experimenters %}`{{ p.seat }}` (`{{ p.dir }}`){% if not loop.last %}, {% endif %}{% endfor %}.
 {% endif %}- Private holdout dir (Experimenter/Checker/Watchdog only): `{{ private_eval_dir }}`.
 {% if checkin_note %}- Check-in timer fired: {{ checkin_note }}
-{% endif %}{% if comparison_catalog %}- Current scoreboard: {{ comparison_catalog | human_catalog }}.
+{% endif %}{% if experiment_resources is defined and experiment_resources %}{% set exp_units = experiment_resources.units if (experiment_resources.units is defined and experiment_resources.units) else (experiment_resources if (experiment_resources is mapping and 'units' not in experiment_resources) else {}) %}{% if exp_units %}- Active evaluation units (`experiment_resources`): {% for uid, desc in exp_units.items() %}`{{ uid }}`{% if desc %} ({{ desc }}){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}.
+{% endif %}{% endif %}{% if comparison_catalog %}- Current scoreboard: {{ comparison_catalog | human_catalog }}.
 {% endif %}{% block extra_run_context %}{% endblock %}
 {% if queue_entries %}### Open Evaluation Queue ({{ queue_entries | length }} candidate{{ 's' if (queue_entries | length) != 1 else '' }})
 {% for entry in queue_entries %}- `#{{ entry.candidate_id }}` ({{ entry.name }}) [status: `{{ entry.status }}`, requested: `{{ entry.requested_label }}`{% if entry.claimed_by %}, claimed_by: `{{ entry.claimed_by }}`{% endif %}{% if entry.estimated_seconds %}, est: `{{ entry.estimated_seconds }}s`{% endif %}{% if entry.overdue %}, OVERDUE: `elapsed {{ entry.elapsed_seconds }}s > est {{ entry.estimated_seconds }}s`{% endif %}]: author `{{ entry.author or "?" }}`, parents {{ entry.parents | human_list(prefix="#", code=true) }}

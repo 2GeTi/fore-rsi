@@ -39,7 +39,6 @@ from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
-    DEFAULT_IMPASSE_RESTUDY_STREAK,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
@@ -78,7 +77,6 @@ MAX_ACTIVE_CLOCK_WINDOWS = 512
 _ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS = 1.0
 
 __all__ = [
-    "DEFAULT_IMPASSE_RESTUDY_STREAK",
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
@@ -203,7 +201,7 @@ class TaskConstraints(BaseModel):
     harness_budgets: dict[RequiredText, HarnessBudget] = Field(
         default_factory=dict,
         description=(
-            "Optional per-harness token/cost caps and total-cost inclusion flags keyed by harness name "
+            "Optional per-harness token/cost caps keyed by harness name "
             "('agy' / 'antigravity', 'codex', 'claude', 'pi')."
         ),
     )
@@ -240,17 +238,6 @@ class TaskConstraints(BaseModel):
             "Maximum Explorer seats allowed in `SELECT_DIRECTION` concurrently (defaults to `2`; "
             "lower to `1` on tightly coupled single-bottleneck sprints to eliminate overlap, or "
             "raise to `3`-`6` when domains/sub-problems are cleanly orthogonal and fast fan-out helps)."
-        ),
-    )
-    impasse_restudy_streak: Annotated[int, Field(strict=True, ge=1)] = Field(
-        default=DEFAULT_IMPASSE_RESTUDY_STREAK,
-        description=(
-            "Consecutive substantive settled non-advancing candidates (hardware-evaluated or "
-            "local-probe-falsified, or closed-door zero-external-source streak) that route one "
-            "`Explorer` slot into single-writer `STUDY_PRIMARY` (`restudy_impasse`; defaults to `3`; "
-            "raise to `4`-`5` on fast seconds-scale single-evaluation sprints or once `SharedCache` "
-            "already holds comprehensive primary sources, or tighten to `2`-`3` when each full "
-            "evaluation consumes minutes+ of scarce multi-unit compute)."
         ),
     )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
@@ -563,7 +550,6 @@ class Task:
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         max_concurrent_direction_selections: int | None = None,
-        impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
         clear_knowledge_curation_interval: bool = False,
         watchdog_reflection_interval: int | None = None,
@@ -657,16 +643,6 @@ class Task:
                 ):
                     constraint_updates["max_concurrent_direction_selections"] = clean_dir
                     explicit_cadence.append("max_concurrent_direction_selections")
-            if impasse_restudy_streak is not None:
-                clean_streak = int(impasse_restudy_streak)
-                if clean_streak < 1:
-                    raise ValueError("`impasse_restudy_streak` must be >= 1.")
-                if (
-                    current_constraints.impasse_restudy_streak != clean_streak
-                    or active_policy.impasse_restudy_streak != clean_streak
-                ):
-                    constraint_updates["impasse_restudy_streak"] = clean_streak
-                    explicit_cadence.append("impasse_restudy_streak")
             if clear_knowledge_curation_interval and knowledge_curation_interval is not None:
                 raise ValueError(
                     "Cannot pass both `knowledge_curation_interval` and `clear_knowledge_curation_interval=True`."
@@ -1490,29 +1466,40 @@ def find_unpriced_budget_models(
 
 
 def load_persisted_task_submission(path: Path) -> TaskSubmission:
-    """Load `revision_<N>.json` from disk, migrating pre-`auto_compact_tokens` saved revisions."""
+    """Load `revision_<N>.json` from disk, migrating retired team and constraint fields."""
     raw_text = path.read_text(encoding="utf-8")
     raw = json.loads(raw_text)
-    if (
-        isinstance(raw, dict)
-        and isinstance(team := raw.get("agent_team"), dict)
-        and ("context_window_tokens" in team or "auto_compact_percent" in team)
-    ):
-        updated_team = dict(team)
-        legacy_window = updated_team.pop("context_window_tokens", None)
-        legacy_pct = updated_team.pop("auto_compact_percent", None)
-        if "auto_compact_tokens" not in updated_team and (
-            isinstance(legacy_window, int) and not isinstance(legacy_window, bool)
+    if isinstance(raw, dict):
+        mutated = False
+        updated_raw = dict(raw)
+        if isinstance(team := updated_raw.get("agent_team"), dict) and (
+            "context_window_tokens" in team or "auto_compact_percent" in team
         ):
-            pct = (
-                legacy_pct
-                if isinstance(legacy_pct, int)
-                and not isinstance(legacy_pct, bool)
-                and 10 <= legacy_pct <= 100
-                else 100
-            )
-            updated_team["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
-        raw_text = json.dumps({**raw, "agent_team": updated_team})
+            updated_team = dict(team)
+            legacy_window = updated_team.pop("context_window_tokens", None)
+            legacy_pct = updated_team.pop("auto_compact_percent", None)
+            if "auto_compact_tokens" not in updated_team and (
+                isinstance(legacy_window, int) and not isinstance(legacy_window, bool)
+            ):
+                pct = (
+                    legacy_pct
+                    if isinstance(legacy_pct, int)
+                    and not isinstance(legacy_pct, bool)
+                    and 10 <= legacy_pct <= 100
+                    else 100
+                )
+                updated_team["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
+            updated_raw["agent_team"] = updated_team
+            mutated = True
+        if isinstance(constraints := updated_raw.get("constraints"), dict) and (
+            "impasse_restudy_streak" in constraints
+        ):
+            updated_constraints = dict(constraints)
+            updated_constraints.pop("impasse_restudy_streak", None)
+            updated_raw["constraints"] = updated_constraints
+            mutated = True
+        if mutated:
+            raw_text = json.dumps(updated_raw)
     return TaskSubmission.model_validate_json(raw_text)
 
 

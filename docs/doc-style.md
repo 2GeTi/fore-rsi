@@ -29,7 +29,7 @@ Mixing those modes on the same page breaks concentration. Keep each fact in its 
 
 | File | Reader goal | What belongs here | What stays out |
 | --- | --- | --- | --- |
-| `README*.md` | First run | One-sentence positioning, one path from install to launch and stop, and a brief architecture overview | Internal filenames (`.workflow-switch`, `.j2`), private classes, and fallback matrices |
+| `README*.md` | First run | One-sentence positioning, one path from install to launch and stop, and a brief architecture overview | Internal filenames (`runtime/active_workflow.json`, `.j2`), private classes, and fallback matrices |
 | `docs/guide*.md` | Task recipes | Goal-oriented steps for writing tasks, signing in to backends, steering a team, and reading `Work progress` and `report.md` | Full flag reference tables and internal no-op skip branches |
 | `docs/cli*.md` | Lookup dictionary | Exact command syntax, flags, defaults, exit codes, and session directory layout | Multi-step tutorials or historical background inside parameter cells |
 | `docs/workflows*.md` | Custom workflows | Mental model of workflow execution, built-in package map, one runnable custom workflow, and short code blocks for public hooks | Built-in workflow internal role tables, private step classes, and prose lists of hook names |

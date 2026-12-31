@@ -535,12 +535,22 @@ def _render_inner_pulse(
             ),
         )
     sb = [
-        tr(tpl).format(count=n)
-        for n, tpl in (
-            (pulse.mature_count, "{count} mature"),
-            (pulse.experimenting_count, "{count} running"),
-            (pulse.pending_review_count, "{count} awaiting review"),
-            (pulse.queued_count, "{count} queued"),
+        lbl
+        for n, lbl in (
+            (pulse.mature_count, tr("{count} mature").format(count=pulse.mature_count)),
+            (
+                pulse.reference_count,
+                (f"{pulse.reference_count} 参考" if zh else f"{pulse.reference_count} reference"),
+            ),
+            (
+                pulse.experimenting_count,
+                tr("{count} running").format(count=pulse.experimenting_count),
+            ),
+            (
+                pulse.pending_review_count,
+                tr("{count} awaiting review").format(count=pulse.pending_review_count),
+            ),
+            (pulse.queued_count, tr("{count} queued").format(count=pulse.queued_count)),
         )
         if n
     ]
@@ -587,15 +597,24 @@ def _render_inner_pulse(
             if r.best_item_id == BASELINE_ID:
                 nc.append("#0", style="dim")
                 if r.best_new_item_id and r.best_new_value is not None:
+                    glyph = "✓" if r.best_new_mature else ("◆" if r.best_new_reference else "◌")
+                    col = (
+                        COLOR_BLUE
+                        if r.best_new_mature
+                        else (COLOR_AMBER if r.best_new_reference else COLOR_SKY)
+                    )
                     nc.append(
-                        f"  {tr('new')} {'✓' if r.best_new_mature else '◌'} #{r.best_new_item_id} ({format_overview_number(r.best_new_value)})",
-                        style=Style(
-                            color=(COLOR_BLUE if r.best_new_mature else COLOR_SKY), meta=om
-                        ),
+                        f"  {tr('new')} {glyph} #{r.best_new_item_id} ({format_overview_number(r.best_new_value)})",
+                        style=Style(color=col, meta=om),
                     )
             elif r.best_item_mature:
                 nc.append(
                     f"✓ #{r.best_item_id}", style=Style(color=COLOR_GREEN, bold=True, meta=om)
+                )
+            elif r.best_item_reference:
+                nc.append(
+                    f"◆ #{r.best_item_id} ({'参考' if zh else 'reference'})",
+                    style=Style(color=COLOR_AMBER, bold=True, meta=om),
                 )
             else:
                 nc.append(

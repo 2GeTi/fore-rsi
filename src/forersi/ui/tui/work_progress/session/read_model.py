@@ -32,6 +32,7 @@ from forersi.agent_runtimes.usage.summary import (
     read_fast_initial_session_usage,
 )
 from forersi.config import UiLanguage, WorkflowConfig
+from forersi.reporting.task_report import build_report_comparison_groups
 from forersi.sessions.location import owns_native_harness_storage, resolve_remote_ssh_mirror
 from forersi.sessions.manager import resolve_session_storage
 from forersi.sessions.remote_responder import (
@@ -63,7 +64,11 @@ from forersi.workflow_runtimes.handoffs.quota_recovery import (
     quota_auto_resume_due_signature,
 )
 from forersi.workflow_runtimes.handoffs.roster import read_saved_role_quota_caps
-from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry, SharedDocs
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    SharedDocEntry,
+    SharedDocs,
+    resolve_session_brief_path,
+)
 from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeEntry,
     KnowledgeStore,
@@ -74,6 +79,7 @@ from forersi.workflow_runtimes.monitoring.activity_log import (
     read_activity_records,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    EffectiveSessionBudgetSnapshot,
     OperatorPauseState,
     read_operator_pause_state,
     resolve_effective_session_budget_and_usage,
@@ -167,9 +173,15 @@ class SessionViewSnapshot:
     sidecar_projection: _sg.SidecarViewProjection | None = None
     report_timestamps: Mapping[Path, str] = field(default_factory=dict)
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
+    effective_budget: EffectiveSessionBudgetSnapshot | None = None
 
     def data_signature(self) -> tuple[object, ...]:
-        u, cs, sp = self.usage_summary, self.client_signals, self.sidecar_projection
+        u, cs, sp, eb = (
+            self.usage_summary,
+            self.client_signals,
+            self.sidecar_projection,
+            self.effective_budget,
+        )
         return (
             self.pool_revision,
             self.task_goal,
@@ -182,12 +194,20 @@ class SessionViewSnapshot:
             self.stop_reason,
             self.stopping_mode,
             self.pause_at_cost_usd,
+            self.pause_effective_spent_usd,
             self.pause_segment_usd,
             self.report_paths,
             self.has_task_report,
             u.total,
             u.experiment_seconds,
             u.experiment_unit_seconds,
+            (
+                eb.is_coupled,
+                eb.combined_usage.total,
+                round(eb.effective_elapsed_seconds),
+            )
+            if eb is not None and eb.is_coupled
+            else None,
             self.knowledge_entries,
             self.shared_entries,
             self.team_snapshot,
@@ -295,6 +315,8 @@ class SessionReadModel:
         self.usage_poll_tick = 0
         self.live_usage_synced = False
         self.usage_summary = SessionUsageSummary()
+        self.effective_budget: EffectiveSessionBudgetSnapshot | None = None
+        self._eff_budget_sig: object = None
         self.reference_models: dict[str, str] = {}
         self.sidecar_graph_cache.clear()
 
@@ -322,6 +344,8 @@ class SessionReadModel:
 
     def invalidate_task_metadata(self) -> None:
         self.task_goal_sig = None
+        self.effective_budget = None
+        self._eff_budget_sig = None
 
     def invalidate_team_cache(self) -> None:
         self.team_state_sig = None
@@ -430,8 +454,12 @@ class SessionReadModel:
                     for item in self.items
                     if item.exploration_id is not None
                 }
-                baseline_index, groups = _rep.group_measurements(self.items)
-                self.comparable_groups = _rep.comparable_groups(self.items, groups)
+                baseline_index, groups = build_report_comparison_groups(
+                    self.items,
+                    include_stage_history=True,
+                    current_elapsed_seconds=self.usage_summary.active_seconds,
+                )
+                self.comparable_groups = groups
                 self.baselines = {
                     key: baseline
                     for key, observations in groups.items()
@@ -556,6 +584,15 @@ class SessionReadModel:
             inner_pulse = None
 
         usage_summary = self._poll_usage(raw_state, pool_changed, state_changed)
+        eff_budget = self._poll_effective_budget(
+            session_dir,
+            task_budgets=task_budgets,
+            usage_summary=usage_summary,
+            pool_changed=pool_changed,
+            state_changed=state_changed,
+        )
+        effective_budgets = eff_budget.budgets if eff_budget.is_coupled else task_budgets
+        budget_usage = eff_budget.combined_usage if eff_budget.is_coupled else usage_summary
         resource_telemetry = self._poll_resources(tick_bag, checkpoint)
         _, _, root_state, root_standby_live, root_stop_reason = _parse_wf(root_workflow, False)
         root_stopping_mode = _stopping_mode(root_workflow, root_state, root_dir)
@@ -592,14 +629,14 @@ class SessionReadModel:
         )
         active_op_pause = root_op_pause if inherited_root_pause else viewed_op_pause
         pause_at_usd = root_pause_at if inherited_root_pause else viewed_pause_at
-        pause_spent_usd = (
-            resolve_effective_session_budget_and_usage(
-                root_dir if inherited_root_pause else session_dir,
-                own_usage=None if inherited_root_pause else usage_summary,
+        if inherited_root_pause:
+            pause_spent_usd: float | None = resolve_effective_session_budget_and_usage(
+                root_dir,
             ).combined_usage.total.cost_usd
-            if pause_at_usd is not None
-            else None
-        )
+        elif eff_budget.is_coupled or pause_at_usd is not None:
+            pause_spent_usd = eff_budget.combined_usage.total.cost_usd
+        else:
+            pause_spent_usd = None
         pause_segment_usd = (
             (
                 max(
@@ -679,8 +716,8 @@ class SessionReadModel:
             language=language,
             viewed_auto_resume=viewed_auto_resume,
             root_auto_resume=root_auto_resume,
-            viewed_budgets=task_budgets,
-            viewed_usage=usage_summary,
+            viewed_budgets=effective_budgets,
+            viewed_usage=budget_usage,
         )
         due_child_resumes = _due_child_resumes(
             root_dir,
@@ -710,7 +747,7 @@ class SessionReadModel:
             {k: list(v) for k, v in self.comparable_groups.items()},
             report_paths,
             task_goal,
-            task_budgets,
+            effective_budgets,
             task_stop,
             workflow_name,
             supports_charts,
@@ -754,6 +791,7 @@ class SessionReadModel:
             sidecar_projection,
             report_stamps,
             record_paths,
+            eff_budget,
         )
 
     def _report_ts(self, paths: Sequence[Path]) -> dict[Path, str]:
@@ -913,7 +951,9 @@ class SessionReadModel:
             _sw.file_stat_signature(rt / "workflow" / "checkpoint.json"),
             _sw.file_stat_signature(rt / "agent_states.json"),
             _sw.file_stat_signature(ap),
-            _sw.file_stat_signature(tdir / _tst.REFERENCE_LANDMARKS_FILENAME),
+            _sw.file_stat_signature(
+                resolve_session_brief_path(tdir, _tst.REFERENCE_LANDMARKS_FILENAME)
+            ),
         )
         if self._pulse_cache and self._pulse_cache[0] == sig:
             return self._pulse_cache[1]
@@ -986,6 +1026,43 @@ class SessionReadModel:
                 usage = self.usage_summary
         self.usage_summary = usage
         return usage
+
+    def _poll_effective_budget(
+        self,
+        session_dir: Path,
+        *,
+        task_budgets: _tst.TaskBudgets,
+        usage_summary: SessionUsageSummary,
+        pool_changed: bool,
+        state_changed: bool,
+    ) -> EffectiveSessionBudgetSnapshot:
+        coupled_refresh_bucket = (
+            self.usage_poll_tick // 6
+            if (self.effective_budget is not None and self.effective_budget.is_coupled)
+            else 0
+        )
+        sig = (
+            session_dir,
+            task_budgets,
+            usage_summary.total,
+            round(usage_summary.active_seconds or 0.0),
+            coupled_refresh_bucket,
+        )
+        if (
+            self.effective_budget is not None
+            and not pool_changed
+            and not state_changed
+            and sig == self._eff_budget_sig
+        ):
+            return self.effective_budget
+        eff = resolve_effective_session_budget_and_usage(
+            session_dir,
+            own_usage=usage_summary,
+            active_seconds=usage_summary.active_seconds,
+        )
+        self.effective_budget = eff
+        self._eff_budget_sig = sig
+        return eff
 
     def _poll_team(
         self,
@@ -1164,7 +1241,8 @@ def _read_client_signals_snapshot(root_session_directory: Path) -> ClientSignals
 def load_off_view_budget_context(
     target_dir: Path, *, language: UiLanguage, auto_resume_enabled: bool
 ) -> OffViewBudgetContext:
-    usage = collect_session_usage(target_dir)
+    eff = resolve_effective_session_budget_and_usage(target_dir)
+    usage = eff.combined_usage if eff.is_coupled else eff.own_usage
     wf = WorkflowRunner.read_workflow_session(target_dir) or {}
     rst = str(wf.get("state") or "")
     wf_st = WorkflowState(rst) if rst in _VALID_STATES else None

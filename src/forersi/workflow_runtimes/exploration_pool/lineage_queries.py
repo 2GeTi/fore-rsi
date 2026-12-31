@@ -526,7 +526,6 @@ def _has_local_probe_disproof(item: ExplorationItem) -> bool:
         item.probe_command.strip()
         or item.probe_summary.strip()
         or item.causal_notes.strip()
-        or item.reusable_contributions
         or item.knowledge_refs
     ):
         return True
@@ -539,10 +538,9 @@ def is_unprobed_draft_retirement(item: ExplorationItem) -> bool:
 
     Separates throwaway/cancelled empty drafts, queue deduplications (`Superseded by #...`), and
     administrative harness/family aborts from real local-probe falsifications (`has_experiment=False`
-    backed by `probe_command`, `probe_summary`, `causal_notes`, `reusable_contributions`,
-    `knowledge_refs`, or `>= 300s` of active exploration work) so substantive local disproofs count
-    normally toward `impasse_restudy_streak`, external-reference lag, `Watchdog` settled batches,
-    and `sidecar-knowledge-live` curation.
+    backed by `probe_command`, `probe_summary`, `causal_notes`, `knowledge_refs`, or `>= 300s` of
+    active exploration work) so substantive local disproofs count normally toward external-reference
+    lag, `Watchdog` settled batches, and `sidecar-knowledge-live` curation.
     """
     if item.checker_name is not None:
         return False

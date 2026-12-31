@@ -77,9 +77,11 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    REFERENCE_LANDMARKS_FILENAME,
     ReferenceLandmark,
     read_reference_landmarks,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 
 if TYPE_CHECKING:
     from forersi.ui.tui.work_progress.app import WorkProgressApp
@@ -173,7 +175,7 @@ def _compute_chart_ctx_sync(
     cached_entry: tuple[tuple[int, int] | None, _ChartCtx] | None,
 ) -> tuple[tuple[int, int] | None, _ChartCtx]:
     """Read reference landmarks and activity timeline off-thread without touching widget state."""
-    lm_path = src / "runtime" / "reference_landmarks.json"
+    lm_path = resolve_session_brief_path(src, REFERENCE_LANDMARKS_FILENAME)
     try:
         lm_st = lm_path.stat()
         lm_sig: tuple[int, int] | None = (lm_st.st_mtime_ns, lm_st.st_size)
@@ -211,7 +213,7 @@ def _compute_chart_ctx_sync(
         res_a,
         base.name if base else "",
         lm,
-        build_resource_ledger(items, usage, include_stage_history=False),
+        build_resource_ledger(items, usage, include_stage_history=True),
         tl if (tl and tl.has_lanes) else None,
     )
     return lm_sig, ctx
@@ -455,6 +457,7 @@ class ProgressChartsView(Static):
                     i.status,
                     i.measured_at_seconds,
                     i.completed_at_seconds,
+                    len(i.prior_stage_evaluations),
                     tuple((m.condition, m.metric, m.status, m.value) for m in i.measurements),
                 )
                 for i in items
@@ -494,7 +497,7 @@ class ProgressChartsView(Static):
             u.active_seconds if u else None,
             base.name if base else "",
             (),
-            build_resource_ledger(items, u, include_stage_history=False),
+            build_resource_ledger(items, u, include_stage_history=True),
             None,
         )
         return 0, _meta_from_ctx(key, zh=zh, dark=dark, ctx=ctx)

@@ -743,13 +743,8 @@ def is_imported_code_snapshot(pool: ExplorationPool, item: ExplorationItem) -> b
 def settled_trunk_exploration_ids(
     pool: ExplorationPool,
     items_by_id: Mapping[str, ExplorationItem],
-    *,
-    leader_ids: Collection[str] | None = None,
 ) -> set[str]:
-    """Return baseline `#0`, `mature` and `reference` nodes, preserved retired frontier leaders, and imported `--reference` code snapshots."""
-    resolved_leaders = (
-        set(leader_ids) if leader_ids is not None else frontier_leader_exploration_ids(pool)
-    )
+    """Return baseline `#0`, `mature` and `reference` nodes, and imported `--reference` code snapshots."""
     return {
         exploration_id
         for exploration_id, existing_item in items_by_id.items()
@@ -758,9 +753,7 @@ def settled_trunk_exploration_ids(
         or (
             existing_item.status == "retired"
             and not existing_item.cleanup_pending
-            and (
-                exploration_id in resolved_leaders or is_imported_code_snapshot(pool, existing_item)
-            )
+            and is_imported_code_snapshot(pool, existing_item)
         )
     }
 

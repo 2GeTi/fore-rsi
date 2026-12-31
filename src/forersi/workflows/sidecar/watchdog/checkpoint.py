@@ -136,6 +136,8 @@ class InvalidatedNodeBackup(BaseModel):
     prior_prior_stage_evaluations: list[dict[str, Any]] = Field(default_factory=list)
     prior_checker_conclusion: str | None = None
     prior_verified_workspace_fingerprint: str | None = None
+    prior_branch_stop_reason: str | None = None
+    prior_completed_at_seconds: float | None = None
     restored: bool = False
 
 

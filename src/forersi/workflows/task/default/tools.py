@@ -572,8 +572,9 @@ class ExplorerAgent(BaseAgent):
 
         updates: dict[str, Any] = {
             "parent_exploration_ids": parents,
-            "provisioned_from_parent_id": chosen_primary,
         }
+        if item.provisioned_from_parent_id is None:
+            updates["provisioned_from_parent_id"] = chosen_primary
         if name is not None:
             clean_name = name.strip()
             if not clean_name:
@@ -758,11 +759,24 @@ class ExplorerAgent(BaseAgent):
                     " ".join(r.split()) for r in (knowledge_refs or []) if str(r).strip()
                 ],
             )
-            if not is_baseline:
-                preview_record = record_markdown(
-                    ExplorationItem(**sub.model_dump(), status="exploring")
+            if queue_experiment and not ((sub.experiment_spec or "").strip() or sub.target_metrics):
+                raise ValueError(
+                    "`queue_experiment=True` requires a non-empty `experiment_spec` or `target_metrics`."
                 )
-                self.workflow.validate_direction_submission(sub, preview_record)
+            preview_item = ExplorationItem(
+                **sub.model_dump(),
+                status="exploring",
+                direction_committed=True,
+            )
+            if not is_baseline:
+                self.workflow.validate_direction_submission(sub, record_markdown(preview_item))
+            if queue_experiment and self.workflow.has_team_experimenter():
+                self.workflow.validate_exploration_submission(
+                    preview_item,
+                    record_markdown=record_markdown(preview_item),
+                    experiment_spec=sub.experiment_spec,
+                    evaluation_mode="full",
+                )
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
 
@@ -912,24 +926,25 @@ class ExplorerAgent(BaseAgent):
             consumed_direction = True
         slot.suggested_direction = None
         slot.feedback = None
-        if (
-            queue_experiment
-            and self.workflow.has_team_experimenter()
-            and ((sub.experiment_spec or "").strip() or sub.target_metrics)
-        ):
-            fp = (
-                await asyncio.to_thread(compute_workspace_fingerprint, target_ws)
-                if target_ws.is_dir()
-                else None
+        if queue_experiment and self.workflow.has_team_experimenter():
+            committed_item = self.workflow.exploration_pool.get(eid)
+            queue_updates: dict[str, Any] = {}
+            _, matches_verified = await self._prepare_experiment_queue_updates(
+                committed_item,
+                queue_updates,
+                spec_md=committed_item.experiment_spec,
+                evaluation_mode="full",
             )
-            self.workflow.exploration_pool.update(
+            self._enqueue_prepared_experiment(
                 eid,
-                status="queued_for_experiment",
-                submitted_workspace_fingerprint=fp,
+                item=committed_item,
+                updates=queue_updates,
+                matches_verified=matches_verified,
+                evaluation_mode="full",
+                return_step=ExplorerStep.WORK,
             )
-            slot.experiment_return_step = ExplorerStep.WORK
-            self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
-            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
+            if consumed_direction:
+                self.workflow.save_checkpoint()
             self.workflow.explorers.wake_all()
             out_queued: dict[str, object] = {
                 "exploration_id": eid,
@@ -1059,27 +1074,12 @@ class ExplorerAgent(BaseAgent):
             knowledge_refs=knowledge_refs,
             reusable_contributions=reusable_contributions,
         )
-        current_fp = updates.get("submitted_workspace_fingerprint")
-        matches_verified = bool(
-            item.verified_workspace_fingerprint
-            and (
-                current_fp == item.verified_workspace_fingerprint
-                if item.code_workspace_path
-                else True
-            )
+        item_preview, matches_verified = await self._prepare_experiment_queue_updates(
+            item,
+            updates,
+            spec_md=spec_md,
+            evaluation_mode=evaluation_mode,
         )
-        item_preview = item.model_copy(
-            update={k: v for k, v in updates.items() if k in ExplorationItem.model_fields}
-        )
-        try:
-            self.workflow.validate_exploration_submission(
-                item_preview,
-                record_markdown=record_markdown(item_preview),
-                experiment_spec=spec_md,
-                evaluation_mode=evaluation_mode,
-            )
-        except ValueError as error:
-            raise ToolError(str(error)) from error
 
         validated_supersede_ids: tuple[str, ...] = ()
         pool_items_now: list[ExplorationItem] | None = None
@@ -1128,10 +1128,93 @@ class ExplorerAgent(BaseAgent):
                 superseded_by_id=eid,
             )
 
+        self._enqueue_prepared_experiment(
+            eid,
+            item=item,
+            updates=updates,
+            matches_verified=matches_verified,
+            evaluation_mode=evaluation_mode,
+            return_step=slot.state,
+        )
+        return {
+            "exploration_id": eid,
+            "status": "queued_for_experiment",
+            "evaluation_mode": evaluation_mode,
+            "next_step": str(ExplorerStep.AWAIT_EXPERIMENT),
+        }
+
+    async def _prepare_experiment_queue_updates(
+        self,
+        item: ExplorationItem,
+        updates: dict[str, Any],
+        *,
+        spec_md: str | None,
+        evaluation_mode: EvaluationMode,
+    ) -> tuple[ExplorationItem, bool]:
+        """Run shared workspace git-hygiene, fingerprinting, and submission validation before queueing."""
+        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            await asyncio.to_thread(
+                ensure_pool_item_workspace_git_metadata,
+                self.workflow.exploration_pool,
+                item,
+            )
+            current_fp = await asyncio.to_thread(
+                compute_workspace_fingerprint,
+                Path(item.code_workspace_path),
+            )
+            updates["submitted_workspace_fingerprint"] = current_fp
+            if (
+                item.verified_workspace_fingerprint
+                and current_fp == item.verified_workspace_fingerprint
+            ):
+                updates["verified_workspace_fingerprint"] = current_fp
+            elif item.verified_workspace_fingerprint is not None:
+                updates["verified_workspace_fingerprint"] = None
+        current_fp_val = updates.get("submitted_workspace_fingerprint")
+        matches_verified = bool(
+            item.verified_workspace_fingerprint
+            and (
+                current_fp_val == item.verified_workspace_fingerprint
+                if item.code_workspace_path
+                else True
+            )
+        )
+        item_preview = item.model_copy(
+            update={k: v for k, v in updates.items() if k in ExplorationItem.model_fields}
+        )
+        try:
+            self.workflow.validate_exploration_submission(
+                item_preview,
+                record_markdown=record_markdown(item_preview),
+                experiment_spec=spec_md,
+                evaluation_mode=evaluation_mode,
+            )
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+        return item_preview, matches_verified
+
+    def _enqueue_prepared_experiment(
+        self,
+        eid: str,
+        *,
+        item: ExplorationItem,
+        updates: dict[str, Any],
+        matches_verified: bool,
+        evaluation_mode: EvaluationMode,
+        return_step: ExplorerStep,
+    ) -> None:
+        """Archive or reset prior unarchived rounds, persist `queued_for_experiment`, and enqueue `#eid`."""
+        slot = self.bound_slot
+        assert slot is not None
         has_unarchived = bool(
             item.status in ("exploring", "selecting")
             and not item.cleanup_pending
-            and (item.experiment_result is not None or item.measurements or item.experiment_results)
+            and (
+                item.experiment_result is not None
+                or item.measurements
+                or item.experiment_results
+                or item.prior_stage_evaluations
+            )
         )
         has_verified_screen = bool(
             has_unarchived
@@ -1150,16 +1233,10 @@ class ExplorerAgent(BaseAgent):
             self.workflow.exploration_pool.update(eid, updates, reset_experiment=archive_mode)
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
-        slot.experiment_return_step = slot.state
+        slot.experiment_return_step = return_step
         slot.feedback = None
         self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
         self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
-        return {
-            "exploration_id": eid,
-            "status": "queued_for_experiment",
-            "evaluation_mode": evaluation_mode,
-            "next_step": str(ExplorerStep.AWAIT_EXPERIMENT),
-        }
 
     async def submit_for_check(
         self,
@@ -1440,26 +1517,22 @@ class ExplorerAgent(BaseAgent):
                         raise ToolError(str(error)) from error
                 if eid in updated_parents:
                     raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
+                old_parents = {
+                    p.strip().lstrip("#") for p in item.parent_exploration_ids if p and p.strip()
+                }
+                new_parents = set(updated_parents)
+                is_disjoint_pivot = (old_parents != new_parents) and not (old_parents & new_parents)
+                if item.direction_committed and is_disjoint_pivot:
+                    raise ToolError(
+                        f"Pivoting committed node `#{eid}` from parents {sorted(old_parents)} to "
+                        f"disjoint parents {updated_parents} requires updating its title and "
+                        "expectations first; call "
+                        "`set_parents(parent_exploration_ids=..., name=..., description=..., "
+                        "expected_outcome=...)` before `submit_experiment`."
+                    )
                 updates["parent_exploration_ids"] = updated_parents
-                updates["provisioned_from_parent_id"] = chosen_primary
-        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-            await asyncio.to_thread(
-                ensure_pool_item_workspace_git_metadata,
-                self.workflow.exploration_pool,
-                item,
-            )
-            current_fp = await asyncio.to_thread(
-                compute_workspace_fingerprint,
-                Path(item.code_workspace_path),
-            )
-            updates["submitted_workspace_fingerprint"] = current_fp
-            if (
-                item.verified_workspace_fingerprint
-                and current_fp == item.verified_workspace_fingerprint
-            ):
-                updates["verified_workspace_fingerprint"] = current_fp
-            elif item.verified_workspace_fingerprint is not None:
-                updates["verified_workspace_fingerprint"] = None
+                if item.provisioned_from_parent_id is None:
+                    updates["provisioned_from_parent_id"] = chosen_primary
         return updates
 
     def _validate_direction_supersede_ids(

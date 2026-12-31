@@ -8,7 +8,7 @@ Prepare the evaluation environment in your workspace `{{ eval_worker_dir }}` (ta
 {% endif %}- Private holdout directory (only if this task needs a hidden test set invisible to Explorer): `{{ private_eval_dir }}`.
 {% if baseline_workspace_path %}- Baseline `#0` checkout is ready at `{{ baseline_workspace_path }}`{% if baseline_experiment_spec %} (see `#0` spec in its record){% endif %}.
 {% elif is_greenfield %}- Greenfield start (no existing baseline codebase yet): Explorer-1 is writing the minimal runnable `#0` in parallel while you prepare the runtime environment, datasets, and evaluation harness.
-{% else %}- Baseline `#0` is being prepared in parallel by Explorer; avoid touching `{{ workspaces_directory }}/0-*`.
+{% else %}- Baseline `#0` is being prepared in parallel by Explorer; avoid touching `{{ workspaces_directory }}/0/`.
 {% endif %}
 {% block environment_audit_steps %}1. Inspect the available hosts, devices, datasets, and runtime packages needed by `{{ operator_intent_path }}`. Install only genuinely missing dependencies into `{{ shared_cache.envs_dir.resolve() }}`.
 2. Build a fast, fair, reproducible harness inside `{{ eval_worker_dir }}` (warm reuse, concurrent batching, tiered screening, cross-host dispatch, early-stop hooks, diagnostic helpers, and optional `cleanup.sh`). Stress-test it against a defective counterexample and keep bring-up lean so `#0` runs promptly.

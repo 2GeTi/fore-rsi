@@ -492,7 +492,7 @@ class AttachedKnowledgeLiveSidecar:
             return outcome.published
 
     def resolve_parent_prompts(self) -> tuple[Path, ...]:
-        """Resolve active parent or live `.workflow-switch` overlay prompt roots."""
+        """Resolve active parent or live `runtime/active_workflow.json` overlay prompt roots."""
         active_hook = getattr(self.parent, "active_prompts_dirs", None)
         raw = active_hook() if callable(active_hook) else self.parent.prompts_dirs
         return tuple(Path(p).resolve() for p in raw)

@@ -60,7 +60,7 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             template="knowledge/survey_and_screen.j2",
             purpose=(
                 "Pull full papers, official docs, cloned open-source repositories, and failure-boundary "
-                "Issues/PRs into `cache/{literature,repos}/` and audit credibility."
+                "Issues/PRs into `<session>/runtime/research/{literature,repos}/` and audit credibility."
             ),
             exit_tools=frozenset({"complete_survey_screening"}),
             allowed_next=frozenset({SurveyStep.AUTHOR_KNOWLEDGE}),

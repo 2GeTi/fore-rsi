@@ -67,6 +67,7 @@ __all__ = [
     "evict_dynamic_workflow_package",
     "load_workflow_class",
     "load_workflow_class_from_directory",
+    "read_active_workflow_state",
     "scan_workflow_file_name",
     "validate_saved_workflow_session",
     "validate_workflow_spec",
@@ -1077,18 +1078,33 @@ def append_workflow_transition_history(
         write_private_text(history_path, merged, newline="\n")
 
 
+def read_active_workflow_state(
+    session_dir: Path,
+) -> tuple[str | None, str | None, str | None]:
+    """Read `<session>/runtime/active_workflow.json` as `(status, effective_dir, error)`."""
+    parsed_active = read_json_object(
+        session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
+    )
+    if parsed_active is None:
+        return None, None, None
+    status = str(parsed_active.get("status") or "").strip() or None
+    raw_dir = (
+        parsed_active.get("workflow_dir")
+        if status == "active"
+        else parsed_active.get("fallback_dir")
+    )
+    effective_dir = raw_dir.strip() if isinstance(raw_dir, str) and raw_dir.strip() else None
+    raw_err = parsed_active.get("error")
+    error = raw_err.strip() if isinstance(raw_err, str) and raw_err.strip() else None
+    return status, effective_dir, error
+
+
 def detect_active_session_workflow_spec(session_dir: Path) -> str | None:
     """Return the currently active overlay directory or workflow spec recorded in `session_dir`."""
+    _, effective_dir, _ = read_active_workflow_state(session_dir)
+    if effective_dir is not None:
+        return effective_dir
     runtime_dir = session_dir / WorkflowConfig.RUNTIME_DIR_NAME
-    parsed_active = read_json_object(runtime_dir / "active_workflow.json")
-    if parsed_active is not None:
-        wf_dir = (
-            parsed_active.get("workflow_dir")
-            if parsed_active.get("status") == "active"
-            else parsed_active.get("fallback_dir")
-        )
-        if isinstance(wf_dir, str) and wf_dir.strip():
-            return wf_dir.strip()
     parsed_record = read_json_object(runtime_dir / WorkflowConfig.SESSION_RECORD_NAME)
     if parsed_record is not None:
         for key in ("workflow_spec", "workflow_name"):

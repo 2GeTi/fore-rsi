@@ -697,6 +697,8 @@ class ExplorationPool:
                 },
                 context={"from_storage": True},
             )
+            if candidate.status in ("retired", "rejected") and candidate.reusable_contributions:
+                candidate = candidate.model_copy(update={"reusable_contributions": []})
             recording_eval = (
                 ("measurements" in merged_changes or "experiment_result" in merged_changes)
                 and bool(candidate.measurements or candidate.experiment_result)
@@ -847,23 +849,49 @@ class ExplorationPool:
                 changes["prior_stage_evaluations"] = [*history, stage]
         elif mode == "retry":
             changes["experiment_results"] = []
+            changes["prior_stage_evaluations"] = []
+            changes["checker_conclusion"] = None
+            changes["checker_name"] = None
+            changes["checker_model"] = None
+            retry_history = list(item.prior_retry_evaluations)
+            next_attempt = (retry_history[-1].attempt + 1) if retry_history else 1
+            folded_retries: builtins.list[RetryEvaluationRecord] = []
+            unit_scale = max(1, item.required_units)
+            for stage in item.prior_stage_evaluations:
+                stage_dur = stage.effective_duration_seconds()
+                stage_units = (
+                    stage.unit_seconds
+                    if stage.unit_seconds is not None and stage.unit_seconds > 0
+                    else (stage_dur * unit_scale if stage_dur > 0 else None)
+                )
+                if stage_dur > 0 or stage.measured_at_seconds is not None:
+                    folded_retries.append(
+                        RetryEvaluationRecord(
+                            attempt=next_attempt,
+                            duration_seconds=stage_dur,
+                            unit_seconds=stage_units,
+                            measured_at_seconds=stage.measured_at_seconds,
+                        )
+                    )
+                    next_attempt += 1
             if had_evaluation:
-                retry_history = item.prior_retry_evaluations
-                attempt = (retry_history[-1].attempt + 1) if retry_history else 1
                 if item.experiment_results:
                     safe_payload = [
                         rec.for_viewer("explorer").model_dump(mode="json")
                         for rec in item.experiment_results
                     ]
-                    pending_retry_archive = (attempt, safe_payload)
+                    pending_retry_archive = (next_attempt, safe_payload)
                 if duration_secs > 0 or item.measured_at_seconds is not None:
-                    retry_record = RetryEvaluationRecord(
-                        attempt=attempt,
-                        duration_seconds=duration_secs,
-                        unit_seconds=unit_secs,
-                        measured_at_seconds=item.measured_at_seconds,
+                    folded_retries.append(
+                        RetryEvaluationRecord(
+                            attempt=next_attempt,
+                            duration_seconds=duration_secs,
+                            unit_seconds=unit_secs,
+                            measured_at_seconds=item.measured_at_seconds,
+                        )
                     )
-                    changes["prior_retry_evaluations"] = [*retry_history, retry_record]
+            if folded_retries:
+                changes["prior_retry_evaluations"] = [*retry_history, *folded_retries]
 
         return changes, pending_retry_archive
 
@@ -982,6 +1010,111 @@ class ExplorationPool:
                 if extra_updates_fn is not None:
                     updates.update(extra_updates_fn(item, all_candidate_results))
                 updates["experiment_results"] = all_candidate_results
+                if not transition_to_exploring:
+                    stage_dur_raw = updates.get("experiment_duration_seconds")
+                    if (
+                        isinstance(stage_dur_raw, int)
+                        and not isinstance(stage_dur_raw, bool)
+                        and stage_dur_raw >= 0
+                    ):
+                        stage_dur = stage_dur_raw
+                    else:
+                        rec_elapsed = next(
+                            (
+                                rec.elapsed_seconds
+                                for rec in reversed(candidate_records)
+                                if rec.elapsed_seconds is not None and rec.elapsed_seconds >= 0
+                            ),
+                            None,
+                        )
+                        stage_dur = (
+                            max(0, round(float(rec_elapsed))) if rec_elapsed is not None else 0
+                        )
+                    raw_unit_secs = updates.get(
+                        "experiment_unit_seconds", item.experiment_unit_seconds
+                    )
+                    stage_unit_secs = (
+                        max(0, raw_unit_secs)
+                        if isinstance(raw_unit_secs, int)
+                        and not isinstance(raw_unit_secs, bool)
+                        and raw_unit_secs > 0
+                        else (stage_dur * max(1, item.required_units) if stage_dur > 0 else None)
+                    )
+                    stage_labels = {rec.label for rec in candidate_records}
+                    merged_measurements = updates.get("measurements", item.measurements)
+                    stage_measurements = (
+                        [
+                            m
+                            for m in merged_measurements
+                            if isinstance(m, ExperimentMetricResult) and m.condition in stage_labels
+                        ]
+                        if isinstance(merged_measurements, Sequence)
+                        else []
+                    )
+                    raw_measured_at = updates.get("measured_at_seconds", item.measured_at_seconds)
+                    stage_measured_at = (
+                        float(raw_measured_at)
+                        if isinstance(raw_measured_at, int | float)
+                        and not isinstance(raw_measured_at, bool)
+                        else None
+                    )
+                    raw_eval_step = updates.get("evaluation_step", item.evaluation_step)
+                    stage_eval_step = (
+                        raw_eval_step
+                        if isinstance(raw_eval_step, int)
+                        and not isinstance(raw_eval_step, bool)
+                        and raw_eval_step >= 1
+                        else None
+                    )
+                    raw_topo = updates.get("topology_key", item.topology_key)
+                    stage_topo = (
+                        raw_topo if isinstance(raw_topo, str) and raw_topo.strip() else "default"
+                    )
+                    raw_startup = updates.get("startup_load_seconds", item.startup_load_seconds)
+                    stage_startup = (
+                        float(raw_startup)
+                        if isinstance(raw_startup, int | float)
+                        and not isinstance(raw_startup, bool)
+                        and float(raw_startup) >= 0.0
+                        else None
+                    )
+                    raw_active_eval = updates.get("active_eval_seconds", item.active_eval_seconds)
+                    stage_active_eval = (
+                        float(raw_active_eval)
+                        if isinstance(raw_active_eval, int | float)
+                        and not isinstance(raw_active_eval, bool)
+                        and float(raw_active_eval) >= 0.0
+                        else None
+                    )
+                    raw_profiles = updates.get("profile_paths", item.profile_paths)
+                    stage_profiles = (
+                        [p for p in raw_profiles if isinstance(p, str) and p.strip()]
+                        if isinstance(raw_profiles, Sequence) and not isinstance(raw_profiles, str)
+                        else []
+                    )
+                    history = item.prior_stage_evaluations
+                    stage_number = history[-1].stage + 1 if history else 1
+                    archived_stage = StageEvaluationRecord(
+                        stage=stage_number,
+                        duration_seconds=stage_dur,
+                        unit_seconds=stage_unit_secs,
+                        expected_duration_seconds=item.expected_duration_seconds,
+                        estimated_seconds=item.estimated_seconds,
+                        measured_at_seconds=stage_measured_at,
+                        evaluation_step=stage_eval_step,
+                        execution_mode=item.execution_mode,
+                        topology_key=stage_topo,
+                        startup_load_seconds=stage_startup,
+                        active_eval_seconds=stage_active_eval,
+                        profile_paths=stage_profiles,
+                        measurements=stage_measurements,
+                    )
+                    updates["prior_stage_evaluations"] = [*history, archived_stage]
+                    updates["experiment_duration_seconds"] = None
+                    updates["experiment_unit_seconds"] = None
+                    updates["startup_load_seconds"] = None
+                    updates["active_eval_seconds"] = None
+                    updates["estimated_seconds"] = None
 
                 updated = ExplorationItem.model_validate(
                     {
@@ -1336,6 +1469,8 @@ class ExplorationPool:
         prior_stage_evaluations: Sequence[Mapping[str, object]] | None = None,
         checker_conclusion: str | None = None,
         verified_workspace_fingerprint: str | None = None,
+        branch_stop_reason: str | None = None,
+        completed_at_seconds: float | None = None,
         reason: str = "Restored prior node state after invalidation reversal.",
     ) -> bool:
         """Atomically restore an invalidated node's status, measurements, metadata, and archived workspace."""
@@ -1393,9 +1528,13 @@ class ExplorationPool:
                         else item.experiment_summary
                     ),
                     "reusable_contributions": (
-                        list(reusable_contributions)
-                        if reusable_contributions is not None
-                        else list(item.reusable_contributions)
+                        []
+                        if status in ("retired", "rejected")
+                        else (
+                            list(reusable_contributions)
+                            if reusable_contributions is not None
+                            else list(item.reusable_contributions)
+                        )
                     ),
                     "checker_conclusion": (
                         checker_conclusion
@@ -1408,7 +1547,16 @@ class ExplorationPool:
                         else item.verified_workspace_fingerprint
                     ),
                     "branch_stop_reason": (
-                        None if status in ("mature", "reference") else item.branch_stop_reason
+                        None if status in ("mature", "reference") else branch_stop_reason
+                    ),
+                    "completed_at_seconds": (
+                        (
+                            completed_at_seconds
+                            if completed_at_seconds is not None
+                            else item.completed_at_seconds
+                        )
+                        if status in SETTLED_EXPLORATION_STATUSES
+                        else None
                     ),
                 },
                 context={"from_storage": True},

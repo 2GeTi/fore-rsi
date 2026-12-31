@@ -18,7 +18,6 @@ from pathlib import Path
 
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
-    collect_session_usage,
     normalize_harness_usage_map,
 )
 from forersi.utils.paths import write_private_text
@@ -387,8 +386,11 @@ def persist_session_budget_revision(
     intent_note: str = "",
 ) -> TaskRevision:
     """Sync usage, publish `updated_submission`, update `workflow.json`, `--pause-after-cost`, and intent."""
-    fresh_task = Task(session_directory, auto_start_clock=False)
-    sync_task_store_usage(fresh_task, collect_session_usage(session_directory))
+    resolved_session = session_directory.resolve()
+    eff = _bp.resolve_effective_session_budget_and_usage(resolved_session)
+    authoritative_dir = eff.authoritative_session_directory
+    fresh_task = Task(resolved_session, auto_start_clock=False)
+    sync_task_store_usage(fresh_task, eff.combined_usage)
     allow_clear_stop = bool(
         resume_after
         or (
@@ -397,7 +399,37 @@ def persist_session_budget_revision(
             and fresh_task.recorded_stop.is_budget_limit
         )
     )
+    auth_stop_cleared = True
+    if eff.is_coupled and authoritative_dir != resolved_session:
+        auth_task = Task(authoritative_dir, auto_start_clock=False)
+        sync_task_store_usage(auth_task, eff.combined_usage)
+        if (auth_rev := auth_task.current_task) is not None:
+            cap_updates = {
+                "cost_budget": updated_submission.constraints.cost_budget,
+                "token_budget": updated_submission.constraints.token_budget,
+                "time_budget": updated_submission.constraints.time_budget,
+                "harness_budgets": dict(updated_submission.constraints.harness_budgets),
+            }
+            auth_sub = auth_rev.task_submission.model_copy(
+                update={
+                    "constraints": auth_rev.task_submission.constraints.model_copy(
+                        update=cap_updates
+                    )
+                }
+            )
+            auth_clear_stop = bool(
+                allow_clear_stop
+                or (auth_task.recorded_stop is not None and auth_task.recorded_stop.is_budget_limit)
+            )
+            auth_task.publish_task(auth_sub, allow_clear_stop=auth_clear_stop)
+            auth_stop_cleared = auth_task.recorded_stop is None
     revision = fresh_task.publish_task(updated_submission, allow_clear_stop=allow_clear_stop)
+    if auth_stop_cleared and fresh_task.recorded_stop is None:
+        for inner_dir in eff.managed_inner_directories:
+            if inner_dir != resolved_session and inner_dir.is_dir():
+                inner_task = Task(inner_dir, auto_start_clock=False)
+                if inner_task.recorded_stop and inner_task.recorded_stop.is_budget_limit:
+                    inner_task.clear_stop()
     WorkflowRunner.update_session_record_fields(
         session_directory, record_updates, output_dir=output_dir
     )

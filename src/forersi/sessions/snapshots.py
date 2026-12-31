@@ -130,7 +130,7 @@ def snapshot_portable_session_assets(
 
 
 def snapshot_active_workflow_overlay(session_directory: Path) -> Path | None:
-    """Snapshot an external `.workflow-switch` `active_workflow.json` directory into `runtime/portable_active_workflow`."""
+    """Snapshot an external `runtime/active_workflow.json` workflow directory into `runtime/portable_active_workflow`."""
     copied, _ = _snapshot_active_workflow_overlay_checked(session_directory.resolve())
     return copied
 

@@ -477,6 +477,10 @@ def match_session_workspace_node_id(
         if (direct := workspace_path_to_id.get(resolved)) is not None:
             return direct
         if resolved.parent == workspaces_directory.resolve():
+            if resolved.name in node_ids or (
+                allow_unregistered_numeric_prefix and resolved.name.isdigit()
+            ):
+                return resolved.name
             prefix, sep, _ = resolved.name.partition("-")
             if sep and (
                 prefix in node_ids or (allow_unregistered_numeric_prefix and prefix.isdigit())
@@ -500,8 +504,12 @@ def match_session_workspace_node_id(
     for ws_path, eid in workspace_path_to_id.items():
         if ws_path.name == leaf:
             return eid
+    if leaf in node_ids or (allow_unregistered_numeric_prefix and leaf.isdigit()):
+        return leaf
     prefix, sep, _ = leaf.partition("-")
-    return prefix if (sep and prefix in node_ids) else None
+    if sep and (prefix in node_ids or (allow_unregistered_numeric_prefix and prefix.isdigit())):
+        return prefix
+    return None
 
 
 def resolve_session_workspace_subpath(

@@ -63,6 +63,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     is_unprobed_draft_retirement,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.loader import read_active_workflow_state
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
 if TYPE_CHECKING:
@@ -333,17 +334,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
     workflow_spec = str(rec.get("workflow_spec") or rec.get("workflow_name") or "").strip()
     stop_reason = str(rec.get("stop_reason") or "")
 
-    active_wf_status: str | None = None
-    active_wf_dir: str | None = None
-    active_wf_err: str | None = None
-    active_wf_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
-    if active_wf_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            raw_aw = json.loads(active_wf_file.read_text(encoding="utf-8"))
-            if isinstance(raw_aw, dict):
-                active_wf_status = str(raw_aw.get("status") or "").strip() or None
-                active_wf_dir = str(raw_aw.get("workflow_dir") or "").strip() or None
-                active_wf_err = str(raw_aw.get("error") or "").strip() or None
+    active_wf_status, active_wf_dir, active_wf_err = read_active_workflow_state(resolved)
 
     pool_error = ""
     items: list[ExplorationItem] = []
@@ -366,13 +357,20 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
             (m.condition or m.metric or "metric", m.value, m.status) for m in it.measurements
         ]
         if not metrics_list and it.experiment_results:
-            for rec in it.experiment_results:
-                for mk, mv in rec.metrics.items():
-                    metrics_list.append((f"{rec.label}:{mk}" if rec.label else mk, mv, "valid"))
+            for exp_rec in it.experiment_results:
+                rec_status = (
+                    "reference"
+                    if exp_rec.early_stopped or any(v is False for v in exp_rec.checks.values())
+                    else "valid"
+                )
+                for mk, mv in exp_rec.metrics.items():
+                    metrics_list.append(
+                        (f"{exp_rec.label}:{mk}" if exp_rec.label else mk, mv, rec_status)
+                    )
         metrics_tuple = tuple(metrics_list)
         if eid == BASELINE_ID and (
             it.status in SETTLED_EXPLORATION_STATUSES
-            or bool(it.experiment_results)
+            or it.has_clean_experiment_result()
             or any(
                 m.status in ("valid", "reference") and m.value is not None for m in it.measurements
             )
@@ -1063,9 +1061,11 @@ class SessionMonitor:
                 if base is None:
                     baselines[ref] = cur
                     continue
-                if cur.active_workflow_status in ("rolled_back", "rejected") and (
-                    cur.active_workflow_status != base.active_workflow_status
-                ):
+                if cur.active_workflow_status in (
+                    "rolled_back",
+                    "rejected",
+                    "rollback_failed",
+                ) and (cur.active_workflow_status != base.active_workflow_status):
                     return primary, [f"overlay_{cur.active_workflow_status}"]
                 if base.state == "running" and cur.state != "running":
                     return primary, [f"inner_session_{cur.state}"]
@@ -1216,7 +1216,6 @@ def resolve_cache_subdirs(session_directory: Path) -> CacheSubdirs:
     for base in (
         session_directory / "runtime" / "research",
         session_directory / "cache",
-        session_directory.parent / "cache",
     ):
         if base.is_dir():
             return CacheSubdirs(

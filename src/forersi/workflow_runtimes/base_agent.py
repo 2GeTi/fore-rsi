@@ -59,7 +59,10 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     has_substantive_saved_member_work,
     list_saved_member_transcript_files,
 )
-from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
+from forersi.agent_runtimes.usage.transcript_heritage import (
+    resolve_logical_seat_identity,
+    wrap_injected_prompt_block,
+)
 from forersi.agent_runtimes.usage.turn_attribution import (
     init_turn_senders_ledger,
     record_dispatched_turn_sender,
@@ -83,6 +86,7 @@ from forersi.workflow_runtimes.handoffs.history import (
     persist_rotation_seat_heritage,
 )
 from forersi.workflow_runtimes.handoffs.register import (
+    SEAT_SCRATCHPAD_HEADING,
     append_working_register_reminder,
     archive_and_clear_seat_scratchpad,
     clear_operator_intent_delivery,
@@ -754,14 +758,13 @@ class BaseAgent:
         is_fresh_turn1: bool = False,
     ) -> str:
         """Assemble `message` with on-disk anchor context; same-window compaction notes append at tail."""
-        from forersi.agent_runtimes.usage.transcript_heritage import wrap_injected_prompt_block
-
         composed = message
         if intent_context_block and intent_context_block not in composed:
             composed = f"{wrap_injected_prompt_block(intent_context_block)}\n\n{composed}"
         if pending_handoff:
             composed = f"{wrap_injected_prompt_block(pending_handoff)}\n\n{composed}"
 
+        inlined_full_register = False
         is_reanchor_or_handoff = bool(pending_handoff is not None or reanchor_triggered)
         is_anchor_turn = bool(is_fresh_turn1 or is_reanchor_or_handoff)
         if is_anchor_turn and self.role_name != "Checker":
@@ -770,11 +773,15 @@ class BaseAgent:
                 if coord_reg is not None and coord_reg.is_file():
                     with suppress(OSError, UnicodeDecodeError):
                         reg_text = coord_reg.read_text(encoding="utf-8", errors="replace").strip()
-                        if reg_text and reg_text not in composed:
-                            composed = (
-                                f"{composed.rstrip()}\n\n{wrap_injected_prompt_block(reg_text)}"
-                            )
-            elif self.workflow_config.WORKING_REGISTER_HEADING not in composed:
+                        if reg_text:
+                            if reg_text not in composed:
+                                composed = (
+                                    f"{composed.rstrip()}\n\n{wrap_injected_prompt_block(reg_text)}"
+                                )
+                            inlined_full_register = True
+            elif (
+                reanchor_triggered or self.workflow_config.WORKING_REGISTER_HEADING not in composed
+            ):
                 composed = append_working_register_reminder(
                     composed,
                     self.base_workflow.session_directory,
@@ -785,10 +792,15 @@ class BaseAgent:
                     compaction_reanchor_due=bool(reanchor_triggered),
                 )
         if not pending_handoff and reanchor_triggered:
+            inlined_full_register = (
+                inlined_full_register
+                or SEAT_SCRATCHPAD_HEADING in composed
+                or "\n## 1. Task Goal, Requirements & Invariants" in composed
+            )
             reanchor_note = build_agent_compaction_note(
                 self,
                 omit_inlined_intent=bool(intent_context_block),
-                omit_inlined_register=(self.workflow_config.WORKING_REGISTER_HEADING in composed),
+                omit_inlined_register=inlined_full_register,
             ).strip()
             if reanchor_note and reanchor_note not in composed:
                 composed = f"{composed.rstrip()}\n\n{wrap_injected_prompt_block(reanchor_note)}"
@@ -1762,7 +1774,9 @@ class BaseAgent:
                 is_fresh_turn1=(is_fresh_turn1 and self.role_name != "Checker"),
             )
             if queued_prompt_delta:
-                composed = f"{composed.rstrip()}\n\n{queued_prompt_delta}"
+                composed = (
+                    f"{composed.rstrip()}\n\n{wrap_injected_prompt_block(queued_prompt_delta)}"
+                )
             resolved_sender = self.sender_label(sender)
             attribution_sender = resolved_sender
             if pending:
@@ -2122,10 +2136,6 @@ class BaseAgent:
                         await asyncio.to_thread(build_agent_compaction_note, self)
                     ).strip()
                     if reanchor_notice:
-                        from forersi.agent_runtimes.usage.transcript_heritage import (
-                            wrap_injected_prompt_block,
-                        )
-
                         wrapped_reanchor = wrap_injected_prompt_block(reanchor_notice)
                         if ephemeral_steers is not None:
                             ephemeral_steers.add(wrapped_reanchor)
@@ -2148,7 +2158,7 @@ class BaseAgent:
                 )
                 if lifecycle.should_recycle:
                     watermark_wrapup_steered = True
-                    wrapup_msg = (
+                    wrapup_msg = wrap_injected_prompt_block(
                         "Context window watermark reached after 2 compactions ("
                         f"{lifecycle.reason or 'post-2-compaction 55% watermark'}). "
                         "Finish your current verification check and submit the active review "

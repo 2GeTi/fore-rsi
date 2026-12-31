@@ -261,8 +261,8 @@ class ExplorationSubmission(BaseModel):
     reusable_contributions: list[SingleLineText] = Field(
         default_factory=list,
         description=(
-            "Optional concise list of reusable assets left behind by this node (for any node, "
-            "whether dedicated infrastructure or not, and whether promoted or retired), such as "
+            "Optional concise list of verified reusable assets preserved on `mature` or `reference` "
+            "nodes (cleared automatically on `retired` or `rejected` nodes), such as "
             "C/C++/CUDA/Rust rewrites, alternative algorithmic or mathematical formulations, "
             "decoupled modules, data/feature/placement pipelines, reusable probes or evaluation "
             "scripts, or verified sub-stage findings with their paths."
@@ -508,6 +508,13 @@ class ExplorationItem(ExplorationSubmission):
         ):
             return self
         return self.model_copy(update={"experiment_results": projected})
+
+    def has_clean_experiment_result(self) -> bool:
+        """Return True when at least one non-early-stopped result passed all checks."""
+        return any(
+            not rec.early_stopped and (not rec.checks or all(rec.checks.values()))
+            for rec in self.experiment_results
+        )
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""

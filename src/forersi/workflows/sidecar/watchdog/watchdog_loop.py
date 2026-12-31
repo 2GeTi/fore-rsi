@@ -102,11 +102,8 @@ def _is_baseline_settled_lightweight(target_dir: Path) -> bool:
             continue
         return (
             item.status in SETTLED_EXPLORATION_STATUSES
-            or bool(item.experiment_results)
-            or any(
-                m.status in ("valid", "reference") and m.value is not None
-                for m in item.measurements
-            )
+            or item.has_clean_experiment_result()
+            or any(m.status == "valid" and m.value is not None for m in item.measurements)
         )
     return False
 
@@ -208,7 +205,22 @@ async def _wait_for_watchdog_patrol(
         and not workflow.task.should_stop
     ):
         if parent is not None:
+            prev_synced_rev = workflow.synced_parent_revision
             await workflow.sync_from_attached_parent()
+            if workflow.synced_parent_revision != prev_synced_rev:
+                new_default_patrol = await asyncio.to_thread(
+                    _default_patrol_interval_seconds,
+                    workflow,
+                    target_dir,
+                )
+                if new_default_patrol < default_patrol or (
+                    ckpt.next_check_after_seconds > new_default_patrol
+                ):
+                    ckpt.next_check_after_seconds = min(
+                        ckpt.next_check_after_seconds or new_default_patrol,
+                        new_default_patrol,
+                    )
+                default_patrol = new_default_patrol
             if (
                 workflow.shutting_down
                 or workflow.attached_close_event.is_set()
@@ -870,6 +882,8 @@ async def _apply_watchdog_decision(
                     ],
                     prior_checker_conclusion=item.checker_conclusion,
                     prior_verified_workspace_fingerprint=item.verified_workspace_fingerprint,
+                    prior_branch_stop_reason=item.branch_stop_reason,
+                    prior_completed_at_seconds=item.completed_at_seconds,
                 )
             except (OSError, sqlite3.Error, ValueError) as backup_err:
                 logger.warning(
@@ -1685,6 +1699,8 @@ def _restore_node_in_pool(pool: object, backup: InvalidatedNodeBackup) -> bool:
                 prior_stage_evaluations=backup.prior_prior_stage_evaluations,
                 checker_conclusion=backup.prior_checker_conclusion,
                 verified_workspace_fingerprint=backup.prior_verified_workspace_fingerprint,
+                branch_stop_reason=backup.prior_branch_stop_reason,
+                completed_at_seconds=backup.prior_completed_at_seconds,
                 reason=f"Reversed Watchdog invalidation from check-in #{backup.review_number}.",
             )
         )

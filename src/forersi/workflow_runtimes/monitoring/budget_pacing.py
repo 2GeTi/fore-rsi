@@ -859,6 +859,7 @@ def read_parent_outer_session_dir(
     inner_session_dir: Path,
     *,
     output_dir: Path | None = None,
+    prefer_sibling: bool = False,
 ) -> Path | None:
     """Read and relocate `<inner>/runtime/parent_outer_session.json` when present on disk."""
     resolved_inner = inner_session_dir.resolve()
@@ -875,7 +876,11 @@ def read_parent_outer_session_dir(
         for candidate_ref in (raw_dir, raw_name):
             if not candidate_ref:
                 continue
-            resolved_outer = _resolve_session_reference_directory(default_out, candidate_ref)
+            resolved_outer = _resolve_session_reference_directory(
+                default_out,
+                candidate_ref,
+                prefer_sibling=prefer_sibling,
+            )
             if resolved_outer is not None and resolved_outer != resolved_inner:
                 return resolved_outer
     return None
@@ -1201,6 +1206,8 @@ def resolve_effective_session_budget_and_usage(
 def _resolve_session_reference_directory(
     default_output_dir: Path,
     raw_reference: str,
+    *,
+    prefer_sibling: bool = False,
 ) -> Path | None:
     """Resolve a session name or path reference to an existing on-disk session directory."""
     cleaned = raw_reference.strip()
@@ -1208,11 +1215,15 @@ def _resolve_session_reference_directory(
         return None
     normalized = cleaned.replace("\\", "/").rstrip("/")
     foreign_path = is_foreign_os_path(cleaned)
+    leaf_name = normalized.rsplit("/", 1)[-1].strip()
+    if prefer_sibling and leaf_name and leaf_name not in {".", ".."}:
+        sibling_candidate = default_output_dir / leaf_name
+        if sibling_candidate.is_dir():
+            return sibling_candidate.resolve()
     if not foreign_path:
         direct_candidate = Path(cleaned).expanduser()
         if ("/" in normalized or direct_candidate.is_absolute()) and direct_candidate.is_dir():
             return direct_candidate.resolve()
-    leaf_name = normalized.rsplit("/", 1)[-1].strip()
     if not leaf_name or leaf_name in {".", ".."}:
         return None
     sibling_candidate = default_output_dir / leaf_name

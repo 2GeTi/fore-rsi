@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from forersi import reporting as _rep
 from forersi.config import WorkflowConfig
+from forersi.reporting.task_report import build_report_comparison_groups
 from forersi.sessions.location import resolve_remote_ssh_mirror, session_logical_name
 from forersi.sessions.remote_responder import (
     REMOTE_HOST_RESOURCES_RELATIVE_PATH,
@@ -99,6 +100,8 @@ class InnerFrontierMetricRow:
     vs_floor_summary: str = ""
     vs_target_pct: float | None = None
     vs_target_summary: str = ""
+    best_item_reference: bool = False
+    best_new_reference: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +131,7 @@ class InnerExperimentPulse:
     comparable_groups: dict[_rep.ComparisonKey, list[_rep.Observation]]
     frontier_metrics: tuple[InnerFrontierMetricRow, ...]
     active_feed: tuple[InnerActiveItemRow, ...]
+    reference_count: int = 0
 
 
 def resolve_compute_owner_directory(
@@ -254,11 +258,10 @@ def build_inner_experiment_pulse(
     if not inner_items:
         return None
     items_l = list(inner_items)
-    base_idx, groups = _rep.group_measurements(items_l)
-    comp = _rep.comparable_groups(items_l, groups)
+    base_idx, comp = build_report_comparison_groups(items_l, include_stage_history=True)
     bases = {
         k: b
-        for k, obs in groups.items()
+        for k, obs in comp.items()
         if (b := _rep.comparison_baseline(obs, base_idx)) is not None
     }
 
@@ -271,10 +274,8 @@ def build_inner_experiment_pulse(
             else it.status
         )
         has_v = any(m.status == "valid" and m.value is not None for m in it.measurements)
-        if st in ("mature", "experimenting", "queued_for_experiment"):
+        if st in ("mature", "reference", "experimenting", "queued_for_experiment"):
             cnt[st] += 1
-        elif st == "reference":
-            cnt["mature"] += 1
         elif st == "pending_confirmation" or (st == "exploring" and has_v):
             cnt["review"] += 1
         elif st in ("retired", "rejected"):
@@ -335,6 +336,7 @@ def build_inner_experiment_pulse(
         comp,
         tuple(frontier),
         tuple(e[2] for e in feed[:6]),
+        reference_count=cnt["reference"],
     )
 
 
@@ -380,8 +382,10 @@ def _frontier_row(
             b_gain,
             b_obs.exploration_id,
             bool(own and own.status == "mature"),
+            bool(own and own.status == "reference"),
             None,
             None,
+            False,
             False,
             v,
         )
@@ -397,14 +401,16 @@ def _frontier_row(
             None,
             _rep.BASELINE_ID,
             True,
+            False,
             b_new.exploration_id if (b_new and nv is not None) else None,
             nv,
             bool(no and no.status == "mature"),
+            bool(no and no.status == "reference"),
             nv if nv is not None else base_v,
         )
     else:
         return None
-    gaps = _rep.evaluate_landmark_gaps(key, vals[7], landmarks)
+    gaps = _rep.evaluate_landmark_gaps(key, vals[9], landmarks)
     vf, vt = gaps.vs_floor, gaps.vs_target
     return InnerFrontierMetricRow(
         cond,
@@ -415,13 +421,15 @@ def _frontier_row(
         vals[1],
         vals[2],
         vals[3],
-        vals[4],
         vals[5],
         vals[6],
+        vals[7],
         vf.relative_vs_anchor_pct if vf else None,
         vf.format_clause(include_label=True, is_zh=False) if vf else "",
         vt.relative_vs_anchor_pct if vt else None,
         vt.format_clause(include_label=True, is_zh=False) if vt else "",
+        best_item_reference=vals[4],
+        best_new_reference=vals[8],
     )
 
 

@@ -81,7 +81,7 @@ _INJECTED_TURN1_OR_COMPACTION_PREFIXES = (
     "Context overflow reset:",
     "Fresh restart after a mid-turn reset (",
     "Your earlier conversation context was just compacted.",
-    "Your conversation just compacted at the 512K limit",
+    "Your conversation just compacted at ",
 )
 _INJECTED_HANDOFF_END_MARKERS = (
     "Turn-1 mandatory reread (`operator_intent.md` + session reference files on disk):",

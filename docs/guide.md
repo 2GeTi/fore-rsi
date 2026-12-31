@@ -401,7 +401,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 | `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
 | `[Details]` (or click alert text) | Open the full untruncated pause or fault diagnostic modal with log context, member jump, and clipboard copy |
 
-Pausing via `[|| Pause]` (or on a budget or quota limit) halts new LLM turns without running `cleanup_command` against healthy background benchmarks; on resume, `Experimenter` inspects live PIDs and `artifacts/` directly. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` stops local and remote experiment processes immediately so accelerators never leak.
+Pausing via `[|| Pause]` (or on a budget or quota limit) halts new LLM turns without running `runtime/eval/workers/<seat>/cleanup.sh` against healthy background benchmarks; on resume, `Experimenter` inspects live PIDs and `artifacts/` directly. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` stops local and remote experiment processes immediately so accelerators never leak.
 
 When a session pauses on its active runtime, USD (default `$80`), or token cap, reopen `forersi --session nightly-run` and click a `+Resume` button in the top bar (or press `b` to edit limits). You can also pass `--budget`, `--timeout`, or operator-only `--pause-after-cost` to `forersi resume`, or ask the Coordinator in chat.
 

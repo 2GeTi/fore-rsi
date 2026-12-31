@@ -3,9 +3,9 @@
 
 """Live CLI quota probing with per-account sharded locks and `#47` active-burn jitter refresh.
 
-Delegates all window math, caching, exhaustion overlays, Desktop 20% 5h buffer, and waterfall
-deadline ranking to public APIs in `account_profiles.quota_ledger`; owns strictly the async CLI
-subprocess queries and single-flight background probe scheduling.
+Delegates all window math, caching, exhaustion overlays, and waterfall deadline ranking to public
+APIs in `account_profiles.quota_ledger`; owns strictly the async CLI subprocess queries and
+single-flight background probe scheduling.
 """
 
 from __future__ import annotations

@@ -17,6 +17,7 @@ import json
 import math
 import os
 import queue
+import re
 import shlex
 import shutil
 import sqlite3
@@ -26,9 +27,10 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zlib
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import closing, suppress
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,7 @@ __all__ = [
     "REMOTE_HOST_RESOURCES_RELATIVE_PATH",
     "REMOTE_OPERATOR_PAUSE_RELATIVE_PATH",
     "REMOTE_PROTOCOL_PREFIX",
+    "extract_operator_intent_update",
     "resolve_workflow_record_python",
     "run_remote_stdio_responder",
     "sample_host_resources",
@@ -642,7 +645,13 @@ def _handle_control_command(
         raw_b64 = msg.get("content_b64")
         if isinstance(raw_b64, str) and raw_b64:
             with suppress(OSError, ValueError):
-                _write_atomic_bytes(target_dir / "operator_intent.md", base64.b64decode(raw_b64))
+                incoming = base64.b64decode(raw_b64)
+                _apply_remote_operator_intent(
+                    target_dir,
+                    incoming,
+                    source=str(msg.get("source") or "").strip(),
+                    summary=str(msg.get("summary") or "").strip(),
+                )
     elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
         py = resolve_workflow_record_python(_read_json(rec_file), session_directory=target_dir)
         res = subprocess.run(
@@ -2122,6 +2131,162 @@ def _write_atomic_bytes_exclusive(dest: Path, data: bytes) -> None:
         if tmp is not None:
             with suppress(OSError):
                 tmp.unlink(missing_ok=True)
+
+
+_OPERATOR_INTENT_BLOCK_SPLIT_RE = re.compile(
+    r"(?m)(?=^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S)"
+)
+_OPERATOR_INTENT_HEADING_RE = re.compile(
+    r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\]\s+(.+?)\s*$"
+)
+_OPERATOR_INTENT_NEXT_SUBHEADING_RE = re.compile(r"(?m)^###\s+")
+
+
+def extract_operator_intent_update(
+    previous_bytes: bytes | None,
+    current_bytes: bytes,
+) -> tuple[str, str]:
+    """Derive `(source, summary)` for the newly added section in an updated `operator_intent.md`."""
+    cur_text = current_bytes.decode("utf-8", errors="replace")
+    prev_text = previous_bytes.decode("utf-8", errors="replace") if previous_bytes else ""
+
+    def _split_blocks(text: str) -> list[tuple[str, str]]:
+        blocks: list[tuple[str, str]] = []
+        for chunk in _OPERATOR_INTENT_BLOCK_SPLIT_RE.split(text):
+            stripped = chunk.strip()
+            if not stripped:
+                continue
+            head, _, body = stripped.partition("\n")
+            match = _OPERATOR_INTENT_HEADING_RE.match(head.strip())
+            if match is not None:
+                blocks.append((match.group(1).strip(), body.strip()))
+        return blocks
+
+    prev_blocks = _split_blocks(prev_text)
+    cur_blocks = _split_blocks(cur_text)
+    prev_bodies = {" ".join(body.split()) for _, body in prev_blocks}
+    new_blocks = [
+        (src, body) for src, body in cur_blocks if " ".join(body.split()) not in prev_bodies
+    ]
+    if new_blocks:
+        src, body = new_blocks[-1]
+        marker = "### User request"
+        if marker in body:
+            after = body.split(marker, 1)[1]
+            next_sub = _OPERATOR_INTENT_NEXT_SUBHEADING_RE.search(after)
+            summary = (after[: next_sub.start()] if next_sub is not None else after).strip()
+        else:
+            summary = body.strip()
+        if summary:
+            return src or "Operator intent update (TUI)", summary
+
+    prev_lines = {ln.strip() for ln in prev_text.splitlines() if ln.strip()}
+    added_lines = [
+        ln.strip() for ln in cur_text.splitlines() if ln.strip() and ln.strip() not in prev_lines
+    ]
+    if added_lines:
+        return "Operator intent update (TUI)", "\n".join(added_lines[:8])
+    return "Operator intent update (TUI)", ""
+
+
+@contextmanager
+def _exclusive_file_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Generator[None]:
+    """Acquire a best-effort cross-process file lock using only Python stdlib primitives."""
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(lock_path), flags, 0o600)
+    handle = os.fdopen(fd, "r+b", buffering=0)
+    locked = False
+    deadline = time.monotonic() + max(0.05, timeout_seconds)
+    backoff = 0.02
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(backoff)
+                backoff = min(0.25, backoff * 1.5)
+        yield
+    finally:
+        if locked:
+            with suppress(OSError):
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        with suppress(OSError):
+            handle.close()
+
+
+def _apply_remote_operator_intent(
+    target_dir: Path,
+    incoming: bytes,
+    *,
+    source: str = "",
+    summary: str = "",
+) -> None:
+    """Persist `operator_intent.md`, bump revision state, and enqueue a remote `intent_notice`."""
+    intent_path = target_dir / "operator_intent.md"
+    prev_bytes: bytes | None = None
+    if intent_path.is_file():
+        with suppress(OSError):
+            prev_bytes = intent_path.read_bytes()
+    if prev_bytes == incoming:
+        return
+    _write_atomic_bytes(intent_path, incoming)
+
+    rev_path = target_dir / "runtime" / ".operator-intent-revision.json"
+    raw_rev = _read_json(rev_path).get("revision")
+    cur_rev = (
+        raw_rev
+        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0
+        else 0
+    )
+    _write_atomic_bytes(rev_path, (json.dumps({"revision": cur_rev + 1}) + "\n").encode("utf-8"))
+
+    derived_source, derived_summary = extract_operator_intent_update(prev_bytes, incoming)
+    eff_source = source or derived_source or "Operator intent update (TUI)"
+    eff_summary = summary or derived_summary or "Operator updated operator_intent.md remotely."
+
+    queue_path = target_dir / "runtime" / "workflow" / "coordinator_events.jsonl"
+    event_row = {
+        "event_id": uuid.uuid4().hex[:12],
+        "kind": "intent_notice",
+        "source": eff_source,
+        "summary": eff_summary,
+        "candidate_id": None,
+        "coalesce_key": "",
+        "relay_to_team": True,
+        "metadata": {},
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),  # noqa: UP017
+    }
+    serialized_line = json.dumps(event_row, ensure_ascii=False) + "\n"
+    with _exclusive_file_lock(queue_path.with_suffix(".lock")):
+        prior = ""
+        if queue_path.is_file():
+            with suppress(OSError):
+                prior = queue_path.read_text(encoding="utf-8")
+        merged = f"{prior.rstrip()}\n{serialized_line}" if prior.strip() else serialized_line
+        _write_atomic_bytes(queue_path, merged.encode("utf-8"))
 
 
 def _write_atomic_bytes(dest: Path, data: bytes) -> None:

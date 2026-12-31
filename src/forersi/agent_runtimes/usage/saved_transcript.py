@@ -44,12 +44,15 @@ from forersi.agent_runtimes.usage.store import (
     workgroup_rank,
 )
 from forersi.agent_runtimes.usage.transcript_heritage import (
+    FORERSI_INJECTED_END,
+    FORERSI_INJECTED_START,
     TranscriptTurnRecord,
     inspect_transcript_principle_reads,
     is_synthetic_api_error_record,
     parse_transcript_turn_records,
     resolve_logical_seat_identity,
     strip_codex_synthetic_user_boilerplate,
+    strip_injected_prompt_wrappers,
 )
 from forersi.agent_runtimes.usage.turn_attribution import (
     TurnAttributionIndex,
@@ -1470,8 +1473,7 @@ def format_transcript_user_turn(
     non_empty = [ln.strip() for ln in full_lines if ln.strip()]
     if not non_empty:
         return ""
-    skip_task_header = raw_speaker in (None, "", "workflow", "system", "host")
-    head_line = _pick_user_turn_headline(full_lines, skip_task_header=skip_task_header)
+    head_line = _pick_user_turn_headline(full_lines)
     head = head_line[:140]
     colon = "：" if is_zh else ": "
     extra = ""
@@ -1489,36 +1491,25 @@ def format_transcript_user_turn(
     return f"{marker}\x1b[1;36m{speaker_label}{colon}\x1b[0m\x1b[1m{head}\x1b[0m{extra}"
 
 
-def _pick_user_turn_headline(lines: Sequence[str], *, skip_task_header: bool) -> str:
+def _pick_user_turn_headline(lines: Sequence[str]) -> str:
     """Select the primary human-readable headline for a collapsed turn summary row."""
     non_empty = [ln.strip() for ln in lines if ln.strip()]
     if not non_empty:
         return ""
-    start_idx = 0
-    if skip_task_header and non_empty[0].startswith("## Task Requirements ("):
-        for idx, raw_line in enumerate(lines):
-            stripped = raw_line.strip()
-            if idx > 0 and stripped.startswith(
-                (
-                    "Let's ",
-                    "Step ",
-                    "Before we jump",
-                    "[Coordinator Wakeup",
-                    "Read ",
-                )
-            ):
-                start_idx = idx
-                break
-    for raw_line in lines[start_idx:]:
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
+    stripped_body = strip_injected_prompt_wrappers("\n".join(lines))
+    candidate_lines = [ln.strip() for ln in stripped_body.splitlines() if ln.strip()]
+    if not candidate_lines:
+        candidate_lines = [
+            ln for ln in non_empty if ln not in (FORERSI_INJECTED_START, FORERSI_INJECTED_END)
+        ]
+    for stripped in candidate_lines:
         if stripped.startswith(("Read only the primary files", "Read only the task declaration")):
             continue
         cleaned = stripped.lstrip("# ").strip()
         if cleaned:
             return cleaned
-    return non_empty[0].lstrip("# ").strip() or non_empty[0]
+    fallback = candidate_lines[0] if candidate_lines else non_empty[0]
+    return fallback.lstrip("# ").strip() or fallback
 
 
 def _strip_leading_speaker_prefix(

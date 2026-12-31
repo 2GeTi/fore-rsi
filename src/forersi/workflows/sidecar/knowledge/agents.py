@@ -179,7 +179,8 @@ class KnowledgeTurnSubmission(BaseModel):
         min_length=1,
         description=(
             "Primary on-disk evidence files inspected firsthand during this turn (workspace source "
-            "modules, raw `artifacts/`, raw transcripts, or unpacked papers/cloned repos in `cache/`)."
+            "modules, raw `artifacts/`, raw transcripts, or unpacked papers/cloned repos in "
+            "`<session>/runtime/research/{literature,repos}/`)."
         ),
     )
 
@@ -326,6 +327,29 @@ def _resolve_existing_primary_path(raw_path: str, search_roots: Sequence[Path]) 
             return resolved
     cwd_resolved = cand.resolve()
     return cwd_resolved if cwd_resolved.exists() else None
+
+
+def _research_search_roots(workflow: KnowledgeWorkflowBase[Any, Any]) -> tuple[Path, ...]:
+    """Return ordered session-scoped `runtime/research/` roots ahead of `shared_cache.root`."""
+    effective_owner = workflow.attached_parent or workflow
+    target_session = workflow.resolve_target_session_dir()
+    target_research = (target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research").resolve()
+    return tuple(
+        dict.fromkeys(
+            (
+                effective_owner.research_repos_dir.resolve(),
+                effective_owner.research_literature_dir.resolve(),
+                effective_owner.research_directory.resolve(),
+                workflow.research_repos_dir.resolve(),
+                workflow.research_literature_dir.resolve(),
+                workflow.research_directory.resolve(),
+                (target_research / "repos").resolve(),
+                (target_research / "literature").resolve(),
+                target_research,
+                workflow.shared_cache.root.resolve(),
+            )
+        )
+    )
 
 
 def collect_primary_node_coordinates(
@@ -663,11 +687,17 @@ class KnowledgeAgent(BaseAgent):
         paired_overlay = self.active_paired_overlay_dir
         draft_kb_dir = self.active_draft_knowledge_dir or target_dir
         draft_overlay_dir = self.active_draft_overlay_dir
-        search_roots = (
-            self.workflow.resolve_target_session_dir(),
-            draft_kb_dir,
-            target_dir,
-            Path.cwd(),
+        search_roots = tuple(
+            dict.fromkeys(
+                (
+                    self.workflow.resolve_target_session_dir(),
+                    *_research_search_roots(self.workflow),
+                    draft_kb_dir,
+                    target_dir,
+                    self.workflow.session_directory,
+                    Path.cwd(),
+                )
+            )
         )
         for raw_path in submission.inspected_primary_paths:
             if _resolve_existing_primary_path(raw_path, search_roots) is None:
@@ -1030,7 +1060,7 @@ class SurveyKnowledgeAgent(KnowledgeAgent):
         cached_repos: list[str] | None = None,
         cached_literature: list[str] | None = None,
     ) -> dict[str, object]:
-        """Record multi-source screening (`cache/{repos,literature}/`) and credibility plan."""
+        """Record multi-source screening (`<session>/runtime/research/{literature,repos}/`) and credibility plan."""
         self.require_tool_submission("complete_survey_screening")
         try:
             screening = SurveyScreeningSubmission(
@@ -1042,10 +1072,15 @@ class SurveyKnowledgeAgent(KnowledgeAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
-        search_roots = (
-            self.workflow.shared_cache.root,
-            self.workflow.session_directory,
-            Path.cwd(),
+        search_roots = tuple(
+            dict.fromkeys(
+                (
+                    *_research_search_roots(self.workflow),
+                    self.workflow.resolve_target_session_dir(),
+                    self.workflow.session_directory,
+                    Path.cwd(),
+                )
+            )
         )
         for field_label, raw_list in (
             ("cached_repos", screening.cached_repos),
@@ -1381,7 +1416,7 @@ class KnowledgeWorkflowBase[
         )
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Grant native tool access to private `draft/`, `<session>`, `<target_knowledge_dir>`, and `cache/`."""
+        """Grant native tool access to private `draft/`, `<session>`, `<target_knowledge_dir>`, and session research."""
         dirs: list[Path] = [
             *super().workflow_accessible_directories(),
             self.draft_root_directory().parent,
@@ -1440,6 +1475,10 @@ class KnowledgeWorkflowBase[
                 inherited.update(raw)
         local_session = self.session_directory.expanduser().resolve()
         target_session = self.resolve_target_session_dir()
+        effective_owner = parent or self
+        research_dir = effective_owner.research_directory.resolve()
+        research_repos_dir = effective_owner.research_repos_dir.resolve()
+        research_literature_dir = effective_owner.research_literature_dir.resolve()
         target_kb = self.resolve_target_knowledge_dir()
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb)
         draft_root = self.draft_root_directory()
@@ -1469,15 +1508,11 @@ class KnowledgeWorkflowBase[
             ),
             "paired_overlay_dir": paired_overlay_dir,
             "shared_docs": self.target_shared_docs(),
-            "research_dir": (
-                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research"
-            ).resolve(),
-            "research_repos_dir": (
-                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research" / "repos"
-            ).resolve(),
-            "research_literature_dir": (
-                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research" / "literature"
-            ).resolve(),
+            "research_dir": research_dir,
+            "research_repos_dir": research_repos_dir,
+            "research_literature_dir": research_literature_dir,
+            "repos_cache_dir": research_repos_dir,
+            "literature_cache_dir": research_literature_dir,
             "target_profile_path": resolve_session_brief_path(
                 target_session, TARGET_PROFILE_FILENAME
             ),

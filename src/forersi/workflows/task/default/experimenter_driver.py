@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import os
 import posixpath
 import re
@@ -1667,7 +1668,7 @@ class ExperimenterDriver:
                 "experimenter_model": experimenter_model,
                 "measured_at_seconds": elapsed_snapshot,
             }
-            should_update_duration = not (
+            should_update_duration = keep_queued or not (
                 cid == BASELINE_ID and (is_diagnostic_label or normalized_record.early_stopped)
             )
             if should_update_duration:
@@ -2070,6 +2071,21 @@ class ExperimenterDriver:
                 notes[seat] = timer.note or "background run"
         return notes
 
+    def snapshot_experiment_started_at_elapsed(self) -> dict[str, float]:
+        """Serialize active-clock start timestamps for currently queued/claimed candidates."""
+        with self._state_lock:
+            active_fifo = set(self.fifo_queue)
+            for eid in list(self._experiment_started_at_elapsed):
+                if eid not in active_fifo:
+                    self._experiment_started_at_elapsed.pop(eid, None)
+            return {
+                eid: round(float(started_at), 3)
+                for eid, started_at in sorted(self._experiment_started_at_elapsed.items())
+                if eid in active_fifo
+                and math.isfinite(float(started_at))
+                and float(started_at) >= 0.0
+            }
+
     def restore_from_checkpoint(self) -> None:
         """Restore saved seat names, pending queue items, and any paused check-in notes."""
         ckpt = self.workflow.checkpoint
@@ -2150,6 +2166,27 @@ class ExperimenterDriver:
                     )
                     ckpt.experimenter_checkins[logical] = note
             ckpt.experimenter_claims = normalized_claims
+            claimed_ids_all = {cid for cids in normalized_claims.values() for cid in cids}
+            experimenting_ids = {
+                it.exploration_id
+                for it in pool_items
+                if it.exploration_id and it.status == "experimenting"
+            }
+            valid_started_ids = active_fifo & (claimed_ids_all | experimenting_ids)
+            restored_started: dict[str, float] = {}
+            for raw_eid, raw_started in (ckpt.experiment_started_at_elapsed or {}).items():
+                eid = str(raw_eid).strip().lstrip("#")
+                if (
+                    eid
+                    and eid in valid_started_ids
+                    and isinstance(raw_started, int | float)
+                    and not isinstance(raw_started, bool)
+                    and math.isfinite(float(raw_started))
+                    and float(raw_started) >= 0.0
+                ):
+                    restored_started[eid] = float(raw_started)
+            self._experiment_started_at_elapsed = restored_started
+            ckpt.experiment_started_at_elapsed = dict(restored_started)
 
     async def run_experimenter_worker(self, worker_index: int, workspace_id: str) -> None:
         """Drive one `Experimenter` seat across `STUDY_ENVIRONMENT -> AWAIT_QUEUE <-> RUN_EXPERIMENT`."""

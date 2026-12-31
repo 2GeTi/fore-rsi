@@ -1102,13 +1102,11 @@ def _live_lease_elapsed(
     starts = [ts for ph, ts in turns if ph == "experimenting"]
     if post:
         starts.append(min(s for s, _ in post))
-    if starts and live and live_s is not None:
+    if starts and live_s is not None:
         return max(0.0, live_s - min(starts))
     if post:
         return max(0.0, max(e for _, e in post) - min(s for s, _ in post))
-    if starts and live_s is not None:
-        return max(0.0, live_s - min(starts))
-    if live and live_s is not None:
+    if live_s is not None:
         fb = (
             float(item.active_work_started_at_seconds)
             if item.active_work_started_at_seconds is not None

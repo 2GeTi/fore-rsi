@@ -97,7 +97,6 @@ MAX_EXPLORATION_MAP_BYTES = 65_536
 MAX_MAP_CATALOG_ITEMS = 24
 MAX_MAP_CAUSAL_ROWS = 40
 MAX_MAP_UNMERGED_LEAVES = 16
-MAX_MAP_REFERENCE_LEADERS = 12
 MAX_MAP_SYNTHESIS_ATTEMPTS = 16
 MAX_MAP_KNOWLEDGE_ENTRIES = 16
 
@@ -215,7 +214,7 @@ def write_exploration_map(
         for eid, it in by_id.items()
         if it.status == "retired" and is_imported_code_snapshot(pool, it)
     )
-    trunk_ids = settled_trunk_exploration_ids(pool, by_id, leader_ids=set(all_leaders))
+    trunk_ids = settled_trunk_exploration_ids(pool, by_id)
     lookahead_ids = frozenset(
         it.exploration_id
         for it in active
@@ -257,8 +256,6 @@ def write_exploration_map(
     synth_lines = _render_synthesis_lines(
         resolved,
         mature_items=mature,
-        leader_ids=valid_leaders,
-        reference_leader_ids=ref_leaders,
         ancestors_by_id=ancestors,
         pool=pool,
         is_zh=is_zh,
@@ -346,8 +343,6 @@ def write_exploration_map(
                 settled,
                 pool,
                 directory,
-                valid_leaders,
-                all_leaders,
                 imported_ids,
                 workspace_hints,
                 profile,
@@ -994,8 +989,6 @@ def _render_settled_lines(
     settled: Sequence[ExplorationItem],
     pool: ExplorationPool,
     directory: Path,
-    valid_leaders: frozenset[str],
-    all_leaders: frozenset[str],
     imported_ids: frozenset[str],
     workspace_hints: Mapping[str, str],
     profile: MapBudgetProfile,
@@ -1013,14 +1006,7 @@ def _render_settled_lines(
         eid = item.exploration_id or ""
         rec = _rel_record(pool, directory, eid)
         hint = workspace_hints.get(eid, "")
-        if eid in all_leaders:
-            tag = (
-                ("单项最强纪录" if is_zh else "metric leader")
-                if eid in valid_leaders
-                else ("快筛领先待转正" if is_zh else "reference leader (needs valid)")
-            )
-            badge = f" [{tag} | record: `{rec}`{hint}]"
-        elif eid in imported_ids:
+        if eid in imported_ids:
             tag = (
                 f"导入只读快照 ({item.reused_from})"
                 if is_zh
@@ -1087,6 +1073,14 @@ def _format_budget_line(
         )
     by_h = normalize_harness_usage_map(eff.combined_usage.by_harness)
     for hk, spec in b.harness_budgets.items():
+        if spec.cost_budget is not None:
+            used_c = by_h[hk].cost_usd if hk in by_h else 0.0
+            rem_c = max(0.0, spec.cost_budget - used_c)
+            clauses.append(
+                f"{hk}: 预算剩余 ${rem_c:.2f} / ${spec.cost_budget:.2f}"
+                if is_zh
+                else f"{hk}: budget remaining ${rem_c:.2f} / ${spec.cost_budget:.2f}"
+            )
         if spec.token_budget is not None:
             rem_h = max(0, spec.token_budget - (by_h[hk].total_tokens if hk in by_h else 0))
             clauses.append(
@@ -1103,8 +1097,6 @@ def _render_synthesis_lines(
     items: Sequence[ExplorationItem],
     *,
     mature_items: Sequence[ExplorationItem],
-    leader_ids: AbstractSet[str],
-    reference_leader_ids: AbstractSet[str],
     ancestors_by_id: dict[str, frozenset[str]],
     pool: ExplorationPool,
     is_zh: bool,
@@ -1123,15 +1115,7 @@ def _render_synthesis_lines(
         for it in items
         if it.exploration_id not in (None, BASELINE_ID)
         and it.exploration_id not in m_anc
-        and (it.status == "mature" or (it.status == "retired" and it.exploration_id in leader_ids))
-    ]
-    unprom_ref = [
-        it
-        for it in items
-        if it.exploration_id not in (None, BASELINE_ID)
-        and it.exploration_id not in m_anc
-        and it.status == "retired"
-        and it.exploration_id in reference_leader_ids
+        and it.status == "mature"
     ]
     attempts = [
         it
@@ -1141,7 +1125,7 @@ def _render_synthesis_lines(
     resolved_unabs = unabs if unabs is not None else find_unabsorbed_adoptable_nodes(items)
     lead_id = resolved_unabs.primary_leader_id or BASELINE_ID
     unabs_mature = [*resolved_unabs.stepping_stones, *resolved_unabs.orthogonal_mature]
-    if len(unmerged) < 2 and not unabs_mature and not unprom_ref and not attempts:
+    if len(unmerged) < 2 and not unabs_mature and not attempts:
         return []
 
     out = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
@@ -1177,15 +1161,6 @@ def _render_synthesis_lines(
             f"- 尚未合流的独立成熟分支：{tags}。"
             if is_zh
             else f"- Independent unmerged mature branches: {tags}."
-        )
-    if unprom_ref:
-        tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name})" for it in unprom_ref[-MAX_MAP_REFERENCE_LEADERS:]
-        )
-        out.append(
-            f"- 快筛领先待转正分支：{tags}。"
-            if is_zh
-            else f"- Reference leaders awaiting full valid promotion: {tags}."
         )
     if attempts:
         out.append(

@@ -296,6 +296,7 @@ def build_agent_team_snapshot(
     slot_meta: dict[str, tuple[str | None, str | None]] = {}
     exp_items: dict[str, list[str]] = {}
     exp_units: dict[str, list[str]] = {}
+    exp_checkins: set[str] = set()
     pend_conc: list[str] = []
     saved = dict(discovered_saved_members or {})
     fb_steps = fallback_tool_calls or {}
@@ -413,6 +414,7 @@ def build_agent_team_snapshot(
             pend_conc,
             exp_items,
             exp_units,
+            exp_checkins,
         )
 
     q_ids, act_exp, exp_no_ev = [], set(), set()
@@ -507,10 +509,21 @@ def build_agent_team_snapshot(
     )
 
     def _leases(ag: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
-        ids = tuple(
-            sorted(exp_items.get(ag, ()), key=lambda k: (0, int(k)) if k.isdecimal() else (1, k))
-        )
-        return ids, tuple(exp_units.get(ag, ())), bool(ids)
+        pf, s, _ = parse_member_seat_and_generation(ag)
+        base = f"{pf}-{s}" if (pf and s > 0) else ""
+        keys = (ag, base) if (base and base != ag) else (ag,)
+        raw_ids: list[str] = []
+        raw_units: list[str] = []
+        has_checkin = False
+        for k in keys:
+            for cid in exp_items.get(k, ()):
+                _append_uniq(raw_ids, cid)
+            for u in exp_units.get(k, ()):
+                _append_uniq(raw_units, u)
+            if k in exp_checkins:
+                has_checkin = True
+        ids = tuple(sorted(raw_ids, key=lambda k: (0, int(k)) if k.isdecimal() else (1, k)))
+        return ids, tuple(raw_units), bool(ids) or has_checkin
 
     any_live = any(
         str(e.get("state") or "ready") not in (PAUSED_PANE_STATES | TERMINAL_PANE_STATES)
@@ -816,6 +829,7 @@ def _ingest_ckpt(
     pend_conc: list[str],
     exp_items: dict[str, list[str]],
     exp_units: dict[str, list[str]],
+    exp_checkins: set[str],
 ) -> tuple[str | None, str | None]:
     p_conf = [
         i.exploration_id
@@ -944,6 +958,36 @@ def _ingest_ckpt(
     for rp in _as_list(ck, "pending_baseline_publications"):
         if isinstance(rp, Mapping):
             _append_uniq(pend_conc, _clean_id(rp.get("item_id")))
+    if isinstance(claims := ck.get("experimenter_claims"), Mapping):
+        for raw_seat, raw_cids in claims.items():
+            if not isinstance(raw_cids, list):
+                continue
+            seat_str = str(raw_seat or "").strip()
+            ag_seat = split_member_reference(seat_str)[1] or seat_str
+            has_live_claim = False
+            for raw_cid in raw_cids:
+                if (cid := _clean_id(raw_cid)) and cid not in settled:
+                    has_live_claim = True
+                    _record_lease(
+                        seat_str,
+                        cid,
+                        None,
+                        skip_active=cid in standby,
+                        exp_items=exp_items,
+                        exp_units=exp_units,
+                    )
+            if has_live_claim and ag_seat and ("experimenters", ag_seat) not in ret_ck:
+                saved.setdefault(("experimenters", ag_seat), ("Experimenter", "paused"))
+    if isinstance(checkins := ck.get("experimenter_checkins"), Mapping):
+        for raw_seat, raw_note in checkins.items():
+            if not isinstance(raw_note, str) or not raw_note.strip():
+                continue
+            seat_str = str(raw_seat or "").strip()
+            ag_seat = split_member_reference(seat_str)[1] or seat_str
+            if ag_seat:
+                exp_checkins.add(ag_seat)
+                if ("experimenters", ag_seat) not in ret_ck:
+                    saved.setdefault(("experimenters", ag_seat), ("Experimenter", "paused"))
     if isinstance(runs := ck.get("interrupted_runs"), Mapping):
         for ik, rv in runs.items():
             if isinstance(rv, Mapping) and (es := _clean_id(ik)):

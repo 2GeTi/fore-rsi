@@ -52,6 +52,7 @@ from forersi.sessions.remote_responder import (
     INNER_MIRROR_PREFIX,
     REMOTE_OPERATOR_PAUSE_RELATIVE_PATH,
     REMOTE_PROTOCOL_PREFIX,
+    extract_operator_intent_update,
 )
 from forersi.utils.paths import (
     exclusive_file_lock,
@@ -116,6 +117,7 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         REMOTE_ACCOUNT_CONTROL_FILENAME,
         f".{REMOTE_ACCOUNT_CONTROL_FILENAME}.lock",
+        ".client-cell-size",
         ".client-kitty",
         ".client-light",
         ".client-ssh",
@@ -124,6 +126,7 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
         ".host-location.json",
         ".resume-request",
         ".stop-request",
+        ".view-request",
         f"{WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME}/{BaseWorkflow.COORDINATOR_ROTATE_REQUEST_NAME}",
     }
 )
@@ -717,7 +720,12 @@ class RemoteSessionMirror:
 
             if scope in self.synced_operator_intent:
                 cur_intent = _read_local_operator_intent_bytes(target_root)
-                if cur_intent is not None and cur_intent != self.synced_operator_intent[scope]:
+                prev_intent = self.synced_operator_intent[scope]
+                if cur_intent is not None and cur_intent != prev_intent:
+                    intent_source, intent_summary = extract_operator_intent_update(
+                        prev_intent,
+                        cur_intent,
+                    )
 
                     def _commit_op_intent(
                         target_scope: str = scope,
@@ -725,16 +733,15 @@ class RemoteSessionMirror:
                     ) -> None:
                         self.synced_operator_intent[target_scope] = raw_intent
 
-                    commands.append(
-                        (
-                            {
-                                "cmd": "set_operator_intent",
-                                "subworkflow": scope,
-                                "content_b64": base64.b64encode(cur_intent).decode("ascii"),
-                            },
-                            _commit_op_intent,
-                        )
-                    )
+                    intent_cmd: dict[str, object] = {
+                        "cmd": "set_operator_intent",
+                        "subworkflow": scope,
+                        "content_b64": base64.b64encode(cur_intent).decode("ascii"),
+                    }
+                    if intent_summary:
+                        intent_cmd["source"] = intent_source
+                        intent_cmd["summary"] = intent_summary
+                    commands.append((intent_cmd, _commit_op_intent))
         return commands
 
     def _capture_unsent_reconnect_commands(self) -> None:

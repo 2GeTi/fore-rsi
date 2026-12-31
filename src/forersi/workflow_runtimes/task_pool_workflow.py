@@ -130,7 +130,6 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "max_inflight_syntheses": True,
         "min_non_merge_nodes_between_syntheses": True,
         "max_concurrent_direction_selections": True,
-        "impasse_restudy_streak": True,
         "knowledge_curation_interval": True,
         "watchdog_reflection_interval": True,
     },
@@ -1369,7 +1368,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         max_concurrent_direction_selections: int | None = None,
-        impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
         watchdog_reflection_interval: int | None = None,
         persist_synthesis_fields: bool = False,
@@ -1389,7 +1387,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 1,
                 persist_synthesis_fields,
             ),
-            ("impasse_restudy_streak", impasse_restudy_streak, 1, persist_synthesis_fields),
             ("knowledge_curation_interval", knowledge_curation_interval, 0, True),
             ("watchdog_reflection_interval", watchdog_reflection_interval, 0, True),
         )
@@ -2431,16 +2428,13 @@ class TaskPoolWorkflow(BaseWorkflow):
                             and (
                                 not item.experiment_spec
                                 or any(m.status == "valid" for m in item.measurements)
-                                or any(
-                                    not rec.checks or all(rec.checks.values())
-                                    for rec in item.experiment_results
-                                )
+                                or item.has_clean_experiment_result()
                             )
                         )
                         pool.update(
                             item.exploration_id,
                             status="mature" if baseline_ok else "retired",
-                            branch_stop_reason=worker_stop_reason,
+                            branch_stop_reason=None if baseline_ok else worker_stop_reason,
                         )
             return pool, task.current_task.task_submission.goal, stop.reason
 

@@ -644,8 +644,6 @@ class ExplorerPoolDriver:
             "checker_model": c_model,
             "checker_conclusion": verdict.reason.strip(),
         }
-        if pending.reusable_contributions is not None:
-            meta["reusable_contributions"] = list(pending.reusable_contributions)
         settled = is_mature or is_reference or is_ret
         if settled and not is_base and item.name == f"Node #{eid}":
             raw_title = (item.analysis_summary or verdict.reason or "").strip()
@@ -669,7 +667,10 @@ class ExplorerPoolDriver:
             is_mature, is_reference, is_ret, settled = False, False, False, True
             raw_out = live_status
         elif is_mature:
-            pool.update(eid, {**meta, "status": "mature"})
+            mature_updates: dict[str, Any] = {**meta, "status": "mature"}
+            if pending.reusable_contributions is not None:
+                mature_updates["reusable_contributions"] = list(pending.reusable_contributions)
+            pool.update(eid, mature_updates)
             wf.checkpoint.baseline_settled = wf.checkpoint.baseline_settled or is_base
             await wf.handle_approved_candidate_closeout(
                 eid,
@@ -679,11 +680,13 @@ class ExplorerPoolDriver:
                 reason=verdict.reason,
             )
         elif is_reference:
-            pool.update(eid, {**meta, "status": "reference"})
+            reference_updates: dict[str, Any] = {**meta, "status": "reference"}
+            if pending.reusable_contributions is not None:
+                reference_updates["reusable_contributions"] = list(pending.reusable_contributions)
+            pool.update(eid, reference_updates)
         elif is_ret:
             await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, live_item)
             meta["status"] = "retired"
-            meta["branch_stop_reason"] = verdict.reason.strip()
             meta["reusable_contributions"] = []
             pool.update(eid, meta)
         else:

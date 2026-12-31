@@ -393,7 +393,7 @@ forersi --session nightly-run
 | `[○ 自动续跑]` | 开启后在服务商返回的确定性额度重置时刻到期后自动恢复，与命令行 `--auto-resume-on-quota-reset` 对应 |
 | `[详情]`（或点击顶部告警文字） | 按需展开未截断的完整暂停或异常原因、日志尾部摘录、报错成员定位与一键复制面板 |
 
-点击 `[|| 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `cleanup_command` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
+点击 `[|| 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `runtime/eval/workers/<seat>/cleanup.sh` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
 
 会话触达活跃时长、美元（默认 `$80`）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout` 或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
 

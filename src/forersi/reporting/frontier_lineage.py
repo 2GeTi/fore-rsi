@@ -355,7 +355,6 @@ def render_frontier_lineage_graph(
     if not ordered:
         return []
     by_id = {it.exploration_id: it for it in ordered if it.exploration_id is not None}
-    special_retired = set(leader_ids) | set(reference_leader_ids) | set(imported_snapshot_ids)
     seeds = {
         it.exploration_id
         for it in ordered
@@ -363,7 +362,7 @@ def render_frontier_lineage_graph(
         and (
             it.status in ("mature", "reference")
             or it.status in ACTIVE_EXPLORATION_STATUSES
-            or (it.status == "retired" and it.exploration_id in special_retired)
+            or (it.status == "retired" and it.exploration_id in imported_snapshot_ids)
         )
     }
     if BASELINE_ID in by_id:
@@ -480,11 +479,7 @@ def render_frontier_lineage_graph(
             if owner := (node.explorer_name or node.workgroup_name):
                 tags.append(owner)
         elif node.status == "retired" and nid != BASELINE_ID:
-            if nid in leader_ids:
-                tags.append("retired, 单项最强" if is_zh else "retired, metric leader")
-            elif nid in reference_leader_ids:
-                tags.append("retired, 快筛领先待转正" if is_zh else "retired, reference leader")
-            elif nid in imported_snapshot_ids:
+            if nid in imported_snapshot_ids:
                 tags.append("retired, 导入只读快照" if is_zh else "retired, imported snapshot")
             else:
                 tags.append("retired 桥接" if is_zh else "retired bridge")

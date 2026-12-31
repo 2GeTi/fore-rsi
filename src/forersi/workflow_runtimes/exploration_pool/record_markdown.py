@@ -634,7 +634,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
         blocks.append("\n\n".join(prog_parts))
 
     verified_reusable = (
-        item.reusable_contributions if item.status not in ("retired", "rejected") else ()
+        item.reusable_contributions if item.status in ("mature", "reference") else ()
     )
     has_checker_section = bool(item.checker_conclusion or item.checker_name or verified_reusable)
     if has_checker_section:

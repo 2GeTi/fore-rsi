@@ -588,19 +588,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                 baseline_ok = item.exploration_id == BASELINE_ID and (
                     not item.experiment_spec
-                    or any(
-                        m.status in ("valid", "reference") and m.value is not None
-                        for m in item.measurements
-                    )
-                    or any(
-                        not rec.checks or all(rec.checks.values())
-                        for rec in item.experiment_results
-                    )
+                    or any(m.status == "valid" and m.value is not None for m in item.measurements)
+                    or item.has_clean_experiment_result()
                 )
                 self.exploration_pool.update(
                     item.exploration_id,
                     status="mature" if baseline_ok else "retired",
-                    branch_stop_reason=worker_reason,
+                    branch_stop_reason=None if baseline_ok else worker_reason,
                 )
         self.workgroups.clear_pending_inboxes()
         self.save_checkpoint()
@@ -722,7 +716,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return 1 if raw_cap is None else max(1, int(raw_cap))
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
-        """Resolve active synthesis concurrency, merge spacing, impasse-restudy, and knowledge thresholds."""
+        """Resolve active synthesis concurrency, merge spacing, direction-selection concurrency, and knowledge thresholds."""
         rev = self.task.current_task
         ckpt_data = self.checkpoint.model_dump(mode="json")
         policy = resolve_exploration_cadence_policy(
@@ -771,12 +765,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         max_concurrent_direction_selections: int | None = None,
-        impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
         watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
         """Atomically persist Watchdog-tuned synthesis, direction concurrency, knowledge, and reflection cadence overrides."""
-        _ = impasse_restudy_streak
         applied = self._apply_watchdog_cadence_overrides(
             max_inflight_syntheses=max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
@@ -919,7 +911,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         ExperimenterAgent.role_name,
                         "waiting" if is_waiting else "sleeping",
                         ExperimenterStep.RUN_EXPERIMENT.value if is_waiting else None,
-                        (),
+                        tuple(self.experiments.claimed_candidate_ids_for_seat(exp_name)),
                     )
                 )
         return specs
@@ -1423,6 +1415,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
                 "experimenter_checkins": self.experiments.snapshot_checkins(),
                 "experimenter_claims": self.experiments.snapshot_claims(),
+                "experiment_started_at_elapsed": (
+                    self.experiments.snapshot_experiment_started_at_elapsed()
+                ),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
                 "queued_experiments": self.experiments.snapshot_queue(),
                 "experiment_return_steps": self.explorers.snapshot_experiment_return_steps(),
@@ -1619,6 +1614,54 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.coordinator_wake_event.set()
         return True
 
+    async def _notify_experiment_resources_updated(self, revision: TaskRevision) -> None:
+        """Deliver a concise inbox notice to active `Experimenter` seats when `experiment_resources` changes."""
+        if not self.has_team_experimenter() or self.shutting_down:
+            return
+        units = revision.task_submission.constraints.resources.experiment_resources.units
+        if units:
+            unit_list = ", ".join(f"`{uid}`" for uid in sorted(units))
+            units_clause = f" ({len(units)} unit(s): {unit_list})"
+        else:
+            units_clause = " (no explicit units declared; default exclusive allocation)"
+        notice = (
+            f"Task revision #{revision.revision_number} updated "
+            f"`constraints.resources.experiment_resources`{units_clause}. "
+            "Re-read the updated resource units before scheduling or claiming new runs."
+        )
+        exp_group = self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
+        live_by_name: dict[str, BaseAgent] = {
+            member.agent_name: member
+            for member in exp_group.agents.values()
+            if not member.agent_runtime.closed
+            and member.state not in (AgentState.RETIRED, AgentState.FAILED)
+        }
+        notified: set[str] = set()
+        for agent_name, member in live_by_name.items():
+            full_name = member.get_full_name()
+            await self.deliver_agent_notice(
+                member,
+                notice,
+                sender="coordinator",
+                steer=False,
+                recipient=full_name,
+            )
+            notified.add(agent_name)
+        for seat_name in self.experiments.active_slot_agent_names():
+            if not seat_name or seat_name in notified:
+                continue
+            exp_group.stash_saved_inbox(
+                seat_name,
+                [
+                    {
+                        "sender": "coordinator",
+                        "message": notice,
+                        "recipient": f"{EXPERIMENTERS_WORKGROUP_NAME}/{seat_name}",
+                    }
+                ],
+            )
+            notified.add(seat_name)
+
     async def on_coordinator_task_revised(
         self,
         previous: TaskRevision,
@@ -1632,15 +1675,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
+        resources_changed = (
+            previous.task_submission.constraints.resources.experiment_resources
+            != current.task_submission.constraints.resources.experiment_resources
+        )
+        if resources_changed:
+            await self._notify_experiment_resources_updated(current)
+        self.watchdog_wake.set()
         if not self.same_task_requirements(previous, current):
             notice = (
                 f"Task requirements updated to revision #{current.revision_number} in "
                 f"`{self.operator_intent_path}`."
             )
             await self.relay_operator_intent_update(notice, sender="coordinator")
+            if resources_changed:
+                self.experiments.notify_queue(force_recheck=True)
             return
         self.explorers.wake_all()
-        self.experiments.notify_queue()
+        self.experiments.notify_queue(force_recheck=resources_changed)
         self.save_checkpoint()
 
     def _reconcile_unspawned_pool_quotas(self) -> None:
@@ -1680,8 +1732,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.notify_knowledge_curation_progress()
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
+        resources_changed = (
+            prior_revision is not None
+            and prior_revision.task_submission.constraints.resources.experiment_resources
+            != revision.task_submission.constraints.resources.experiment_resources
+        )
+        if resources_changed:
+            await self._notify_experiment_resources_updated(revision)
+        self.watchdog_wake.set()
         self.explorers.wake_all()
-        self.experiments.notify_queue()
+        self.experiments.notify_queue(force_recheck=resources_changed)
         self.save_checkpoint()
 
     def notify_team_message_received(

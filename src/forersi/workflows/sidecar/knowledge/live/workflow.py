@@ -24,6 +24,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationPool,
+    is_unprobed_draft_retirement,
 )
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     resolve_item_knowledge_refs,
@@ -115,11 +116,11 @@ def normalize_focus_note(raw_focus: str | None) -> str:
 
 
 def has_settled_baseline(items: Sequence[ExplorationItem]) -> bool:
-    """Return `True` once `#0` baseline has settled, recorded experiment results, or valid/reference measurements."""
+    """Return `True` once `#0` baseline has settled, recorded a clean experiment result, or valid/reference measurements."""
     for item in items:
         if (item.exploration_id or "").strip() == BASELINE_ID and (
             item.status in SETTLED_EXPLORATION_STATUSES
-            or bool(item.experiment_results)
+            or item.has_clean_experiment_result()
             or any(
                 m.status in ("valid", "reference") and m.value is not None
                 for m in item.measurements
@@ -130,7 +131,7 @@ def has_settled_baseline(items: Sequence[ExplorationItem]) -> bool:
 
 
 def _active_session_settled_items(items: Sequence[ExplorationItem]) -> list[ExplorationItem]:
-    """Return non-baseline settled items produced in the active session (excluding `--reference` imports)."""
+    """Return non-baseline settled items produced in the active session (excluding `--reference` imports and unprobed draft retirements)."""
     return [
         item
         for item in items
@@ -138,6 +139,7 @@ def _active_session_settled_items(items: Sequence[ExplorationItem]) -> list[Expl
         and eid != BASELINE_ID
         and item.reused_from is None
         and item.status in _ALL_SETTLED_STATUSES
+        and not is_unprobed_draft_retirement(item)
     ]
 
 
@@ -649,9 +651,6 @@ class SidecarKnowledgeLiveWorkflow(
         )
         clean_net = (network_reachability or "").strip()
         net_state = clean_net or await asyncio.to_thread(probe_network_reachability)
-        effective_owner = self.attached_parent or self
-        lit_dir = effective_owner.research_literature_dir.resolve()
-        repos_dir = effective_owner.research_repos_dir.resolve()
         primary_lines, record_lines = await asyncio.to_thread(
             collect_primary_node_coordinates,
             target_session,
@@ -690,8 +689,6 @@ class SidecarKnowledgeLiveWorkflow(
                 "is_stagnation_scouting_turn": is_stagnation_scouting_turn,
                 "focus_notes": clean_focuses,
                 "network_reachability": net_state,
-                "literature_cache_dir": lit_dir.resolve(),
-                "repos_cache_dir": repos_dir.resolve(),
                 "transcripts_dir": (target_session / "runtime" / "harnesses").resolve(),
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,

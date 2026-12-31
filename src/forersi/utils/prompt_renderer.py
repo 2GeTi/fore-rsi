@@ -79,7 +79,7 @@ class _TemplateSnapshotStore:
     First-access snapshotting captures the entire template tree under each mounted directory root
     so late-rendered templates (including transitive `{% include %}` and `{% extends %}` targets)
     stay consistent with the in-memory Python classes even if `git pull` or branch switches mutate
-    the source checkout mid-run. Only explicit `.workflow-switch` or dynamic reload calls invoke
+    the source checkout mid-run. Only explicit `runtime/active_workflow.json` switch or dynamic reload calls invoke
     `invalidate(...)` for the reloaded package paths.
     """
 

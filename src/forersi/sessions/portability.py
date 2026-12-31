@@ -322,7 +322,11 @@ def _rebase_relocated_session_directory_status(
         )
 
     if not is_ssh:
-        all_ok &= _rebase_parent_outer_session_pointer(session_root, output_root=output_root)
+        all_ok &= _rebase_parent_outer_session_pointer(
+            session_root,
+            output_root=output_root,
+            prefer_sibling=relocated,
+        )
     rebased_refs = record.get("references") if isinstance(record.get("references"), list) else None
     all_ok &= _rebase_workflow_checkpoint_file(
         session_root,
@@ -1201,7 +1205,12 @@ def _rebase_workflow_archive_history(
         return False
 
 
-def _rebase_parent_outer_session_pointer(session_root: Path, *, output_root: Path) -> bool:
+def _rebase_parent_outer_session_pointer(
+    session_root: Path,
+    *,
+    output_root: Path,
+    prefer_sibling: bool = False,
+) -> bool:
     from forersi.workflow_runtimes.monitoring.budget_pacing import (
         parent_outer_session_path,
         read_parent_outer_session_dir,
@@ -1210,7 +1219,11 @@ def _rebase_parent_outer_session_pointer(session_root: Path, *, output_root: Pat
 
     if not parent_outer_session_path(session_root).is_file():
         return True
-    resolved_outer = read_parent_outer_session_dir(session_root, output_dir=output_root)
+    resolved_outer = read_parent_outer_session_dir(
+        session_root,
+        output_dir=output_root,
+        prefer_sibling=prefer_sibling,
+    )
     if resolved_outer is None:
         return True
     try:

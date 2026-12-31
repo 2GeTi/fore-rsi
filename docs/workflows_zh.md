@@ -287,7 +287,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 暂停会话（含 `--pause-after-cost`）不中断在跑后台实验与热服务，仅在显式停止或删除会话时执行各席位可选的 `cleanup.sh`。采纳全局 `mature` 工况须具备对齐正式数据并通过跨家族独立审查。
 
-垫脚石成果、已验可复用算子与工具、旧父节点上的正交子模块突破、正确性或评测保真度修复、高上限新范式的干净首版地基以及高价值剖析或证伪结论均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点。`starting_anchors` 与 `explorations/exploration_map.md` 会单列未合流参考节点、正交成熟分支与可复现退役节点，直到被新主干吸纳。
+垫脚石成果、已验可复用算子及剖析与诊断工具、旧父节点上的正交子模块突破、正确性或评测保真度修复以及高上限新范式的干净首版地基均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点；不含可复用代码或工具的纯负结果证伪实验直接结算为 `retire`，并在 `reason` 中清晰记录证伪结论。`starting_anchors` 与 `explorations/exploration_map.md` 会单列未合流参考节点与正交成熟分支，直到被新主干吸纳。
 
 基类提交钩子默认核验父节点锚点、硬件释放状态、有效测量对应的非空 `artifacts/` 目录及工作区一致性。子类覆盖时先调 `super()`，对不合规参数抛 `WorkflowValidationError` 即可当轮修正重试；未捕获异常会在 1 ms 内把热切换工作流回滚到上一版快照。
 

@@ -75,7 +75,7 @@ Start by stating what healthy execution requires, then read the complete real Py
 
 1. Concurrency races & liveness: slot collapse, wakeup starvation, lock ordering hazards, blocking event-loop I/O, unsafe cancellation.
 2. State-machine deadlocks & recovery: stuck transitions, broken resume/standby reload, stale locks, lost cross-turn handoffs.
-3. Rollback & isolation gaps: `.workflow-switch` or rollback holes, `--reference` mutation risk, blind-review leakage, uncleaned failure paths.
+3. Rollback & isolation gaps: `runtime/active_workflow.json` or rollback holes, `--reference` mutation risk, blind-review leakage, uncleaned failure paths.
 4. Prompt vs code contradictions: `.j2` variables, instructions, or exit rules disagreeing with Python call-sites, MCP schemas, or `StateGraph` edges.
 5. Overfitting, noise & ceiling protection: check whether evaluation and blind review guard against held-out tuning, metric variance, and gradual bloat from `#0`, while protecting working first-generation architecture shifts and clean subtractive rebuilds instead of choking them with local-tweak bias.
 6. Research depth & scalable living knowledge: check whether roles have real room and incentives for deep study (first-principles modeling of failure cases, external papers/repos/docs, clean rebuilds, cross-branch recombination), whether `knowledge/` cards are actively merged, revised, and pruned instead of piling up stale or unread, and whether lookup scales cleanly to 10k-100k cards (progressive recursive `index.md` plus fast local search / `rg` on demand, never dumping full cards or flat giant indexes into prompts) while treating cards as falsifiable hypotheses.
