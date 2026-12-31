@@ -338,6 +338,7 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) reveal_navigation_workspace: &'a mut bool,
     pub(super) dragged_workspace_id: Option<&'a str>,
     pub(super) workspace_drop_indicator_row: Option<u16>,
+    pub(super) fore_rsi_sidebar: &'a mut sidebar_fore_rsi::ForeRsiSidebarState,
 }
 
 /// Lay out the pinned shortcut and the scrollable tree as one sidebar in every client view.

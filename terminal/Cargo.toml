@@ -105,3 +105,7 @@ debug = "line-tables-only"
 
 [profile.test.package."*"]
 debug = false
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"

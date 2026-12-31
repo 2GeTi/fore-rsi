@@ -40,10 +40,16 @@ pub fn run_server() -> io::Result<()> {
             error!(err = %err, path = %api::socket_path().display(), "API socket is already in use");
             eprintln!("error: herdr server is already running");
             eprintln!("api socket: {}", api::socket_path().display());
+            crate::logging::shutdown("server");
             std::process::exit(1);
         }
         Err(err) => return Err(err),
     };
+
+    enum ServerBootstrapError {
+        ClientSocketInUse(io::Error),
+        Io(io::Error),
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -58,7 +64,8 @@ pub fn run_server() -> io::Result<()> {
             config::config_diagnostic_summary(&loaded_config.diagnostics),
             api_rx,
             event_hub,
-        )?;
+        )
+        .map_err(ServerBootstrapError::Io)?;
         seed_startup_workspace_if_empty(&mut app);
 
         // Create the headless server.
@@ -70,12 +77,9 @@ pub fn run_server() -> io::Result<()> {
         ) {
             Ok(server) => server,
             Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-                error!(err = %err, path = %client_socket_path().display(), "client socket is already in use");
-                eprintln!("error: herdr server is already running");
-                eprintln!("client socket: {}", client_socket_path().display());
-                std::process::exit(1);
+                return Err(ServerBootstrapError::ClientSocketInUse(err));
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(ServerBootstrapError::Io(err)),
         };
 
         info!(
@@ -85,12 +89,27 @@ pub fn run_server() -> io::Result<()> {
         );
         print_ready_message(&api::socket_path(), &client_socket_path());
 
-        server.run().await
+        server.run().await.map_err(ServerBootstrapError::Io)
     });
 
     rt.shutdown_timeout(Duration::from_millis(100));
-    crate::logging::shutdown("server");
-    result
+    match result {
+        Ok(()) => {
+            crate::logging::shutdown("server");
+            Ok(())
+        }
+        Err(ServerBootstrapError::ClientSocketInUse(err)) => {
+            error!(err = %err, path = %client_socket_path().display(), "client socket is already in use");
+            eprintln!("error: herdr server is already running");
+            eprintln!("client socket: {}", client_socket_path().display());
+            crate::logging::shutdown("server");
+            std::process::exit(1);
+        }
+        Err(ServerBootstrapError::Io(err)) => {
+            crate::logging::shutdown("server");
+            Err(err)
+        }
+    }
 }
 
 fn seed_startup_workspace_if_empty(app: &mut app::App) {

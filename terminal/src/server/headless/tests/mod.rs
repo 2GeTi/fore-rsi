@@ -94,9 +94,14 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
     let server_keybindings = app_keybindings(&app);
     let headless_size = app.state.headless_size;
 
+    #[cfg(unix)]
+    let client_listener_async_fd = create_client_listener_async_fd(&listener);
+
     HeadlessServer {
         app,
         api_server: None,
+        #[cfg(unix)]
+        client_listener_async_fd,
         #[cfg(unix)]
         client_listener: listener,
         client_socket_path: socket_path,

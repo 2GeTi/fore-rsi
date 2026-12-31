@@ -39,7 +39,7 @@ impl HeadlessServer {
 
     pub(super) fn nudge_handoff_panes_on_first_client_attach(&mut self) {}
     /// Initiates graceful shutdown.
-    pub(super) fn initiate_shutdown(&mut self) {
+    pub(super) async fn initiate_shutdown(&mut self) {
         if self.shutting_down {
             return;
         }
@@ -60,9 +60,9 @@ impl HeadlessServer {
         self.send_to_all_clients(shutdown_msg);
 
         // Give client writer threads a moment to flush the shutdown message.
-        // A short sleep ensures the message is written to the socket before
-        // we close the connections.
-        std::thread::sleep(Duration::from_millis(50));
+        // A short async yield ensures the message is written to the socket
+        // before we close the connections without blocking the Tokio runtime.
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Signal the main loop to exit.
         self.should_quit.store(true, Ordering::Release);
@@ -83,7 +83,7 @@ impl HeadlessServer {
             self.send_to_all_clients(shutdown_msg);
 
             // Give writer threads a moment to flush before closing.
-            std::thread::sleep(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         // Reject only the requests already queued when shutdown reached cleanup.

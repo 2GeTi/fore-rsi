@@ -110,15 +110,6 @@ impl EndpointSupervisors {
         self.endpoints.insert(ClientEndpointId::Local, state);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn reconcile_profiles(
-        &mut self,
-        _profiles: &[super::SavedSshEndpoint],
-        _now: Instant,
-    ) -> Vec<ClientEndpointId> {
-        Vec::new()
-    }
-
     pub(crate) fn spawn_due(
         &mut self,
         now: Instant,

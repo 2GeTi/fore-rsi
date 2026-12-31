@@ -89,6 +89,7 @@ impl ClientShellState {
             reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
             dragged_workspace_id: None,
             workspace_drop_indicator_row: None,
+            fore_rsi_sidebar: &mut self.fore_rsi_sidebar,
         };
         let sidebar_snapshot = local_snapshot.or_else(|| {
             self.snapshot.as_deref().filter(|_| {
@@ -275,6 +276,7 @@ impl ClientShellState {
                 reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
                 dragged_workspace_id,
                 workspace_drop_indicator_row,
+                fore_rsi_sidebar: &mut self.fore_rsi_sidebar,
             },
         );
         self.hits.panes = surface
@@ -504,6 +506,9 @@ impl ClientShellState {
             .find(|endpoint| endpoint.endpoint_id == self.active_endpoint_id)
             .filter(|endpoint| endpoint.status != ClientEndpointStatus::Online)
             .map(|endpoint| (endpoint.label.clone(), endpoint.status));
+        if self.config.fore_rsi {
+            render::sidebar_fore_rsi::sync_global_alert_state(&mut self.fore_rsi_sidebar, snapshot);
+        }
         let show_fore_rsi_alert = self.config.fore_rsi
             && self.overlay.is_none()
             && surface.popup.is_none()
@@ -544,13 +549,15 @@ impl ClientShellState {
                 top_banner_offset = top_banner_offset.saturating_add(1);
             }
             if show_fore_rsi_alert {
+                let sidebar_is_light = self.sidebar_is_light();
                 let alert_rect = render::sidebar_fore_rsi::render_fore_rsi_global_alert_bar(
                     &mut composed,
                     layout.pane_surface,
                     snapshot,
-                    self.sidebar_is_light(),
+                    sidebar_is_light,
                     &self.config,
                     top_banner_offset,
+                    &mut self.fore_rsi_sidebar,
                     &mut self.hits,
                 );
                 if !alert_rect.is_empty() {

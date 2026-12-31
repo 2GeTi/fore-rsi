@@ -631,23 +631,23 @@ impl PtyIoActorRunner {
     }
 
     fn schedule_submission_enter(&mut self) {
-        let Some(ActiveSubmission {
-            enter,
-            phase: SubmissionPhase::WaitingUntil(deadline),
-            ..
-        }) = self.active_submission.as_ref()
-        else {
+        let Some(submission) = self.active_submission.as_mut() else {
             return;
         };
-        if Instant::now() >= *deadline {
-            let enter = enter.clone();
-            if enter.is_empty() {
-                let submission = self.active_submission.take().unwrap();
+        let SubmissionPhase::WaitingUntil(deadline) = submission.phase else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        let enter = submission.enter.clone();
+        if enter.is_empty() {
+            if let Some(submission) = self.active_submission.take() {
                 let _ = submission.reply.send(Ok(()));
-            } else {
-                self.active_submission.as_mut().unwrap().phase = SubmissionPhase::WritingEnter;
-                self.enqueue_submission_write(enter, SubmissionBoundary::Enter);
             }
+        } else {
+            submission.phase = SubmissionPhase::WritingEnter;
+            self.enqueue_submission_write(enter, SubmissionBoundary::Enter);
         }
     }
 
@@ -695,11 +695,12 @@ impl PtyIoActorRunner {
                 Ok(written) => {
                     self.current_write_offset += written;
                     if self.current_write_offset >= write.bytes.len() {
-                        let completed = self.pending_writes.pop_front().unwrap();
                         self.current_write_offset = 0;
-                        if let Some(boundary) = completed.boundary {
-                            self.file.as_ref().flush()?;
-                            return Ok(Some(boundary));
+                        if let Some(completed) = self.pending_writes.pop_front() {
+                            if let Some(boundary) = completed.boundary {
+                                self.file.as_ref().flush()?;
+                                return Ok(Some(boundary));
+                            }
                         }
                     }
                 }

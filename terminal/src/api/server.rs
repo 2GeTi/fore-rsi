@@ -714,7 +714,13 @@ fn read_request_line_buffered(
         };
         match read {
             LocalStreamReadCount::Closed => {
-                buffer.clear();
+                if !buffer.is_empty() {
+                    buffer.clear();
+                    break Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated api request before newline",
+                    ));
+                }
                 break Ok(None);
             }
             LocalStreamReadCount::Data(count) => {
