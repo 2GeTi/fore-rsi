@@ -152,7 +152,7 @@ def write_task_report(
         TemporaryDirectory(prefix=".task-report-", dir=assets_dir) if groups else nullcontext()
     ) as tmp:
         staging = Path(tmp) if tmp is not None else None
-        comparisons = (
+        comparisons, charts_ok = (
             _render_comparisons(
                 staging,
                 groups,
@@ -165,9 +165,10 @@ def write_task_report(
                 reference_landmarks=read_reference_landmarks(directory),
                 cache_directory=assets_dir,
                 session_directory=directory,
+                write_svg=True,
             )
             if staging is not None and groups
-            else []
+            else ([], True)
         )
         catalog = parse_catalog_entries(pool.comparison_catalog())
         valid_leaders, ref_leaders = resolve_catalog_leader_ids(catalog)
@@ -240,7 +241,7 @@ def write_task_report(
                 active_files.add(asset.name)
                 replace_path(asset, assets_dir / asset.name)
         write_private_text(report_path, re.sub(r"\n{3,}", "\n\n", contents).rstrip() + "\n")
-        if assets_dir.is_dir():
+        if charts_ok and assets_dir.is_dir():
             for existing in assets_dir.iterdir():
                 if (
                     existing.is_file()
@@ -330,7 +331,8 @@ def _render_comparisons(
     reference_landmarks: Sequence[ReferenceLandmark],
     cache_directory: Path,
     session_directory: Path,
-) -> list[dict[str, object]]:
+    write_svg: bool = True,
+) -> tuple[list[dict[str, object]], bool]:
     """Prepare all comparison rows and batch all stale chart jobs into ONE off-process worker call."""
     stems = comparison_asset_stems(list(groups))
     base_meta = build_chart_session_meta(
@@ -444,7 +446,7 @@ def _render_comparisons(
                 baseline_index=baseline_index,
                 baseline=baseline,
                 meta=chart_meta,
-                write_svg=True,
+                write_svg=write_svg,
                 dpi=240,
                 wide_layout=False,
                 viewport_aspect=None,
@@ -455,8 +457,11 @@ def _render_comparisons(
             chart_targets.append((section, m_name, s_name))
 
     worker_ok = render_chart_jobs_in_subprocess(pending_jobs) if pending_jobs else True
-    if worker_ok and digests_updates:
-        record_disk_chart_digests(staging, cache_directory, digests_updates)
+    completed_digests = {
+        name: dig for name, dig in digests_updates.items() if (staging / name).is_file()
+    }
+    if completed_digests:
+        record_disk_chart_digests(staging, cache_directory, completed_digests)
     elif not worker_ok and (cache_directory / CHART_MANIFEST_FILENAME).is_file():
         with suppress(OSError):
             write_private_text(
@@ -477,7 +482,7 @@ def _render_comparisons(
                 section["search_svg_url"] = (
                     REPORT_ASSETS_DIRECTORY / Path(s_name).with_suffix(".svg").name
                 ).as_posix()
-    return sections
+    return sections, worker_ok
 
 
 def _build_exploration_rows(

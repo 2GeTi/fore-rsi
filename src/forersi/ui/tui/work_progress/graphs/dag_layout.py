@@ -590,7 +590,7 @@ def node_sort_key(node: object) -> tuple[int, int, str]:
 
 
 def _cond_key(cond: str) -> str:
-    return compact_condition_label(cond) or cond
+    return cond.strip().lower()
 
 
 def _lead_metric(
@@ -862,19 +862,10 @@ def format_parent_lineage_tag(
 
 
 def compact_condition_label(condition: str) -> str:
-    clean = re.sub(r"\s*[（(][^（）()]*[)）]", "", condition).strip()
+    clean = condition.strip()
     if clean.lower() in _TRIVIAL_CONDS:
         return ""
-    if cell_len(clean) <= 6 and " " not in clean:
-        return clean
-    if m := re.search(r"(?<![A-Za-z0-9])([A-Za-z]{1,4}=\d+)(?![A-Za-z0-9])", clean):
-        return m.group(1)
-    if m := re.search(r"(?:^|[-_\s])((?:c|bs|tp|dp|ep|pp|b|n|k)\d+)(?:$|[-_\s])", clean, re.I):
-        return m.group(1)
-    t = Text(re.split(r"[-_\s/]+", clean)[0] or clean, no_wrap=True)
-    if t.cell_len > 6:
-        t.truncate(6, overflow="ellipsis")
-    return t.plain
+    return clean
 
 
 def abbreviate_metric_name(metric: str, language: UiLanguage) -> str:

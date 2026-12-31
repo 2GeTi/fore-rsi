@@ -352,17 +352,37 @@ class ProgressChartsView(Static):
         items = [it for it in raw_items if isinstance(it, ExplorationItem)]
         zh, dark = app.language == "zh", self.is_dark_theme() if dark_theme is None else dark_theme
         u = None if dlg else app.usage_summary
+        lm_path = src / "runtime" / "reference_landmarks.json"
+        try:
+            lm_st = lm_path.stat()
+            lm_sig: tuple[int, int] | None = (lm_st.st_mtime_ns, lm_st.st_size)
+        except OSError:
+            lm_sig = None
+        base_for_sig = next((i for i in items if i.exploration_id == BASELINE_ID), None)
         sig: tuple[object, ...] = (
             src,
             zh,
             len(items),
+            base_for_sig.name if base_for_sig else "",
+            lm_sig,
             tuple(
-                (i.exploration_id, i.status, i.measured_at_seconds, i.completed_at_seconds)
+                (
+                    i.exploration_id,
+                    i.status,
+                    i.measured_at_seconds,
+                    i.completed_at_seconds,
+                    tuple(
+                        (m.condition, m.metric, m.status, m.value)
+                        for m in i.measurements
+                    ),
+                )
                 for i in items
             ),
             int((u.active_seconds or 0.0) // 15.0) if u else -1,
             round(u.total.cost_usd, 2) if u else 0.0,
             u.total.turns if u else 0,
+            u.total.total_tokens if u else 0,
+            round(u.experiment_unit_seconds or u.experiment_seconds or 0.0, 1) if u else 0.0,
         )
         if (ctx := self._ctx_cache.get(sig)) is None:
             base = next((i for i in items if i.exploration_id == BASELINE_ID), None)

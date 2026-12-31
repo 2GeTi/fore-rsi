@@ -914,15 +914,40 @@ def _fmt_dur(seconds: float, *, is_zh: bool) -> str:
     return f"{fmt} 小时" if is_zh else f"{fmt}h"
 
 
+def _run_serve_loop() -> int:
+    """Serve sequential JSONL `{jobs: [...]}` batches over stdin/stdout with one-time font setup."""
+    for raw_line in sys.stdin:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+            jobs = payload.get("jobs") if isinstance(payload, dict) else []
+            if isinstance(jobs, list):
+                for job in jobs:
+                    if isinstance(job, Mapping):
+                        render_worker_job(job)
+            sys.stdout.write('{"ok":true}\n')
+            sys.stdout.flush()
+        except Exception as error:
+            sys.stdout.write(json.dumps({"ok": False, "error": str(error)}) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
 def main() -> int:
-    """Read `{jobs: [...]}` JSON from stdin, render all charts with verified CJK fonts, and exit."""
-    raw = sys.stdin.buffer.read()
-    if not raw.strip():
-        return 0
-    payload = json.loads(raw.decode("utf-8"))
-    jobs = payload.get("jobs") if isinstance(payload, dict) else []
-    if not isinstance(jobs, list) or not jobs:
-        return 0
+    """Render `{jobs: [...]}` from stdin once, or serve persistent JSONL batches with `--serve`."""
+    serve_mode = "--serve" in sys.argv[1:]
+    jobs: list[Any] = []
+    if not serve_mode:
+        raw = sys.stdin.buffer.read()
+        if not raw.strip():
+            return 0
+        payload = json.loads(raw.decode("utf-8"))
+        raw_jobs = payload.get("jobs") if isinstance(payload, dict) else []
+        if not isinstance(raw_jobs, list) or not raw_jobs:
+            return 0
+        jobs = raw_jobs
     families = _resolve_verified_cjk_fonts()
     with (
         rc_context(
@@ -940,6 +965,8 @@ def main() -> int:
         warnings.filterwarnings(
             "ignore", message=r"Glyph .* missing from font", category=UserWarning
         )
+        if serve_mode:
+            return _run_serve_loop()
         for job in jobs:
             if isinstance(job, Mapping):
                 render_worker_job(job)

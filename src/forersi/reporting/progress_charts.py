@@ -9,12 +9,15 @@ bundle caches, and never falls back to in-process rendering if the worker subpro
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
 import os
+import queue
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, replace
@@ -243,49 +246,142 @@ def prepare_chart_pair_jobs(
     return jobs, digests
 
 
+class _PersistentChartWorker:
+    """Single reusable off-process `_chart_worker --serve` daemon (1x matplotlib/font init per host)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._responses: queue.Queue[bytes | None] | None = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._terminate_locked()
+
+    def _terminate_locked(self) -> None:
+        proc, self._proc, self._responses = self._proc, None, None
+        if proc is None:
+            return
+        with suppress(OSError):
+            if proc.stdin is not None:
+                proc.stdin.close()
+        if proc.poll() is None:
+            with suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    proc.kill()
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
+        with suppress(OSError):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        with suppress(OSError):
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    def _ensure_started_locked(self) -> tuple[subprocess.Popen[bytes], queue.Queue[bytes | None]]:
+        if self._proc is not None and self._proc.poll() is None and self._responses is not None:
+            return self._proc, self._responses
+        self._terminate_locked()
+        env = dict(os.environ)
+        src_root = str(Path(__file__).resolve().parents[2])
+        existing_pp = env.get("PYTHONPATH", "")
+        if src_root not in existing_pp.split(os.pathsep):
+            env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+        proc = subprocess.Popen(
+            [sys.executable, "-P", "-m", "forersi.reporting._chart_worker", "--serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        resp_queue: queue.Queue[bytes | None] = queue.Queue()
+
+        def _pump_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    resp_queue.put(line)
+            except OSError:
+                pass
+            finally:
+                resp_queue.put(None)
+
+        threading.Thread(
+            target=_pump_stdout,
+            name="forersi-chart-worker-reader",
+            daemon=True,
+        ).start()
+        self._proc = proc
+        self._responses = resp_queue
+        return proc, resp_queue
+
+    def render_job(self, job: Mapping[str, object], *, timeout_seconds: float) -> bool:
+        line = (json.dumps({"jobs": [job]}, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._lock:
+            try:
+                proc, resp_queue = self._ensure_started_locked()
+                assert proc.stdin is not None
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except OSError as error:
+                logger.warning("Failed writing to persistent chart worker: {}", error)
+                self._terminate_locked()
+                return False
+            try:
+                reply = resp_queue.get(timeout=timeout_seconds)
+            except queue.Empty:
+                logger.warning(
+                    "Off-process chart worker timed out after {:.0f}s on job {!r}; restarting worker.",
+                    timeout_seconds,
+                    job.get("output_png"),
+                )
+                self._terminate_locked()
+                return False
+            if reply is None:
+                logger.warning("Persistent chart worker exited unexpectedly; restarting on next job.")
+                self._terminate_locked()
+                return False
+            try:
+                parsed = json.loads(reply.decode("utf-8", errors="replace"))
+            except ValueError:
+                self._terminate_locked()
+                return False
+            if not isinstance(parsed, dict) or not parsed.get("ok"):
+                logger.warning(
+                    "Off-process chart worker failed on {!r}: {}",
+                    job.get("output_png"),
+                    parsed.get("error") if isinstance(parsed, dict) else reply[:200],
+                )
+                return False
+            return True
+
+
+_PERSISTENT_CHART_WORKER = _PersistentChartWorker()
+atexit.register(_PERSISTENT_CHART_WORKER.close)
+
+
 def render_chart_jobs_in_subprocess(
     jobs: Sequence[Mapping[str, object]],
     *,
     timeout_seconds: float = CHART_WORKER_TIMEOUT_SECONDS,
 ) -> bool:
-    """Execute one or more chart jobs in a fresh `_chart_worker` subprocess (never in-process fallback).
+    """Execute chart jobs sequentially on a persistent off-process `_chart_worker --serve` daemon.
 
     Timeout or worker crash terminates/reaps the child and returns `False` cleanly without ever
     importing `matplotlib` into the main host/TUI process (#59/#69).
     """
     if not jobs:
         return True
-    payload = json.dumps({"jobs": list(jobs)}, separators=(",", ":")).encode("utf-8")
-    env = dict(os.environ)
-    src_root = str(Path(__file__).resolve().parents[2])
-    existing_pp = env.get("PYTHONPATH", "")
-    if src_root not in existing_pp.split(os.pathsep):
-        env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-P", "-m", "forersi.reporting._chart_worker"],
-            input=payload,
-            capture_output=True,
-            timeout=timeout_seconds,
-            check=False,
-            env=env,
-            creationflags=_SUBPROCESS_FLAGS,
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning(
-            "Off-process chart worker timed out after {:.0f}s for {} job(s); skipping without main-process fallback.",
-            timeout_seconds,
-            len(jobs),
-        )
-        return False
-    except OSError as error:
-        logger.warning("Failed spawning off-process chart worker: {}", error)
-        return False
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
-        logger.warning("Off-process chart worker exited with status {}: {}", proc.returncode, err)
-        return False
-    return True
+    all_ok = True
+    for job in jobs:
+        if not _PERSISTENT_CHART_WORKER.render_job(job, timeout_seconds=timeout_seconds):
+            all_ok = False
+    return all_ok
 
 
 def record_disk_chart_digests(
@@ -465,6 +561,7 @@ def _pair_digests(
         (
             o.exploration_id,
             o.index,
+            tuple(o.parent_ids),
             o.measurement.value,
             o.measurement.status,
             o.adopted,
@@ -476,7 +573,7 @@ def _pair_digests(
         for o in observations
     )
     base_sig = (
-        "v31",
+        "v32",
         title,
         direction,
         y_mode,
@@ -487,6 +584,7 @@ def _pair_digests(
         meta.unit,
         meta.is_zh,
         meta.dark_theme,
+        meta.total_explorations,
         meta.baseline_name,
         meta.reference_lines,
         disqualified_ids,

@@ -1823,15 +1823,15 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             by_id = self.app.effective_items_by_id or {
                 it.exploration_id: it for it in self.app.items if it.exploration_id is not None
             }
-            conds = {compact_condition_label(k[0]) for k in bases if k[0].strip()} | {
-                compact_condition_label(m.condition)
+            conds = {k[0].strip().lower() for k in bases if k[0].strip()} | {
+                m.condition.strip().lower()
                 for m in item.measurements
                 if m.condition.strip()
             }
             multi_c = len(conds - {""}) > 1
             c_rk: dict[str, int] = {}
             for i, k in enumerate(bases):
-                c_rk.setdefault(compact_condition_label(k[0]) or k[0], i)
+                c_rk.setdefault(k[0].strip().lower(), i)
             if is_b:
                 out: list[CardMetricRow | Text] = [
                     self._metric_row(item, m, by_id, multi_c, lang)[0]
@@ -1864,9 +1864,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 entries.append(
                     (
                         (
-                            c_rk.get(
-                                compact_condition_label(m.condition) or m.condition, len(c_rk)
-                            ),
+                            c_rk.get(m.condition.strip().lower(), len(c_rk)),
                             seq,
                         ),
                         row,
@@ -1874,12 +1872,12 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 )
                 seq += 1
             if ref and len(entries) < MAX_CARD_METRIC_ROWS:
-                vc = {compact_condition_label(m.condition) or m.condition for m in val}
+                vc = {m.condition.strip().lower() for m in val}
                 cr = (
                     [
                         m
                         for m in ref
-                        if (compact_condition_label(m.condition) or m.condition) not in vc
+                        if m.condition.strip().lower() not in vc
                     ]
                     if val
                     else ref
@@ -1890,10 +1888,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                         entries.append(
                             (
                                 (
-                                    c_rk.get(
-                                        compact_condition_label(m.condition) or m.condition,
-                                        len(c_rk),
-                                    ),
+                                    c_rk.get(m.condition.strip().lower(), len(c_rk)),
                                     seq,
                                 ),
                                 self._metric_row(item, m, by_id, multi_c, lang)[0],
