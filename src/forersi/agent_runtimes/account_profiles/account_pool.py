@@ -109,7 +109,7 @@ _SPEC_HARNESS_ALIASES = {
 }
 _POST_IGNITION_GRACE_SECONDS = 30.0
 _EDF_DEADLINE_WAVE_SECONDS = 6 * 3600.0
-_EDF_SOFT_CONCURRENCY_CAP = 10.0
+_EDF_SOFT_CONCURRENCY_CAP = 20.0
 _SHORT_PRESSURE_THRESHOLD = 0.35
 _PREEMPT_SHORT_HYSTERESIS_FLOOR = 0.45
 _PREEMPT_SHORT_RELIEF_DELTA = 0.30
@@ -579,9 +579,9 @@ def _should_preempt_warm_lease(
         and (best_short - current_short) >= _PREEMPT_SHORT_RELIEF_DELTA
     ):
         return True
-    # Spill warm seats off a concurrency-saturated account (>=10 other weighted seats, i.e. >=11
-    # including self) onto a healthy under-cap account (<10 weighted seats); moving yields >=2-seat
-    # skew relief and lands the target at <=10 so it advances to tier 1 with zero ping-pong.
+    # Spill warm seats off a concurrency-saturated account (>=20 other weighted seats, i.e. >=21
+    # including self) onto a healthy under-cap account (<20 weighted seats); moving yields >=2-seat
+    # skew relief and lands the target at <=20 so it advances to tier 1 with zero ping-pong.
     if (
         current.active_seat_count >= _EDF_SOFT_CONCURRENCY_CAP
         and best.active_seat_count < _EDF_SOFT_CONCURRENCY_CAP
