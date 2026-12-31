@@ -1582,44 +1582,17 @@ class WorkflowRunner:
         await WorkflowRunner.stop_workflow_session(session_name, output_dir, best_effort=True)
         session_dir = WorkflowRunner.session_directory(output_dir, session_name)
         record_path = WorkflowRunner.session_record_path(output_dir, session_name)
-        recorded_harness: object = None
-        saved_cache_dir: object = None
-        if record_path.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-                if isinstance(record, dict):
-                    recorded_harness = record.get("harness", AgentConfig.harness)
-                    saved_cache_dir = record.get("cache_dir")
-
-        # Break import cycle with agent_runtimes and workflow_runtimes.base_workflow.
+        # Break import cycle with agent_runtimes, exploration_pool, and workspaces.
         from forersi.agent_runtimes import (
             HARNESS_STORAGE_DIRS,
+            AgentRuntime,
             get_agent_runtime_class,
         )
-        from forersi.workflow_runtimes.base_workflow import SharedCache
-
-        runtime_classes = {get_agent_runtime_class("codex")}
-        if isinstance(recorded_harness, str) and recorded_harness:
-            with suppress(ValueError):
-                runtime_classes.add(get_agent_runtime_class(recorded_harness))
-        cleanup_targets: list[Path] = []
-        pending_dirs = [session_dir]
-        seen_dirs: set[Path] = set()
-        while pending_dirs:
-            current_dir = pending_dirs.pop(0)
-            resolved_current_dir = current_dir.resolve() if current_dir.exists() else current_dir
-            if resolved_current_dir in seen_dirs:
-                continue
-            seen_dirs.add(resolved_current_dir)
-            cleanup_targets.append(current_dir)
-            sub_root = current_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-            if sub_root.is_dir():
-                with suppress(OSError):
-                    pending_dirs.extend(
-                        p for p in sorted(sub_root.iterdir()) if p.is_dir() and not p.is_symlink()
-                    )
-        # Break import cycle with exploration_pool and workspace_provisioning.
         from forersi.sessions.location import owns_native_harness_storage
+        from forersi.workflow_runtimes.base_workflow import SharedCache
+        from forersi.workflow_runtimes.evaluation.report import (
+            private_eval_directory_for_session,
+        )
         from forersi.workflow_runtimes.exploration_pool import (
             EXPLORATION_DB_FILENAME,
             EXPLORATIONS_DIR_NAME,
@@ -1633,41 +1606,103 @@ class WorkflowRunner:
             resolve_git_common_dir,
         )
 
-        owned_cleanup_targets: list[Path] = []
-        external_git_common_dirs: set[Path] = set()
-        for target_dir in cleanup_targets:
-            harnesses_root = WorkflowRunner.harnesses_directory(target_dir)
-            if harnesses_root.is_dir():
-                for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
-                    if (harnesses_root / storage_dir).is_dir():
-                        runtime_classes.add(get_agent_runtime_class(harness_key))
-            if not owns_native_harness_storage(target_dir):
-                continue
-            owned_cleanup_targets.append(target_dir)
-            if (target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
-                with suppress(OSError, sqlite3.Error, ValueError):
-                    for item in ExplorationPool(target_dir, read_only=True).list():
-                        if item.code_workspace_path:
-                            common = resolve_git_common_dir(Path(item.code_workspace_path))
-                            if common is not None and not common.is_relative_to(
-                                session_dir.resolve()
-                            ):
-                                external_git_common_dirs.add(common)
-        cache_root = (
-            Path(saved_cache_dir).expanduser().resolve()
-            if isinstance(saved_cache_dir, str)
-            and saved_cache_dir
-            and is_directory_usable_for_cache(saved_cache_dir)
-            else resolve_project_path(Path("./cache"))
-        )
-        if owned_cleanup_targets:
-            cleanup_deleted_session_git_refs(
-                owned_cleanup_targets,
-                external_common_dirs=external_git_common_dirs,
-                cache_root=cache_root,
+        def _prepare_deletion_targets() -> tuple[
+            list[Path],
+            list[Path],
+            set[type[AgentRuntime]],
+            set[Path],
+            Path,
+        ]:
+            recorded_harness: object = None
+            saved_cache_dir: object = None
+            if record_path.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                    if isinstance(record, dict):
+                        recorded_harness = record.get("harness", AgentConfig.harness)
+                        saved_cache_dir = record.get("cache_dir")
+
+            found_runtime_classes: set[type[AgentRuntime]] = {get_agent_runtime_class("codex")}
+            if isinstance(recorded_harness, str) and recorded_harness:
+                with suppress(ValueError):
+                    found_runtime_classes.add(get_agent_runtime_class(recorded_harness))
+
+            targets: list[Path] = []
+            pending_dirs = [session_dir]
+            seen_dirs: set[Path] = set()
+            while pending_dirs:
+                current_dir = pending_dirs.pop(0)
+                resolved_current_dir = (
+                    current_dir.resolve() if current_dir.exists() else current_dir
+                )
+                if resolved_current_dir in seen_dirs:
+                    continue
+                seen_dirs.add(resolved_current_dir)
+                targets.append(current_dir)
+                sub_root = current_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+                if sub_root.is_dir():
+                    with suppress(OSError):
+                        pending_dirs.extend(
+                            p
+                            for p in sorted(sub_root.iterdir())
+                            if p.is_dir() and not p.is_symlink()
+                        )
+
+            owned_targets: list[Path] = []
+            ext_common_dirs: set[Path] = set()
+            resolved_session_dir = session_dir.resolve()
+            for target_dir in targets:
+                harnesses_root = WorkflowRunner.harnesses_directory(target_dir)
+                if harnesses_root.is_dir():
+                    for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
+                        if (harnesses_root / storage_dir).is_dir():
+                            found_runtime_classes.add(get_agent_runtime_class(harness_key))
+                if not owns_native_harness_storage(target_dir):
+                    continue
+                owned_targets.append(target_dir)
+                if (target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
+                    with suppress(OSError, sqlite3.Error, ValueError):
+                        for item in ExplorationPool(target_dir, read_only=True).list():
+                            if item.code_workspace_path:
+                                common = resolve_git_common_dir(Path(item.code_workspace_path))
+                                if common is not None and not common.is_relative_to(
+                                    resolved_session_dir
+                                ):
+                                    ext_common_dirs.add(common)
+
+            resolved_cache_root = (
+                Path(saved_cache_dir).expanduser().resolve()
+                if isinstance(saved_cache_dir, str)
+                and saved_cache_dir
+                and is_directory_usable_for_cache(saved_cache_dir)
+                else resolve_project_path(Path("./cache"))
             )
+            if owned_targets:
+                cleanup_deleted_session_git_refs(
+                    owned_targets,
+                    external_common_dirs=ext_common_dirs,
+                    cache_root=resolved_cache_root,
+                )
+            return (
+                targets,
+                owned_targets,
+                found_runtime_classes,
+                ext_common_dirs,
+                resolved_cache_root,
+            )
+
+        (
+            cleanup_targets,
+            owned_cleanup_targets,
+            runtime_classes,
+            external_git_common_dirs,
+            cache_root,
+        ) = await asyncio.to_thread(_prepare_deletion_targets)
+
         for target_dir in cleanup_targets:
-            target_cls = WorkflowRunner.resolve_saved_workflow_class(target_dir)
+            target_cls = await asyncio.to_thread(
+                WorkflowRunner.resolve_saved_workflow_class, target_dir
+            )
             await target_cls.cleanup_stopped_session_resources(
                 target_dir,
                 reason=f"Session {session_name!r} deleted",
@@ -1675,19 +1710,19 @@ class WorkflowRunner:
             )
             for runtime_class in runtime_classes:
                 await runtime_class.remove_workflow_storage(target_dir)
-        cleanup_session_agent_working_directories(session_dir)
-        remove_directory_tree(session_dir)
-        from forersi.workflow_runtimes.evaluation.report import (
-            private_eval_directory_for_session,
-        )
 
-        priv_dir = private_eval_directory_for_session(session_dir)
-        if priv_dir.exists():
-            remove_directory_tree(priv_dir, ignore_errors=True)
-        for common_dir in external_git_common_dirs:
-            prune_git_common_dir(common_dir)
-        if owned_cleanup_targets:
-            SharedCache(cache_root).prune_worktrees()
+        def _finalize_disk_and_git_cleanup() -> None:
+            cleanup_session_agent_working_directories(session_dir)
+            remove_directory_tree(session_dir)
+            priv_dir = private_eval_directory_for_session(session_dir)
+            if priv_dir.exists():
+                remove_directory_tree(priv_dir, ignore_errors=True)
+            for common_dir in external_git_common_dirs:
+                prune_git_common_dir(common_dir)
+            if owned_cleanup_targets:
+                SharedCache(cache_root).prune_worktrees()
+
+        await asyncio.to_thread(_finalize_disk_and_git_cleanup)
 
     # ------------------------------------------------------------------
     # Session record mutations and host lifecycle supervision

@@ -142,16 +142,16 @@ def inspect_workspace_disk_waterline(
         critical_threshold_gib=effective_critical,
     )
 
-RECLAIM_WORKSPACES_GUARD = threading.Lock()
-RECLAIM_WORKSPACES_LOCKS: dict[str, threading.Lock] = {}
-ACTIVE_SWITCH_TEMP_GUARD = threading.Lock()
-ACTIVE_SWITCH_TEMP_PATHS: set[Path] = set()
-LIVE_CHECKOUT_ACCESS_GUARD = threading.Lock()
-ACTIVE_CLONE_SOURCE_COUNTS: dict[Path, int] = {}
-RECLAIMING_CHECKOUT_PATHS: set[Path] = set()
+_RECLAIM_WORKSPACES_GUARD = threading.Lock()
+_RECLAIM_WORKSPACES_LOCKS: dict[str, threading.Lock] = {}
+_ACTIVE_SWITCH_TEMP_GUARD = threading.Lock()
+_ACTIVE_SWITCH_TEMP_PATHS: set[Path] = set()
+_LIVE_CHECKOUT_ACCESS_GUARD = threading.Lock()
+_ACTIVE_CLONE_SOURCE_COUNTS: dict[Path, int] = {}
+_RECLAIMING_CHECKOUT_PATHS: set[Path] = set()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class WorkspaceReplacement:
     """Hold a displaced checkout until its replacement and corresponding lineage have committed."""
 
@@ -1347,11 +1347,11 @@ def resolve_reclaim_base_checkout(
 def acquire_reclaim_workspace_lock(workspaces_root: Path) -> Generator[None]:
     """Serialize `reclaim_retired_workspaces` per resolved `workspaces_root` across threads."""
     key = str(workspaces_root.resolve())
-    with RECLAIM_WORKSPACES_GUARD:
-        lock = RECLAIM_WORKSPACES_LOCKS.get(key)
+    with _RECLAIM_WORKSPACES_GUARD:
+        lock = _RECLAIM_WORKSPACES_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
-            RECLAIM_WORKSPACES_LOCKS[key] = lock
+            _RECLAIM_WORKSPACES_LOCKS[key] = lock
     with lock:
         yield
 
@@ -1359,15 +1359,15 @@ def acquire_reclaim_workspace_lock(workspaces_root: Path) -> Generator[None]:
 def register_active_switch_temp_path(path: Path) -> None:
     """Register an in-flight `WorkspaceReplacement` backup path so reclamation skips it."""
     resolved = path.resolve()
-    with ACTIVE_SWITCH_TEMP_GUARD:
-        ACTIVE_SWITCH_TEMP_PATHS.add(resolved)
+    with _ACTIVE_SWITCH_TEMP_GUARD:
+        _ACTIVE_SWITCH_TEMP_PATHS.add(resolved)
 
 
 def unregister_active_switch_temp_path(path: Path) -> None:
     """Unregister a settled `WorkspaceReplacement` backup path."""
     resolved = path.resolve()
-    with ACTIVE_SWITCH_TEMP_GUARD:
-        ACTIVE_SWITCH_TEMP_PATHS.discard(resolved)
+    with _ACTIVE_SWITCH_TEMP_GUARD:
+        _ACTIVE_SWITCH_TEMP_PATHS.discard(resolved)
 
 
 @contextmanager
@@ -1375,36 +1375,36 @@ def acquire_live_clone_source(candidate: Path) -> Generator[bool]:
     """Pin `candidate` against concurrent reclamation while `provision_workspace_from_parent` clones it."""
     resolved = candidate.resolve()
     acquired = False
-    with LIVE_CHECKOUT_ACCESS_GUARD:
+    with _LIVE_CHECKOUT_ACCESS_GUARD:
         if not any(
             same_directory(resolved, active)
             or inside_directory(resolved, active)
             or inside_directory(active, resolved)
-            for active in RECLAIMING_CHECKOUT_PATHS
+            for active in _RECLAIMING_CHECKOUT_PATHS
         ) and is_populated_checkout_directory(resolved):
-            ACTIVE_CLONE_SOURCE_COUNTS[resolved] = ACTIVE_CLONE_SOURCE_COUNTS.get(resolved, 0) + 1
+            _ACTIVE_CLONE_SOURCE_COUNTS[resolved] = _ACTIVE_CLONE_SOURCE_COUNTS.get(resolved, 0) + 1
             acquired = True
     try:
         yield acquired
     finally:
         if acquired:
-            with LIVE_CHECKOUT_ACCESS_GUARD:
-                remaining = ACTIVE_CLONE_SOURCE_COUNTS.get(resolved, 0) - 1
+            with _LIVE_CHECKOUT_ACCESS_GUARD:
+                remaining = _ACTIVE_CLONE_SOURCE_COUNTS.get(resolved, 0) - 1
                 if remaining > 0:
-                    ACTIVE_CLONE_SOURCE_COUNTS[resolved] = remaining
+                    _ACTIVE_CLONE_SOURCE_COUNTS[resolved] = remaining
                 else:
-                    ACTIVE_CLONE_SOURCE_COUNTS.pop(resolved, None)
+                    _ACTIVE_CLONE_SOURCE_COUNTS.pop(resolved, None)
 
 
 def is_checkout_reclaiming(candidate: Path) -> bool:
     """Return True if `candidate` overlaps a directory currently being deleted by reclamation."""
     resolved = candidate.resolve()
-    with LIVE_CHECKOUT_ACCESS_GUARD:
+    with _LIVE_CHECKOUT_ACCESS_GUARD:
         return any(
             same_directory(resolved, active)
             or inside_directory(resolved, active)
             or inside_directory(active, resolved)
-            for active in RECLAIMING_CHECKOUT_PATHS
+            for active in _RECLAIMING_CHECKOUT_PATHS
         )
 
 
@@ -1413,21 +1413,21 @@ def claim_checkout_for_reclamation(target: Path) -> Generator[bool]:
     """Mark `target` as reclaiming-in-progress if no concurrent clone reader currently pins it."""
     resolved = target.resolve()
     claimed = False
-    with LIVE_CHECKOUT_ACCESS_GUARD:
+    with _LIVE_CHECKOUT_ACCESS_GUARD:
         if not any(
             same_directory(resolved, pinned)
             or inside_directory(resolved, pinned)
             or inside_directory(pinned, resolved)
-            for pinned in ACTIVE_CLONE_SOURCE_COUNTS
+            for pinned in _ACTIVE_CLONE_SOURCE_COUNTS
         ):
-            RECLAIMING_CHECKOUT_PATHS.add(resolved)
+            _RECLAIMING_CHECKOUT_PATHS.add(resolved)
             claimed = True
     try:
         yield claimed
     finally:
         if claimed:
-            with LIVE_CHECKOUT_ACCESS_GUARD:
-                RECLAIMING_CHECKOUT_PATHS.discard(resolved)
+            with _LIVE_CHECKOUT_ACCESS_GUARD:
+                _RECLAIMING_CHECKOUT_PATHS.discard(resolved)
 
 
 def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:
@@ -1446,8 +1446,8 @@ def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:
             if candidate.is_symlink() or not candidate.is_dir():
                 continue
             resolved = candidate.resolve()
-            with ACTIVE_SWITCH_TEMP_GUARD:
-                if resolved in ACTIVE_SWITCH_TEMP_PATHS:
+            with _ACTIVE_SWITCH_TEMP_GUARD:
+                if resolved in _ACTIVE_SWITCH_TEMP_PATHS:
                     continue
             if (resolved / ".git").is_file():
                 common_dir = resolve_git_common_dir(resolved)

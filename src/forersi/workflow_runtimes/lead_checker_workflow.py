@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import time
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
@@ -105,6 +106,10 @@ from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_wor
 
 CHECKERS_WORKGROUP_NAME = "checkers"
 CHECKPOINT_FILENAME = "checkpoint.json"
+_MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS = 16
+_ROLE_MEMBER_ACQUIRE_TIMEOUT_SECONDS = 300.0
+_MAX_CHECKER_TURN_ATTEMPTS = 24
+_MAX_CHECKER_TURN_RECOVERY_SECONDS = 7200.0
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -1010,7 +1015,17 @@ class LeadCheckerPoolWorkflow[
                         saved_cfg.skills,
                         saved_cfg.knowledge,
                     )
-        while True:
+        deadline = time.monotonic() + _ROLE_MEMBER_ACQUIRE_TIMEOUT_SECONDS
+        for attempt in range(_MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS):
+            if (
+                self.shutting_down
+                or self.stop_requested.is_set()
+                or self.task.should_stop
+                or self.is_operator_host_stopping()
+            ):
+                raise asyncio.CancelledError(
+                    f"Interrupted while acquiring {role_cls.role_name} member because session is stopping."
+                )
             try:
                 return await self.agent_scheduler.create_agent(
                     agent_class=role_cls,
@@ -1024,6 +1039,11 @@ class LeadCheckerPoolWorkflow[
                     preferred_exclude_family=peer_family,
                 )
             except AgentQuotaExhaustedError as quota_error:
+                if (
+                    attempt + 1 >= _MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS
+                    or time.monotonic() >= deadline
+                ):
+                    raise
                 if await self.failover_exhausted_agent(
                     quota_error,
                     required_roles=(role_cls,),
@@ -1034,6 +1054,9 @@ class LeadCheckerPoolWorkflow[
                     )
                     continue
                 raise
+        raise RuntimeError(
+            f"Exhausted {_MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS} attempts acquiring {role_cls.role_name} member."
+        )
 
     async def ensure_lead_member(self, workspace_id: str) -> LeadT:
         """Ensure one live quota-eligible `lead_role_cls` member in `lead_workgroup_name`."""
@@ -1372,6 +1395,8 @@ class LeadCheckerPoolWorkflow[
         transient_failures = 0
         local_respawns = 0
         lead_label = self.lead_role_cls.role_name
+        max_total_attempts = max(_MAX_CHECKER_TURN_ATTEMPTS, self.config.max_attempts * 4)
+        recovery_deadline = time.monotonic() + _MAX_CHECKER_TURN_RECOVERY_SECONDS
 
         def _workflow_stopping() -> bool:
             return (
@@ -1388,7 +1413,11 @@ class LeadCheckerPoolWorkflow[
             else:
                 await self._retire_faulted_checker_member(target, reason=reason)
 
-        while True:
+        for total_attempt in range(max_total_attempts):
+            if total_attempt > 0 and _workflow_stopping():
+                raise asyncio.CancelledError(
+                    "Checker turn interrupted because session is stopping."
+                )
             active_checker: CheckerT | None = None
             try:
                 active_checker = (
@@ -1405,7 +1434,7 @@ class LeadCheckerPoolWorkflow[
                 verdict = await invoke(active_checker)
                 return active_checker, verdict
             except AgentTransientTurnError as transient_error:
-                if (is_stopping is not None and is_stopping()) or self.is_operator_host_stopping():
+                if _workflow_stopping():
                     raise asyncio.CancelledError(
                         "Checker turn interrupted because session is stopping."
                     ) from None
@@ -1420,6 +1449,11 @@ class LeadCheckerPoolWorkflow[
                         active_checker,
                         f"Closed/terminal Checker runtime on {active_checker.get_full_name()}: {transient_error}",
                     )
+                if (
+                    total_attempt + 1 >= max_total_attempts
+                    or time.monotonic() >= recovery_deadline
+                ):
+                    raise
                 if transient_failures >= self.config.max_attempts:
                     verified = (
                         active_checker.ensure_model_verified_from_history()
@@ -1453,25 +1487,34 @@ class LeadCheckerPoolWorkflow[
                     lead_label,
                     transient_error,
                 )
-                await asyncio.sleep(retry_delay_seconds)
+                remaining_budget = max(0.0, recovery_deadline - time.monotonic())
+                await asyncio.sleep(min(retry_delay_seconds, remaining_budget))
             except AgentQuotaExhaustedError as quota_error:
-                if explicit_checker is not None or not await self.failover_exhausted_agent(
-                    quota_error,
-                    required_roles=(self.checker_role_cls,),
-                    fallback_agent=active_checker,
-                    sync_target_scheduler=sync_target_scheduler,
+                if (
+                    total_attempt + 1 >= max_total_attempts
+                    or time.monotonic() >= recovery_deadline
+                    or explicit_checker is not None
+                    or not await self.failover_exhausted_agent(
+                        quota_error,
+                        required_roles=(self.checker_role_cls,),
+                        fallback_agent=active_checker,
+                        sync_target_scheduler=sync_target_scheduler,
+                    )
                 ):
                     raise
                 if after_quota_failover is not None:
                     await after_quota_failover()
             except (AgentTurnError, RuntimeError) as turn_error:
-                if isinstance(turn_error, RuntimeError) and (
-                    (is_stopping is not None and is_stopping()) or self.is_operator_host_stopping()
-                ):
+                if isinstance(turn_error, RuntimeError) and _workflow_stopping():
                     raise asyncio.CancelledError(
                         "Checker turn interrupted because session is stopping."
                     ) from None
                 stopping = _workflow_stopping()
+                if (
+                    total_attempt + 1 >= max_total_attempts
+                    or time.monotonic() >= recovery_deadline
+                ):
+                    raise
                 if (
                     isinstance(turn_error, RuntimeError)
                     and explicit_checker is None
@@ -1521,6 +1564,9 @@ class LeadCheckerPoolWorkflow[
                     and active_checker is not None
                 ):
                     await release_checker(active_checker)
+        raise RuntimeError(
+            f"Exhausted {max_total_attempts} resilient Checker turn attempts without a verdict."
+        )
 
     async def _retire_faulted_checker_member(
         self,

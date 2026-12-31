@@ -24,11 +24,11 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import Field
 
 from forersi.workflow_runtimes.knowledge.store import (
-    _FENCE_RE,
+    FENCE_RE,
     HTML_COMMENT_RE,
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
-    _find_enclosing_companion_card,
+    find_enclosing_companion_card,
 )
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 
@@ -323,7 +323,7 @@ def _extract_card_search_fields(
 
     for raw_line in cleaned.splitlines():
         stripped = raw_line.strip()
-        if m_fence := _FENCE_RE.match(stripped):
+        if m_fence := FENCE_RE.match(stripped):
             marker = m_fence.group(1)
             if active_fence is None:
                 active_fence = marker[0] * len(marker)
@@ -500,7 +500,7 @@ def _sync_single_root(
             )
             if not cand.is_relative_to(root) or cand == root:
                 continue
-            if _find_enclosing_companion_card(cand, root) is not None:
+            if find_enclosing_companion_card(cand, root) is not None:
                 continue
             rel = cand.relative_to(root).as_posix()
             if not rel or rel == "." or rel == INDEX_FILENAME or rel.endswith(f"/{INDEX_FILENAME}"):

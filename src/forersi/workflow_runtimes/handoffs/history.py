@@ -61,6 +61,7 @@ __all__ = [
     "SeatHeritageBundle",
     "build_compaction_heritage_lines",
     "build_seat_heritage_handoff_lines",
+    "collect_agent_active_workspace_paths",
     "live_heritage_path",
     "persist_rotation_seat_heritage",
     "session_transcript_text_views_directory",
@@ -215,7 +216,7 @@ def _resolve_session_map_path(session_directory: Path) -> Path | None:
     return None
 
 
-def _collect_agent_active_workspace_paths(agent: BaseAgent) -> tuple[Path, ...]:
+def collect_agent_active_workspace_paths(agent: BaseAgent) -> tuple[Path, ...]:
     """Return active candidate worktree paths and logical-seat worker dirs owned by `agent`."""
     found: list[Path] = []
     pool = getattr(agent.base_workflow, "exploration_pool", None)
@@ -439,7 +440,7 @@ def build_seat_heritage_handoff_lines(
         )
         if map_file is not None:
             rows.append(f"- Exploration map: `{map_file}`")
-        active_workspaces = _collect_agent_active_workspace_paths(agent)
+        active_workspaces = collect_agent_active_workspace_paths(agent)
         if active_workspaces:
             rows.append(
                 "- Active worktree / seat workspace directory on disk (preserved under logical "
@@ -503,7 +504,7 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
     map_file = _resolve_session_map_path(intent_dir) or _resolve_session_map_path(session_dir)
     if map_file is not None:
         rows.append(f"- Exploration map: `{map_file}`")
-    active_workspaces = _collect_agent_active_workspace_paths(agent)
+    active_workspaces = collect_agent_active_workspace_paths(agent)
     if active_workspaces:
         rows.append(
             "- Active worktree / seat workspace directory on disk: "

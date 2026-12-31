@@ -24,18 +24,6 @@ if TYPE_CHECKING:
 __all__ = ["TurnActiveWorkTracker"]
 
 
-def _sample_suspend_free_monotonic() -> float:
-    """Sample a monotonic clock in seconds that excludes host sleep/hibernate time."""
-    if sys.platform == "win32":
-        ticks = ctypes.c_uint64(0)
-        try:
-            if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
-                return float(ticks.value) / 10_000_000.0
-        except (AttributeError, OSError):
-            pass
-    return time.monotonic()
-
-
 @dataclass
 class TurnActiveWorkTracker:
     """Own live per-node active-work bindings across one agent step or multi-step cycle."""
@@ -287,3 +275,15 @@ class TurnActiveWorkTracker:
             self.step_unsynced_credited_by_node.clear()
         reported = {} if self.unbound_segments else credited_snapshot
         return reported, started_clock, now
+
+
+def _sample_suspend_free_monotonic() -> float:
+    """Sample a monotonic clock in seconds that excludes host sleep/hibernate time."""
+    if sys.platform == "win32":
+        ticks = ctypes.c_uint64(0)
+        try:
+            if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+                return float(ticks.value) / 10_000_000.0
+        except (AttributeError, OSError):
+            pass
+    return time.monotonic()

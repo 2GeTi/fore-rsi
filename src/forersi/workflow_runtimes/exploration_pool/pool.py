@@ -28,8 +28,6 @@ from loguru import logger
 
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
-    EXPERIMENT_REPORT_FILENAME,
-    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentMetricResult,
     ExperimentResultRecord,
     ResultVisibilityRole,
@@ -72,7 +70,6 @@ from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     read_only_sqlite_uri,
     row_values,
     sync_record_file,
-    sync_report_json_measurements,
     validate_exploration_schema,
     validate_parent_links,
 )
@@ -404,27 +401,32 @@ class ExplorationPool:
             ):
                 return list(self.cached_all_items), self._cached_session_progress
             try:
-                with self.connection() as database, database:
+                with self.connection() as database:
                     database.execute("BEGIN")
-                    validate_exploration_schema(database)
-                    if token is not None and token == self.cached_token:
-                        items_tuple = self.cached_all_items
-                    else:
-                        items_tuple = tuple(
-                            read_items(database, session_directory=self.directory.parent)
+                    try:
+                        validate_exploration_schema(database)
+                        if token is not None and token == self.cached_token:
+                            items_tuple = self.cached_all_items
+                        else:
+                            items_tuple = tuple(
+                                read_items(database, session_directory=self.directory.parent)
+                            )
+                        row = database.execute("SELECT * FROM session_progress").fetchone()
+                        slots = (
+                            None
+                            if row["explorer_quota"] is None
+                            else (row["active_explorers"], row["explorer_quota"])
                         )
-                    row = database.execute("SELECT * FROM session_progress").fetchone()
-                    slots = (
-                        None
-                        if row["explorer_quota"] is None
-                        else (row["active_explorers"], row["explorer_quota"])
-                    )
-                    progress = SessionProgress(
-                        slots,
-                        row["experiment_blocker"],
-                        frozenset(json.loads(row["blocked_experiments"])),
-                    )
-                    post_token = database_commit_token(self.database_path)
+                        progress = SessionProgress(
+                            slots,
+                            row["experiment_blocker"],
+                            frozenset(json.loads(row["blocked_experiments"])),
+                        )
+                        post_token = database_commit_token(self.database_path)
+                    finally:
+                        if database.in_transaction:
+                            with suppress(sqlite3.Error):
+                                database.execute("ROLLBACK")
             except FileNotFoundError:
                 self._invalidate_snapshot_cache()
                 self.cached_all_items = ()
@@ -596,9 +598,8 @@ class ExplorationPool:
         """Update an exploration node, refresh `record.md`, and append follow-ups.
 
         Pass `reset_experiment="advance"` to archive the completed stage into
-        `prior_stage_evaluations` and `experiment_report.stage-<k>-<tag>.{json,md}`, or
-        `reset_experiment="retry"` to archive the superseded attempt as
-        `experiment_report.attempt-<n>.{json,md}` while resetting current-round evaluation fields.
+        `prior_stage_evaluations`, or `reset_experiment="retry"` to archive superseded results
+        into `experiment_results.attempt-<n>.json` while resetting current-round evaluation fields.
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> merge & validate `ExplorationItem` --> recheck parent DAG & ancestors
@@ -705,7 +706,7 @@ class ExplorationPool:
         mode: Literal["retry", "advance"],
         undo: ExitStack,
     ) -> dict[str, object]:
-        """Archive active `experiment_report.{json,md}` and reset current-round fields under the write lock."""
+        """Archive prior stage/attempt history and reset current-round evaluation fields under the write lock."""
         if item.cleanup_pending:
             raise ValueError(
                 "Confirm experiment resource cleanup before starting another evaluation round."
@@ -717,16 +718,12 @@ class ExplorationPool:
 
         assert item.exploration_id is not None
         directory = self.item_directory(item.exploration_id, item.name)
-        report_json = directory / EXPERIMENT_REPORT_FILENAME
-        report_md = directory / EXPERIMENT_REPORT_MARKDOWN_FILENAME
-        has_report_files = report_json.is_file() or report_md.is_file()
         had_evaluation = bool(
             item.experiment_result
             or item.experiment_results
             or item.measurements
             or item.experiment_duration_seconds is not None
             or item.execution_mode is not None
-            or has_report_files
         )
 
         changes: dict[str, object] = {
@@ -760,7 +757,6 @@ class ExplorationPool:
             else (duration_secs * max(1, item.required_units) if duration_secs > 0 else None)
         )
 
-        archive_stem: str | None = None
         if mode == "advance":
             changes["expected_duration_seconds"] = None
             if had_evaluation:
@@ -782,32 +778,15 @@ class ExplorationPool:
                     measurements=list(item.measurements),
                 )
                 changes["prior_stage_evaluations"] = [*history, stage]
-                if has_report_files:
-                    tag = f"{stage.duration_seconds}s" if stage.duration_seconds else "exploratory"
-                    base_stem = f"experiment_report.stage-{stage.stage}-{tag}"
-                    archive_stem = base_stem
-                    collision_idx = 2
-                    while (directory / f"{archive_stem}.json").exists() or (
-                        directory / f"{archive_stem}.md"
-                    ).exists():
-                        archive_stem = f"{base_stem}-{collision_idx}"
-                        collision_idx += 1
         elif mode == "retry":
             changes["experiment_results"] = []
             if had_evaluation:
                 retry_history = item.prior_retry_evaluations
                 attempt = (retry_history[-1].attempt + 1) if retry_history else 1
-                if has_report_files or item.experiment_results:
-                    while (
-                        any(directory.glob(f"experiment_report.attempt-{attempt}*.json"))
-                        or any(directory.glob(f"experiment_report.attempt-{attempt}*.md"))
-                        or (directory / f"experiment_results.attempt-{attempt}.json").exists()
-                    ):
+                if item.experiment_results:
+                    while (directory / f"experiment_results.attempt-{attempt}.json").exists():
                         attempt += 1
-                    if has_report_files:
-                        tag_suffix = f"-{duration_secs}s" if duration_secs > 0 else ""
-                        archive_stem = f"experiment_report.attempt-{attempt}{tag_suffix}"
-                    if item.experiment_results and directory.is_dir():
+                    if directory.is_dir():
                         results_archive = directory / f"experiment_results.attempt-{attempt}.json"
                         safe_payload = [
                             rec.for_viewer("explorer").model_dump(mode="json")
@@ -826,13 +805,6 @@ class ExplorationPool:
                         measured_at_seconds=item.measured_at_seconds,
                     )
                     changes["prior_retry_evaluations"] = [*retry_history, retry_record]
-
-        if archive_stem is not None:
-            for report in (report_json, report_md):
-                if report.is_file():
-                    archive = directory / f"{archive_stem}{report.suffix}"
-                    replace_path(report, archive)
-                    undo.callback(replace_path, archive, report)
 
         return changes
 
@@ -1187,14 +1159,6 @@ class ExplorationPool:
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
             directory = self.item_directory(exploration_id, updated.name)
-            sync_report_json_measurements(
-                directory,
-                new_measurements,
-                new_prior_evals,
-                active_changed=active_changed,
-                prior_changed=prior_changed,
-                undo=undo,
-            )
             cond_clause = (
                 f" ({', '.join(f'`{c}`' for c in affected_conditions)})"
                 if affected_conditions
@@ -1320,14 +1284,6 @@ class ExplorationPool:
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
             directory = self.item_directory(exploration_id, restored.name)
-            sync_report_json_measurements(
-                directory,
-                restored_measurements,
-                restored.prior_stage_evaluations,
-                active_changed=True,
-                prior_changed=False,
-                undo=undo,
-            )
             sync_record_file(directory, item, restored, undo, extra_entry=clean_reason)
         return True
 
@@ -1805,6 +1761,7 @@ class ExplorationPool:
                 uri,
                 uri=True,
                 timeout=SQLITE_BUSY_TIMEOUT_SECONDS,
+                isolation_level=None,
                 check_same_thread=check_same_thread,
             )
         except sqlite3.OperationalError as error:
@@ -1813,6 +1770,12 @@ class ExplorationPool:
             raise
         with closing(connection) as database:
             database.row_factory = sqlite3.Row
+            busy_timeout_ms = int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)
+            database.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+            if not self.read_only:
+                with suppress(sqlite3.OperationalError):
+                    database.execute("PRAGMA synchronous = NORMAL")
+                database.execute("PRAGMA foreign_keys = ON")
             yield database
 
     @contextmanager
@@ -1833,8 +1796,14 @@ class ExplorationPool:
             pre_data_version: int | None = None
             if progress_field is not None:
                 pre_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
-            yield database, undo
-            database.commit()
+            try:
+                yield database, undo
+                database.execute("COMMIT")
+            except BaseException:
+                if database.in_transaction:
+                    with suppress(sqlite3.Error):
+                        database.execute("ROLLBACK")
+                raise
             undo.pop_all()
             if progress_field is not None:
                 # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
@@ -1982,64 +1951,75 @@ class ExplorationPool:
 
     def initialize_schema(self) -> None:
         """Create SQLite tables, indexes, and missing `record.md` summaries on writable startup."""
-        with self.connection() as database, database:
+        items_to_sync: builtins.list[tuple[ExplorationItem, Path]] = []
+        with self.connection() as database:
             with suppress(sqlite3.OperationalError):
                 database.execute("PRAGMA journal_mode=WAL")
-                database.execute("PRAGMA synchronous=NORMAL")
             database.execute("BEGIN IMMEDIATE")
-            database.execute(CREATE_EXPLORATIONS_TABLE_SQL)
-            existing_cols = {
-                row["name"]
-                for row in database.execute("PRAGMA table_info(explorations)").fetchall()
-            }
-            added_active_work_col = "active_work_seconds" not in existing_cols
-            for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
-                if col_name not in existing_cols:
-                    database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}")
-            if added_active_work_col:
-                now = self.sample_elapsed_seconds()
-                if now is not None:
-                    database.execute(
-                        "UPDATE explorations "
-                        "SET active_work_seconds = ROUND(MAX(0.0, ? - started_at_seconds), 3) "
-                        "WHERE active_work_seconds IS NULL "
-                        "AND reused_from IS NULL "
-                        "AND started_at_seconds IS NOT NULL "
-                        "AND status NOT IN ('mature', 'reference', 'retired', 'rejected')",
-                        (now,),
-                    )
-            validate_exploration_schema(database)
-            database.execute(
-                """CREATE TABLE IF NOT EXISTS session_progress (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    active_explorers INTEGER,
-                    explorer_quota NUMERIC,
-                    experiment_blocker TEXT,
-                    blocked_experiments TEXT NOT NULL DEFAULT '[]'
-                )"""
-            )
-            database.execute("INSERT OR IGNORE INTO session_progress (id) VALUES (1)")
-            database.execute(
-                """CREATE INDEX IF NOT EXISTS numeric_exploration_ids ON explorations
-                (length(ltrim(exploration_id, '0')), ltrim(exploration_id, '0'))
-                WHERE exploration_id NOT GLOB '*[^0-9]*'"""
-            )
-            for row in database.execute("SELECT * FROM explorations"):
-                decoded_item = item_from_row(row, session_directory=self.directory.parent)
-                item_dir = self.item_directory(row["exploration_id"], row["name"])
-                rec_path = item_dir / EXPLORATION_RECORD_FILENAME
-                if not rec_path.exists() or rec_path.stat().st_size == 0:
-                    write_private_text(rec_path, record_markdown(decoded_item))
-                elif item_dir.is_dir():
-                    with ExitStack() as init_undo, suppress(OSError):
-                        sync_record_file(
-                            item_dir,
-                            decoded_item,
-                            decoded_item,
-                            init_undo,
-                            only_if_exists=True,
+            try:
+                database.execute(CREATE_EXPLORATIONS_TABLE_SQL)
+                existing_cols = {
+                    row["name"]
+                    for row in database.execute("PRAGMA table_info(explorations)").fetchall()
+                }
+                added_active_work_col = "active_work_seconds" not in existing_cols
+                for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
+                    if col_name not in existing_cols:
+                        database.execute(f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}")
+                if added_active_work_col:
+                    now = self.sample_elapsed_seconds()
+                    if now is not None:
+                        database.execute(
+                            "UPDATE explorations "
+                            "SET active_work_seconds = ROUND(MAX(0.0, ? - started_at_seconds), 3) "
+                            "WHERE active_work_seconds IS NULL "
+                            "AND reused_from IS NULL "
+                            "AND started_at_seconds IS NOT NULL "
+                            "AND status NOT IN ('mature', 'reference', 'retired', 'rejected')",
+                            (now,),
                         )
-                        init_undo.pop_all()
+                validate_exploration_schema(database)
+                database.execute(
+                    """CREATE TABLE IF NOT EXISTS session_progress (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        active_explorers INTEGER,
+                        explorer_quota NUMERIC,
+                        experiment_blocker TEXT,
+                        blocked_experiments TEXT NOT NULL DEFAULT '[]'
+                    )"""
+                )
+                database.execute("INSERT OR IGNORE INTO session_progress (id) VALUES (1)")
+                database.execute(
+                    """CREATE INDEX IF NOT EXISTS numeric_exploration_ids ON explorations
+                    (length(ltrim(exploration_id, '0')), ltrim(exploration_id, '0'))
+                    WHERE exploration_id NOT GLOB '*[^0-9]*'"""
+                )
+                for row in database.execute("SELECT * FROM explorations"):
+                    decoded_item = item_from_row(row, session_directory=self.directory.parent)
+                    item_dir = self.item_directory(row["exploration_id"], row["name"])
+                    items_to_sync.append((decoded_item, item_dir))
+                database.execute("COMMIT")
+            except BaseException:
+                if database.in_transaction:
+                    with suppress(sqlite3.Error):
+                        database.execute("ROLLBACK")
+                raise
+
+        # Sync record.md files strictly outside the SQLite write lock so disk I/O never stalls writers.
+        for decoded_item, item_dir in items_to_sync:
+            rec_path = item_dir / EXPLORATION_RECORD_FILENAME
+            if not rec_path.exists() or rec_path.stat().st_size == 0:
+                write_private_text(rec_path, record_markdown(decoded_item))
+            elif item_dir.is_dir():
+                with ExitStack() as init_undo, suppress(OSError):
+                    sync_record_file(
+                        item_dir,
+                        decoded_item,
+                        decoded_item,
+                        init_undo,
+                        only_if_exists=True,
+                    )
+                    init_undo.pop_all()
 
 
 def _clean_single_line_text(raw: str) -> str:

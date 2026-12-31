@@ -45,6 +45,7 @@ from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 
 __all__ = [
+    "FENCE_RE",
     "HTML_COMMENT_RE",
     "IGNORED_KNOWLEDGE_ASSET_NAMES",
     "INDEX_FILENAME",
@@ -59,6 +60,8 @@ __all__ = [
     "diff_knowledge_snapshots",
     "discover_effective_session_knowledge_roots",
     "discover_persisted_session_knowledge_roots",
+    "find_enclosing_companion_card",
+    "infer_knowledge_tree_visibility",
     "initialize_empty_knowledge_tree",
     "is_companion_overlay_only_dir",
     "is_multi_package_collection_dir",
@@ -136,7 +139,7 @@ _LEGACY_FLAT_BULLET_RE = re.compile(
     r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)+\.md)\)"
     r"(?:\s*[:：]\s*(.+?))?\s*$"
 )
-_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 HTML_COMMENT_RE = _HTML_COMMENT_RE
 _YAML_FRONTMATTER_RE = re.compile(r"^---[ \t]*\r?\n")
@@ -149,8 +152,8 @@ _INLINE_REL_LINK_RE = re.compile(
 _PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/)"
-    r"|[A-Za-z]:[\\/][Uu]sers[\\/][A-Za-z0-9._-]+[\\/]"
-    r"|(?<![A-Za-z0-9_.-])local/knowledge/[a-z0-9_-]+/"
+    r"|(?<![A-Za-z0-9_:])[A-Za-z]:(?:\\|/)(?!/)[A-Za-z0-9._-]+(?:\\|/)"
+    r"|(?<![A-Za-z0-9_.-])local/(?:knowledge|skills)/[a-z0-9_-]+/"
     r"|(?<![A-Za-z0-9_.-])cache/(?:repos|literature)/[A-Za-z0-9._-]+"
     r")"
 )
@@ -357,7 +360,7 @@ def parse_knowledge_markdown(
 
     for raw_line in cleaned.splitlines():
         stripped = raw_line.strip()
-        if m_fence := _FENCE_RE.match(stripped):
+        if m_fence := FENCE_RE.match(stripped):
             marker = m_fence.group(1)
             if active_fence is None:
                 active_fence = marker[0] * len(marker)
@@ -499,7 +502,7 @@ def is_multi_package_collection_dir(directory: Path) -> bool:
     return has_child_packages
 
 
-def _find_enclosing_companion_card(path: Path, resolved_root: Path) -> Path | None:
+def find_enclosing_companion_card(path: Path, resolved_root: Path) -> Path | None:
     """Return the owning `<dir>/<slug>.md` card if `path` sits inside a companion `<slug>/` subtree."""
     if not path.is_relative_to(resolved_root) or path == resolved_root:
         return None
@@ -562,7 +565,7 @@ def _normalize_dirty_paths(
         if candidate == resolved_root:
             affected_dirs.add(resolved_root)
             continue
-        owner_card = _find_enclosing_companion_card(candidate, resolved_root)
+        owner_card = find_enclosing_companion_card(candidate, resolved_root)
         if owner_card is not None:
             cur = owner_card.parent
         else:
@@ -851,11 +854,12 @@ def locate_public_knowledge_anchor(root: Path) -> tuple[Path, tuple[str, ...]] |
     return None
 
 
-def _infer_knowledge_tree_visibility(
+def infer_knowledge_tree_visibility(
     root: Path,
     *,
     source: Literal["session", "builtin"] = "builtin",
 ) -> Literal["public", "private", "session"]:
+    """Classify a knowledge tree as `'public'`, `'private'`, or `'session'` for leak-guard checks."""
     if source == "session":
         return "session"
     resolved = Path(root).expanduser().resolve()
@@ -1177,7 +1181,7 @@ def validate_knowledge_tree(
         else (None, None, frozenset())
     )
     effective_visibility = (
-        _infer_knowledge_tree_visibility(resolved_root, source=source)
+        infer_knowledge_tree_visibility(resolved_root, source=source)
         if visibility == "auto"
         else visibility
     )
@@ -1212,7 +1216,7 @@ def validate_knowledge_tree(
         for cand in normalized_dirty:
             if cand.is_symlink():
                 raise ValueError(f"Symlink {cand} is not permitted inside {resolved_root}.")
-            owner_card = _find_enclosing_companion_card(cand, resolved_root)
+            owner_card = find_enclosing_companion_card(cand, resolved_root)
             if owner_card is not None:
                 dirty_cards.add(owner_card)
                 if not cand.exists():
@@ -1950,6 +1954,32 @@ def _collect_dirty_sync_relpaths(
         idx_rel = INDEX_FILENAME if rel_dir in ("", ".") else f"{rel_dir}/{INDEX_FILENAME}"
         candidate_rels.add(idx_rel)
 
+    # Include any newly generated `index.md` files missing in `dst_root` (for example when
+    # `rebuild_knowledge_index` migrates a legacy-flat tree into recursive `<category>/index.md`
+    # files), ensuring `dst_root/index.md` never links to uncopied sibling index files.
+    idx_scan_stack = [src_root]
+    while idx_scan_stack:
+        cur_dir = idx_scan_stack.pop()
+        src_idx = cur_dir / INDEX_FILENAME
+        if src_idx.is_file() and not src_idx.is_symlink():
+            idx_rel = src_idx.relative_to(src_root).as_posix()
+            if not (dst_root / idx_rel).is_file():
+                candidate_rels.add(idx_rel)
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if (
+                        name.startswith(".")
+                        or name in IGNORED_KNOWLEDGE_ASSET_NAMES
+                        or entry.is_symlink()
+                    ):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        idx_scan_stack.append(Path(entry.path))
+        except OSError:
+            continue
+
     content_updates: list[str] = []
     index_updates: list[str] = []
     removed: list[str] = []
@@ -2675,7 +2705,7 @@ def _validate_article_relative_links(
     article_dir = article_path.parent.resolve(strict=True)
     for line_no, raw_line in enumerate(without_comments.splitlines(), start=1):
         stripped = raw_line.strip()
-        if m_fence := _FENCE_RE.match(stripped):
+        if m_fence := FENCE_RE.match(stripped):
             marker = m_fence.group(1)
             if active_fence is None:
                 active_fence = marker[0] * len(marker)
@@ -2932,7 +2962,7 @@ def _read_indexed_entries(
         pkg_origin = manifest_origin
         live_sibling_overlay = None
     else:
-        vis = _infer_knowledge_tree_visibility(resolved_root, source="builtin")
+        vis = infer_knowledge_tree_visibility(resolved_root, source="builtin")
         pkg_origin = "local" if vis == "private" else "builtin"
         live_sibling_overlay = (
             resolve_sibling_local_overlay_dir(resolved_root) if vis == "public" else None

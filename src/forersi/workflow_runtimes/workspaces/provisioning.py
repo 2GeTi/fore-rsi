@@ -27,6 +27,7 @@ from uuid import uuid4
 from loguru import logger
 
 from forersi.utils.paths import (
+    exclusive_file_lock,
     remove_directory_tree,
     replace_path,
     write_private_bytes,
@@ -120,8 +121,9 @@ FINGERPRINT_SKIPPED_DIRS = frozenset(
     }
 )
 
-GIT_WORKTREE_GUARD = threading.Lock()
-GIT_WORKTREE_LOCKS: dict[str, threading.Lock] = {}
+_GIT_WORKTREE_LOCK_TIMEOUT_SECONDS = 120.0
+_GIT_WORKTREE_GUARD = threading.Lock()
+_GIT_WORKTREE_LOCKS: dict[str, threading.RLock] = {}
 
 
 class BytesHasher(Protocol):
@@ -317,31 +319,22 @@ def remove_git_worktree(common_dir: Path, backup: Path) -> None:
 @contextmanager
 def acquire_git_worktree_lock(common_dir: Path) -> Generator[None]:
     """Serialize `git worktree` mutations per `common_dir` across threads and OS processes."""
-    key = str(common_dir.resolve())
-    with GIT_WORKTREE_GUARD:
-        thread_lock = GIT_WORKTREE_LOCKS.get(key)
+    resolved = common_dir.resolve()
+    key = str(resolved)
+    with _GIT_WORKTREE_GUARD:
+        thread_lock = _GIT_WORKTREE_LOCKS.get(key)
         if thread_lock is None:
-            thread_lock = threading.Lock()
-            GIT_WORKTREE_LOCKS[key] = thread_lock
+            thread_lock = threading.RLock()
+            _GIT_WORKTREE_LOCKS[key] = thread_lock
     with thread_lock:
-        lock_file = common_dir / "forersi-worktree.lock"
-        fd: int | None = None
-        if os.name != "nt" and common_dir.is_dir():
-            import fcntl
-
-            with suppress(OSError):
-                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
+        if resolved.is_dir():
+            with exclusive_file_lock(
+                resolved / "forersi-worktree.lock",
+                timeout_seconds=_GIT_WORKTREE_LOCK_TIMEOUT_SECONDS,
+            ):
+                yield
+        else:
             yield
-        finally:
-            if fd is not None:
-                import fcntl
-
-                with suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                with suppress(OSError):
-                    os.close(fd)
 
 
 def clean_git_subprocess_env() -> dict[str, str]:

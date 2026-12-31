@@ -9,7 +9,6 @@ coupling graph analysis to SQLite connection management.
 
 from __future__ import annotations
 
-import re
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -44,129 +43,17 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task_state import ReferenceLandmark
 
 __all__ = [
-    "MAX_INFLIGHT_SYNTHESIS_NODES",
-    "MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "SynthesisCadenceSummary",
     "UnabsorbedAdoptableNodes",
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
-    "compute_settled_since_primary_advance",
-    "count_trailing_closed_door_candidates",
-    "count_trailing_local_self_retirements",
-    "count_trailing_zero_hardware_retirements",
     "find_unabsorbed_adoptable_nodes",
     "format_synthesis_cadence_summary",
-    "has_external_primary_grounding",
-    "has_local_probe_disproof",
-    "is_genuine_external_reference",
     "is_multi_parent_synthesis",
     "is_unprobed_draft_retirement",
-    "is_zero_hardware_local_retirement",
-    "item_settlement_order_key",
-    "map_superseded_parents",
-    "measure_self_retire_escalation",
-    "summarize_research_grounding",
     "summarize_synthesis_cadence",
     "validate_and_select_parent_anchors",
 ]
-
-MAX_INFLIGHT_SYNTHESIS_NODES = DEFAULT_MAX_INFLIGHT_SYNTHESES
-MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
-_EXTERNAL_REF_HINT_RE = re.compile(
-    r"(?:https?://|arxiv:\s*\d{4}\.\d{4,5}|cache/(?:repos|literature)/|openreview\.net)",
-    re.IGNORECASE,
-)
-_EXPLICIT_EXTERNAL_ID_RE = re.compile(
-    r"^(?:"
-    r"https?://\S+"
-    r"|arxiv:\s*(?:\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?"
-    r"|doi:\s*10\.\d{4,9}/\S+"
-    r"|10\.\d{4,9}/\S+"
-    r"|openreview(?::\S+|\.net/\S+)"
-    r"|openalex:\s*W\d+"
-    r"|(?:github\.com|gitlab\.com|huggingface\.co|hf\.co|bitbucket\.org)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\S*"
-    r"|(?:repo|gh|github):\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\S*"
-    r")$",
-    re.IGNORECASE,
-)
-_GITHUB_ORG_REPO_SHORTHAND_RE = re.compile(
-    r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,38})/([A-Za-z0-9][A-Za-z0-9_.-]{0,99})(?:(?:#\d+)|(?:@[A-Za-z0-9_./-]+))?$"
-)
-_LOCAL_TOP_SEGMENTS = frozenset(
-    {
-        "workspaces",
-        "workspace",
-        "explorations",
-        "shared",
-        "runtime",
-        "knowledge",
-        "artifacts",
-        "report_assets",
-        "subworkflows",
-        "revisions",
-        "attempts",
-        "outputs",
-        "src",
-        "lib",
-        "include",
-        "bin",
-        "opt",
-        "usr",
-        "var",
-        "etc",
-        "tmp",
-        "private",
-        "home",
-        "root",
-        "mnt",
-        "export",
-        "tests",
-        "test",
-        "scripts",
-        "docs",
-        "doc",
-        "csrc",
-    }
-)
-_SOURCE_FILE_EXTENSIONS = frozenset(
-    {
-        ".py",
-        ".pyi",
-        ".c",
-        ".cc",
-        ".cpp",
-        ".cxx",
-        ".cu",
-        ".cuh",
-        ".h",
-        ".hh",
-        ".hpp",
-        ".rs",
-        ".go",
-        ".js",
-        ".jsx",
-        ".ts",
-        ".tsx",
-        ".md",
-        ".json",
-        ".jsonl",
-        ".yaml",
-        ".yml",
-        ".toml",
-        ".ini",
-        ".cfg",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".txt",
-        ".log",
-        ".patch",
-        ".diff",
-        ".sql",
-        ".j2",
-        ".so",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,16 +374,16 @@ def build_comparison_catalog(
             settled_since_best = len(settled_session_non_base_indices)
             mature_since_best = len(mature_session_non_base_indices)
         else:
-            best_key = item_settlement_order_key(best_obs.index, items[best_obs.index])
+            best_key = _item_settlement_order_key(best_obs.index, items[best_obs.index])
             settled_since_best = sum(
                 1
                 for idx in settled_session_non_base_indices
-                if idx != best_obs.index and item_settlement_order_key(idx, items[idx]) > best_key
+                if idx != best_obs.index and _item_settlement_order_key(idx, items[idx]) > best_key
             )
             mature_since_best = sum(
                 1
                 for idx in mature_session_non_base_indices
-                if idx != best_obs.index and item_settlement_order_key(idx, items[idx]) > best_key
+                if idx != best_obs.index and _item_settlement_order_key(idx, items[idx]) > best_key
             )
         gap_summary = evaluate_landmark_gaps(key, best_value, landmarks)
         catalog.append(
@@ -554,7 +441,7 @@ _ADMIN_LOCAL_RETIRE_PREFIXES: tuple[str, ...] = (
 )
 
 
-def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
+def _is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
     """Return `True` when a candidate self-retired or was superseded locally with zero hardware run."""
     if item.exploration_id == BASELINE_ID or item.status != "retired":
         return False
@@ -572,9 +459,9 @@ def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
     )
 
 
-def has_local_probe_disproof(item: ExplorationItem) -> bool:
+def _has_local_probe_disproof(item: ExplorationItem) -> bool:
     """Return `True` when a zero-hardware retired node executed a real local probe or substantive work."""
-    if not is_zero_hardware_local_retirement(item):
+    if not _is_zero_hardware_local_retirement(item):
         return False
     if _is_superseded_zero_hw_draft(item):
         return False
@@ -605,235 +492,7 @@ def is_unprobed_draft_retirement(item: ExplorationItem) -> bool:
     """
     if item.checker_name is not None:
         return False
-    return is_zero_hardware_local_retirement(item) and not has_local_probe_disproof(item)
-
-
-def is_unilateral_explorer_self_retirement(item: ExplorationItem) -> bool:
-    """Return `True` when an Explorer retired a node (`publish=False` or local disproof) without Checker audit."""
-    if item.exploration_id == BASELINE_ID or item.status != "retired":
-        return False
-    if item.checker_name is not None:
-        return False
-    stop_reason = (item.branch_stop_reason or "").strip()
-    if stop_reason.startswith(WATCHDOG_RESPAWN_STOP_PREFIX):
-        return False
-    if stop_reason.startswith(SUPERSEDED_STOP_PREFIX):
-        return False
-    return not ("superseded" in stop_reason.lower() and is_zero_hardware_local_retirement(item))
-
-
-def count_trailing_local_self_retirements(items: Sequence[ExplorationItem]) -> int:
-    """Count trailing substantive unilateral `publish=False` self-retirements since the last Checker review or `mature` promotion."""
-    settled = [
-        (index, item)
-        for index, item in enumerate(items)
-        if item.exploration_id != BASELINE_ID
-        and item.reused_from is None
-        and item.status in ("mature", "reference", "retired")
-    ]
-    ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
-    streak = 0
-    for _, item in reversed(ordered):
-        if item.status == "retired" and is_unprobed_draft_retirement(item):
-            continue
-        if is_unilateral_explorer_self_retirement(item):
-            streak += 1
-        else:
-            break
-    return streak
-
-
-def measure_self_retire_escalation(
-    items: Sequence[ExplorationItem],
-    *,
-    active_explorer_slots: int,
-) -> int:
-    """Return the unilateral self-retire streak once it calls for supervision, otherwise `0`.
-
-    The streak calls for supervision once it exceeds `2 * active_explorer_slots`: by then every
-    active `Explorer` slot has, on average, retired its own work twice in a row without a single
-    Checker review, which is past the point where self-retirement is healthy fast falsification
-    and into avoiding blind review. Every watchdog, supervisor, and `Explorer` restudy gate reads
-    this one rule.
-    """
-    streak = count_trailing_local_self_retirements(items)
-    return streak if streak > 2 * max(1, active_explorer_slots) else 0
-
-
-def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -> int:
-    """Count trailing substantive zero-hardware local retirements (`has_experiment=False`) since the last hardware-evaluated settlement."""
-    settled = [
-        (index, item)
-        for index, item in enumerate(items)
-        if item.exploration_id != BASELINE_ID
-        and item.reused_from is None
-        and item.status in ("mature", "reference", "retired")
-    ]
-    ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
-    streak = 0
-    for _, item in reversed(ordered):
-        if is_unprobed_draft_retirement(item):
-            continue
-        if is_zero_hardware_local_retirement(item):
-            streak += 1
-        else:
-            break
-    return streak
-
-
-def is_genuine_external_reference(ref: str) -> bool:
-    """Return `True` strictly for external URLs, paper/repo IDs, or `cache/{repos,literature}/` assets."""
-    cleaned = " ".join(str(ref).split()).strip()
-    if not cleaned:
-        return False
-    normalized_slashes = cleaned.replace("\\", "/")
-    lower = normalized_slashes.lower()
-    if (
-        lower.startswith(("cache/repos/", "cache/literature/"))
-        or "/cache/repos/" in lower
-        or "/cache/literature/" in lower
-    ):
-        return True
-    if _EXPLICIT_EXTERNAL_ID_RE.match(cleaned):
-        return True
-    if normalized_slashes.startswith(("/", "./", "../", "~/")) or re.match(
-        r"^[a-zA-Z]:/", normalized_slashes
-    ):
-        return False
-    match = _GITHUB_ORG_REPO_SHORTHAND_RE.match(cleaned)
-    if match is None:
-        return False
-    org, repo = match.group(1), match.group(2)
-    if org.lower() in _LOCAL_TOP_SEGMENTS:
-        return False
-    repo_base = repo.removesuffix(".git")
-    return Path(repo_base).suffix.lower() not in _SOURCE_FILE_EXTENSIONS
-
-
-def has_external_primary_grounding(item: ExplorationItem) -> bool:
-    """Return `True` when `item` records genuine `external_refs` or cites cached primary repos/papers."""
-    if any(is_genuine_external_reference(ref) for ref in item.external_refs):
-        return True
-    blob = "\n".join(
-        part for part in (item.description, item.analysis_summary or "") if part and part.strip()
-    )
-    return bool(blob and _EXTERNAL_REF_HINT_RE.search(blob))
-
-
-def _is_milestone_promotion_pool(
-    items: Sequence[ExplorationItem],
-    *,
-    landmarks: Sequence[ReferenceLandmark] = (),
-    workflow_name: str = "",
-) -> bool:
-    """Return `True` when `items` advances via blind-reviewed `mature` milestones rather than quantitative metrics."""
-    clean_wf = workflow_name.strip().lower()
-    if clean_wf in ("forersi-maintain", "rsi-default"):
-        return True
-    if clean_wf in ("task-default", "task-inference"):
-        return False
-    non_base = [it for it in items if it.exploration_id != BASELINE_ID]
-    if (
-        non_base
-        and any(it.workgroup_name in ("maintainers", "supervisors") for it in non_base)
-        and not any(it.workgroup_name == "explorers" for it in non_base)
-    ):
-        return True
-    return not landmarks and not any(
-        it.measurements or it.prior_stage_evaluations or it.target_metrics for it in items
-    )
-
-
-def count_trailing_closed_door_candidates(
-    items: Sequence[ExplorationItem],
-    *,
-    session_external_refs: Sequence[str] = (),
-    no_external_benchmarks: bool = False,
-    workflow_name: str = "",
-) -> int:
-    """Count trailing settled session-native candidates lacking external primary grounding and failing to promote.
-
-    Respects `no_external_benchmarks=True` on self-contained tasks, session-level external primary
-    references (such as `forersi-maintain`'s `checkpoint.external_primary_references`), outer
-    `rsi-default` workflow overlay candidates, and non-quantitative milestone `mature` promotions.
-    """
-    if no_external_benchmarks:
-        return 0
-    clean_wf = workflow_name.strip().lower()
-    if clean_wf == "rsi-default" or (
-        not clean_wf
-        and any(
-            it.workgroup_name == "supervisors" for it in items if it.exploration_id != BASELINE_ID
-        )
-    ):
-        return 0
-    is_milestone_pool = _is_milestone_promotion_pool(items, workflow_name=clean_wf)
-    has_session_ext_grounding = any(
-        is_genuine_external_reference(ref) for ref in session_external_refs
-    )
-    if is_milestone_pool and has_session_ext_grounding:
-        return 0
-
-    candidates = [
-        (index, item)
-        for index, item in enumerate(items)
-        if item.exploration_id != BASELINE_ID
-        and item.reused_from is None
-        and item.status in ("mature", "reference", "retired")
-        and (is_milestone_pool or not is_unprobed_draft_retirement(item))
-        and not _is_superseded_zero_hw_draft(item)
-    ]
-    ordered = sorted(candidates, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
-    streak = 0
-    for _, item in reversed(ordered):
-        promoted = item.status == "mature"
-        if has_external_primary_grounding(item) or promoted:
-            break
-        streak += 1
-    return streak
-
-
-def summarize_research_grounding(
-    items: Sequence[ExplorationItem],
-    *,
-    session_external_refs: Sequence[str] = (),
-    no_external_benchmarks: bool = False,
-    workflow_name: str = "",
-) -> tuple[int, int, int, int]:
-    """Return `(non_baseline_candidates, externally_grounded_count, distinct_mechanism_families, trailing_closed_door_streak)`."""
-    non_base = [
-        item
-        for item in items
-        if item.exploration_id != BASELINE_ID
-        and item.reused_from is None
-        and item.status != "rejected"
-        and not _is_superseded_zero_hw_draft(item)
-    ]
-    session_grounded = _is_milestone_promotion_pool(
-        items,
-        workflow_name=workflow_name,
-    ) and any(is_genuine_external_reference(ref) for ref in session_external_refs)
-    grounded = (
-        len(non_base)
-        if session_grounded
-        else sum(1 for item in non_base if has_external_primary_grounding(item))
-    )
-    families = {
-        item.mechanism_family.strip().lower()
-        for item in non_base
-        if item.mechanism_family and item.mechanism_family.strip()
-    }
-    return (
-        len(non_base),
-        grounded,
-        len(families),
-        count_trailing_closed_door_candidates(
-            items,
-            session_external_refs=session_external_refs,
-            no_external_benchmarks=no_external_benchmarks,
-            workflow_name=workflow_name,
-        ),
-    )
+    return _is_zero_hardware_local_retirement(item) and not _has_local_probe_disproof(item)
 
 
 def _unique_parent_ids(item: ExplorationItem) -> tuple[str, ...]:
@@ -886,7 +545,7 @@ def is_multi_parent_synthesis(
 
 def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
     """Return `True` when `item` was retired pre-hardware purely via queue supersession."""
-    if not is_zero_hardware_local_retirement(item):
+    if not _is_zero_hardware_local_retirement(item):
         return False
     reason = (item.branch_stop_reason or "").strip()
     return reason.startswith(SUPERSEDED_STOP_PREFIX) or "superseded" in reason.lower()
@@ -895,8 +554,8 @@ def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
 def summarize_synthesis_cadence(
     items: Sequence[ExplorationItem],
     *,
-    max_inflight_merges: int = MAX_INFLIGHT_SYNTHESIS_NODES,
-    min_non_merge_spacing: int = MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    max_inflight_merges: int = DEFAULT_MAX_INFLIGHT_SYNTHESES,
+    min_non_merge_spacing: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
 ) -> SynthesisCadenceSummary:
     """Measure live multi-parent synthesis occupancy, non-merge node spacing, and subset-merge overlaps."""
     items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
@@ -968,8 +627,8 @@ def summarize_synthesis_cadence(
 def format_synthesis_cadence_summary(
     items: Sequence[ExplorationItem],
     *,
-    max_inflight_merges: int = MAX_INFLIGHT_SYNTHESIS_NODES,
-    min_non_merge_spacing: int = MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
+    max_inflight_merges: int = DEFAULT_MAX_INFLIGHT_SYNTHESES,
+    min_non_merge_spacing: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
 ) -> str:
     """Format in-flight multi-parent merge occupancy, spacing since last merge, and subset overlaps."""
     info = summarize_synthesis_cadence(
@@ -1029,225 +688,6 @@ def format_synthesis_cadence_summary(
         else ""
     )
     return f"{active_clause}; {spacing_clause}{overlap_clause}"
-
-
-def map_superseded_parents(items: Sequence[ExplorationItem]) -> dict[str, str]:
-    """Map each unsettled candidate to its parents that already have newer `mature` descendants.
-
-    A non-`#0` parent counts as superseded when some `mature` node outside the candidate's own
-    lineage descends from it; the note names the latest such descendant in settlement order
-    (`superseded parent #13 -> mature #47`). Promotions on sibling branches never mark a candidate
-    anchored on the newest trunk, and `#0` is skipped because every node descends from it.
-    Called by the `Experimenter` queue menus and the `Watchdog`/`Coordinator` queue backlog line.
-    """
-    ancestors_by_id = compute_ancestors_map(items)
-    mature_newest_first = [
-        (mature_id, ancestors_by_id.get(mature_id, frozenset()))
-        for _, item in sorted(
-            enumerate(items),
-            key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
-            reverse=True,
-        )
-        if item.status == "mature" and (mature_id := item.exploration_id) not in (None, BASELINE_ID)
-    ]
-    notes: dict[str, str] = {}
-    for item in items:
-        candidate_id = item.exploration_id
-        if not candidate_id or item.status not in ACTIVE_EXPLORATION_STATUSES:
-            continue
-        lineage = ancestors_by_id.get(candidate_id, frozenset())
-        clauses = [
-            f"superseded parent #{parent_id} -> mature #{newest_id}"
-            for parent_id in _unique_parent_ids(item)
-            if parent_id != BASELINE_ID
-            and (
-                newest_id := next(
-                    (
-                        mature_id
-                        for mature_id, mature_ancestors in mature_newest_first
-                        if parent_id in mature_ancestors and mature_id not in lineage
-                    ),
-                    None,
-                )
-            )
-        ]
-        if clauses:
-            notes[candidate_id] = ", ".join(clauses)
-    return notes
-
-
-def compute_settled_since_primary_advance(
-    items: Sequence[ExplorationItem],
-    *,
-    landmarks: Sequence[ReferenceLandmark] = (),
-    workflow_name: str = "",
-) -> int:
-    """Count settled session candidates since the frontier last crossed an active floor/target milestone (or promoted a milestone).
-
-    On quantitative evaluation pools (`task-*`), excludes `reference` nodes, zero-hardware fast probe
-    self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`),
-    sub-floor micro-gains on any axis where a stronger reproducible external floor
-    (`oss_floor` / `official_reference`) remains unbeaten and unfalsified, and sub-target or
-    unanchored auxiliary micro-promotions while any unfalsified floor or `leaderboard_target`
-    milestone remains unbeaten. On milestone-promotion pools (`forersi-maintain`, outer
-    `rsi-default`, or qualitative zero-metric pools), each blind-reviewed `status == "mature"`
-    promotion resets stagnation to `0` while rejected/retired candidates increment the streak.
-    """
-    item_list = list(items)
-    settled_session = [
-        (index, item)
-        for index, item in enumerate(item_list)
-        if item.exploration_id != BASELINE_ID
-        and item.reused_from is None
-        and item.status in ("mature", "reference", "retired")
-    ]
-    if not settled_session:
-        return 0
-
-    ordered_settled = sorted(
-        settled_session,
-        key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
-    )
-    if _is_milestone_promotion_pool(item_list, landmarks=landmarks, workflow_name=workflow_name):
-        stagnant = 0
-        for _, candidate in ordered_settled:
-            if candidate.status == "mature":
-                stagnant = 0
-            elif not _is_superseded_zero_hw_draft(candidate):
-                stagnant += 1
-        return stagnant
-
-    baseline_index, grouped = group_measurements(item_list, include_stage_history=False)
-    comparable = comparable_groups(item_list, grouped)
-
-    strongest_floor_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
-    milestones_by_key: dict[ComparisonKey, tuple[tuple[ReferenceLandmark, float], ...]] = {}
-    if landmarks:
-        for key in comparable:
-            higher = key[3] == "higher"
-            gap_summary = evaluate_landmark_gaps(key, None, landmarks)
-            milestones: list[tuple[ReferenceLandmark, float]] = []
-            floor_oriented_bound: float | None = None
-            if gap_summary.strongest_floor is not None:
-                floor_landmark = gap_summary.strongest_floor
-                floor_oriented = floor_landmark.value if higher else -floor_landmark.value
-                strongest_floor_by_key[key] = (floor_landmark, floor_oriented)
-                milestones.append((floor_landmark, floor_oriented))
-                floor_oriented_bound = floor_oriented
-            for target_landmark in gap_summary.matched_landmarks:
-                if target_landmark.kind != "leaderboard_target":
-                    continue
-                target_oriented = target_landmark.value if higher else -target_landmark.value
-                if floor_oriented_bound is not None and target_oriented < floor_oriented_bound:
-                    continue
-                milestones.append((target_landmark, target_oriented))
-            if milestones:
-                milestones.sort(key=lambda pair: pair[1])
-                milestones_by_key[key] = tuple(milestones)
-
-    running_best: dict[ComparisonKey, float] = {}
-    for key, observations in comparable.items():
-        direction = key[3]
-        baseline_measurement = comparison_baseline(observations, baseline_index)
-        if baseline_measurement is not None:
-            running_best[key] = (
-                baseline_measurement.value if direction == "higher" else -baseline_measurement.value
-            )
-        for observation in observations:
-            source_item = item_list[observation.index]
-            if (
-                (observation.exploration_id == BASELINE_ID or source_item.reused_from is not None)
-                and observation.measurement.status == "valid"
-                and observation.measurement.value is not None
-            ):
-                oriented = (
-                    observation.measurement.value
-                    if direction == "higher"
-                    else -observation.measurement.value
-                )
-                previous = running_best.get(key)
-                if previous is None or oriented > previous:
-                    running_best[key] = oriented
-
-    has_any_comparable_metrics = bool(comparable)
-    stagnant = 0
-    for _, candidate in ordered_settled:
-        if is_unprobed_draft_retirement(candidate):
-            continue
-        advanced = False
-        if has_any_comparable_metrics:
-            improved_anchored_milestone = False
-            improved_unanchored = False
-            for measurement in candidate.measurements:
-                if measurement.status != "valid" or measurement.value is None:
-                    continue
-                metric_key: ComparisonKey = (
-                    measurement.condition,
-                    measurement.metric,
-                    measurement.unit,
-                    measurement.direction,
-                )
-                if metric_key not in comparable:
-                    continue
-                oriented_value = (
-                    measurement.value if measurement.direction == "higher" else -measurement.value
-                )
-                prior_best = running_best.get(metric_key)
-                if prior_best is None or oriented_value > prior_best + 1e-12:
-                    if metric_key in milestones_by_key:
-                        if candidate.status == "mature":
-                            running_best[metric_key] = oriented_value
-                    else:
-                        running_best[metric_key] = oriented_value
-                    if candidate.status == "mature":
-                        floor_entry = strongest_floor_by_key.get(metric_key)
-                        if floor_entry is not None:
-                            floor_landmark, floor_oriented = floor_entry
-                            tolerance = max(1e-12, abs(floor_landmark.value) * 1e-9)
-                            if (
-                                oriented_value < floor_oriented - tolerance
-                                and not floor_landmark.falsified_by_checker
-                            ):
-                                continue
-                        unbeaten_milestones = [
-                            (landmark, landmark_oriented)
-                            for landmark, landmark_oriented in milestones_by_key.get(metric_key, ())
-                            if not landmark.falsified_by_checker
-                            and (
-                                prior_best is None
-                                or prior_best
-                                < landmark_oriented - max(1e-12, abs(landmark.value) * 1e-9)
-                            )
-                        ]
-                        if unbeaten_milestones and not any(
-                            oriented_value
-                            >= landmark_oriented - max(1e-12, abs(landmark.value) * 1e-9)
-                            for landmark, landmark_oriented in unbeaten_milestones
-                        ):
-                            continue
-                        if metric_key in milestones_by_key:
-                            improved_anchored_milestone = True
-                        else:
-                            improved_unanchored = True
-            if improved_anchored_milestone:
-                advanced = True
-            elif improved_unanchored:
-                has_unmet_active_milestone = any(
-                    not milestone_lm.falsified_by_checker
-                    and (
-                        (best_val := running_best.get(milestone_key)) is None
-                        or best_val
-                        < milestone_oriented - max(1e-12, abs(milestone_lm.value) * 1e-9)
-                    )
-                    for milestone_key, key_milestones in milestones_by_key.items()
-                    for milestone_lm, milestone_oriented in key_milestones
-                )
-                if not has_unmet_active_milestone:
-                    advanced = True
-        elif candidate.status == "mature":
-            advanced = True
-        stagnant = 0 if advanced else stagnant + 1
-    return stagnant
 
 
 _FOOTPRINT_CACHE_MAXSIZE = 512
@@ -1426,7 +866,7 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
         ]
         if not any_mature:
             return BASELINE_ID
-        newest = max(any_mature, key=lambda pair: item_settlement_order_key(pair[0], pair[1]))
+        newest = max(any_mature, key=lambda pair: _item_settlement_order_key(pair[0], pair[1]))
         return newest[1].exploration_id or BASELINE_ID
 
     base_idx, m_groups = group_measurements(item_list)
@@ -1478,7 +918,7 @@ def _infer_primary_mature_leader_id(items: Sequence[ExplorationItem]) -> str:
             best_wins.get(cid, 0),
             len(valid_conds),
             mean_gain,
-            item_settlement_order_key(idx, cand),
+            _item_settlement_order_key(idx, cand),
         )
 
     best_pair = max(scored_mature, key=rank_key)
@@ -1517,7 +957,7 @@ def find_unabsorbed_adoptable_nodes(
 
     ordered_newest_first = sorted(
         enumerate(item_list),
-        key=lambda pair: item_settlement_order_key(pair[0], pair[1]),
+        key=lambda pair: _item_settlement_order_key(pair[0], pair[1]),
         reverse=True,
     )
     stepping_stones: list[ExplorationItem] = []
@@ -1561,7 +1001,7 @@ def find_unabsorbed_adoptable_nodes(
     )
 
 
-def item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, float, int]:
+def _item_settlement_order_key(index: int, item: ExplorationItem) -> tuple[int, float, int]:
     """Return a deterministic `(tier, timestamp_or_step, pool_index)` settlement order key.
 
     Imported `--reference` nodes (`reused_from`) settled in an earlier session and rank oldest.

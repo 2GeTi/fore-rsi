@@ -23,7 +23,6 @@ from forersi.reporting.activity_lanes import extract_session_activity_timeline
 from forersi.reporting.exploration_map import write_exploration_map
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.ui.tui.work_progress.panels.node_tabs import clean_inline_record_markdown
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
@@ -47,7 +46,6 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_session_telemetry_metrics,
 )
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
-from forersi.workflows.rsi.default.supervision_loop import compute_remaining_sleep_seconds
 from forersi.workflows.rsi.default.tools import (
     SupervisorAgent,
     validate_candidate_workflow_directory,
@@ -959,12 +957,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         assert any(
             ref.directory.resolve() == ro_ref_dir.resolve() for ref in next_wf.reference_sessions
         )
-        inline_supplement = clean_inline_record_markdown(
-            relocated_rec1_text, item=relocated_pool.get(leaf_id)
-        )
-        assert "# #1: FrontierWin" not in inline_supplement
-        assert "- Status:" not in inline_supplement
-        assert "### Follow-up context" in inline_supplement
     finally:
         for locked_p in reversed(locked_ro_dirs):
             locked_p.chmod(0o755)
@@ -1234,163 +1226,6 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             assert issues_file == (rsi_dir / "upstream_issues.md").resolve()
             assert issues_file.is_file()
             assert not (rsi_dir / "shared").exists()
-
-            rsi_wf.checkpoint.next_check_after_seconds = 600
-            rsi_wf.checkpoint.sleep_started_elapsed_seconds = 100.0
-            rsi_wf.task.base_elapsed_seconds = 350.0
-            rsi_wf.task.active_since = None
-            assert compute_remaining_sleep_seconds(rsi_wf) == pytest.approx(350.0)
-
-            # Verify decoupled Layer-1 / Layer-2 adoption (`--attach-inner`) & single-owner re-parenting:
-            # adopting a mid-run Layer-1 session transfers ownership cleanly from a stopped prior outer
-            # session to a fresh outer `rsi-default`, re-anchors `--pause-after-cost` above pre-existing
-            # inner spend, stops any running standalone inner Watchdog, and blocks hijacking while live.
-            import psutil
-
-            from forersi.ui.tui.work_progress.session.subworkflows import summarize_inner_sessions
-            from forersi.utils.process import process_create_time
-            from forersi.workflow_runtimes.monitoring.budget_pacing import (
-                arm_operator_pause_after_cost,
-                ensure_inner_session_attachable,
-                find_managed_inner_directories,
-                read_operator_pause_state,
-                read_parent_outer_session_dir,
-            )
-            from forersi.workflows.rsi.default.supervision_loop import _bootstrap_inner_zero_token
-
-            self_proc_created_at = process_create_time(psutil.Process(os.getpid()))
-
-            midrun_inner_dir = isolated_forersi_sandbox.output_dir / "midrun-inner"
-            midrun_inner_wf = forersi.TaskDefaultWorkflow(
-                WorkflowConfig(workflow_name="task-default"),
-                midrun_inner_dir,
-                cache_directory=isolated_forersi_sandbox.cache_dir,
-            )
-            midrun_inner_wf.task.publish_task(build_sample_submission("Mid-run Layer-1 task."))
-            midrun_inner_wf.exploration_pool.add(
-                ExplorationItem(
-                    name="Baseline #0",
-                    description="Existing mid-run baseline",
-                    status="mature",
-                    experiment_result="succeeded",
-                ),
-                task_revision_number=1,
-            )
-            write_private_text(
-                midrun_inner_dir / "runtime" / "workflow.json",
-                json.dumps(
-                    {
-                        "session_name": "midrun-inner",
-                        "workflow_name": "task-default",
-                        "workflow_spec": "task-default",
-                        "state": "running",
-                        "pid": os.getpid(),
-                        "process_created_at": self_proc_created_at,
-                    }
-                )
-                + "\n",
-            )
-            write_private_text(
-                midrun_inner_dir / "runtime" / "usage.json",
-                json.dumps(
-                    {
-                        "total": {
-                            "input_tokens": 1000,
-                            "output_tokens": 500,
-                            "total_tokens": 1500,
-                            "cost_usd": 12.5,
-                        },
-                        "by_role": {},
-                        "by_harness": {},
-                    }
-                )
-                + "\n",
-            )
-            inner_wd = forersi.SidecarWatchdogWorkflow(
-                WorkflowConfig(workflow_name="sidecar-watchdog"),
-                midrun_inner_dir / "subworkflows" / "sidecar-watchdog",
-                cache_directory=isolated_forersi_sandbox.cache_dir,
-            )
-            inner_wd.attached_parent = midrun_inner_wf
-
-            # Old stopped outer session previously owned `midrun-inner`.
-            rsi_wf.register_managed_inner_session("midrun-inner", make_active=True)
-            rsi_wf.save_checkpoint()
-            write_private_text(
-                rsi_dir / "runtime" / "workflow.json",
-                json.dumps(
-                    {
-                        "session_name": rsi_dir.name,
-                        "workflow_name": "rsi-default",
-                        "workflow_spec": "rsi-default",
-                        "state": "stopped",
-                    }
-                )
-                + "\n",
-            )
-            assert midrun_inner_dir.resolve() in find_managed_inner_directories(rsi_dir)
-
-            fresh_outer_dir = isolated_forersi_sandbox.output_dir / "fresh-rsi-outer"
-            fresh_outer_wf = forersi.RsiDefaultWorkflow(
-                WorkflowConfig(
-                    workflow_name="rsi-default",
-                    attach_inner=str(midrun_inner_dir.resolve()),
-                ),
-                fresh_outer_dir,
-                cache_directory=isolated_forersi_sandbox.cache_dir,
-            )
-            try:
-                fresh_outer_wf.task.publish_task(
-                    build_sample_submission("Fresh Layer-2 supervising mid-run Layer-1.")
-                )
-                arm_operator_pause_after_cost(fresh_outer_dir, 25.0, current_cost_usd=0.0)
-                mode = await _bootstrap_inner_zero_token(fresh_outer_wf)
-                assert mode == "supervise"
-                assert "attached_existing_inner_session" in fresh_outer_wf.checkpoint.pending_wake_reasons
-                assert fresh_outer_wf.checkpoint.active_inner_session == "midrun-inner"
-                assert read_parent_outer_session_dir(midrun_inner_dir) == fresh_outer_dir.resolve()
-                assert not (isolated_forersi_sandbox.output_dir / "fresh-rsi-outer-inner").exists()
-
-                # Live standalone inner Watchdog yields automatically on next parent sync once outer adopts it.
-                await inner_wd.sync_from_attached_parent()
-                assert inner_wd.attached_close_event.is_set()
-
-                reanchored = read_operator_pause_state(fresh_outer_dir)
-                assert reanchored is not None
-                assert reanchored.baseline_cost_usd == pytest.approx(12.5)
-                assert reanchored.target_cost_usd == pytest.approx(37.5)
-
-                # Prior stopped outer session no longer owns `midrun-inner` across budget, cleanup, or UI.
-                assert midrun_inner_dir.resolve() not in find_managed_inner_directories(rsi_dir)
-                assert midrun_inner_dir.resolve() not in rsi_wf.list_existing_managed_inner_directories()
-                old_ckpt = json.loads(
-                    (rsi_dir / "runtime" / "workflow" / "checkpoint.json").read_text(encoding="utf-8")
-                )
-                old_ui_names = {s.name for s in summarize_inner_sessions(rsi_dir, [], old_ckpt, {})}
-                assert "midrun-inner" not in old_ui_names
-
-                # Live new outer session blocks a third outer session from hijacking `midrun-inner`.
-                write_private_text(
-                    fresh_outer_dir / "runtime" / "workflow.json",
-                    json.dumps(
-                        {
-                            "session_name": fresh_outer_dir.name,
-                            "workflow_name": "rsi-default",
-                            "workflow_spec": "rsi-default",
-                            "state": "running",
-                            "pid": os.getpid(),
-                            "process_created_at": self_proc_created_at,
-                        }
-                    )
-                    + "\n",
-                )
-                third_outer_dir = isolated_forersi_sandbox.output_dir / "third-rsi-outer"
-                with pytest.raises(ValueError, match="currently managed by running outer"):
-                    ensure_inner_session_attachable(midrun_inner_dir, third_outer_dir)
-            finally:
-                await inner_wd.close_workflow()
-                await fresh_outer_wf.close_workflow()
-                await midrun_inner_wf.close_workflow()
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()

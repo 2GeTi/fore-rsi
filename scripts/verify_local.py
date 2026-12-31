@@ -492,17 +492,24 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
         ("docs", (".md",)),
         ("knowledge", (".md", ".py")),
         ("src/forersi/workflow_runtimes/standards", (".md",)),
-        ("terminal/src/client/shell/sidebar_fore_rsi", (".rs",)),
+        ("terminal/src/client/shell/render/sidebar_fore_rsi", (".rs",)),
     )
-    explicit_spdx_files: tuple[str, ...] = ("terminal/src/app/workflow_panes.rs",)
-    candidates: list[tuple[Path, str]] = [
-        (file_path, rel_file)
-        for rel_file in explicit_spdx_files
-        if (file_path := (resolved_root / rel_file)).is_file()
-    ]
+    explicit_spdx_files: tuple[str, ...] = ("terminal/src/app/agents/workflow_panes.rs",)
+    candidates: list[tuple[Path, str]] = []
+    for rel_file in explicit_spdx_files:
+        file_path = resolved_root / rel_file
+        if not file_path.is_file():
+            violations.append(
+                f"SPDX check target `{rel_file}` does not exist on disk; update `scripts/verify_local.py`."
+            )
+            continue
+        candidates.append((file_path, rel_file))
     for rel_dir, suffixes in scan_specs:
         base_dir = resolved_root / rel_dir
         if not base_dir.is_dir():
+            violations.append(
+                f"SPDX scan directory `{rel_dir}` does not exist on disk; update `scripts/verify_local.py`."
+            )
             continue
         for file_path in sorted(base_dir.rglob("*")):
             if (
@@ -815,13 +822,11 @@ def build_remote_verification_script(
     normalized_root: str,
     remote_workspace: str,
     slug: str,
-    locally_added: Sequence[str],
     skip_wheel_e2e: bool,
     include_terminal_hooks: bool,
     remote_cargo_jobs: str,
 ) -> str:
     """Build a compact remote bash runner executing `verify_local.py --local` under per-slug `flock`."""
-    del locally_added
     cache_home = f"{normalized_root}/.cache_home"
     build_cache = f"{cache_home}/forersi/worktree-build/{slug}"
     flags = ["--local"]
@@ -876,10 +881,9 @@ def run_remote_verification(
 
     Remote execution lifecycle:
         resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`, touch `<slug>.staging`)
-          --> rsync worktree to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
+          --> rsync tracked and unignored worktree files to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
           --> launch `setsid bash` over open-stdin SSH pipe (stdin-EOF tears down remote PGID)
-          --> acquire per-slug `flock` + dual-cap cache GC (`<= 24h` & `<= 4` unlocked sets)
-          --> stage locally-added files as `A` + run `verify_local.py` + exit-hook cache GC
+          --> acquire per-slug `flock`, commit synced snapshot, `uv sync --frozen`, run `verify_local.py --local`
           --> `finally:` clean local transient build dirs & check clean-tree invariant
     """
     slug = compute_worktree_slug(resolved_root)
@@ -887,7 +891,6 @@ def run_remote_verification(
     if normalized_root is None:
         return 1
 
-    locally_added = collect_locally_added_paths(resolved_root)
     remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
     sys.stdout.write(
         f"\n==> [verify-remote] Syncing `{resolved_root}` -> `{target.host}:{remote_workspace}`\n"
@@ -930,18 +933,6 @@ def run_remote_verification(
                         check=False,
                         creationflags=subprocess_background_flags(),
                     )
-                    if synced.returncode == 0:
-                        synced = subprocess.run(
-                            [
-                                "rsync",
-                                "-az",
-                                str(list_path),
-                                f"{target.host}:{remote_workspace}/.forersi-sync-list.nul",
-                            ],
-                            stdin=subprocess.DEVNULL,
-                            check=False,
-                            creationflags=subprocess_background_flags(),
-                        )
             finally:
                 prune_empty_local_tmp_root(sync_tmp_parent, resolved_root)
         else:
@@ -970,7 +961,6 @@ def run_remote_verification(
             normalized_root=normalized_root,
             remote_workspace=remote_workspace,
             slug=slug,
-            locally_added=locally_added,
             skip_wheel_e2e=skip_wheel_e2e,
             include_terminal_hooks=include_terminal_hooks,
             remote_cargo_jobs=remote_cargo_jobs,
@@ -1072,28 +1062,6 @@ def resolve_git_merge_base(repository_root: Path) -> str | None:
         if completed.returncode == 0 and completed.stdout.strip():
             return completed.stdout.strip().splitlines()[0]
     return None
-
-
-def collect_locally_added_paths(repository_root: Path) -> list[str]:
-    """Return workspace-relative paths newly added relative to `origin/main`."""
-    if shutil.which("git") is None:
-        return []
-    base_ref = resolve_git_merge_base(repository_root)
-    untracked = run_git_nul_paths(
-        repository_root, "ls-files", "-z", "--others", "--exclude-standard"
-    )
-    added: set[str] = set(untracked or ())
-    if base_ref:
-        diff_added = run_git_nul_paths(
-            repository_root, "diff", "-z", "--name-only", "--diff-filter=A", base_ref
-        )
-        added.update(diff_added or ())
-    else:
-        cached_added = run_git_nul_paths(
-            repository_root, "diff", "-z", "--name-only", "--cached", "--diff-filter=A"
-        )
-        added.update(cached_added or ())
-    return sorted(added)
 
 
 def has_terminal_or_packaging_changes(

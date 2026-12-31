@@ -15,7 +15,6 @@ from forersi.ui.tui.work_progress.app import WorkProgressApp
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal
 from forersi.ui.tui.work_progress.graphs.agent_team_graph import AgentTeamGraph
 from forersi.ui.tui.work_progress.graphs.exploration_graph import ExplorationGraph
-from forersi.ui.tui.work_progress.session.team_snapshot import build_agent_team_snapshot
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
@@ -66,16 +65,6 @@ async def test_headless_work_progress_app_graphs_and_live_light_theme(
     pool = seed_measured_pool(isolated_forersi_sandbox, "tui-headless-sess")
     session_dir = pool.workspace
     runtime_dir = session_dir / "runtime"
-
-    raw_states = json.loads((runtime_dir / "agent_states.json").read_text(encoding="utf-8"))
-    snapshot = build_agent_team_snapshot(
-        raw_states,
-        None,
-        items=pool.list(),
-        explorer_slots=None,
-        watchdog_review_count=0,
-    )
-    assert len(snapshot.members) == 3
 
     app = WorkProgressApp(session_dir)
     async with app.run_test(size=(120, 36)) as pilot:

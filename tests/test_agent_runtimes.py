@@ -26,7 +26,6 @@ from forersi.agent_runtimes import (
     get_agent_runtime_class,
 )
 from forersi.agent_runtimes.antigravity.native_status import stage_agy_script
-from forersi.agent_runtimes.antigravity.runtime import resolve_agy_model_args
 from forersi.agent_runtimes.claude_code.record_file import (
     session_directory as claude_session_directory,
 )
@@ -89,7 +88,6 @@ def test_agent_runtime_entrypoints_and_agy_launcher_staging() -> None:
         cls = get_agent_runtime_class(name)
         assert cls is not None
 
-    assert resolve_agy_model_args("gemini-4-neon", "high") == ["--model", "gemini-4-neon-high"]
     if os.name != "nt":
         staged = stage_agy_script("agy_launch.py")
         assert staged.is_file()

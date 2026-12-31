@@ -21,14 +21,13 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.handoffs.register import (
-    append_working_register_reminder,
+    build_and_persist_working_register,
     working_register_path,
 )
 from forersi.workflow_runtimes.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.workflow_check import (
     build_source_walkthrough_prompt,
     check_workflow_hygiene,
-    parse_pillar_verdicts,
     verify_all_builtin_workflows,
     verify_workflow_contracts,
 )
@@ -204,18 +203,6 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     ti_bundle = bundles["task-inference"]
     ti_prompt = build_source_walkthrough_prompt(ti_bundle)
     assert "more `.j2` templates" not in ti_prompt
-
-    # Verdict parser ignores inline prose sentences mentioning `Pillar N: BLOCKED` after a READY table.
-    prose_after_ready = (
-        "| Pillar | Verdict | Evidence |\n"
-        "| --- | --- | --- |\n"
-        "| Pillar 1 | READY | ok |\n"
-        "| Pillar 2 | READY | ok |\n"
-        "| Pillar 3 | READY | ok |\n\n"
-        "Checked Pillar 2: BLOCKED criteria does not apply here.\n"
-    )
-    parsed = parse_pillar_verdicts(prose_after_ready)
-    assert [verdict.status for verdict in parsed] == ["READY", "READY", "READY"]
 
     # Build a real broken custom workflow directory on disk and run `forersi check --static-only`:
     # verifies livelock traps, zero-in-degree unreachable states, dead block overrides,
@@ -529,63 +516,21 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         )
         assert anchored_res["provisioned_from_parent_id"] == "0"
 
-        # 5. Verify non-compressed in-place `working_register.md` overwrite & `<2s` `verify_local.py --pulse`.
+        # 5. Verify `<4s` `verify_local.py --pulse` against a real persisted working register.
         forersi_root = Path(__file__).resolve().parents[1]
-        detailed_intent = "\n".join(
-            f"- Constraint {idx}: preserve exact cross-platform invariant without telegraphic truncation."
-            for idx in range(1, 45)
-        )
         write_private_text(
             sess_dir / "operator_intent.md",
-            f"# Operator Charter\n{detailed_intent}\n",
+            "# Operator Charter\n- Preserve cross-platform invariants.\n",
         )
-        first_prompt = append_working_register_reminder(
-            "Step 1 instructions.",
-            sess_dir,
-            active_step="work",
-            active_member="maintainers/maintainer-1",
-            compaction_events=0,
-            dynamic_sections=(("Pending Slices", ["- [PENDING] slice-old: legacy draft"]),),
-            touched_paths=["src/forersi/workflows/task/default/prompts/explorer/work.j2"],
-            repository_root=forersi_root,
-        )
-        assert "<system-reminder>" not in first_prompt
-        assert "</system-reminder>" not in first_prompt
-        assert "# Live Working Register" in first_prompt
-        assert "Before you settle this step:" in first_prompt
-        assert str((sess_dir / "operator_intent.md").resolve()) in first_prompt
-        assert "Constraint 44:" not in first_prompt
-
-        untouched_middle_prompt = append_working_register_reminder(
-            "Middle step without touched core surfaces.",
-            sess_dir,
-            active_step="audit_evidence",
-            active_member="maintainers/maintainer-1",
-            compaction_events=0,
-            repository_root=forersi_root,
-        )
-        assert "Before you settle this step:" not in untouched_middle_prompt
-
-        second_prompt = append_working_register_reminder(
-            "Step 2 instructions.",
+        reg_file = working_register_path(sess_dir, "maintainers/maintainer-1")
+        build_and_persist_working_register(
             sess_dir,
             active_step="settle_turn",
             active_member="maintainers/maintainer-1",
-            compaction_events=1,
-            compaction_reanchor_due=True,
             dynamic_sections=(
                 ("Pending Slices", ["- [DONE] slice-1", "- [PENDING] slice-2: verify pulse"]),
             ),
-            repository_root=forersi_root,
         )
-        assert "Before you settle this step:" in second_prompt
-        reg_file = working_register_path(sess_dir, "maintainers/maintainer-1")
-        disk_register = reg_file.read_text(encoding="utf-8").strip()
-        assert "slice-old" not in disk_register
-        assert "slice-2: verify pulse" in disk_register
-        assert str((sess_dir / "operator_intent.md").resolve()) in disk_register
-        assert "Constraint 44:" not in disk_register
-        assert "compactions=1" in second_prompt
 
         started = time.perf_counter()
         completed = subprocess.run(

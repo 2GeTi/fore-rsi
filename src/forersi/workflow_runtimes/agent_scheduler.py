@@ -296,12 +296,7 @@ class AgentScheduler:
             if allow_role_saved_fallback
             else None
         )
-        historical_workgroup_names = tuple(
-            ag_name
-            for wg_name, ag_name in discover_saved_members(workflow.session_directory)
-            if wg_name == workgroup.workgroup_name
-        )
-        harnesses_by_saved_name: dict[str, tuple[CanonicalHarness, ...]] = {}
+        candidate_saved_names: set[str] = set()
         if requested_settings is None:
             candidate_saved_names = {
                 cand
@@ -312,13 +307,30 @@ class AgentScheduler:
                 )
                 if cand and (cand == saved_agent_name or not workgroup.is_member_retired(cand))
             }
+
+        def _scan_saved_member_metadata() -> tuple[
+            tuple[str, ...],
+            dict[str, tuple[CanonicalHarness, ...]],
+        ]:
+            discovered = discover_saved_members(workflow.session_directory)
+            hist_names = tuple(
+                ag_name
+                for wg_name, ag_name in discovered
+                if wg_name == workgroup.workgroup_name
+            )
+            harness_map: dict[str, tuple[CanonicalHarness, ...]] = {}
             for cand_name in candidate_saved_names:
-                harnesses_by_saved_name[cand_name] = find_saved_member_harnesses(
+                harness_map[cand_name] = find_saved_member_harnesses(
                     workflow.session_directory,
                     workgroup.workgroup_name,
                     cand_name,
                     include_seat_lineage=True,
                 )
+            return hist_names, harness_map
+
+        historical_workgroup_names, harnesses_by_saved_name = await asyncio.to_thread(
+            _scan_saved_member_metadata
+        )
         resolved_saved_name = self._resolve_request_saved_name(
             role=agent_class,
             workgroup=workgroup,

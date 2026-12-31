@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import median
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from forersi.agent_runtimes.usage.saved_transcript import (
     count_member_tool_breakdown,
@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "READ_TOOL_TOKENS",
+    "CacheSubdirs",
     "MemberSnapshot",
     "NodeSnapshot",
     "SessionMonitor",
@@ -730,9 +731,12 @@ class SessionMonitor:
         wake_after_events: int = 1,
         interrupt_event: asyncio.Event | None = None,
         on_poll: Callable[[], None] | None = None,
-        **_unused: object,
     ) -> tuple[SessionSnapshot | None, list[str]]:
         """Sleep at 0 tokens until settled progress, terminal exit, interrupt, or timeout."""
+        if timeout_seconds is None and interrupt_event is None:
+            raise ValueError(
+                "wait_for_wakeup requires either `timeout_seconds` or `interrupt_event` to bound waiting."
+            )
         targets = [r.strip() for r in (session_ref, *extra_session_refs) if r and r.strip()]
         baselines: dict[str, SessionSnapshot] = {}
         primary: SessionSnapshot | None = None
@@ -743,7 +747,9 @@ class SessionMonitor:
                     primary = snap
                 baselines[ref] = snap
 
-        deadline = monotonic() + float(timeout_seconds) if timeout_seconds is not None else None
+        deadline = (
+            monotonic() + max(0.0, float(timeout_seconds)) if timeout_seconds is not None else None
+        )
         event_target = max(1, int(wake_after_events))
         while True:
             if interrupt_event is not None and interrupt_event.is_set():
@@ -858,13 +864,26 @@ def filter_non_report_primary_paths(paths: Sequence[str]) -> list[str]:
     return primary
 
 
-def resolve_cache_subdirs(session_directory: Path) -> tuple[Path, Path]:
-    """Resolve `(repos_dir, literature_dir)` under the session's shared cache root."""
+class CacheSubdirs(NamedTuple):
+    """Resolved shared cache subdirectories (`repos_dir`, `literature_dir`) for a session."""
+
+    repos_dir: Path
+    literature_dir: Path
+
+
+def resolve_cache_subdirs(session_directory: Path) -> CacheSubdirs:
+    """Resolve `CacheSubdirs(repos_dir, literature_dir)` under the session's shared cache root."""
     for base in (session_directory / "cache", session_directory.parent / "cache"):
         if base.is_dir():
-            return (base / "repos").resolve(), (base / "literature").resolve()
+            return CacheSubdirs(
+                repos_dir=(base / "repos").resolve(),
+                literature_dir=(base / "literature").resolve(),
+            )
     default_base = (session_directory / "cache").resolve()
-    return default_base / "repos", default_base / "literature"
+    return CacheSubdirs(
+        repos_dir=default_base / "repos",
+        literature_dir=default_base / "literature",
+    )
 
 
 def summarize_full_evaluation_durations(

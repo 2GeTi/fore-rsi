@@ -79,15 +79,6 @@ __all__ = [
 ]
 
 
-def _reject_code_fence(value: str, *, field_label: str) -> str:
-    cleaned = value.strip()
-    if FENCED_CODE_BLOCK_RE.search(cleaned):
-        raise ValueError(
-            f"`{field_label}` must state causal principles or objective facts without fenced code patches."
-        )
-    return cleaned
-
-
 class VerifiedFact(BaseModel):
     """One verified primary code-map entry, interface signature, or environment fact."""
 
@@ -408,7 +399,7 @@ async def retire_agent_onto_successor_seat(
     from forersi.agent_runtimes.account_profiles import release_member_session_oauth_lease
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import (
-        _collect_agent_active_workspace_paths,
+        collect_agent_active_workspace_paths,
         persist_rotation_seat_heritage,
     )
 
@@ -418,7 +409,7 @@ async def retire_agent_onto_successor_seat(
     prior_full = agent.get_full_name()
     logical_seat_full = agent.logical_seat_full_name
     active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
-    active_workspaces = tuple(str(p) for p in _collect_agent_active_workspace_paths(agent))
+    active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
     worker_dir = (
         str(agent.seat_eval_worker_directory()) if agent.role_name == "Experimenter" else None
     )
@@ -1125,3 +1116,12 @@ def _format_focus_headline(agent: BaseAgent, headline: str) -> str:
     if nodes := tuple(nid for nid in agent.active_usage_node_ids() if nid):
         bits.append("active node(s) " + ", ".join(f"#{nid}" for nid in nodes[:4]))
     return f"{headline.strip()}\nCurrent focus: {'; '.join(bits)}." if bits else headline.strip()
+
+
+def _reject_code_fence(value: str, *, field_label: str) -> str:
+    cleaned = value.strip()
+    if FENCED_CODE_BLOCK_RE.search(cleaned):
+        raise ValueError(
+            f"`{field_label}` must state causal principles or objective facts without fenced code patches."
+        )
+    return cleaned
