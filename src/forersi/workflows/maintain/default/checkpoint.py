@@ -36,4 +36,3 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     allow_remote_pr_actions: bool = False
     current_stage: str = "work"
     candidate_base_revisions: dict[str, str] = Field(default_factory=dict)
-    published_report_names: list[str] = Field(default_factory=list)

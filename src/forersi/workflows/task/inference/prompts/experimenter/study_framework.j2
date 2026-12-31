@@ -3,6 +3,8 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "task-default/experimenter/study_framework.j2" %}
-{% block environment_audit_steps %}1. Inspect every available accelerator host and device (`nvidia-smi`, `rocm-smi`, `mx-smi`, or `npu-smi info`: SKU, interconnect/NUMA, `MemAvailable`, `/dev/shm`, toolchains, and cached weights).
-2. Point compiler, JIT, and weight caches (`TILELANG_CACHE_DIR`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE`, `TORCH_EXTENSIONS_DIR`, `SGLANG_JIT_CACHE_DIR`, `CCACHE_DIR`, `HF_HOME`) at `{{ inference_cache_dir }}` (isolated by hostname on shared filesystems).
-3. Prepare a lean evaluation script and optional `cleanup.sh` inside `{{ eval_worker_dir }}` (reusing mounted skills from `{{ session_skills_directory | default(inference_kb_dir) }}` where helpful) so `#0` can run right away, then call `complete_environment_study`.{% endblock %}
+{% block environment_audit_steps %}{{ super() }}
+
+Inference hardware and cache setup:
+- Inspect every available accelerator host and device (`nvidia-smi`, `rocm-smi`, `mx-smi`, or `npu-smi info`: SKU, interconnect/NUMA, `MemAvailable`, `/dev/shm`, toolchains, and cached weights).
+- Point compiler, JIT, and weight caches (`TILELANG_CACHE_DIR`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE`, `TORCH_EXTENSIONS_DIR`, `SGLANG_JIT_CACHE_DIR`, `CCACHE_DIR`, `HF_HOME`) at `{{ inference_cache_dir }}` (isolated by hostname on shared filesystems) and reuse mounted skills from `{{ session_skills_directory | default(inference_kb_dir) }}` where helpful.{% endblock %}

@@ -186,6 +186,7 @@ class MaintainerAgent(BaseAgent):
     """Infrastructure-layer maintainer editing isolated Git worktrees with Pass-0 net subtraction."""
 
     role_name = "Maintainer"
+    enables_knowledge_search = True
     step_models = (MaintenanceTurnDecision,)
 
     def __init__(
@@ -198,7 +199,6 @@ class MaintainerAgent(BaseAgent):
     ) -> None:
         self.workflow = workflow
         self.reports = WatchdogReports(workflow.session_directory)
-        self.review_number = workflow.checkpoint.review_number
         self.active_candidate_id: str | None = workflow.checkpoint.active_candidate_id
         self.awaiting_blind_check, self.blind_check_candidate_id = False, None
         tools = [
@@ -446,8 +446,6 @@ def commit_maintenance_turn(
         except (OSError, ValueError) as error:
             raise ToolError(str(error)) from error
         pub_report = str(pub)
-        if pub.name not in wf.checkpoint.published_report_names:
-            wf.checkpoint.published_report_names.append(pub.name)
     return decision.model_copy(
         update={
             "candidate_id": cid,

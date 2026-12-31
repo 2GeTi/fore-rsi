@@ -44,6 +44,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.exploration_pool.record_markdown import (
+    resolve_item_knowledge_refs,
+)
 from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
@@ -322,18 +325,17 @@ def _resolve_renamed_exploration_path(candidate: Path) -> Path | None:
         prefix = f"{item_id}-"
         with suppress(OSError):
             for entry in sorted(explorations_dir.iterdir(), key=lambda p: p.name):
-                if (
-                    entry.is_symlink()
-                    or not entry.is_dir()
-                    or not entry.name.startswith(prefix)
-                ):
+                if entry.is_symlink() or not entry.is_dir() or not entry.name.startswith(prefix):
                     continue
                 resolved_entry = entry.resolve()
                 relocated = (
                     resolved_entry.joinpath(*subpath_parts) if subpath_parts else resolved_entry
                 )
                 resolved_relocated = relocated.resolve()
-                if resolved_relocated.is_relative_to(resolved_entry) and resolved_relocated.exists():
+                if (
+                    resolved_relocated.is_relative_to(resolved_entry)
+                    and resolved_relocated.exists()
+                ):
                     return resolved_relocated
     return None
 
@@ -418,15 +420,29 @@ def collect_primary_node_coordinates(
             p = item_dir / rel
             if p.exists():
                 coords.append(f"{label} `{p.resolve()}`")
-        if coords:
+        disproved_cards = [
+            card_path
+            for card_path, is_disproved in resolve_item_knowledge_refs(item)
+            if is_disproved
+        ]
+        if coords or disproved_cards:
             verdict_clause = ""
             if item.checker_conclusion and item.checker_conclusion.strip():
                 conc = " ".join(item.checker_conclusion.split())
                 if len(conc) > 280:
                     conc = conc[:277].rstrip() + "..."
                 verdict_clause = f"; verified Checker conclusion: {conc}"
+            disproof_clause = (
+                "; DISPROVED KNOWLEDGE CARD(S) TO REPAIR IN PLACE: "
+                + ", ".join(f"`{path}`" for path in disproved_cards)
+                if disproved_cards
+                else ""
+            )
             primary_lines.append(
-                f"- `#{eid}` `{item.name}` ({item.status}): " + ", ".join(coords) + verdict_clause
+                f"- `#{eid}` `{item.name}` ({item.status}): "
+                + (", ".join(coords) if coords else "recorded node")
+                + verdict_clause
+                + disproof_clause
             )
         rec_path = item_dir / item.exploration_record_path
         if rec_path.is_file():
@@ -788,9 +804,18 @@ class KnowledgeAgent(BaseAgent):
             all_dirty_rels,
         )
 
+        is_workflow_embedded_public = (
+            target_dir.name == KNOWLEDGE_DIR_NAME
+            and (target_dir.parent / "workflow.py").is_file()
+            and "outputs" not in target_dir.parts
+            and "local" not in target_dir.parts
+        )
         visibility: Literal["auto", "public", "private", "session"] = (
             "public"
-            if locate_public_knowledge_anchor(target_dir) is not None
+            if (
+                locate_public_knowledge_anchor(target_dir) is not None
+                or is_workflow_embedded_public
+            )
             else (
                 "session"
                 if self.workflow.attached_parent is not None
@@ -1140,12 +1165,6 @@ class KnowledgeWorkflowBase[
         """Return `<sidecar>/runtime/workflow/draft` holding `knowledge-1`'s private editing workspace."""
         return (self.workflow_runtime_directory / DRAFT_DIR_NAME).resolve()
 
-    def clear_draft_workspace(self) -> None:
-        """Remove `runtime/workflow/draft/` cleanly after a successful atomic publish."""
-        draft_root = self.draft_root_directory()
-        if draft_root.exists():
-            remove_directory_tree(draft_root, ignore_errors=True)
-
     def mark_draft_published_sync(
         self,
         target_dir: Path,
@@ -1374,8 +1393,7 @@ class KnowledgeWorkflowBase[
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
-            hook = getattr(parent, "active_prompt_context", None)
-            raw = hook() if callable(hook) else parent.extra_prompt_context()
+            raw = parent.extra_prompt_context()
             if isinstance(raw, Mapping):
                 inherited.update(raw)
         local_session = self.session_directory.expanduser().resolve()

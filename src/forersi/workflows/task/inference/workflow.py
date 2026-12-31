@@ -31,7 +31,7 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     Specialization architecture:
         Coordinator            --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
                                    targets into versioned `TaskSubmission`s and `operator_intent.md`
-        Explorers              --> 5-step nonlinear StateGraph (`STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`
+        Explorers              --> 6-step nonlinear StateGraph (`STUDY <-> REFLECT <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`
                                    and unique `WORK -> BLIND_CHECK` exit) scaling `1 -> K -> 1` across orthogonal
                                    kernel/runtime tracks (with read-only `--reference` session directories)
         Experimenter           --> inspect live chip SKU, interconnect (`topo`), NUMA, & caches in parallel
@@ -47,6 +47,12 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
 
     workflow_name = "task-inference"
     skills: ClassVar[tuple[str | Path, ...]] = ("inference",)
+    default_high_reasoning_roles: ClassVar[tuple[str, ...]] = (
+        "Explorer",
+        "Experimenter",
+        "Checker",
+        "Watchdog",
+    )
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, DEFAULT_PROMPTS_DIR)
     knowledge: ClassVar[tuple[str | Path, ...]] = ("general", "inference")
     knowledge_dirs: ClassVar[tuple[Path, ...]] = (

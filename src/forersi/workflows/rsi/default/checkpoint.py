@@ -53,7 +53,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     managed_inner_sessions: list[str] = Field(default_factory=list)
     candidate_inner_sessions: dict[str, list[str]] = Field(default_factory=dict)
     observing_candidate_id: str | None = None
-    next_check_after_seconds: int = 1800
+    next_check_after_seconds: int | None = None
     wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS
     last_review_elapsed_seconds: float | None = None
     sleep_started_elapsed_seconds: float | None = None

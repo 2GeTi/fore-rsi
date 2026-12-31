@@ -101,7 +101,7 @@ from forersi.workflow_runtimes.monitoring.member_snapshot import (
     resolve_effective_member_state,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind, WorkflowState
+from forersi.workflow_runtimes.types import RoleActivityKind, WorkflowState
 from forersi.workflow_runtimes.workspaces.provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
@@ -1383,52 +1383,16 @@ class BaseWorkflow(ABC):
     @classmethod
     async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when the user terminates it from the UI."""
-        from forersi.workflow_runtimes.exploration_pool import (
-            ACTIVE_EXPLORATION_STATUSES,
-            ExplorationPool,
-        )
-        from forersi.workflow_runtimes.exploration_pool.task import Task
-        from forersi.workflow_runtimes.knowledge.store import (
-            KnowledgeStore,
-            discover_persisted_session_knowledge_roots,
-        )
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-        from forersi.workflow_runtimes.workspaces.reclamation import (
-            reclaim_retired_workspaces,
-        )
 
-        task = Task(session_directory, auto_start_clock=False)
-        if task.current_task is None:
-            return
-        stop = task.record_operator_stop(reason.strip())
-        pool = ExplorationPool(
-            session_directory,
-            elapsed_clock=lambda: task.elapsed_seconds,
-        )
-        pool.clear_open_active_work_spans()
-        worker_stop_reason = redact_worker_budget_figures(stop.reason)
-        for item in pool.list():
-            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                baseline_ok = not item.experiment_spec or any(
-                    m.status == "valid" for m in item.measurements
-                )
-                status = (
-                    "mature" if item.exploration_id == BASELINE_ID and baseline_ok else "retired"
-                )
-                pool.update(
-                    item.exploration_id, status=status, branch_stop_reason=worker_stop_reason
-                )
+        stop_reason = reason.strip()
         await cls.cleanup_stopped_session_resources(
             session_directory,
-            reason=f"Workflow finalized (operator): {stop.reason}",
+            reason=f"Workflow finalized (operator): {stop_reason}",
             retire=True,
         )
 
-        def _finalize_on_disk() -> None:
-            reclaim_retired_workspaces(
-                pool,
-                session_directory / WorkflowConfig.WORKSPACES_DIR_NAME,
-            )
+        def _update_record_on_disk() -> None:
             record_path = (
                 WorkflowRunner.runtime_directory(session_directory)
                 / WorkflowConfig.SESSION_RECORD_NAME
@@ -1437,21 +1401,12 @@ class BaseWorkflow(ABC):
                 record = read_json_object(record_path)
                 if record is not None:
                     record["state"] = WorkflowState.STOPPED.value
-                    record["stop_reason"] = stop.reason
+                    record["stop_reason"] = stop_reason
                     write_private_text(record_path, json.dumps(record, indent=2) + "\n")
             except OSError as error:
                 logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
-            persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
-            package_roots = persisted_roots or tuple(getattr(cls, "knowledge_dirs", ()))
-            assert task.current_task is not None
-            cls.render_session_report(
-                pool,
-                task.current_task.task_submission.goal,
-                outcome=stop.reason,
-                knowledge_store=KnowledgeStore(session_directory, package_roots=package_roots),
-            )
 
-        await asyncio.to_thread(_finalize_on_disk)
+        await asyncio.to_thread(_update_record_on_disk)
 
     def collect_usage(
         self,
@@ -2137,7 +2092,8 @@ class BaseWorkflow(ABC):
             if target is not None and target.strip() and target.strip().lower() != "global":
                 raise ValueError("Omit `target` (or pass 'global') when scope='global'.")
             resolved_audience = "global"
-            channel_path = root_wf.shared_docs.append_message(
+            channel_path = await asyncio.to_thread(
+                root_wf.shared_docs.append_message,
                 sender=sender_id,
                 scope="global",
                 audience="global",
@@ -2207,7 +2163,8 @@ class BaseWorkflow(ABC):
                     "Use scope='global' to log a session-wide note rather than targeting the Coordinator workgroup."
                 )
             resolved_audience = matched_group.workgroup_name
-            channel_path = root_wf.shared_docs.append_message(
+            channel_path = await asyncio.to_thread(
+                root_wf.shared_docs.append_message,
                 sender=sender_id,
                 scope="workgroup",
                 audience=resolved_audience,
@@ -2301,7 +2258,8 @@ class BaseWorkflow(ABC):
             effective_urgent = bool(urgent) and is_orchestration_or_oversight(sender)
             resolved_audience = target_agent.get_full_name()
             logical_audience = target_agent.logical_seat_full_name
-            channel_path = root_wf.shared_docs.append_message(
+            channel_path = await asyncio.to_thread(
+                root_wf.shared_docs.append_message,
                 sender=sender_id,
                 scope="member",
                 audience=logical_audience,
@@ -2362,7 +2320,8 @@ class BaseWorkflow(ABC):
                 saved_workgroup.workgroup_name,
                 saved_name,
             )
-            channel_path = root_wf.shared_docs.append_message(
+            channel_path = await asyncio.to_thread(
+                root_wf.shared_docs.append_message,
                 sender=sender_id,
                 scope="member",
                 audience=logical_saved_audience,
@@ -2377,7 +2336,7 @@ class BaseWorkflow(ABC):
             if saved_coord_key is not None:
                 saved_notice["coalesce_key"] = saved_coord_key
             saved_workgroup.stash_saved_inbox(saved_name, [saved_notice])
-            saved_wf.save_checkpoint()
+            await asyncio.to_thread(saved_wf.save_checkpoint)
             delivered_to.append(resolved_audience)
             if is_saved_coordinator:
                 emit_resident_coordinator_escalation(
@@ -2395,6 +2354,39 @@ class BaseWorkflow(ABC):
                 "delivered_to": delivered_to,
                 "channel_path": str(channel_path),
             }
+
+        # Buffer direct messages addressed to `knowledge/knowledge-1` even before `#0` settles and
+        # `sidecar-knowledge-live` finishes mounting into `active_subworkflows`.
+        norm_member = raw_member.strip().lower()
+        if norm_member in ("knowledge/knowledge-1", "knowledge-1", "knowledge"):
+            kb_sidecar = getattr(root_wf, "knowledge_live_sidecar", None)
+            enqueue_fn = getattr(kb_sidecar, "enqueue_watchdog_note", None)
+            is_enabled_fn = getattr(kb_sidecar, "is_enabled", None)
+            kb_enabled = (
+                bool(is_enabled_fn())
+                if callable(is_enabled_fn)
+                else not getattr(kb_sidecar, "closing", False)
+            )
+            if callable(enqueue_fn) and kb_enabled:
+                resolved_audience = "knowledge/knowledge-1"
+                effective_urgent_kb = bool(urgent) and is_orchestration_or_oversight(sender)
+                channel_path = await asyncio.to_thread(
+                    root_wf.shared_docs.append_message,
+                    sender=sender_id,
+                    scope="member",
+                    audience=resolved_audience,
+                    message=clean_msg,
+                )
+                enqueued = enqueue_fn(clean_msg, urgent=effective_urgent_kb, sender=sender_id)
+                if inspect.isawaitable(enqueued):
+                    await enqueued
+                delivered_to.append(resolved_audience)
+                return {
+                    "scope": scope,
+                    "audience": resolved_audience,
+                    "delivered_to": delivered_to,
+                    "channel_path": str(channel_path),
+                }
 
         known_members = [
             m["member"]

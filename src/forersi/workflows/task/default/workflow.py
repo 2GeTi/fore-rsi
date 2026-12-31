@@ -23,6 +23,7 @@ import sqlite3
 import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
@@ -56,7 +57,6 @@ from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
 from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.evaluation.metrics import evaluate_landmark_gaps
 from forersi.workflow_runtimes.evaluation.report import (
-    ExperimentReport,
     private_eval_directory_for_session,
 )
 from forersi.workflow_runtimes.exploration_pool import (
@@ -188,19 +188,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.private_eval_directory = private_eval_directory_for_session(self.session_directory)
         self.checkpoint = TaskDefaultWorkflowCheckpoint()
         self.coordinator: CoordinatorAgent | None = None
-
-        self.base_prompts_dirs = tuple(
-            dict.fromkeys(
-                Path(p).resolve()
-                for cls in type(self).__mro__
-                if issubclass(cls, TaskDefaultWorkflow)
-                and cls.__module__.startswith("forersi.workflows.")
-                for p in getattr(cls, "prompts_dirs", ())
-            )
-        ) or (PROMPTS_DIR.resolve(),)
-        self.base_knowledge_roots = self.effective_knowledge_roots() or tuple(
-            Path(p).resolve() for p in self.knowledge_dirs
-        )
 
         self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
 
@@ -714,14 +701,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 explorer_slots=self.authorized_explorer_slots(),
             )
             if dyn_kb != policy.knowledge_curation_interval:
-                return ExplorationCadencePolicy(
-                    max_inflight_syntheses=policy.max_inflight_syntheses,
-                    min_non_merge_nodes_between_syntheses=policy.min_non_merge_nodes_between_syntheses,
-                    impasse_restudy_streak=policy.impasse_restudy_streak,
-                    knowledge_curation_interval=dyn_kb,
-                    watchdog_reflection_interval=policy.watchdog_reflection_interval,
-                    has_overrides=policy.has_overrides,
-                )
+                return replace(policy, knowledge_curation_interval=dyn_kb)
         return policy
 
     def sync_exploration_policy_from_revision(
@@ -2145,13 +2125,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "updated_role_quotas": updated_quotas,
         }
 
-    def on_session_knowledge_refreshed(self) -> None:
-        """Sync `base_knowledge_roots` and refresh `report.md`."""
-        self.base_knowledge_roots = self.effective_knowledge_roots() or tuple(
-            Path(p).resolve() for p in self.knowledge_dirs
-        )
-        super().on_session_knowledge_refreshed()
-
     # ------------------------------------------------------------------
     # Public Custom Workflow SDK hooks (`docs/workflows.md`)
     # ------------------------------------------------------------------
@@ -2247,30 +2220,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             raise WorkflowValidationError(
                 "Pass concrete evaluation flags/invariants in `experiment_spec` or declare `target_metrics` before queuing an experiment."
             )
-
-    def validate_experiment_report(
-        self,
-        item: ExplorationItem,
-        report: ExperimentReport,
-    ) -> None:
-        """Validate physical evidence and workspace presence on `ExperimentReport` before persisting."""
-        if not (report.summary or "").strip() and not report.text.strip():
-            raise WorkflowValidationError(
-                "Provide a non-empty summary when submitting an evaluation report."
-            )
-        valid_rows = [m for m in report.measurements if m.status == "valid"]
-        if valid_rows:
-            if any(m.value is None or not m.evidence.strip() for m in valid_rows):
-                raise WorkflowValidationError(
-                    "Every `'valid'` measurement row requires a finite numeric `value` and a non-empty `evidence` citation."
-                )
-            if (
-                item.code_workspace_path
-                and not Path(item.code_workspace_path).expanduser().is_dir()
-            ):
-                raise WorkflowValidationError(
-                    f"Candidate workspace `{item.code_workspace_path}` is missing on disk for `'valid'` report submission."
-                )
 
     def validate_conclusion_submission(
         self,
@@ -2413,19 +2362,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "session_knowledge_directory": (
                 self.session_knowledge_root.resolve() if self.session_knowledge else None
             ),
-            "pace_telemetry": self.pace_telemetry(),
             "has_experimenter": self.has_team_experimenter(),
             "exploration_policy": policy,
             "max_inflight_syntheses": policy.max_inflight_syntheses,
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
+            "max_concurrent_direction_selections": policy.max_concurrent_direction_selections,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
             "watchdog_reflection_interval": policy.watchdog_reflection_interval,
         }
-
-    def active_prompt_context(self, exploration_id: str | None = None) -> dict[str, object]:
-        """Return active workflow Jinja2 variables for `exploration_id`."""
-        _ = exploration_id
-        return dict(self.extra_prompt_context())
 
     def render_role_prompt(
         self,
@@ -2435,8 +2379,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         exploration_id: str | None = None,
     ) -> str:
         """Render `template` across `self.prompts_dirs` with merged workflow context."""
+        _ = exploration_id
         merged: dict[str, object] = {
-            **self.active_prompt_context(exploration_id),
+            **self.extra_prompt_context(),
             **(context or {}),
         }
         self._apply_coordinator_prompt_defaults(template, merged)

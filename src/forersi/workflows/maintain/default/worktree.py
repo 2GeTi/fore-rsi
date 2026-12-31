@@ -102,20 +102,14 @@ def require_maintenance_candidate_item(
 def discover_upstream_issues_paths(
     workflow: ForersiMaintainWorkflow, repository_root: Path | None = None
 ) -> list[Path]:
-    """Locate `upstream_issues.md` (and legacy `upstream_graduation.md`) across session, refs, and repo."""
+    """Locate `upstream_issues.md` across the active session, references, and repository root."""
     candidates = [
         resolve_session_brief_path(workflow.session_directory, UPSTREAM_ISSUES_FILENAME),
-        resolve_session_brief_path(workflow.session_directory, "upstream_graduation.md"),
     ]
     if repository_root is not None:
         candidates.append(repository_root / UPSTREAM_ISSUES_FILENAME)
     for ref in workflow.reference_sessions:
-        candidates.extend(
-            (
-                resolve_session_brief_path(ref.directory, UPSTREAM_ISSUES_FILENAME),
-                resolve_session_brief_path(ref.directory, "upstream_graduation.md"),
-            )
-        )
+        candidates.append(resolve_session_brief_path(ref.directory, UPSTREAM_ISSUES_FILENAME))
     found: list[Path] = []
     for cand in candidates:
         if (resolved := cand.expanduser().resolve()).is_file() and resolved not in found:
@@ -249,8 +243,18 @@ def reset_maintenance_worktree_to_base(
         provision_workspace_checkout(rp, resolved_wt, overwrite_non_empty=True)
         return
     if (resolved_wt / ".git").exists():
-        _run_git(resolved_wt, ["reset", "--hard", (git_base or "").strip() or "HEAD"])
-        _run_git(resolved_wt, ["clean", "-fdx"])
+        reset_proc = _run_git(resolved_wt, ["reset", "--hard", (git_base or "").strip() or "HEAD"])
+        if reset_proc.returncode != 0:
+            raise RuntimeError(
+                f"`git reset --hard` failed in `{resolved_wt}`: "
+                f"{(reset_proc.stderr or reset_proc.stdout).strip()}"
+            )
+        clean_proc = _run_git(resolved_wt, ["clean", "-fdx"])
+        if clean_proc.returncode != 0:
+            raise RuntimeError(
+                f"`git clean -fdx` failed in `{resolved_wt}`: "
+                f"{(clean_proc.stderr or clean_proc.stdout).strip()}"
+            )
 
 
 async def archive_and_retire_candidate(

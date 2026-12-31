@@ -19,6 +19,7 @@ Supervision turn for task revision {{ revision }} (`{{ task_file }}`; woke on {{
 Feedback:
 {{ feedback }}
 {% endif %}
+{% include "principles/periodic_principles_refresh.j2" -%}
 Workflow versions in pool:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, dir `{{ item.code_workspace_path }}`)
 {% else %}- None registered yet (seed `#0` v0 or cold-start `v1/` first).

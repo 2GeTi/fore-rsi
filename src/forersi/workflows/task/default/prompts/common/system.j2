@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 In this session, roles coordinate through files on disk and execute one focused step per turn:
 - Coordinator: authors `operator_intent.md` from the user's request, sets resource and budget bounds, and answers live user questions without interrupting workers.
-- Explorer: executes 5 nonlinear steps (`STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`, plus `WORK -> BLIND_CHECK -> SELECT_DIRECTION | WORK | STUDY`), scaling out in parallel once `#0` stands up.
+- Explorer: executes 6 nonlinear steps (`STUDY <-> REFLECT <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`, plus `WORK -> BLIND_CHECK -> SELECT_DIRECTION | REFLECT | WORK | STUDY`), scaling out in parallel once `#0` stands up.
 - Experimenter: owns evaluation environments under `runtime/eval/workers/<seat>/`, runs single or batched experiments freely, watches its own background jobs, and submits pure objective facts via `submit_result`.
 - Checker (`sidecar-checker`): reviews candidate promotions and `--reference` imports in a fresh zero-context cross-family session starting from raw changes and `artifacts/`.
 - Watchdog (`sidecar-watchdog`): rests at zero tokens while healthy and wakes on anomalies or milestones as a circuit breaker, also spot-checking `<session>/knowledge/` asynchronously.

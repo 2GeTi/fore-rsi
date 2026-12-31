@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from loguru import logger
+from pydantic import ValidationError
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -26,6 +28,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import resolve_effective_time_budget
 from forersi.workflow_runtimes.handoffs.briefing import DeadEndAutopsy, Turn1Briefing, VerifiedFact
 from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
 from forersi.workflow_runtimes.handoffs.register import (
@@ -41,6 +44,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
+from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     SessionSnapshot,
     capture_session_snapshot,
@@ -99,6 +103,34 @@ def _is_baseline_settled_lightweight(target_dir: Path) -> bool:
     return False
 
 
+def _default_patrol_interval_seconds(
+    workflow: SidecarWatchdogWorkflow,
+    target_dir: Path,
+) -> int:
+    """Derive continuous proportional patrol interval from the target session's time budget and cycle."""
+    parent = workflow.attached_parent
+    time_budget: float | None = None
+    elapsed_seconds = 0.0
+    is_rsi_outer = False
+    if parent is not None:
+        is_rsi_outer = getattr(parent, "workflow_name", "") == "rsi-default"
+        if (parent_rev := parent.task.current_task) is not None:
+            time_budget = parent_rev.task_submission.constraints.time_budget
+        elapsed_seconds = float(parent.task.elapsed_seconds)
+    if time_budget is None:
+        time_budget = resolve_effective_time_budget(target_dir)
+    pacing = compute_proportional_pacing(
+        time_budget_seconds=time_budget,
+        elapsed_seconds=elapsed_seconds,
+        is_coupled_rsi=is_rsi_outer,
+        configured_watchdog_default=DEFAULT_PATROL_INTERVAL_SECONDS,
+    )
+    return max(
+        MIN_PATROL_INTERVAL_SECONDS,
+        min(MAX_PATROL_INTERVAL_SECONDS, int(pacing.watchdog_fallback_seconds)),
+    )
+
+
 async def _wait_for_watchdog_patrol(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
@@ -112,9 +144,10 @@ async def _wait_for_watchdog_patrol(
     parent = workflow.attached_parent
     ckpt = workflow.checkpoint
     expects_baseline = bool(getattr(parent, "owns_exploration_pool", True)) if parent else True
+    default_patrol = await asyncio.to_thread(_default_patrol_interval_seconds, workflow, target_dir)
     if ckpt.next_check_at_epoch is None:
         ckpt.next_check_at_epoch = time.time() + float(
-            ckpt.next_check_after_seconds or DEFAULT_PATROL_INTERVAL_SECONDS
+            ckpt.next_check_after_seconds or default_patrol
         )
 
     while (
@@ -170,7 +203,7 @@ async def _wait_for_watchdog_patrol(
         now = time.time()
         due_at = ckpt.next_check_at_epoch
         if due_at is None:
-            due_at = now + float(ckpt.next_check_after_seconds or DEFAULT_PATROL_INTERVAL_SECONDS)
+            due_at = now + float(ckpt.next_check_after_seconds or default_patrol)
             ckpt.next_check_at_epoch = due_at
         remaining = due_at - now
         if remaining <= 0.0:
@@ -483,11 +516,16 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
 
             now_wall = time.time()
+            proportional_default = await asyncio.to_thread(
+                _default_patrol_interval_seconds,
+                workflow,
+                target_dir,
+            )
             base_interval = max(
                 MIN_PATROL_INTERVAL_SECONDS,
                 min(
                     MAX_PATROL_INTERVAL_SECONDS,
-                    decision.next_check_after_seconds or DEFAULT_PATROL_INTERVAL_SECONDS,
+                    decision.next_check_after_seconds or proportional_default,
                 ),
             )
             ckpt = workflow.checkpoint
@@ -552,7 +590,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         except Exception as exc:
             if standalone_one_shot:
                 raise
-            logger.warning(
+            logger.opt(exception=True).warning(
                 "Watchdog check-in #{} fault isolated ({}); cooling down 60s without affecting parent.",
                 rev_num,
                 exc,
@@ -685,26 +723,46 @@ async def _apply_watchdog_decision(
             )
             source_pool = inner_pool_ro if target_layer == "inner" else outer_pool
             backup_key = f"{target_layer}:{nid}" if resolved_inner_dir is not None else nid
-            if source_pool is not None:
-                with suppress(Exception):
-                    item = source_pool.get(nid, viewer="watchdog")
-                    workflow.checkpoint.invalidated_nodes[backup_key] = InvalidatedNodeBackup(
-                        node_id=nid,
-                        layer=target_layer,
-                        review_number=review_number,
-                        timestamp_utc=now_iso,
-                        evidence=entry.evidence,
-                        inspected_paths=list(decision.inspected_paths),
-                        prior_status=item.status,
-                        prior_measurements=[m.model_dump(mode="json") for m in item.measurements],
-                        prior_experiment_results=[
-                            r.model_dump(mode="json") for r in item.experiment_results
-                        ],
-                        prior_experiment_result=item.experiment_result,
-                        prior_analysis_summary=item.analysis_summary,
-                        prior_checker_conclusion=item.checker_conclusion,
-                        prior_verified_workspace_fingerprint=item.verified_workspace_fingerprint,
-                    )
+            if source_pool is None:
+                logger.warning(
+                    "Skipping Watchdog invalidation of {}:{} because its pool is unavailable for reversible backup.",
+                    target_layer,
+                    nid,
+                )
+                report_lines.append(
+                    f"- Skipped invalidating {target_layer}:#{nid} (reversible backup unavailable): {entry.evidence}"
+                )
+                continue
+            try:
+                item = source_pool.get(nid, viewer="watchdog")
+                workflow.checkpoint.invalidated_nodes[backup_key] = InvalidatedNodeBackup(
+                    node_id=nid,
+                    layer=target_layer,
+                    review_number=review_number,
+                    timestamp_utc=now_iso,
+                    evidence=entry.evidence,
+                    inspected_paths=list(decision.inspected_paths),
+                    prior_status=item.status,
+                    prior_measurements=[m.model_dump(mode="json") for m in item.measurements],
+                    prior_experiment_results=[
+                        r.model_dump(mode="json") for r in item.experiment_results
+                    ],
+                    prior_experiment_result=item.experiment_result,
+                    prior_analysis_summary=item.analysis_summary,
+                    prior_checker_conclusion=item.checker_conclusion,
+                    prior_verified_workspace_fingerprint=item.verified_workspace_fingerprint,
+                )
+            except (OSError, sqlite3.Error, ValueError) as backup_err:
+                logger.warning(
+                    "Aborting Watchdog invalidation of {}:{} because reversible backup capture failed: {}",
+                    target_layer,
+                    nid,
+                    backup_err,
+                )
+                report_lines.append(
+                    f"- Aborted invalidating {target_layer}:#{nid} (reversible backup capture failed: {backup_err})"
+                )
+                continue
             if target_layer == "inner":
                 inner_ids.append(nid)
                 inner_reasons.append(f"inner:#{nid}: {entry.evidence}")
@@ -734,7 +792,7 @@ async def _apply_watchdog_decision(
                 )
             elif outer_pool is not None:
                 for nid in outer_ids:
-                    with suppress(Exception):
+                    with suppress(OSError, sqlite3.Error, ValueError):
                         outer_pool.invalidate_measurements(nid, reason_text, retire=True)
             report_lines.append(f"- Invalidated nodes (reversible backup saved): {reason_text}")
         if inner_ids and resolved_inner_dir is not None:
@@ -758,7 +816,7 @@ async def _apply_watchdog_decision(
             else:
                 inner_pool_rw = ExplorationPool(resolved_inner_dir)
                 for nid in inner_ids:
-                    with suppress(Exception):
+                    with suppress(OSError, sqlite3.Error, ValueError):
                         inner_pool_rw.invalidate_measurements(nid, reason_text, retire=True)
             report_lines.append(
                 f"- Invalidated inner nodes (reversible backup saved): {reason_text}"
@@ -1265,8 +1323,10 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
                 )
                 if ok:
                     delivered_count += 1
-            except Exception as exc:
-                logger.warning("Cross-process Watchdog kick for `{}` failed: {}", target, exc)
+            except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+                logger.opt(exception=True).warning(
+                    "Cross-process Watchdog kick for `{}` failed: {}", target, exc
+                )
             continue
 
         if action == "invalidate_nodes":
@@ -1288,8 +1348,10 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
                     reason=reason,
                 )
                 delivered_count += 1
-            except Exception as exc:
-                logger.warning("Cross-process Watchdog invalidation {} failed: {}", node_ids, exc)
+            except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+                logger.opt(exception=True).warning(
+                    "Cross-process Watchdog invalidation {} failed: {}", node_ids, exc
+                )
             continue
 
         if action == "restore_node":
@@ -1304,8 +1366,8 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
                     if callable(save_fn := getattr(parent, "save_checkpoint", None)):
                         save_fn()
                     delivered_count += 1
-            except Exception as exc:
-                logger.warning("Cross-process Watchdog restore failed: {}", exc)
+            except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+                logger.opt(exception=True).warning("Cross-process Watchdog restore failed: {}", exc)
             continue
 
         if action == "direction_concurrency":
@@ -1320,8 +1382,8 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
                 try:
                     cadence_hook(max_concurrent_direction_selections=raw_cap)
                     delivered_count += 1
-                except Exception as exc:
-                    logger.warning(
+                except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+                    logger.opt(exception=True).warning(
                         "Cross-process Watchdog direction_concurrency={} failed: {}",
                         raw_cap,
                         exc,
@@ -1342,8 +1404,10 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
                     reason=reason,
                 )
                 delivered_count += 1
-            except Exception as exc:
-                logger.warning("Cross-process Watchdog role_quotas {} failed: {}", raw_quotas, exc)
+            except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+                logger.opt(exception=True).warning(
+                    "Cross-process Watchdog role_quotas {} failed: {}", raw_quotas, exc
+                )
             continue
 
         target = str(payload.get("target") or "").strip()
@@ -1458,6 +1522,6 @@ def _restore_node_in_pool(pool: object, backup: InvalidatedNodeBackup) -> bool:
                 reason=f"Reversed Watchdog invalidation from check-in #{backup.review_number}.",
             )
         )
-    except Exception as exc:
-        logger.warning("Failed to restore node #{}: {}", backup.node_id, exc)
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        logger.opt(exception=True).warning("Failed to restore node #{}: {}", backup.node_id, exc)
         return False

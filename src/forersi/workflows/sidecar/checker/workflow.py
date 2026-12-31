@@ -355,8 +355,7 @@ class SidecarCheckerWorkflow(
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
-            hook = getattr(parent, "active_prompt_context", None)
-            raw = hook() if callable(hook) else parent.extra_prompt_context()
+            raw = parent.extra_prompt_context()
             if isinstance(raw, Mapping):
                 inherited.update(raw)
         target_root = self.resolve_target_session_dir()
@@ -597,6 +596,14 @@ class SidecarCheckerWorkflow(
                 or self.is_operator_host_stopping()
             )
 
+        def _record_seat_claim(member: CheckerAgent) -> CheckerAgent:
+            self._busy_checkers.add(member)
+            self._checker_last_dispatched_at[member.agent_name] = time.monotonic()
+            self._checker_dispatch_counts[member.agent_name] = (
+                self._checker_dispatch_counts.get(member.agent_name, 0) + 1
+            )
+            return member
+
         while True:
             if _seat_stopping():
                 raise asyncio.CancelledError(
@@ -642,12 +649,7 @@ class SidecarCheckerWorkflow(
                     else (idle[0] if idle else None)
                 )
                 if chosen is not None:
-                    self._busy_checkers.add(chosen)
-                    self._checker_last_dispatched_at[chosen.agent_name] = time.monotonic()
-                    self._checker_dispatch_counts[chosen.agent_name] = (
-                        self._checker_dispatch_counts.get(chosen.agent_name, 0) + 1
-                    )
-                    return chosen
+                    return _record_seat_claim(chosen)
 
                 raw_cap = self.agent_scheduler.max_concurrent_role(CheckerAgent)
                 if raw_cap == "unlimited":
@@ -706,15 +708,7 @@ class SidecarCheckerWorkflow(
                             evict_same_family = idle[0]
                             self._busy_checkers.add(evict_same_family)
                         elif idle:
-                            fallback = idle[0]
-                            self._busy_checkers.add(fallback)
-                            self._checker_last_dispatched_at[fallback.agent_name] = (
-                                time.monotonic()
-                            )
-                            self._checker_dispatch_counts[fallback.agent_name] = (
-                                self._checker_dispatch_counts.get(fallback.agent_name, 0) + 1
-                            )
-                            return fallback
+                            return _record_seat_claim(idle[0])
                         elif not can_spawn:
                             await self._pool_condition.wait()
                             continue
@@ -723,15 +717,7 @@ class SidecarCheckerWorkflow(
                 else:
                     if not can_spawn:
                         if idle:
-                            fallback = idle[0]
-                            self._busy_checkers.add(fallback)
-                            self._checker_last_dispatched_at[fallback.agent_name] = (
-                                time.monotonic()
-                            )
-                            self._checker_dispatch_counts[fallback.agent_name] = (
-                                self._checker_dispatch_counts.get(fallback.agent_name, 0) + 1
-                            )
-                            return fallback
+                            return _record_seat_claim(idle[0])
                         await self._pool_condition.wait()
                         continue
                     self._spawning_checkers += 1
@@ -754,11 +740,7 @@ class SidecarCheckerWorkflow(
             ) -> None:
                 nonlocal unconstructed_claimed
                 holder.append(member)
-                self._busy_checkers.add(member)
-                self._checker_last_dispatched_at[member.agent_name] = time.monotonic()
-                self._checker_dispatch_counts[member.agent_name] = (
-                    self._checker_dispatch_counts.get(member.agent_name, 0) + 1
-                )
+                _record_seat_claim(member)
                 if not unconstructed_claimed:
                     unconstructed_claimed = True
                     self._spawning_checkers = max(0, self._spawning_checkers - 1)
@@ -930,7 +912,6 @@ class SidecarCheckerWorkflow(
         )
         async with self._steering_lock:
             self.checkpoint.steering_revision += 1
-            self.checkpoint.pending_cycle_state.clear()
             self.checkpoint.pending_batch_verdicts.clear()
             if merged_directive and merged_directive not in self.checkpoint.operator_directives:
                 self.checkpoint.operator_directives.append(merged_directive)

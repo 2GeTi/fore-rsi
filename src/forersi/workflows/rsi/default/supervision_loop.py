@@ -27,7 +27,7 @@ from forersi.sessions.manager import (
     stop_workflow_and_terminal,
     unbind_session_storage,
 )
-from forersi.utils.paths import remove_directory_tree
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    SETTLED_EXPLORATION_STATUSES,
     ExplorationPool,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
@@ -49,10 +50,12 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    compute_proportional_pacing,
     ensure_inner_session_attachable,
     is_owned_by_outer_session,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
+    build_checker_header,
     build_monitored_session_context,
     build_status_header,
     resolve_monitored_session_target,
@@ -290,6 +293,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "upstream_issues_path": workflow.upstream_issues_path(),
             "operator_intent_path": operator_intent_file_path(workflow.session_directory),
             "principle_paths": supervisor_principle_file_paths(),
+            "compaction_reanchor_due": supervisor.compaction_reanchor_due,
+            "principle_reanchor_paths": supervisor_principle_file_paths(),
             "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
             "inner_snapshot": inner_snap.to_dict() if inner_snap else None,
             "inner_context": inner_ctx,
@@ -579,7 +584,7 @@ async def _run_blind_checker(
         ).format_headline()
     inner_dir = _resolve_active_inner_dir(workflow)
     inner_header = (
-        await asyncio.to_thread(build_status_header, inner_dir)
+        await asyncio.to_thread(build_checker_header, inner_dir)
         if inner_dir
         else "No active inner task session on disk."
     )
@@ -593,9 +598,24 @@ async def _run_blind_checker(
         if inner_dir
         else {}
     )
+    author_claim_path: Path | None = None
+    cleaned_author_summary = (decision.analysis_summary or "").strip()
+    if cleaned_author_summary:
+        claim_dir = workflow.workflow_runtime_directory / "checker_claims"
+        claim_slug = f"candidate_{cid}" if cid else "finish_signoff"
+        author_claim_path = (claim_dir / f"{claim_slug}.md").resolve()
+        claim_body = (
+            f"# Author Unverified Claims ({claim_slug})\n\n"
+            "Inspect firsthand candidate code, `v0` baseline, and raw inner session evidence "
+            "BEFORE opening this file.\n\n"
+            f"{cleaned_author_summary}\n"
+        )
+        await asyncio.to_thread(write_private_text, author_claim_path, claim_body)
 
     async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
+        checker.clear_pending_inbox()
         await checker.reset_conversation()
+        checker.clear_pending_inbox()
         checker.active_candidate_id = cid or BASELINE_ID
         workflow.publish_agent_states()
         try:
@@ -616,9 +636,8 @@ async def _run_blind_checker(
                     "active_inner_session": workflow.checkpoint.active_inner_session,
                     "output_directory": workflow.session_directory.parent.resolve(),
                     "inner_context": inner_ctx,
-                    "spend_telemetry": workflow.combined_spend_telemetry(),
                     "proposed_measurements": list(decision.measurements),
-                    "author_summary": decision.analysis_summary,
+                    "author_claim_path": author_claim_path,
                     "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
                     "confirmed_stop_condition": decision.confirmed_stop_condition,
                     "tool": WorkflowCheckDecision.tool_name,
@@ -640,9 +659,34 @@ async def _run_blind_checker(
     return await workflow.run_resilient_checker_turn(workspace_id, invoke)
 
 
+def _default_outer_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
+    """Derive continuous proportional outer sleep window from budget horizon and elapsed time."""
+    rev = workflow.task.current_task
+    time_budget = rev.task_submission.constraints.time_budget if rev is not None else None
+    pacing = compute_proportional_pacing(
+        time_budget_seconds=time_budget,
+        elapsed_seconds=workflow.task.elapsed_seconds,
+        is_coupled_rsi=True,
+        configured_watchdog_default=1800,
+    )
+    return float(
+        max(
+            60,
+            round(
+                max(pacing.outer_min_review_gap_seconds, pacing.outer_verification_horizon_seconds)
+            ),
+        )
+    )
+
+
 def compute_remaining_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
     """Compute remaining sleep horizon preserving elapsed active time across pauses (#70)."""
-    configured = float(max(60, int(workflow.checkpoint.next_check_after_seconds or 1800)))
+    raw_configured = workflow.checkpoint.next_check_after_seconds
+    configured = (
+        float(max(60, int(raw_configured)))
+        if raw_configured is not None
+        else _default_outer_sleep_seconds(workflow)
+    )
     if (started := workflow.checkpoint.sleep_started_elapsed_seconds) is None:
         workflow.checkpoint.sleep_started_elapsed_seconds = round(workflow.task.elapsed_seconds, 3)
         workflow.save_checkpoint()
@@ -663,7 +707,7 @@ async def _sleep_until_macro_wakeup(
     await sync_workflow_sidebar_panes(workflow)
 
     inner_dir = _resolve_active_inner_dir(workflow)
-    pre_settled = _settled_non_baseline_count(inner_dir)
+    pre_settled = await asyncio.to_thread(_settled_non_baseline_count, inner_dir)
     wave_target = max(
         workflow.default_outer_wave_events(), workflow.checkpoint.wake_after_inner_events
     )
@@ -685,7 +729,10 @@ async def _sleep_until_macro_wakeup(
                 last_pre_paused_alert,
             )
         inner_dir = _resolve_active_inner_dir(workflow)
-        if _inner_issues_bytes(inner_dir) > workflow.checkpoint.last_reviewed_issues_bytes:
+        if (
+            await asyncio.to_thread(_inner_issues_bytes, inner_dir)
+            > workflow.checkpoint.last_reviewed_issues_bytes
+        ):
             return ["inner_upstream_issues_updated"], None, last_pre_paused_alert
         snap = (
             await workflow.inner_monitor.snapshot_async(workflow.checkpoint.active_inner_session)
@@ -698,7 +745,7 @@ async def _sleep_until_macro_wakeup(
                 hyp
                 and inner_dir
                 and snap.state in (WorkflowState.FAILED.value, WorkflowState.INTERRUPTED.value)
-                and read_task_stop(inner_dir) is None
+                and await asyncio.to_thread(read_task_stop, inner_dir) is None
             ):
                 prev_dir = (
                     Path(hyp.previous_workflow_dir)
@@ -738,12 +785,14 @@ async def _sleep_until_macro_wakeup(
                     WorkflowState.INTERRUPTED.value,
                     WorkflowState.FAILED.value,
                 )
-                and read_task_stop(inner_dir) is None
+                and await asyncio.to_thread(read_task_stop, inner_dir) is None
             ):
                 alert_key = (str(inner_dir), snap.state)
                 if alert_key != last_pre_paused_alert:
                     return [f"inner_session_pre_{snap.state}"], None, alert_key
-        if (_settled_non_baseline_count(inner_dir) - pre_settled) >= wave_target:
+        if (
+            await asyncio.to_thread(_settled_non_baseline_count, inner_dir) - pre_settled
+        ) >= wave_target:
             return [f"inner_wave_settled(+{wave_target})"], None, last_pre_paused_alert
         if (remaining := compute_remaining_sleep_seconds(workflow)) <= 0.5:
             return ["scheduled_check_window"], None, last_pre_paused_alert
@@ -790,7 +839,7 @@ def _settled_non_baseline_count(inner_dir: Path | None) -> int:
         return sum(
             1
             for it in ExplorationPool(inner_dir, read_only=True).list()
-            if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired", "rejected")
+            if it.exploration_id != BASELINE_ID and it.status in SETTLED_EXPLORATION_STATUSES
         )
     return 0
 
@@ -894,7 +943,7 @@ def _inner_exploration_count(inner_dir: Path) -> int:
     if not db_path.is_file():
         return 0
     with suppress(OSError, sqlite3.Error, ValueError):
-        return len(ExplorationPool(inner_dir).list())
+        return len(ExplorationPool(inner_dir, read_only=True).list())
     return 0
 
 
@@ -960,8 +1009,8 @@ async def _adopt_existing_inner_zero_token(
             if not is_live:
                 await workflow.resume_paused_managed_inner_sessions()
 
-        ckpt.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
-        has_midrun_history = _inner_exploration_count(inner_dir) >= 1
+        ckpt.last_reviewed_issues_bytes = await asyncio.to_thread(_inner_issues_bytes, inner_dir)
+        has_midrun_history = (await asyncio.to_thread(_inner_exploration_count, inner_dir)) >= 1
         if has_midrun_history:
             ckpt.pending_wake_reasons.append("attached_existing_inner_session")
         workflow.save_checkpoint()
@@ -1010,7 +1059,7 @@ async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> str | Non
         harness = canonical_harness_name(
             workflow.config.harness or workflow.default_agent_config.harness
         )
-        with suppress(Exception):
+        with suppress(OSError, ValueError, RuntimeError):
             if not await get_agent_runtime_class(harness).can_open_standby(
                 model=workflow.config.entry_model, session_dir=workflow.session_directory
             ):

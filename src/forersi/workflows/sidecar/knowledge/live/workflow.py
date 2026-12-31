@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import statistics
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -23,12 +24,16 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.exploration_pool.record_markdown import (
+    resolve_item_knowledge_refs,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import resolve_effective_time_budget
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     TARGET_PROFILE_FILENAME,
     probe_network_reachability,
     resolve_session_brief_path,
 )
-from forersi.workflow_runtimes.monitoring.session_snapshot import resolve_cache_subdirs
+from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -56,6 +61,8 @@ __all__ = [
     "has_settled_baseline",
     "normalize_focus_note",
     "resolve_last_positive_settled_count",
+    "resolve_live_pacing_params",
+    "resolve_live_wake_reason",
 ]
 
 DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS = 900.0
@@ -88,6 +95,7 @@ class LiveWakeEvaluation:
     periodic_due: bool
     wait_interval_seconds: float | None
     is_stagnation_scouting_turn: bool
+    disproof_due: bool = False
 
 
 def normalize_focus_note(raw_focus: str | None) -> str:
@@ -185,6 +193,51 @@ def resolve_last_positive_settled_count(
     return inferred, True
 
 
+def resolve_live_pacing_params(
+    target_dir: Path,
+    *,
+    items: Sequence[ExplorationItem] = (),
+    base_interval_seconds: float = DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
+    time_budget_seconds: float | None = None,
+    elapsed_seconds: float = 0.0,
+    explorer_slots: int = 1,
+    allow_proactive_scouting: bool = True,
+) -> tuple[float, float, bool]:
+    """Derive continuous proportional `(interval_seconds, retired_cooldown_seconds, proactive_allowed)`."""
+    effective_budget = (
+        time_budget_seconds
+        if time_budget_seconds is not None
+        else resolve_effective_time_budget(target_dir)
+    )
+    eval_durations = [
+        float(it.experiment_duration_seconds)
+        for it in items
+        if it.experiment_duration_seconds is not None and it.experiment_duration_seconds > 0
+    ]
+    eval_p50 = float(statistics.median(eval_durations)) if eval_durations else None
+    pacing = compute_proportional_pacing(
+        time_budget_seconds=effective_budget,
+        elapsed_seconds=elapsed_seconds,
+        eval_duration_p50_seconds=eval_p50,
+        explorer_slots=max(1, int(explorer_slots)),
+        configured_watchdog_default=int(max(60.0, base_interval_seconds)),
+    )
+    if effective_budget is None:
+        eff_interval = max(60.0, float(base_interval_seconds))
+        eff_retired_cooldown = max(eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS)
+    else:
+        eff_interval = max(
+            120.0,
+            min(float(base_interval_seconds), float(pacing.watchdog_fallback_seconds)),
+        )
+        eff_retired_cooldown = max(
+            eff_interval,
+            min(DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS, eff_interval * 2.0),
+        )
+    proactive_allowed = bool(allow_proactive_scouting and pacing.proactive_knowledge_scout_allowed)
+    return eff_interval, eff_retired_cooldown, proactive_allowed
+
+
 def evaluate_live_wake(
     items: Sequence[ExplorationItem],
     *,
@@ -193,6 +246,7 @@ def evaluate_live_wake(
     last_turn_epoch: float,
     opening_pioneer_done: bool,
     interval_seconds: float = DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
+    retired_cooldown_seconds: float | None = None,
     kb_interval: int | None = None,
     require_interval_for_positive_when_unbounded: bool = False,
     allow_proactive_scouting: bool = True,
@@ -206,10 +260,19 @@ def evaluate_live_wake(
       - Positive progress (`mature` / `reference`): wake on `positive_delta >= kb_interval` (or any
         positive node when `kb_interval is None` in attached mode) or once `interval_seconds` elapses.
       - Retired-only progress (`positive_delta == 0` and `settled_delta > 0`): require both a
-        meaningful batch (`>= max(6, kb_interval or 6)`) and cooldown (`>= max(interval_seconds, 1800s)`).
+        meaningful batch (`>= max(6, kb_interval or 6)`) and cooldown (`>= retired_cooldown_seconds`).
     """
-    settled_count = count_settled_nodes(items)
-    positive_settled_count = count_positive_settled_nodes(items)
+    settled_ordered = _order_by_settlement_time(_active_session_settled_items(items))
+    newly_settled = settled_ordered[max(0, last_seen_settled_count) :]
+    disproof_due = any(
+        is_disproved
+        for item in newly_settled
+        for _, is_disproved in resolve_item_knowledge_refs(item)
+    )
+    settled_count = len(settled_ordered)
+    positive_settled_count = sum(
+        1 for item in settled_ordered if item.status in _POSITIVE_SETTLED_STATUSES
+    )
     settled_delta = max(0, settled_count - max(0, last_seen_settled_count))
     positive_delta = max(0, positive_settled_count - max(0, last_positive_settled_count))
     retired_delta = max(0, settled_delta - positive_delta)
@@ -220,13 +283,31 @@ def evaluate_live_wake(
     elapsed = max(0.0, current_epoch - last_turn_epoch)
     retired_batch_threshold = max(
         MIN_RETIRED_ONLY_BATCH_SIZE,
-        kb_interval if (kb_interval is not None and kb_interval > 0) else MIN_RETIRED_ONLY_BATCH_SIZE,
+        kb_interval
+        if (kb_interval is not None and kb_interval > 0)
+        else MIN_RETIRED_ONLY_BATCH_SIZE,
     )
-    retired_cooldown_seconds = max(float(interval_seconds), DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS)
+    eff_retired_cooldown = max(
+        float(interval_seconds),
+        float(
+            retired_cooldown_seconds
+            if retired_cooldown_seconds is not None
+            else DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS
+        ),
+    )
+
+    is_stagnation_scouting_turn = (
+        allow_proactive_scouting
+        and opening_pioneer_done
+        and positive_delta == 0
+        and max(recent_retirements, retired_delta) >= STAGNATION_RETIREMENT_STREAK_THRESHOLD
+    )
 
     periodic_due = False
     wait_interval_seconds: float | None = None
-    if periodic_enabled and opening_pioneer_done:
+    if periodic_enabled and disproof_due:
+        periodic_due = True
+    elif periodic_enabled and opening_pioneer_done:
         if positive_delta > 0:
             interval_elapsed = elapsed >= interval_seconds
             if kb_interval is not None and kb_interval > 0:
@@ -237,18 +318,25 @@ def evaluate_live_wake(
             if not periodic_due:
                 wait_interval_seconds = float(interval_seconds)
         elif settled_delta > 0:
-            batch_ready = settled_delta >= retired_batch_threshold
-            cooldown_elapsed = elapsed >= retired_cooldown_seconds
+            effective_batch_threshold = (
+                min(retired_batch_threshold, STAGNATION_RETIREMENT_STREAK_THRESHOLD)
+                if is_stagnation_scouting_turn
+                else retired_batch_threshold
+            )
+            batch_ready = (
+                max(recent_retirements, settled_delta) >= effective_batch_threshold
+                if is_stagnation_scouting_turn
+                else settled_delta >= effective_batch_threshold
+            )
+            cooldown_elapsed = elapsed >= (
+                float(interval_seconds) if is_stagnation_scouting_turn else eff_retired_cooldown
+            )
             periodic_due = batch_ready and cooldown_elapsed
             if batch_ready and not cooldown_elapsed:
-                wait_interval_seconds = retired_cooldown_seconds
+                wait_interval_seconds = (
+                    float(interval_seconds) if is_stagnation_scouting_turn else eff_retired_cooldown
+                )
 
-    is_stagnation_scouting_turn = (
-        allow_proactive_scouting
-        and opening_pioneer_done
-        and positive_delta == 0
-        and max(recent_retirements, retired_delta) >= STAGNATION_RETIREMENT_STREAK_THRESHOLD
-    )
     return LiveWakeEvaluation(
         settled_count=settled_count,
         positive_settled_count=positive_settled_count,
@@ -258,7 +346,36 @@ def evaluate_live_wake(
         periodic_due=periodic_due,
         wait_interval_seconds=wait_interval_seconds,
         is_stagnation_scouting_turn=is_stagnation_scouting_turn,
+        disproof_due=disproof_due,
     )
+
+
+def resolve_live_wake_reason(
+    *,
+    has_message: bool,
+    resumed_draft_due: bool,
+    opening_due: bool,
+    is_stagnation_scouting_turn: bool,
+    disproof_due: bool = False,
+    closeout_due: bool = False,
+    explicit_flush: bool = False,
+) -> str:
+    """Resolve the canonical wake reason label shared by attached and standalone live loops."""
+    if has_message:
+        return "teammate_or_watchdog_message"
+    if resumed_draft_due:
+        return "resumed_unfinished_draft"
+    if disproof_due:
+        return "disproved_knowledge_card"
+    if opening_due:
+        return "opening_pioneer_after_baseline"
+    if closeout_due:
+        return "closeout_flush"
+    if explicit_flush:
+        return "explicit_flush"
+    if is_stagnation_scouting_turn:
+        return "stagnation_scouting"
+    return "periodic_curation"
 
 
 class SidecarKnowledgeLiveWorkflow(
@@ -344,16 +461,25 @@ class SidecarKnowledgeLiveWorkflow(
             )
             if migrated:
                 self.save_checkpoint()
+            eff_interval, eff_retired_cooldown, eff_proactive = await asyncio.to_thread(
+                resolve_live_pacing_params,
+                target_dir,
+                items=items,
+                base_interval_seconds=DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
+                elapsed_seconds=self.task.elapsed_seconds,
+                allow_proactive_scouting=target_live,
+            )
             wake_eval = evaluate_live_wake(
                 items,
                 last_seen_settled_count=self.checkpoint.last_seen_settled_count,
                 last_positive_settled_count=baseline_positive,
                 last_turn_epoch=self.checkpoint.last_turn_epoch,
                 opening_pioneer_done=self.checkpoint.opening_pioneer_done,
-                interval_seconds=DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
+                interval_seconds=eff_interval,
+                retired_cooldown_seconds=eff_retired_cooldown,
                 kb_interval=None,
                 require_interval_for_positive_when_unbounded=True,
-                allow_proactive_scouting=target_live,
+                allow_proactive_scouting=eff_proactive,
             )
             has_message = self.has_pending_lead_wakeup() or bool(self.checkpoint.pending_focuses)
             opening_due = not self.checkpoint.opening_pioneer_done and (
@@ -365,23 +491,19 @@ class SidecarKnowledgeLiveWorkflow(
                 else (self.checkpoint.opening_pioneer_done and wake_eval.settled_delta > 0)
             )
             resumed_draft_due = self.has_unfinished_draft()
-            if has_message or resumed_draft_due or opening_due or periodic_due:
-                wake_reason = (
-                    "teammate_or_watchdog_message"
-                    if has_message
-                    else (
-                        "resumed_unfinished_draft"
-                        if resumed_draft_due
-                        else (
-                            "opening_pioneer_after_baseline"
-                            if opening_due
-                            else (
-                                "stagnation_scouting"
-                                if wake_eval.is_stagnation_scouting_turn
-                                else "periodic_curation"
-                            )
-                        )
-                    )
+            if (
+                has_message
+                or resumed_draft_due
+                or wake_eval.disproof_due
+                or opening_due
+                or periodic_due
+            ):
+                wake_reason = resolve_live_wake_reason(
+                    has_message=has_message,
+                    resumed_draft_due=resumed_draft_due,
+                    disproof_due=wake_eval.disproof_due,
+                    opening_due=opening_due,
+                    is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
                 )
                 await self.curate_live_turn(
                     workspace_id,
@@ -432,7 +554,9 @@ class SidecarKnowledgeLiveWorkflow(
         target_session = self.resolve_target_session_dir()
         clean_net = (network_reachability or "").strip()
         net_state = clean_net or await asyncio.to_thread(probe_network_reachability)
-        lit_dir, repos_dir = resolve_cache_subdirs(target_session)
+        effective_cache = (self.attached_parent or self).shared_cache
+        lit_dir = effective_cache.literature_dir.resolve()
+        repos_dir = effective_cache.repos_dir.resolve()
         primary_lines, record_lines = await asyncio.to_thread(
             collect_primary_node_coordinates,
             target_session,

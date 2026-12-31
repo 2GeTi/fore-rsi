@@ -107,6 +107,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog"})
+    default_high_reasoning_roles: ClassVar[tuple[str, ...]] = (
+        "Supervisor",
+        "Checker",
+        "Watchdog",
+    )
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
         {SupervisorAgent.role_name}
     )
@@ -195,7 +200,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 or (stop_rec is not None and stop_rec.is_budget_limit)
             )
         )
-        if self.lead_subflow_concluded or self.task.should_stop or self.stop_requested.is_set():
+        if (
+            is_pause
+            or self.lead_subflow_concluded
+            or self.task.should_stop
+            or self.stop_requested.is_set()
+        ):
             await self.stop_managed_inner_sessions(pause_only=is_pause)
 
     @classmethod

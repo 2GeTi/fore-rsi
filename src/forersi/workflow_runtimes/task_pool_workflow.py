@@ -2133,51 +2133,58 @@ class TaskPoolWorkflow(BaseWorkflow):
         from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
         from forersi.workflow_runtimes.types import BASELINE_ID
 
-        task = Task(session_directory, auto_start_clock=False)
-        if task.current_task is None:
-            return
-        stop = task.record_operator_stop(reason.strip())
-        db_path = session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-        has_owned_pool = cls.owns_exploration_pool or db_path.is_file()
-        pool = ExplorationPool(
-            session_directory,
-            read_only=not has_owned_pool,
-            elapsed_clock=lambda: task.elapsed_seconds,
-        )
-        if has_owned_pool:
-            pool.clear_open_active_work_spans()
-            worker_stop_reason = redact_worker_budget_figures(stop.reason)
-            for item in pool.list():
-                if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                    baseline_ok = (
-                        cls.owns_exploration_pool
-                        and item.exploration_id == BASELINE_ID
-                        and (
-                            not item.experiment_spec
-                            or any(m.status == "valid" for m in item.measurements)
-                            or any(
-                                not rec.checks or all(rec.checks.values())
-                                for rec in item.experiment_results
+        def _mutate_pool_for_stop() -> tuple[ExplorationPool, str, str] | None:
+            task = Task(session_directory, auto_start_clock=False)
+            if task.current_task is None:
+                return None
+            stop = task.record_operator_stop(reason.strip())
+            db_path = session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+            has_owned_pool = cls.owns_exploration_pool or db_path.is_file()
+            pool = ExplorationPool(
+                session_directory,
+                read_only=not has_owned_pool,
+                elapsed_clock=lambda: task.elapsed_seconds,
+            )
+            if has_owned_pool:
+                pool.clear_open_active_work_spans()
+                worker_stop_reason = redact_worker_budget_figures(stop.reason)
+                for item in pool.list():
+                    if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
+                        baseline_ok = (
+                            cls.owns_exploration_pool
+                            and item.exploration_id == BASELINE_ID
+                            and (
+                                not item.experiment_spec
+                                or any(m.status == "valid" for m in item.measurements)
+                                or any(
+                                    not rec.checks or all(rec.checks.values())
+                                    for rec in item.experiment_results
+                                )
                             )
                         )
-                    )
-                    pool.update(
-                        item.exploration_id,
-                        status="mature" if baseline_ok else "retired",
-                        branch_stop_reason=worker_stop_reason,
-                    )
+                        pool.update(
+                            item.exploration_id,
+                            status="mature" if baseline_ok else "retired",
+                            branch_stop_reason=worker_stop_reason,
+                        )
+            return pool, task.current_task.task_submission.goal, stop.reason
+
+        mutated = await asyncio.to_thread(_mutate_pool_for_stop)
+        if mutated is None:
+            return
+        pool, goal, stop_reason = mutated
         await cls.cleanup_stopped_session_resources(
             session_directory,
-            reason=f"Workflow finalized (operator): {stop.reason}",
+            reason=f"Workflow finalized (operator): {stop_reason}",
             retire=True,
         )
-        cls._reset_paused_stop_checkpoint(session_directory)
+        await asyncio.to_thread(cls._reset_paused_stop_checkpoint, session_directory)
         await asyncio.to_thread(
             cls.finalize_stopped_pool_artifacts,
             session_directory,
             pool,
-            task.current_task.task_submission.goal,
-            stop.reason,
+            goal,
+            stop_reason,
         )
 
     @classmethod

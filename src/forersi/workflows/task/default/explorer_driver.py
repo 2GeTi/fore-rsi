@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""5-step `EXPLORER_STATE_GRAPH` driver with single-source SQLite recovery and blind-check gating.
+"""6-step `EXPLORER_STATE_GRAPH` driver with single-source SQLite recovery and blind-check gating.
 
 Drives `1..20` symmetric `ExplorerSlot` coroutines across `STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`
 plus sole settlement gate `WORK -> BLIND_CHECK -> (SELECT_DIRECTION | WORK | STUDY)`.
@@ -52,7 +52,7 @@ __all__ = ["ExplorerPoolDriver"]
 
 
 class ExplorerPoolDriver:
-    """Single owner of `ExplorerSlot` coroutines, slot scaling, and 5-step `EXPLORER_STATE_GRAPH` turns."""
+    """Single owner of `ExplorerSlot` coroutines, slot scaling, and 6-step `EXPLORER_STATE_GRAPH` turns."""
 
     def __init__(self, workflow: TaskDefaultWorkflow) -> None:
         self.workflow = workflow
@@ -173,7 +173,7 @@ class ExplorerPoolDriver:
         self._direction_selection_inflight = max(0, self._direction_selection_inflight - 1)
         self._direction_selection_event.set()
 
-    # Primary 5-step slot loop
+    # Primary 6-step slot loop
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT` and `BLIND_CHECK`."""
@@ -277,7 +277,8 @@ class ExplorerPoolDriver:
         try:
             agent = await self.ensure_slot_agent(slot, workspace_id)
             if (
-                slot.state in (ExplorerStep.STUDY, ExplorerStep.REFLECT, ExplorerStep.SELECT_DIRECTION)
+                slot.state
+                in (ExplorerStep.STUDY, ExplorerStep.REFLECT, ExplorerStep.SELECT_DIRECTION)
                 and slot.active_item_id is None
                 and agent.needs_boundary_seat_account_switch()
             ):
@@ -758,7 +759,7 @@ class ExplorerPoolDriver:
     async def build_slot_step_prompt(
         self, slot: ExplorerSlot, agent: ExplorerAgent, *, template: str
     ) -> str:
-        """Assemble the active 5-step prompt with mtime-sorted `SharedCache` and visible peer state."""
+        """Assemble the active 6-step prompt with mtime-sorted `SharedCache` and visible peer state."""
         wf, pool = self.workflow, self.workflow.exploration_pool
         if not wf.checkpoint.network_reachability:
             wf.checkpoint.network_reachability = await asyncio.to_thread(probe_network_reachability)
@@ -869,7 +870,7 @@ class ExplorerPoolDriver:
         return ExplorerStep.SELECT_DIRECTION if ready else ExplorerStep.STUDY
 
     def apply_kick_transition(self, slot: ExplorerSlot, *, preserve: bool, reason: str) -> None:
-        """Apply in-flight or resting Watchdog kick reset cleanly onto the 5-step graph."""
+        """Apply in-flight or resting Watchdog kick reset cleanly onto the 6-step graph."""
         wf, pool = self.workflow, self.workflow.exploration_pool
         prior, eid, in_place = slot.state, slot.active_item_id, False
         if (preserve or eid == BASELINE_ID) and eid:

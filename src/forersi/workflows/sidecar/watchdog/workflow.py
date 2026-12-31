@@ -274,8 +274,7 @@ class SidecarWatchdogWorkflow(
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
-            hook = getattr(parent, "active_prompt_context", None)
-            raw = hook() if callable(hook) else parent.extra_prompt_context()
+            raw = parent.extra_prompt_context()
             if isinstance(raw, Mapping):
                 inherited.update(raw)
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()

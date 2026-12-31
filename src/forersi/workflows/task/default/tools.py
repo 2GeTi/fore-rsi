@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Role agents (`CoordinatorAgent`, `ExplorerAgent`, `ExperimenterAgent`) and 5-step MCP tools."""
+"""Role agents (`CoordinatorAgent`, `ExplorerAgent`, `ExperimenterAgent`) and 6-step MCP tools."""
 
 from __future__ import annotations
 
@@ -81,16 +81,14 @@ __all__ = [
     "ParentExplorationNote",
     "ReferenceLandmarkKind",
     "persist_discovered_reference_landmarks",
-    "slugify_workspace_label",
 ]
 
-DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError, RuntimeError)
+DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError)
 _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
     "Branch from a single settled anchor (a mature branch, an earlier branch, or `#0`) "
     "and submit a fresh-mechanism exploration instead."
 )
 
-type MetricDirection = Literal["higher", "lower"]
 type ReferenceLandmarkKind = Literal[
     "oss_floor",
     "official_reference",
@@ -125,25 +123,6 @@ def _normalize_external_refs(external_refs: Sequence[str] | None) -> list[str]:
     return list(
         dict.fromkeys(
             norm for raw in (external_refs or ()) if (norm := normalize_external_ref_entry(raw))
-        )
-    )
-
-
-def _clean_supersede_ids(
-    raw_ids: Sequence[str] | None,
-    *,
-    exclude_eid: str | None = None,
-) -> tuple[str, ...]:
-    excluded = {BASELINE_ID}
-    if exclude_eid:
-        excluded.add(exclude_eid.strip().lstrip("#"))
-    return tuple(
-        dict.fromkeys(
-            clean_id
-            for raw_id in (raw_ids or ())
-            if isinstance(raw_id, str)
-            and (clean_id := raw_id.strip().lstrip("#"))
-            and clean_id not in excluded
         )
     )
 
@@ -291,7 +270,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
 
 
 class ExplorerAgent(BaseAgent):
-    """Stateful research and engineering worker driven by the 5-step `EXPLORER_STATE_GRAPH`."""
+    """Stateful research and engineering worker driven by the 6-step `EXPLORER_STATE_GRAPH`."""
 
     role_name = "Explorer"
     enables_knowledge_search = True
@@ -619,7 +598,11 @@ class ExplorerAgent(BaseAgent):
                 parents: list[str] = []
             elif parent_exploration_ids is not None and len(parent_exploration_ids) == 0:
                 parents = []
-            elif parent_exploration_ids is None and existing_item is not None and existing_item.parent_exploration_ids:
+            elif (
+                parent_exploration_ids is None
+                and existing_item is not None
+                and existing_item.parent_exploration_ids
+            ):
                 parents, chosen_parent = validate_and_select_parent_anchors(
                     self.workflow.exploration_pool,
                     existing_item.parent_exploration_ids,
@@ -637,7 +620,11 @@ class ExplorerAgent(BaseAgent):
             spec_md = (
                 experiment_spec.strip() if (experiment_spec and experiment_spec.strip()) else None
             )
-            effective_spec = spec_md if spec_md is not None else (existing_item.experiment_spec if existing_item else None)
+            effective_spec = (
+                spec_md
+                if spec_md is not None
+                else (existing_item.experiment_spec if existing_item else None)
+            )
             sub = ExplorationSubmission(
                 name=name.strip(),
                 description=description.strip(),
@@ -711,8 +698,12 @@ class ExplorerAgent(BaseAgent):
                 target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
                 target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
 
-            merged_ext_refs = list(dict.fromkeys([*existing_item.external_refs, *sub.external_refs]))
-            merged_kb_refs = list(dict.fromkeys([*existing_item.knowledge_refs, *sub.knowledge_refs]))
+            merged_ext_refs = list(
+                dict.fromkeys([*existing_item.external_refs, *sub.external_refs])
+            )
+            merged_kb_refs = list(
+                dict.fromkeys([*existing_item.knowledge_refs, *sub.knowledge_refs])
+            )
             self.workflow.exploration_pool.update(
                 eid,
                 name=sub.name,
@@ -820,9 +811,15 @@ class ExplorerAgent(BaseAgent):
                 "No `Experimenter` is configured on this team; evaluate locally and call `submit_for_check`."
             )
         slot = self.bound_slot
-        raw_eid = exploration_id if exploration_id is not None else (slot.active_item_id if slot else None)
+        raw_eid = (
+            exploration_id
+            if exploration_id is not None
+            else (slot.active_item_id if slot else None)
+        )
         if not raw_eid:
-            raise ToolError("No active exploration node is bound; pass `exploration_id` explicitly.")
+            raise ToolError(
+                "No active exploration node is bound; pass `exploration_id` explicitly."
+            )
         eid = raw_eid.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(eid)
         spec_md = (
@@ -841,7 +838,6 @@ class ExplorerAgent(BaseAgent):
             probe_summary=probe_summary,
             parent_notes=parent_notes,
             parent_exploration_ids=parent_exploration_ids,
-            supersede_queued_ids=supersede_queued_ids,
             causal_notes=causal_notes,
             mechanism_family=mechanism_family,
             external_refs=external_refs,
@@ -870,9 +866,27 @@ class ExplorerAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(str(error)) from error
 
+        validated_supersede_ids: tuple[str, ...] = ()
         if supersede_queued_ids:
+            pool_items_now = self.workflow.exploration_pool.list()
+            items_by_id = {
+                item_id: existing
+                for existing in pool_items_now
+                if (item_id := (existing.exploration_id or "").strip())
+            }
+            validated_supersede_ids = tuple(
+                sup_id
+                for sup_id in self._validate_direction_supersede_ids(
+                    supersede_queued_ids,
+                    candidate_parents=item_preview.parent_exploration_ids,
+                    items_by_id=items_by_id,
+                )
+                if sup_id != eid
+            )
+
+        if validated_supersede_ids:
             await self._retire_superseded_queued_items(
-                _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid),
+                validated_supersede_ids,
                 superseded_by_id=eid,
             )
 
@@ -932,7 +946,9 @@ class ExplorerAgent(BaseAgent):
         assert slot is not None
         raw_eid = exploration_id if exploration_id is not None else slot.active_item_id
         if not raw_eid:
-            raise ToolError("No active exploration node is bound; pass `exploration_id` explicitly.")
+            raise ToolError(
+                "No active exploration node is bound; pass `exploration_id` explicitly."
+            )
         eid = raw_eid.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(eid)
         cleaned_summary = summary.strip()
@@ -1025,7 +1041,6 @@ class ExplorerAgent(BaseAgent):
         probe_summary: str | None,
         parent_notes: list[ParentExplorationNote] | None,
         parent_exploration_ids: list[str] | None,
-        supersede_queued_ids: list[str] | None,
         causal_notes: str | None,
         mechanism_family: str | None,
         external_refs: list[str] | None,
@@ -1312,8 +1327,6 @@ class ExperimenterAgent(BaseAgent):
     def extra_accessible_directories(self) -> tuple[Path, ...]:
         """Grant `Experimenter` direct access to the isolated `private_eval` directory outside `<session>`."""
         private_dir = self.workflow.experiments.private_eval_dir()
-        with suppress(OSError):
-            private_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return prune_covered_directories((*super().extra_accessible_directories(), private_dir))
 
     def _record_turn_candidate_id(self, candidate_id: str) -> None:
@@ -1502,10 +1515,3 @@ def persist_discovered_reference_landmarks(
         no_external_benchmarks=no_external_benchmarks,
     )
     return target_path, len(read_reference_landmarks(session_directory))
-
-
-def slugify_workspace_label(name: str) -> str:
-    """Convert an exploration `name` into a clean filesystem directory suffix."""
-    chars = [ch if ch.isalnum() else "-" for ch in name.strip()]
-    collapsed = "-".join(part for part in "".join(chars).split("-") if part)
-    return (collapsed[:48] or "node").strip("-")

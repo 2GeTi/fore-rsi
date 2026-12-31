@@ -59,7 +59,7 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 #### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`
 - Review scope: {{ cand.review_kind_label }}{% if cand.is_zero_code_diff %} (host-verified `0-diff` vs parent; skip full-repo module reads for this candidate and inspect `artifacts/` and claims directly){% endif %}
 {% if cand.is_isolated_checkout %}- Isolated read-only verification checkout: `{{ cand.checkout_path }}`
-{% else %}- Read-only source checkout (put any temp probes under `/tmp`): `{{ cand.checkout_path }}`
+{% else %}- Read-only source checkout (put any temp probes in the OS temp directory): `{{ cand.checkout_path }}`
 {% endif %}{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
 {% endif %}{% if cand.changed_files_summary %}- Incremental diff vs parent ({{ cand.changed_files_summary }}):
 {% for row in cand.changed_file_coordinates %}  - {{ row }}
@@ -76,9 +76,9 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 
 ### Step 3: Write Official Conclusion & Submit Verdict
 
-Explain your independent findings plainly in visible prose (never judging from a single score or `git diff` alone: read complete post-edit source modules and upstream/downstream call chains for `mature` and code-bearing `reference` nodes, stay skeptical of special-case overfitting, weigh added complexity against mechanism value, send back noise-band gains or inexplicable untouched-slice jumps for `Experimenter` re-run confirmation, check missed/disproved nodes for verified reusable assets to salvage into `reference` or strip-and-keep via `revise`, prefer 1-round `outcome="revise"` (`next_step="work"`) with a concrete fix scope on first-review evaluated code branches that show clear target-slice mechanism signal and only miss overall due to a localized fixable bug, legacy-shell conflict, or untouched-slice noise instead of immediately wiping them with `retire`, and supply `stop_confirmation` whenever `outcome="mature"` meets `stop_conditions` with a clean reproducible workspace), then call `{{ tool }}` in this turn with four core fields per candidate:
-- `next_step`: `select_direction` (settled cleanly -> open new branch), `reflect` (pause 1 lock-free turn to reconcile missed expectations, retired premises, or repeated blind spots before acting next), `work` (fix bug/module conflict, strip failed code around a salvageable asset, or keep pushing instead of giving up), or `study` (recalibrate underlying understanding when study is shallow).
-- `outcome`: `mature` (verified trunk win, `#0` baseline, or trunk-ready speedup/foundation), `reference` (preserved settled reference anchor with workspace & `git_lineage` intact: verified reusable kernel/verifier/profiler, clean mechanism-matched complementary slice/domain win, clean runnable higher-ceiling prototype, or high-value profiling/disproof findings; never noise-band luck or broken patches), `retire` (confirmed dead end or broken run with workspace reclaimed), or `revise`.
-- `feedback`: clear, actionable guidance persisted for the Explorer (collaborative attribution on flat/regressed/retire nodes; zero hidden holdout item/answer leakage).
-- `reason`: this node's sole official progress recap and objective conclusion written to `record.md` and `exploration_map.md`: concisely state what the branch actually changed/built and how experiments progressed from firsthand code, full-log, and per-slice evidence, explicitly reconcile whether the author's original plan expectation held up and why any discrepancy happened, and note any reusable assets worth building on.
+Apply the blind-review and 3-tier settlement rules in your system prompt (full post-edit module + full-log inspection, overfitting and noise-band skepticism, dual parent/`#0` reference, stepping-stone salvage and 1-round `revise` preference on first-review fixable target wins, and `stop_confirmation` on clean reproducible goal closure), explain your independent findings plainly in visible prose, then call `{{ tool }}` with four fields per candidate:
+- `next_step`: `select_direction` (settled -> new branch), `reflect` (reconcile missed expectations or premises), `work` (`outcome="revise"` concrete fix/salvage scope), or `study` (recalibrate shallow understanding).
+- `outcome`: `mature`, `reference`, `retire`, or `revise`.
+- `feedback`: clear, actionable guidance for the Explorer (zero hidden holdout item/answer leakage).
+- `reason`: the node's sole official progress recap, causal attribution, expectation reconciliation, and reusable-asset summary written to `record.md` and `exploration_map.md`.
 {% endif %}{% block extra_publication_verification_guidance %}{% endblock %}

@@ -18,5 +18,5 @@ Read-only `--reference` sessions attached:
 {% elif target_session_directory is defined and target_session_directory != session_directory %}
 
 Target session under verification (read-only; feel free to inspect any sibling node, teammate, or session brief across the whole session for global context):
-- `{{ target_session_directory.name }}`: root `{{ target_session_directory }}`, overview `{{ target_session_directory }}/report.md`, global map `{{ target_session_directory }}/explorations/exploration_map.md`, explorations `{{ target_session_directory }}/explorations`, workspaces `{{ target_session_directory }}/workspaces`, knowledge `{{ target_session_directory }}/knowledge`, transcripts `{{ target_session_directory }}/runtime/harnesses/`
+- `{{ target_session_directory.name }}`: root `{{ target_session_directory }}`, overview `{{ target_session_directory }}/report.md`, target profile `{{ target_session_directory }}/target_profile.md`, global map `{{ target_session_directory }}/explorations/exploration_map.md`, explorations `{{ target_session_directory }}/explorations`, workspaces `{{ target_session_directory }}/workspaces`, knowledge `{{ target_session_directory }}/knowledge`, transcripts `{{ target_session_directory }}/runtime/harnesses/`
 {% endif %}

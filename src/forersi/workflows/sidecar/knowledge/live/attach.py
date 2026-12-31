@@ -47,6 +47,8 @@ from .workflow import (
     has_settled_baseline,
     normalize_focus_note,
     resolve_last_positive_settled_count,
+    resolve_live_pacing_params,
+    resolve_live_wake_reason,
 )
 
 if TYPE_CHECKING:
@@ -91,6 +93,15 @@ class AttachedKnowledgeLiveSidecar:
         self._periodic_wait_interval_seconds: float | None = None
         self.closing = False
         self._closing_event = asyncio.Event()
+
+    def is_enabled(self) -> bool:
+        """Return `True` when `Knowledge` sidecar is active or enabled on the parent task revision."""
+        if self.closing or self._closing_event.is_set():
+            return False
+        rev = self.parent.task.current_task
+        if rev is None:
+            return True
+        return build_knowledge_live_sidecar_submission(self.parent, rev) is not None
 
     async def enqueue_watchdog_note(
         self,
@@ -164,6 +175,7 @@ class AttachedKnowledgeLiveSidecar:
     async def run(self) -> None:
         """Single background `while` loop sleeping at 0 CPU unless new settled nodes await the gentle timer."""
         self.wake_event.set()
+        consecutive_errors = 0
         while not self._is_stopping():
             wait_timeout: float | None = None
             if (
@@ -191,16 +203,30 @@ class AttachedKnowledgeLiveSidecar:
             self.flush_event.clear()
             try:
                 await self.maybe_curate(explicit_flush=explicit)
+                consecutive_errors = 0
             except asyncio.CancelledError:
                 current = asyncio.current_task()
                 if current is not None and current.cancelling() == 0 and self._is_stopping():
                     return
                 raise
             except Exception:
+                consecutive_errors += 1
+                backoff = min(300.0, 15.0 * (2 ** (consecutive_errors - 1)))
                 logger.opt(exception=True).warning(
-                    "Background `sidecar-knowledge-live` pass failed on {}",
+                    "Background `sidecar-knowledge-live` pass failed on {} (cooling down {:.0f}s)",
                     self.parent.session_directory,
+                    backoff,
                 )
+                if self._is_stopping():
+                    return
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self.parent.wait_for_first_signal(
+                            self.parent.stop_requested.wait(),
+                            self.parent.task.wait_for_stop(),
+                        ),
+                        timeout=backoff,
+                    )
 
     def _parent_blocked_by_budget_quota_or_stop(self) -> bool:
         if (
@@ -343,16 +369,29 @@ class AttachedKnowledgeLiveSidecar:
                 else None
             )
             periodic_enabled = kb_interval is None or kb_interval > 0
+            explorer_slots_fn = getattr(self.parent, "authorized_explorer_slots", None)
+            explorer_slots = int(explorer_slots_fn()) if callable(explorer_slots_fn) else 1
+            eff_interval, eff_retired_cooldown, eff_proactive = await asyncio.to_thread(
+                resolve_live_pacing_params,
+                self.parent.session_directory,
+                items=items,
+                base_interval_seconds=self.interval_seconds,
+                time_budget_seconds=revision.task_submission.constraints.time_budget,
+                elapsed_seconds=self.parent.task.elapsed_seconds,
+                explorer_slots=explorer_slots,
+                allow_proactive_scouting=allow_proactive_scouting,
+            )
             wake_eval = evaluate_live_wake(
                 items,
                 last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
                 last_positive_settled_count=baseline_positive,
                 last_turn_epoch=sub_wf.checkpoint.last_turn_epoch,
                 opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
-                interval_seconds=self.interval_seconds,
+                interval_seconds=eff_interval,
+                retired_cooldown_seconds=eff_retired_cooldown,
                 kb_interval=kb_interval,
                 require_interval_for_positive_when_unbounded=False,
-                allow_proactive_scouting=allow_proactive_scouting,
+                allow_proactive_scouting=eff_proactive,
             )
             has_new_settled = wake_eval.settled_delta > 0
             has_message = sub_wf.has_pending_lead_wakeup() or bool(
@@ -372,6 +411,7 @@ class AttachedKnowledgeLiveSidecar:
                 has_message
                 or explicit_flush
                 or resumed_draft_due
+                or wake_eval.disproof_due
                 or opening_due
                 or periodic_due
                 or closeout_due
@@ -384,35 +424,20 @@ class AttachedKnowledgeLiveSidecar:
                 and not closeout_due
                 and not has_message
                 and not resumed_draft_due
+                and not wake_eval.disproof_due
             ):
                 self._periodic_wait_interval_seconds = None
                 return False
 
             self._periodic_wait_interval_seconds = None
-            wake_reason = (
-                "teammate_or_watchdog_message"
-                if has_message
-                else (
-                    "resumed_unfinished_draft"
-                    if resumed_draft_due
-                    else (
-                        "opening_pioneer_after_baseline"
-                        if opening_due
-                        else (
-                            "closeout_flush"
-                            if closeout_due
-                            else (
-                                "explicit_flush"
-                                if explicit_flush
-                                else (
-                                    "stagnation_scouting"
-                                    if wake_eval.is_stagnation_scouting_turn
-                                    else "periodic_curation"
-                                )
-                            )
-                        )
-                    )
-                )
+            wake_reason = resolve_live_wake_reason(
+                has_message=has_message,
+                resumed_draft_due=resumed_draft_due,
+                disproof_due=wake_eval.disproof_due,
+                opening_due=opening_due,
+                closeout_due=closeout_due,
+                explicit_flush=explicit_flush,
+                is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
             )
             parent_ckpt = getattr(self.parent, "checkpoint", None)
             parent_net = (getattr(parent_ckpt, "network_reachability", "") or "").strip()

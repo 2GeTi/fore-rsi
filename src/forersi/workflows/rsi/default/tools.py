@@ -147,7 +147,7 @@ class SupervisionTurnDecision(BaseModel):
     confirmed_stop_condition: str | None = None
     finalize_session: bool = False
     continue_immediately: bool = False
-    next_check_after_seconds: int = Field(default=1800, ge=60)
+    next_check_after_seconds: int | None = Field(default=None, ge=60)
     wake_after_inner_events: int = Field(
         default=DEFAULT_OUTER_WAKE_EVENTS, ge=MIN_OUTER_WAKE_EVENTS
     )
@@ -306,6 +306,7 @@ class SupervisorAgent(BaseAgent):
 
     role_name = "Supervisor"
     activity_kind = "supervising"
+    enables_knowledge_search = True
     step_models = (SupervisionTurnDecision,)
 
     def __init__(
@@ -443,7 +444,7 @@ class SupervisorAgent(BaseAgent):
         target_mechanism: str = "",
         expected_observable_delta: str = "",
         falsification_signal: str = "",
-        verification_horizon_sec: int = 1800,
+        verification_horizon_sec: int | None = None,
     ) -> dict[str, object]:
         """Validate immutable workflow directory `candidate_id` and switch `<inner>` at a clean step boundary (`0` rolls back to `v0`)."""
         cid = candidate_id.strip().lstrip("#")
@@ -487,6 +488,26 @@ class SupervisorAgent(BaseAgent):
                 self.workflow.checkpoint.first_lap_hypothesis
             ) = None
         else:
+            from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                compute_proportional_pacing,
+            )
+
+            rev = self.workflow.task.current_task
+            time_budget = rev.task_submission.constraints.time_budget if rev is not None else None
+            default_horizon = compute_proportional_pacing(
+                time_budget_seconds=time_budget,
+                elapsed_seconds=self.workflow.task.elapsed_seconds,
+                is_coupled_rsi=True,
+                configured_watchdog_default=1800,
+            ).outer_verification_horizon_seconds
+            eff_horizon = max(
+                60,
+                int(
+                    verification_horizon_sec
+                    if verification_horizon_sec is not None
+                    else default_horizon
+                ),
+            )
             hyp = FirstLapHypothesis(
                 switched_workflow_dir=str(cand_dir),
                 previous_workflow_dir=prev_dir,
@@ -495,15 +516,18 @@ class SupervisorAgent(BaseAgent):
                 or (item.description or "")[:240],
                 falsification_signal=falsification_signal.strip()
                 or "Expected behavioral delta absent in inner trajectories.",
-                verification_horizon_sec=max(60, int(verification_horizon_sec)),
+                verification_horizon_sec=eff_horizon,
                 switched_at_elapsed=elapsed,
             )
             (
                 self.workflow.checkpoint.observing_candidate_id,
                 self.workflow.checkpoint.first_lap_hypothesis,
             ) = cid, hyp
-            self.workflow.checkpoint.next_check_after_seconds = min(
-                self.workflow.checkpoint.next_check_after_seconds, hyp.verification_horizon_sec
+            cur_next = self.workflow.checkpoint.next_check_after_seconds
+            self.workflow.checkpoint.next_check_after_seconds = (
+                min(cur_next, hyp.verification_horizon_sec)
+                if cur_next is not None
+                else hyp.verification_horizon_sec
             )
         self.workflow.save_checkpoint()
         return {

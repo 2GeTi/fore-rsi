@@ -147,6 +147,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 "workspaces_directory": workflow.workspaces_directory,
                 "wake_reasons": wake_reasons,
                 "feedback": feedback,
+                "compaction_reanchor_due": maintainer.compaction_reanchor_due,
                 "create_tool": create_maintenance_candidate.__name__,
                 "tool": MaintenanceTurnDecision.tool_name,
             }
