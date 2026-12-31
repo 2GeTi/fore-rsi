@@ -465,7 +465,7 @@ def layout_parent_dag(
                     tw = sum(max(1, weights.get(c, 1)) for c in chs)
                     wm = sum(mid_of(c) * max(1, weights.get(c, 1)) for c in chs) / tw
                     des[k] = 0.25 * (min(ms) + max(ms)) + 0.5 * wm
-                else:
+                elif inc.get(k):
                     des[k] = float(mid_of(k))
             ys.update(_place_column_toward_targets(cols[d], heights, des, row_gap=row_gap))
 
@@ -494,30 +494,47 @@ def _place_column_toward_targets(
     row_gap: int = ROW_GAP,
 ) -> dict[object, int]:
     blocks: list[list[object]] = []
-    starts: list[float] = []
+    starts: list[float | None] = []
 
     def _span(ms: Sequence[object]) -> int:
         return sum(heights[m] for m in ms) + row_gap * (len(ms) - 1)
 
-    def _ideal(ms: Sequence[object]) -> float:
+    def _ideal(ms: Sequence[object]) -> float | None:
         off, ds = 0, []
         for m in ms:
             if m in targets:
                 ds.append(targets[m] - (off + heights[m] // 2))
             off += heights[m] + row_gap
-        return sum(ds) / len(ds) if ds else 0.0
+        return (sum(ds) / len(ds)) if ds else None
 
     for k in col:
+        if k not in targets and blocks:
+            blocks[-1].append(k)
+            continue
         blocks.append([k])
         starts.append(_ideal(blocks[-1]))
-        while len(blocks) >= 2 and starts[-2] + _span(blocks[-2]) + row_gap > starts[-1]:
-            merged = blocks[-2] + blocks[-1]
-            blocks[-2:], starts[-2:] = [merged], [_ideal(merged)]
+        while len(blocks) >= 2:
+            prev_st, cur_st = starts[-2], starts[-1]
+            if prev_st is None:
+                if cur_st is None:
+                    merged = blocks[-2] + blocks[-1]
+                    blocks[-2:], starts[-2:] = [merged], [None]
+                else:
+                    # Pack leading unconstrained roots tightly right above the first anchored block.
+                    merged = blocks[-2] + blocks[-1]
+                    blocks[-2:], starts[-2:] = [merged], [_ideal(merged)]
+                continue
+            if cur_st is not None and prev_st + _span(blocks[-2]) + row_gap > cur_st:
+                merged = blocks[-2] + blocks[-1]
+                blocks[-2:], starts[-2:] = [merged], [_ideal(merged)]
+                continue
+            break
 
     ys: dict[object, int] = {}
     prev_bot: int | None = None
     for ms, st in zip(blocks, starts, strict=True):
-        cur = max(round(st), prev_bot + row_gap) if prev_bot is not None else round(st)
+        anchor = 0.0 if st is None else st
+        cur = max(round(anchor), prev_bot + row_gap) if prev_bot is not None else round(anchor)
         for m in ms:
             ys[m] = cur
             cur += heights[m] + row_gap
