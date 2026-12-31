@@ -223,7 +223,6 @@ def derive_checker_sidecar_allocations(
     if (
         explorer_allocs
         and checker_allocs
-        and not all(a.elastic_slots is False for a in checker_allocs)
         and not any(a.quota == "unlimited" for a in checker_allocs)
     ):
         current_total = sum(int(a.quota) for a in checker_allocs)

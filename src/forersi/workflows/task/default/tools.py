@@ -1038,6 +1038,47 @@ class ExplorerAgent(BaseAgent):
         preview_item = item.model_copy(
             update={k: v for k, v in updates.items() if k in ExplorationItem.model_fields}
         )
+        if (
+            eid != BASELINE_ID
+            and not preview_item.direction_committed
+            and not preview_item.experiment_results
+            and not preview_item.measurements
+        ):
+            from forersi.workflow_runtimes.workspaces.provisioning import (
+                is_populated_checkout_directory,
+            )
+            from forersi.workflows.sidecar.checker.checker import (
+                is_verified_zero_code_diff_candidate,
+            )
+
+            def _is_empty_shell_submission() -> bool:
+                artifacts_dir = (
+                    self.workflow.exploration_pool.item_directory(eid, preview_item.name)
+                    / "artifacts"
+                )
+                has_artifacts = artifacts_dir.is_dir() and any(
+                    p.is_file() for p in artifacts_dir.rglob("*")
+                )
+                if has_artifacts:
+                    return False
+                if not (
+                    preview_item.code_workspace_path
+                    and is_populated_checkout_directory(preview_item.code_workspace_path)
+                ):
+                    return True
+                return is_verified_zero_code_diff_candidate(
+                    self.workflow.exploration_pool,
+                    preview_item,
+                    is_baseline=False,
+                )
+
+            if await asyncio.to_thread(_is_empty_shell_submission):
+                raise ToolError(
+                    f"Cannot submit empty shell #{eid} for blind check: workspace has zero code "
+                    "changes, zero experiment results, and no files in `artifacts/`. Pivot your "
+                    "direction in place on this node (or record firsthand probe evidence in "
+                    "`artifacts/` first) instead of retiring an empty node."
+                )
         try:
             await asyncio.to_thread(
                 self.workflow.validate_conclusion_submission,

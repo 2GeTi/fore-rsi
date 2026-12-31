@@ -115,12 +115,25 @@ _PREEMPT_SHORT_HYSTERESIS_FLOOR = 0.45
 _PREEMPT_SHORT_RELIEF_DELTA = 0.30
 
 
+_FALLBACK_SHORT_TO_LONG_CAPACITY_RATIO = 0.25
+
+
 def _is_weekly_capped(item: ProfileRunwayAssessment) -> bool:
-    """Return True when remaining 5h headroom already covers 100% of remaining weekly quota."""
+    """Return True when remaining 5h headroom covers 100% of remaining weekly quota or outlives it."""
+    if item.short_remaining_fraction is None or item.long_remaining_fraction is None:
+        return False
+    if (
+        item.short_resets_at is not None
+        and item.long_resets_at is not None
+        and item.short_resets_at >= item.long_resets_at
+    ):
+        return True
+    policy = quota_window_policy_for_harness(item.profile.harness)
+    if policy.short_to_long_capacity_ratio is not None:
+        return item.required_short_resets == 0
     return (
-        item.short_remaining_fraction is not None
-        and item.long_remaining_fraction is not None
-        and item.short_remaining_fraction >= item.long_remaining_fraction
+        item.short_remaining_fraction * _FALLBACK_SHORT_TO_LONG_CAPACITY_RATIO
+        >= item.long_remaining_fraction
     )
 
 

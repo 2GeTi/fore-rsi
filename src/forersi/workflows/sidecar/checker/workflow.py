@@ -123,6 +123,7 @@ class SidecarCheckerWorkflow(
         self._checker_last_dispatched_at: dict[str, float] = {}
         self._checker_dispatch_counts: dict[str, int] = {}
         self._spawning_checkers: int = 0
+        self._pending_baseline_waiters: int = 0
         self._preempted_in_turn: dict[str, list[str]] = {}
         self._inflight_reviews: dict[str, tuple[str, bool, str]] = {}
 
@@ -381,7 +382,7 @@ class SidecarCheckerWorkflow(
             return None
         target_rev = read_latest_task_revision(target_dir)
         if isinstance(target_rev, Mapping):
-            sub_map = target_rev.get("task_submission")
+            sub_map = target_rev.get("task_submission", target_rev)
             team_map = sub_map.get("agent_team") if isinstance(sub_map, Mapping) else None
             roles_map = team_map.get("roles") if isinstance(team_map, Mapping) else None
             if isinstance(roles_map, Mapping):
@@ -576,6 +577,7 @@ class SidecarCheckerWorkflow(
         infer_default_author_family: bool = False,
         max_parallel_cap: int | None = None,
         allow_quota_failover: bool = False,
+        is_baseline: bool = False,
         is_stopping: Callable[[], bool] | None = None,
     ) -> CheckerAgent:
         """Single-owner cross-family `CheckerAgent` lease pool shared by attached and standalone flows."""
@@ -604,6 +606,39 @@ class SidecarCheckerWorkflow(
             )
             return member
 
+        if is_baseline:
+            self._pending_baseline_waiters += 1
+        try:
+            return await self._acquire_checker_seat_once(
+                group=group,
+                eff_workspace=eff_workspace,
+                eff_author_family=eff_author_family,
+                max_parallel_cap=max_parallel_cap,
+                allow_quota_failover=allow_quota_failover,
+                is_baseline=is_baseline,
+                seat_stopping=_seat_stopping,
+                record_seat_claim=_record_seat_claim,
+            )
+        finally:
+            if is_baseline:
+                self._pending_baseline_waiters = max(0, self._pending_baseline_waiters - 1)
+                async with self._pool_condition:
+                    self._pool_condition.notify_all()
+
+    async def _acquire_checker_seat_once(
+        self,
+        *,
+        group: Any,
+        eff_workspace: str,
+        eff_author_family: str | None,
+        max_parallel_cap: int | None,
+        allow_quota_failover: bool,
+        is_baseline: bool,
+        seat_stopping: Callable[[], bool],
+        record_seat_claim: Callable[[CheckerAgent], CheckerAgent],
+    ) -> CheckerAgent:
+        _seat_stopping = seat_stopping
+        _record_seat_claim = record_seat_claim
         while True:
             if _seat_stopping():
                 raise asyncio.CancelledError(
@@ -617,6 +652,9 @@ class SidecarCheckerWorkflow(
                     raise asyncio.CancelledError(
                         "`sidecar-checker` is stopping while acquiring a Checker seat."
                     )
+                if not is_baseline and self._pending_baseline_waiters > 0:
+                    await self._pool_condition.wait()
+                    continue
                 idle = sorted(
                     (
                         m

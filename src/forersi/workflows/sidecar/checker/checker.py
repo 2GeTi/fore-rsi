@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -658,13 +659,29 @@ class CheckerAgent(BaseAgent):
                     local_operator_intent_path=local_intent_path,
                     steering_feedback=steering_feedback,
                 )
+                def _checker_retry_prompt() -> str:
+                    _, non_mcp_reads = count_member_tool_breakdown(
+                        self.base_workflow.session_directory,
+                        self.workgroup.workgroup_name,
+                        self.agent_name,
+                        active_files=self.agent_runtime.conversation_files(),
+                    )
+                    if non_mcp_reads <= 0:
+                        return (
+                            "You have not inspected any raw artifacts or workspace files yet. "
+                            "Do not submit a verdict before reading primary evidence firsthand: "
+                            "inspect the raw artifacts and changed code now, then call "
+                            "`submit_publication_check`."
+                        )
+                    return (
+                        "Call `submit_publication_check` directly now with your verified "
+                        "firsthand findings."
+                    )
+
                 ok = await self.request_submission(
                     prompt,
                     self.publication_tools,
-                    retry_prompt=(
-                        "Your blind-review findings are already in context: call "
-                        "`submit_publication_check` directly now."
-                    ),
+                    retry_prompt=_checker_retry_prompt,
                 )
                 if not ok or request.verdict is None:
                     raise AgentStepSubmissionError(
@@ -777,7 +794,11 @@ class CheckerAgent(BaseAgent):
                     history_dir,
                     verdict,
                     checker_name=self.get_full_name(),
-                    checker_model=self.agent_runtime.agent_config.model or "",
+                    checker_model=(
+                        self.agent_runtime.model_selection()[0]
+                        or self.agent_runtime.agent_config.model
+                        or ""
+                    ),
                     submission_token=(
                         spec_for_verdict.submission_token if spec_for_verdict is not None else ""
                     ),
@@ -860,6 +881,22 @@ def is_verified_zero_code_diff_candidate(
         else (item.provisioned_from_parent_id or "").strip().lstrip("#")
     )
     if not primary_parent_id:
+        # Independent root: detect clean untouched import commit (0 tracked/untracked deltas).
+        if (ws_path / ".git").exists():
+            try:
+                rev_cnt = subprocess.run(
+                    ["git", "-C", str(ws_path), "rev-list", "--count", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if rev_cnt.returncode == 0 and rev_cnt.stdout.strip() == "1":
+                    git_deltas = collect_git_ref_file_deltas(ws_path, diff_ref="HEAD")
+                    if git_deltas is not None and len(git_deltas[0]) == 0 and len(git_deltas[1]) == 0:
+                        return True
+            except (OSError, subprocess.SubprocessError):
+                pass
         return False
     try:
         parent_item = pool.get(primary_parent_id)

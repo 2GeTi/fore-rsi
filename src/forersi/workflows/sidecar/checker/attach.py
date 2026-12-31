@@ -286,7 +286,6 @@ class AttachedCheckerSidecar:
                     replayed_checker_model,
                 )
 
-        queue_started_clock = self.parent.sample_active_work_clock()
         sub_wf = await self.ensure_started()
         await self.sync_with_parent(self.parent.task.current_task)
 
@@ -326,10 +325,12 @@ class AttachedCheckerSidecar:
                     )
                 )
 
+            queue_started_clock = self.parent.sample_active_work_clock()
             checker, check, active_review_s, queue_wait_s = await self.execute_with_failover_timed(
                 author=author,
                 queue_started_clock=queue_started_clock,
                 candidate_ids=tuple(s.exploration_id for s in enriched_specs),
+                is_baseline=any(s.is_baseline for s in enriched_specs),
                 run_fn=lambda c: c.verify_publication_batch(
                     enriched_specs,
                     validate_conclusion_fn=self.validate_conclusion_fn,
@@ -343,7 +344,11 @@ class AttachedCheckerSidecar:
                 active_review_s,
                 queue_wait_seconds=queue_wait_s,
             )
-            return check, checker.get_full_name(), checker.agent_runtime.agent_config.model
+            resolved_model = (
+                checker.agent_runtime.model_selection()[0]
+                or checker.agent_runtime.agent_config.model
+            )
+            return check, checker.get_full_name(), resolved_model
         finally:
             for verify_dir in provisioned_dirs:
                 with suppress(OSError, subprocess.SubprocessError):
@@ -559,6 +564,8 @@ class AttachedCheckerSidecar:
                     )
                     self.synced_revision_number = active_rev.revision_number
                     self.synced_checker_allocations = next_checker_allocs
+                    async with sub_wf._pool_condition:
+                        sub_wf._pool_condition.notify_all()
             await sub_wf.agent_scheduler.sync_exhaustion_from(self.parent.agent_scheduler)
             await sub_wf.retire_over_quota_idle_checkers(sync_tools=True)
             sub_wf.publish_agent_states()
@@ -569,6 +576,7 @@ class AttachedCheckerSidecar:
         *,
         author: BaseAgent | None = None,
         allow_natural_completion: bool = False,
+        is_baseline: bool = False,
     ) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` from `SidecarCheckerWorkflow`'s single-owner pool."""
         sub_wf = await self.ensure_started(allow_natural_completion=allow_natural_completion)
@@ -583,6 +591,7 @@ class AttachedCheckerSidecar:
         return await sub_wf.acquire_checker_seat(
             workspace_id=sub_wf.active_workspace_id or "",
             author_family=author_family,
+            is_baseline=is_baseline,
             is_stopping=lambda: self._is_stopping(
                 allow_natural_completion=allow_natural_completion
             ),
@@ -608,6 +617,7 @@ class AttachedCheckerSidecar:
         candidate_ids: Sequence[str],
         run_fn: Callable[[CheckerAgent], Any],
         allow_natural_completion: bool = False,
+        is_baseline: bool = False,
         acquired_sink: list[CheckerAgent] | None = None,
     ) -> tuple[CheckerAgent, T, float, float]:
         """Run `run_fn(checker)` while tracking queue wait separately from active review time."""
@@ -644,6 +654,7 @@ class AttachedCheckerSidecar:
             acquire_checker=lambda: self.acquire_checker(
                 author=author,
                 allow_natural_completion=allow_natural_completion,
+                is_baseline=is_baseline,
             ),
             release_checker=self.release_checker,
             retire_faulted_checker=lambda c, _reason: sub_wf.retire_faulted_checker_seat(c),
@@ -678,7 +689,10 @@ class AttachedCheckerSidecar:
         row = {
             "timestamp": datetime.now(UTC).isoformat(),
             "checker": checker.get_full_name(),
-            "model": checker.agent_runtime.agent_config.model,
+            "model": (
+                checker.agent_runtime.model_selection()[0]
+                or checker.agent_runtime.agent_config.model
+            ),
             "candidates": [s.exploration_id for s in specs],
             "elapsed_seconds": elapsed_seconds,
             "queue_wait_seconds": round(max(0.0, queue_wait_seconds), 3),

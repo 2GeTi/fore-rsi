@@ -35,15 +35,15 @@ Host fingerprint and diff verification confirmed zero code changes against the p
 
 ### Submit Verdict
 
-State your independent firsthand findings briefly in visible prose, then call `{{ tool }}` in this turn with four fields per candidate:
+Call `{{ tool }}` directly in this turn (at most 1-2 brief lead-in sentences in visible prose; do not repeat the full essay before the tool call) with four concise fields per candidate:
 - `next_step`: `select_direction` (settled cleanly -> open new branch), `reflect` (pause 1 lock-free turn to reconcile missed expectations or retired premises), `work` (only with `outcome="revise"` when actionable follow-up is needed), or `study` (recalibrate underlying understanding when study is shallow).
 - `outcome`: `retire` (confirmed dead end or empty shell with no reusable value), `reference` (high-value verified profiling or disproof findings worth preserving), or `revise`.
-- `feedback`: clear, actionable guidance persisted for the Explorer (zero hidden holdout item/answer leakage).
-- `reason`: this node's sole official progress recap and objective conclusion written to `record.md` and `exploration_map.md` (what was checked firsthand, whether the original expectation held up, and any reusable disproof or profiling value).
+- `feedback`: ~120-220 words of actionable guidance persisted for the Explorer (zero hidden holdout item/answer leakage).
+- `reason`: ~150-250 words — this node's sole official progress recap and objective conclusion written to `record.md` and `exploration_map.md` (what was checked firsthand, whether the original expectation held up, and any reusable disproof or profiling value).
 {% else %}
-### Step 0: Establish Healthy Expectation First
+### Step 0: Establish Healthy Expectation First (In Turn 1 Alongside Initial Step-1 Reads)
 
-Before reading raw code or artifacts, state clearly what healthy work (or genuine physical falsification, or full finish closure) must look like for this submission, and whether this task carries noticeable stochastic or hardware evaluation variance.
+In Turn 1, write 3-5 concise lines stating what healthy work (or genuine physical falsification, or full finish closure) must look like for this submission and whether noticeable stochastic or hardware variance applies, and emit your initial batched Step-1 read-only tool calls in that same turn (do not end Turn 1 with prose-only / zero tool calls).
 
 ### Step 1: Primary Evidence & Checkouts (Inspect Completely From Start to Finish First)
 
@@ -76,9 +76,9 @@ Before reading raw code or artifacts, state clearly what healthy work (or genuin
 
 ### Step 3: Write Official Conclusion & Submit Verdict
 
-Apply the blind-review and 3-tier settlement rules in your system prompt (full post-edit module + full-log inspection, overfitting and noise-band skepticism, dual parent/`#0` reference, stepping-stone salvage and 1-round `revise` preference on first-review fixable target wins, and `stop_confirmation` on clean reproducible goal closure), explain your independent findings plainly in visible prose, then call `{{ tool }}` with four fields per candidate:
+Apply the blind-review and 3-tier settlement rules in your system prompt (full post-edit module + full-log inspection, overfitting and noise-band skepticism, dual parent/`#0` reference, stepping-stone salvage and 1-round `revise` preference on first-review fixable target wins, and `stop_confirmation` on clean reproducible goal closure). Fast-retire triage: when primary official/holdout artifacts already prove clear regression or physical disproof and source review confirms zero salvageable or reusable value, settle `retire` directly without writing custom micro-benchmark probes. Call `{{ tool }}` directly (at most 1-2 brief lead-in sentences in visible prose; do not duplicate the full review essay before calling the tool) with four concise, high-signal fields per candidate:
 - `next_step`: `select_direction` (settled -> new branch), `reflect` (reconcile missed expectations or premises), `work` (`outcome="revise"` concrete fix/salvage scope), or `study` (recalibrate shallow understanding).
 - `outcome`: `mature`, `reference`, `retire`, or `revise`.
-- `feedback`: clear, actionable guidance for the Explorer (zero hidden holdout item/answer leakage).
-- `reason`: the node's sole official progress recap, causal attribution, expectation reconciliation, and reusable-asset summary written to `record.md` and `exploration_map.md`.
+- `feedback`: ~150-250 words of crisp, actionable guidance for the Explorer (zero hidden holdout item/answer leakage).
+- `reason`: ~200-350 words — the node's sole official progress recap, exact key numbers/deltas, causal attribution, expectation reconciliation, and reusable-asset summary written to `record.md` and `exploration_map.md`.
 {% endif %}{% block extra_publication_verification_guidance %}{% endblock %}
