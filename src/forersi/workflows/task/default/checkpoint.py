@@ -94,6 +94,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_closeout_candidate_id: str | None = None
     pending_stop_condition: str | None = None
     pending_stop_evidence: str | None = None
+    coordinator_settled_event_ids: list[str] = Field(default_factory=list)
     coordinator_decision_log: list[str] = Field(default_factory=list)
     coordinator_open_watchpoints: list[str] = Field(default_factory=list)
 

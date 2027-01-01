@@ -47,7 +47,8 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_mod
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_loop import (
     CoordinatorStep,
-    pop_coordinator_events,
+    clear_coordinator_events,
+    drain_coordinator_notices,
     write_coordinator_register,
 )
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -169,6 +170,7 @@ class BaseCoordinatorAgent(BaseAgent):
         self.operator_rotation_requested = False
         self.operator_rotation_requested_at = 0.0
         self.operator_rotation_in_flight = False
+        self.active_coordinator_event_ids: tuple[str, ...] = ()
         self.active_closeout_candidate_id: str | None = None
         self.active_closeout_intent_revision: int | None = None
         tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
@@ -264,6 +266,8 @@ class BaseCoordinatorAgent(BaseAgent):
     ) -> None:
         stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
         self._append_coordinator_decision_log(f"[{stamp}] {log_label}: {cleaned_summary}")
+        if self.active_coordinator_event_ids:
+            self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
         write_coordinator_register(
             self.workflow,
             active_state=step,
@@ -350,6 +354,9 @@ class BaseCoordinatorAgent(BaseAgent):
             "complete_closeout_verification", summary, followup_directions
         )
         if not self.workflow.has_pending_closeout_request():
+            if self.active_coordinator_event_ids:
+                self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
+                self.workflow.save_checkpoint()
             return {
                 "approved": False,
                 "stale": True,
@@ -357,23 +364,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 "reason": "No pending closeout request remains active (already settled or cleared).",
             }
         if approved:
-            pending_intents = await asyncio.to_thread(
-                pop_coordinator_events,
-                self.workflow.session_directory,
-                kind="intent_notice",
-                coalesce_all_of_kind=True,
-            )
-            for ev in pending_intents:
-                self.deliver_inbox_message(
-                    ev.summary,
-                    sender=ev.source,
-                    coalesce_key=ev.coalesce_key or None,
-                )
-                if ev.relay_to_team:
-                    await self.workflow.relay_operator_intent_update(
-                        ev.summary,
-                        sender=ev.source,
-                    )
+            pending_intents = await drain_coordinator_notices(self.workflow, self)
             current_intent_rev = await asyncio.to_thread(
                 read_operator_intent_revision,
                 self.workflow.session_directory,
@@ -445,9 +436,20 @@ class BaseCoordinatorAgent(BaseAgent):
             summary=cleaned_summary,
             followup_directions=cleaned_directions,
         )
+        restored_pending = False
         if saved_pending_fields and ckpt is not None:
             for field_name, field_value in saved_pending_fields.items():
-                setattr(ckpt, field_name, field_value)
+                if getattr(ckpt, field_name, None) != field_value:
+                    setattr(ckpt, field_name, field_value)
+                    restored_pending = True
+        recorded_missing = bool(
+            self.active_coordinator_event_ids
+            and not self.workflow.settled_coordinator_event_ids().issuperset(
+                self.active_coordinator_event_ids
+            )
+        )
+        if recorded_missing:
+            self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
         if verified_cid and isinstance(result, dict):
             result = {**result, "candidate_id": verified_cid}
         write_coordinator_register(
@@ -455,7 +457,8 @@ class BaseCoordinatorAgent(BaseAgent):
             active_state=CoordinatorStep.VERIFY_CLOSEOUT,
             open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
-        self.workflow.save_checkpoint()
+        if restored_pending or recorded_missing:
+            self.workflow.save_checkpoint()
         return result
 
     def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
@@ -1622,10 +1625,9 @@ async def commit_coordinator_task_submission(
     )
     if task_scope_changed or was_reparse:
         await asyncio.to_thread(
-            pop_coordinator_events,
+            clear_coordinator_events,
             workflow.session_directory,
             kind="closeout_request",
-            coalesce_all_of_kind=True,
         )
         clear_hook = getattr(workflow, "clear_pending_closeout_request", None)
         if callable(clear_hook):

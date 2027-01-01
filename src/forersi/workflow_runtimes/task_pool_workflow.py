@@ -64,9 +64,10 @@ from forersi.workflow_runtimes.coordinator_agent import (
 )
 from forersi.workflow_runtimes.coordinator_loop import (
     CoordinatorEventKind,
+    clear_coordinator_events,
     coordinator_events_path,
+    drain_coordinator_notices,
     enqueue_coordinator_event,
-    pop_coordinator_events,
 )
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
@@ -194,6 +195,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         self.coordinator: Any = None
         self.coordinator_wake_event = asyncio.Event()
+        self.coordinator_settled_event_ids: list[str] = []
         self.coordinator_decision_log: list[str] = []
         self.coordinator_open_watchpoints: list[str] = []
         self.active_event = asyncio.Event()
@@ -1153,6 +1155,37 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Record follow-up exploration or deliverable directions emitted by resident `Coordinator`."""
         _ = directions, source_summary
 
+    _MAX_COORDINATOR_SETTLED_EVENT_IDS: ClassVar[int] = 64
+
+    def settled_coordinator_event_ids(self) -> frozenset[str]:
+        """Return the bounded set of Coordinator `event_id`s already persisted in checkpoint state."""
+        return frozenset(self.coordinator_settled_event_ids)
+
+    def record_settled_coordinator_events(self, event_ids: Sequence[str]) -> None:
+        """Record settled Coordinator `event_id`s in memory for atomic persistence on the next checkpoint."""
+        if not event_ids:
+            return
+        existing = self.coordinator_settled_event_ids
+        existing_set = set(existing)
+        for raw_id in event_ids:
+            cleaned = raw_id.strip()
+            if cleaned and cleaned not in existing_set:
+                existing.append(cleaned)
+                existing_set.add(cleaned)
+        limit = self._MAX_COORDINATOR_SETTLED_EVENT_IDS
+        if len(existing) > limit:
+            del existing[:-limit]
+
+    def _record_active_coordinator_event_ids(self) -> None:
+        """Record the Coordinator's in-flight event batch IDs before saving a settlement checkpoint."""
+        event_ids = (
+            getattr(self.coordinator, "active_coordinator_event_ids", ())
+            if self.coordinator is not None
+            else ()
+        )
+        if event_ids:
+            self.record_settled_coordinator_events(event_ids)
+
     async def apply_coordinator_closeout_verdict(
         self,
         *,
@@ -1172,6 +1205,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                     evidence=summary,
                 )
             )
+        self._record_active_coordinator_event_ids()
+        self.save_checkpoint()
         return {"approved": approved, "summary": summary}
 
     def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
@@ -1259,20 +1294,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             return 0
         if not self.active_event.is_set():
             return 0
-        events = pop_coordinator_events(
-            self.session_directory,
-            kind="intent_notice",
-            coalesce_all_of_kind=True,
-        )
-        for ev in events:
-            self.coordinator.deliver_inbox_message(
-                ev.summary,
-                sender=ev.source,
-                coalesce_key=ev.coalesce_key or None,
-            )
-            if ev.relay_to_team:
-                await self.relay_operator_intent_update(ev.summary, sender=ev.source)
-        return len(events)
+        return len(await drain_coordinator_notices(self, self.coordinator))
 
     def record_node_queued_wait(self, exploration_id: str, wait_seconds: float) -> None:
         """Optional single-owner hook crediting lock-queue wait seconds onto `exploration_id`."""
@@ -2477,7 +2499,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         except OSError as error:
             logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
         with suppress(OSError):
-            coordinator_events_path(session_directory).unlink(missing_ok=True)
+            clear_coordinator_events(session_directory)
+        with suppress(OSError):
             knowledge_curation_requests_path(session_directory).unlink(missing_ok=True)
         reclaim_retired_workspaces(
             pool,
@@ -2528,6 +2551,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Restore `agent_name_counters`, `retired_records`, `coordinator_name`, and `pending_agent_inboxes`."""
         from forersi.sessions.location import rebase_session_internal_path
 
+        self.coordinator_settled_event_ids = []
+        self.record_settled_coordinator_events(
+            tuple(
+                eid
+                for eid in getattr(checkpoint, "coordinator_settled_event_ids", ())
+                if isinstance(eid, str)
+            )
+        )
         self.coordinator_decision_log = list(getattr(checkpoint, "coordinator_decision_log", ()))
         self.coordinator_open_watchpoints = list(
             getattr(checkpoint, "coordinator_open_watchpoints", ())
