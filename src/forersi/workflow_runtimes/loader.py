@@ -42,6 +42,7 @@ from forersi.sessions.location import (
     split_workflow_spec_class_suffix,
 )
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     exclusive_file_lock,
     read_json_object,
     read_jsonl_objects,
@@ -1177,7 +1178,7 @@ def collect_workflow_files(root_dir: Path) -> dict[str, bytes]:
 
 def copy_workflow_tree(source_dir: Path, destination_dir: Path) -> None:
     """Copy a clean workflow directory tree into `destination_dir`, skipping caches and VCS metadata."""
-    destination_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    destination_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     for entry in sorted(source_dir.iterdir()):
         if entry.name in SKIPPED_WORKFLOW_COPY_NAMES or entry.name.endswith((".pyc", ".pyo")):
             continue

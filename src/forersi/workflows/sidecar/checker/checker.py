@@ -30,7 +30,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
 )
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
@@ -1394,7 +1394,7 @@ def provision_verification_workspace(
         return None
     target = (sidecar_workspaces_dir / f"{sequence_number}-verify-node-{exploration_id}").resolve()
     remove_provisioned_workspace(target)
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     provision_workspace_checkout_readonly(source_workspace, target)
     return target
 

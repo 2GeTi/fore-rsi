@@ -25,6 +25,7 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     prune_covered_directories,
     remove_directory_tree,
     write_private_text,
@@ -1311,7 +1312,9 @@ class KnowledgeWorkflowBase[
                     and meta.base_digest == base_digest
                 ):
                     if draft_overlay_dir is not None:
-                        draft_overlay_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+                        draft_overlay_dir.mkdir(
+                            mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                        )
                     if meta.in_progress:
                         draft_stats = stat_knowledge_files(
                             draft_kb_dir,
@@ -1331,7 +1334,7 @@ class KnowledgeWorkflowBase[
                     )
                     return draft_kb_dir, draft_overlay_dir, before_stats, draft_stats, False
 
-        draft_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        draft_root.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         copy_knowledge_tree(
             target_dir,
             draft_kb_dir,
@@ -1351,7 +1354,7 @@ class KnowledgeWorkflowBase[
             else:
                 if draft_overlay_dir.exists():
                     remove_directory_tree(draft_overlay_dir, ignore_errors=True)
-                draft_overlay_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+                draft_overlay_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         elif (stale_ov := draft_root / DRAFT_OVERLAY_SUBDIR).exists():
             remove_directory_tree(stale_ov, ignore_errors=True)
 

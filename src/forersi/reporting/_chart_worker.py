@@ -46,7 +46,7 @@ from forersi.reporting.chart_layout import (
     localize_metric_identifier,
     visual_text_units,
 )
-from forersi.utils.paths import write_private_bytes
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_bytes
 
 __all__ = ["main", "render_worker_job"]
 
@@ -177,7 +177,7 @@ def render_worker_job(job: Mapping[str, Any]) -> None:
 
         canvas.draw()
         png_path = Path(str(job["output_png"]))
-        png_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        png_path.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         import io
 
         png_buf = io.BytesIO()

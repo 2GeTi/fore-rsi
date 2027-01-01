@@ -46,6 +46,7 @@ from forersi.agent_runtimes.isolation import (
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     remove_directory_tree,
     write_private_text,
 )
@@ -399,7 +400,7 @@ def snapshot_session_skills(
 
     root = session_skills_root(session_directory)
     skills_container = root / "skills"
-    skills_container.mkdir(mode=0o700, parents=True, exist_ok=True)
+    skills_container.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
 
     merged_by_slug: dict[str, SnapshottedSkill] = {}
     slug_by_source: dict[str, str] = {}
@@ -539,7 +540,7 @@ def ensure_claude_skill_plugin_dir(
 
     if shard_root.exists():
         remove_directory_tree(shard_root, ignore_errors=True)
-    shard_skills.mkdir(mode=0o700, parents=True, exist_ok=True)
+    shard_skills.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     for source_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
         _link_or_copy_skill_directory(source_dir, shard_skills / slug)
     _write_claude_plugin_manifest(
@@ -917,19 +918,19 @@ def _copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
     """Copy a leaf skill tree physically into `target_dir`."""
     if target_dir.exists():
         remove_directory_tree(target_dir, ignore_errors=True)
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     for source_file, rel_path in _iter_skill_files(source_dir):
         destination = target_dir / rel_path
-        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        destination.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         shutil.copy2(source_file, destination)
 
 
 def _link_or_copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
     """Materialize `source_dir` into `target_dir` using file hardlinks (`shutil.copy2` fallback)."""
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     for source_file, rel_path in _iter_skill_files(source_dir):
         destination = target_dir / rel_path
-        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        destination.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         try:
             os.link(source_file, destination)
         except OSError:
@@ -939,7 +940,7 @@ def _link_or_copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
 def _write_claude_plugin_manifest(plugin_root: Path, *, plugin_name: str) -> None:
     """Write `.claude-plugin/plugin.json` inside `plugin_root` for `claude --plugin-dir`."""
     manifest_dir = plugin_root / CLAUDE_PLUGIN_DIR_NAME
-    manifest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    manifest_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     payload = {
         "name": plugin_name,
         "version": "1.0.0",

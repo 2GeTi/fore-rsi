@@ -26,7 +26,11 @@ from typing import Literal
 
 from loguru import logger
 
-from forersi.utils.paths import write_private_bytes, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    write_private_bytes,
+    write_private_text,
+)
 
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .chart_layout import (
@@ -469,7 +473,7 @@ def _render_pair_via_worker(
     viewport_aspect: float | None,
     cache_directory: Path | None,
 ) -> tuple[str, str]:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     jobs, digests = prepare_chart_pair_jobs(
         directory,
         milestones_name=milestones_name,

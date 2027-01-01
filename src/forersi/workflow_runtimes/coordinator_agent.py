@@ -41,7 +41,7 @@ from forersi.config import (
     WorkflowConfig,
     user_pricing_path,
 )
-from forersi.utils.paths import safe_expanduser, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, safe_expanduser, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
@@ -1795,7 +1795,7 @@ def record_operator_intent(
         return None
     existing_path = operator_intent_file_path(session_directory)
     target = resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME, for_write=True)
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     header = (
         "# Task Requirements & Verification Notes\n\n"

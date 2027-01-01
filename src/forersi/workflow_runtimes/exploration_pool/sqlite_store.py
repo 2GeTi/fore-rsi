@@ -22,7 +22,7 @@ from typing import NamedTuple
 from pydantic import ValidationError
 
 from forersi.sessions.location import rebase_workspace_path_string
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentMetricResult,
     StageEvaluationRecord,
@@ -560,14 +560,14 @@ def require_record_file(path: Path) -> None:
 def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: ExitStack) -> Path:
     """Create `<workspace_root>/<directory_name>` matching an item's `explorations/` directory."""
     root = workspace_root.resolve()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     candidate = root / directory_name
     suffix = 2
     while candidate.exists() and (not candidate.is_dir() or any(candidate.iterdir())):
         candidate = root / f"{directory_name}--{suffix}"
         suffix += 1
     created = not candidate.exists()
-    candidate.mkdir(mode=0o755, parents=True, exist_ok=True)
+    candidate.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     if created:
         undo.callback(candidate.rmdir)
     return candidate.resolve()

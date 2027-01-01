@@ -8,9 +8,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
-import tempfile
 import threading
 from collections.abc import Sequence
 from contextlib import closing, suppress
@@ -32,6 +32,7 @@ from forersi.sessions.location import (
     resolve_local_workflow_spec_dir,
 )
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     remove_directory_tree,
     replace_path,
     safe_expanduser,
@@ -514,25 +515,24 @@ def _copy_portable_directory_atomic(
     staging_parent: Path | None = None
     resolved_staging: Path | None = None
     try:
-        target_directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target_directory.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         _prune_orphaned_staging_dirs(target_directory.parent, target_name=target_directory.name)
-        staging_parent = Path(
-            tempfile.mkdtemp(
-                prefix=f".stage-{target_directory.name}-p{os.getpid()}-",
-                dir=str(target_directory.parent),
-            )
+        staging_parent = (
+            target_directory.parent
+            / f".stage-{target_directory.name}-p{os.getpid()}-{secrets.token_hex(6)}"
         )
+        staging_parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, exist_ok=False)
         resolved_staging = staging_parent.resolve()
         with _ACTIVE_STAGING_LOCK:
             _ACTIVE_STAGING_DIRS.add(resolved_staging)
         staged = staging_parent / target_directory.name
-        staged.mkdir(mode=0o700, parents=True, exist_ok=True)
+        staged.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         for rel_posix in relative_files:
             src_file = resolved_source / rel_posix
             if src_file.is_symlink() or not src_file.is_file():
                 continue
             dst_file = staged / rel_posix
-            dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst_file.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
             shutil.copy2(src_file, dst_file)
         if mark_git_pointer:
             write_private_text(staged / ".git", "gitdir: ./portable-external-baseline\n")

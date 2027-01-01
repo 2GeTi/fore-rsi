@@ -18,7 +18,7 @@ from forersi.agent_runtimes.usage.summary import (
     normalize_harness_usage_map,
 )
 from forersi.utils.math_text import contains_cjk
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_RECORD_FILENAME,
@@ -154,7 +154,7 @@ def write_exploration_map(
 ) -> Path:
     """Write a compact `<session>/explorations/exploration_map.md` directly from SQLite `pool`."""
     directory = pool.directory.parent
-    pool.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    pool.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     map_path = pool.directory / filename
 
     resolved = list(items) if items is not None else pool.list()

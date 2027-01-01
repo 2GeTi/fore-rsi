@@ -32,7 +32,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS
 from forersi.sessions.manager import find_terminal_session, stop_workflow_and_terminal
 from forersi.sessions.snapshots import snapshot_active_workflow_overlay
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -767,7 +767,7 @@ async def allocate_workflow_candidate(
         checker_model=actor_model if seeding_v0 else None,
         workflow_source=clean_source or str(workflow.config.workflow_name),
     )
-    workflow.workspaces_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    workflow.workspaces_directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     cid = workflow.exploration_pool.add(
         item,
         task_revision_number=rev.revision_number,
@@ -794,7 +794,7 @@ async def allocate_workflow_candidate(
     ):
         await asyncio.to_thread(copy_workflow_tree, Path(pws).resolve(), ws_dir)
     else:
-        ws_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ws_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     if target_inner_session and target_inner_session.strip():
         await validate_non_recursive_inner_session(workflow, target_inner_session.strip())
         workflow.register_managed_inner_session(target_inner_session.strip(), make_active=True)
@@ -815,7 +815,7 @@ async def allocate_workflow_candidate(
 def _scaffold_v0_dir(target_dir: Path, builtin_name: str, builtin_target: str) -> None:
     module_path, _, cls_name = builtin_target.partition(":")
     derived = f"Evolved{cls_name}"
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     write_private_text(
         target_dir / "README.md",
         f"# `{derived}`\n\nImmutable workflow derived from `{builtin_name}`.\n",
@@ -1202,7 +1202,7 @@ async def stage_managed_inner_session_files(
         )
         if not explicit_task.is_file():
             raise ToolError(f"`inner_task_file` does not exist: {explicit_task}")
-    inner_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    inner_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     pointer = write_parent_outer_session_pointer(inner_dir, workflow.session_directory)
     with suppress(OSError, ValueError):
         await asyncio.to_thread(

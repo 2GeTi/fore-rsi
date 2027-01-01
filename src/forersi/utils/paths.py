@@ -18,6 +18,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any, BinaryIO
 
 __all__ = [
+    "AGENT_ACCESSIBLE_DIR_MODE",
     "append_unique_lines",
     "exclusive_file_lock",
     "is_foreign_os_path",
@@ -45,6 +46,14 @@ __all__ = [
 
 WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
+
+#: Directory creation mode for agent-accessible session trees (workspaces, explorations, watchdog,
+#: knowledge drafts, skills, reports). On Windows Python 3.13+ (CVE-2024-4030 / gh-118486),
+#: ``os.mkdir(path, 0o700)`` attaches a protected DACL (``D:P(A;OICI;FA;;;OW)``) that blocks NTFS
+#: inheritance and denies restricted sandbox tokens (such as Codex ``unelevated`` workspace-write)
+#: even when the enclosing session root grants access. Using ``0o755`` on Windows preserves normal
+#: parent ACL inheritance while POSIX keeps owner-only ``0o700`` privacy.
+AGENT_ACCESSIBLE_DIR_MODE: int = 0o755 if os.name == "nt" else 0o700
 
 
 def safe_expanduser(path: Path | str) -> Path:

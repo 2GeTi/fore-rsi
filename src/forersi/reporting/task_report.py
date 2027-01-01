@@ -28,7 +28,7 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.math_text import contains_cjk
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -154,7 +154,7 @@ def write_task_report(
     disproved_kb_by_card = _collect_disproved_knowledge_cards(items)
     assets_dir = directory / REPORT_ASSETS_DIRECTORY
     if groups:
-        assets_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        assets_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     with (
         TemporaryDirectory(prefix=".task-report-", dir=assets_dir) if groups else nullcontext()
     ) as tmp:

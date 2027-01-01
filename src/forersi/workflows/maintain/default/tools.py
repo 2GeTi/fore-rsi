@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -345,7 +346,7 @@ async def create_maintenance_candidate(
     wt_dir = (
         wf.workspaces_directory / f"{next_id}-{slugify_candidate_name(submission.name)}"
     ).resolve()
-    wf.workspaces_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    wf.workspaces_directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     parent = require_maintenance_candidate_item(wf, chosen_primary)
     parent_live_ws = (
         Path(parent.code_workspace_path).resolve()

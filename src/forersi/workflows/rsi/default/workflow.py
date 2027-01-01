@@ -20,7 +20,11 @@ from forersi.reporting import BASELINE_ID
 from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS
 from forersi.sessions.location import read_session_workflow_record
 from forersi.sessions.manager import stop_session
-from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    prune_covered_directories,
+    write_private_text,
+)
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled, run_teardown_sequence
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -620,7 +624,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 inner_intent = operator_intent_file_path(target)
                 if not target.is_dir() or inner_intent.is_file():
                     continue
-                inner_intent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                inner_intent.parent.mkdir(
+                    mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
+                )
                 write_private_text(inner_intent, outer_text + "\n")
                 bump_operator_intent_revision(target)
                 if (
@@ -641,7 +647,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Append a deduplicated platform/runtime bug entry into root `upstream_issues.md`."""
         existing_path = self.upstream_issues_path(for_write=False)
         issues_path = self.upstream_issues_path(for_write=True)
-        issues_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        issues_path.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         existing = (
             existing_path.read_text(encoding="utf-8")
             if existing_path.is_file()

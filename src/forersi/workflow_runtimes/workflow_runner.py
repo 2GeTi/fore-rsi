@@ -47,6 +47,7 @@ from forersi.sessions.snapshots import (
     snapshot_portable_session_assets,
 )
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     exclusive_file_lock,
     read_json_object,
     remove_directory_tree,
@@ -1999,6 +2000,7 @@ class WorkflowRunner:
         record_lock_path = (
             self.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow.json.lock"
         )
+        record_lock_path.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         with exclusive_file_lock(record_lock_path):
             prior_paused_at: float | None = None
             if self.record_path.is_file():

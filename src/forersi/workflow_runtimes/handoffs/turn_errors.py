@@ -31,7 +31,7 @@ from forersi.agent_runtimes.account_profiles import (
     parse_burst_retry_delay_seconds,
 )
 from forersi.agent_runtimes.antigravity.customizations import is_known_agy_model
-from forersi.utils.paths import write_private_bytes
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_bytes
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
     MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
@@ -649,7 +649,7 @@ def snapshot_git_workspace_patch(
                 )
         if not diff_blocks and not added_paths:
             return False
-        archive_target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        archive_target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         assemble_and_write_patch(
             resolved,
             archive_target,
@@ -719,7 +719,7 @@ def snapshot_git_workspace_patch(
 
     if diff_res.returncode != 0 or not diff_res.stdout:
         return False
-    archive_target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    archive_target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     write_private_bytes(archive_target, diff_res.stdout)
     return True
 

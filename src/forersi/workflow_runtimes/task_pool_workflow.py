@@ -51,7 +51,7 @@ from forersi.sessions.snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, read_json_object, write_private_text
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
@@ -1244,7 +1244,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         handoff_path = resolve_session_brief_path(
             self.session_directory, UPSTREAM_GRADUATION_FILENAME, for_write=True
         )
-        handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handoff_path.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         cleaned = note.strip()
         if not cleaned:
             return handoff_path

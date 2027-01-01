@@ -26,7 +26,7 @@ from urllib.parse import quote
 
 from loguru import logger
 
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentMetricResult,
     ExperimentResultRecord,
@@ -279,7 +279,7 @@ class ExplorationPool:
         self._record_locks: dict[str, threading.Lock] = {}
         self._writes_since_checkpoint = 0
         if not read_only:
-            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
             self.initialize_schema()
 
     # ------------------------------------------------------------------
@@ -2013,7 +2013,7 @@ class ExplorationPool:
         if normalized_reason is None and not self.database_path.is_file():
             return
         if not self.database_path.exists():
-            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
             self.initialize_schema()
         normalized_blocked = (
             tuple(sorted({eid.strip() for eid in blocked_items if eid and eid.strip()}))
@@ -2344,7 +2344,7 @@ class ExplorationPool:
         with self._record_lock_for(exploration_id), suppress(OSError, FileNotFoundError):
             latest_item = self.get(exploration_id, viewer="experimenter")
             if create_dir:
-                directory.mkdir(mode=0o700, exist_ok=True)
+                directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, exist_ok=True)
             if not directory.is_dir():
                 return
             with ExitStack() as fs_undo:
@@ -2439,7 +2439,7 @@ class ExplorationPool:
             rec_path = item_dir / EXPLORATION_RECORD_FILENAME
             if not rec_path.exists() or rec_path.stat().st_size == 0:
                 with self._record_lock_for(eid), suppress(OSError):
-                    item_dir.mkdir(mode=0o700, exist_ok=True)
+                    item_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, exist_ok=True)
                     write_private_text(rec_path, record_markdown(decoded_item))
             elif item_dir.is_dir():
                 self._sync_node_record_file(
