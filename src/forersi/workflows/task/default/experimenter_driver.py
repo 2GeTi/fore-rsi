@@ -1857,7 +1857,11 @@ class ExperimenterDriver:
         watch_paths: Sequence[str] | None = None,
         watch_done_paths: Sequence[str] | None = None,
     ) -> dict[str, object]:
-        """Schedule (or clear when `<= 0`) this logical seat's periodic check-in timer, preserving active sibling watches/claims."""
+        """Schedule (or clear when `<= 0`) this logical seat's periodic check-in timer, preserving active sibling watches/claims.
+
+        `estimated_seconds_by_candidate` updates each active candidate's total expected wall-clock
+        duration in seconds from run start (elapsed + remaining, not remaining time alone).
+        """
         logical_seat = _logical_seat_name(seat_name)
         w_idx = self._worker_index_for_seat(seat_name)
         updated_estimates: dict[str, int] = {}

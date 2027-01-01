@@ -1869,7 +1869,12 @@ class ExperimenterAgent(BaseAgent):
         watch_paths: list[str] | None = None,
         watch_done_paths: list[str] | None = None,
     ) -> dict[str, object]:
-        """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_done_paths` completion wakeups and ETA updates."""
+        """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_done_paths` completion wakeups.
+
+        Pass `estimated_seconds_by_candidate` as each candidate's **total** expected wall-clock
+        duration in seconds from experiment start (elapsed + remaining, never remaining time
+        alone), used directly for progress display and `OVERDUE` detection.
+        """
         self.require_tool_submission("schedule_checkin", allow_multiple=True)
         result = self.workflow.experiments.schedule_checkin(
             self.agent_name,
