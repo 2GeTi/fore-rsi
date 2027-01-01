@@ -46,9 +46,11 @@ jobs:
             DIFF_BASE="$BEFORE_SHA"
           fi
           if [ -z "$DIFF_BASE" ]; then
-            echo "e2e=true" >> "$GITHUB_OUTPUT"
-            echo "terminal=true" >> "$GITHUB_OUTPUT"
-            echo "knowledge=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "e2e=true"
+              echo "terminal=true"
+              echo "knowledge=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           CHANGED=$(git diff --name-only "$DIFF_BASE...HEAD")

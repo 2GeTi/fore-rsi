@@ -44,6 +44,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
+    DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
     REFERENCE_LANDMARKS_FILENAME,
     TASK_CADENCE_REVISIONS_FILENAME,
     TASK_DIR_NAME,
@@ -260,6 +261,16 @@ class TaskConstraints(BaseModel):
             "reflections (`review_number % watchdog_reflection_interval == 0`; defaults to `5`; "
             "set to `0` on short fast-iteration sprints to keep lean incremental circuit-breaker "
             "check-ins active without extra strategic reflection overhead)."
+        ),
+    )
+    work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
+        description=(
+            "Initial prior seconds before delivering one non-preemptive, neutral two-sided "
+            "self-check nudge during an Explorer `WORK` stretch (defaults to `1800` = 30m; set "
+            "to `0` to disable). Smoothly transitions from this initial prior to the session's "
+            "own trimmed mean `WORK` duration as settled nodes accumulate, firing at most once "
+            "per continuous `WORK` stretch."
         ),
     )
 

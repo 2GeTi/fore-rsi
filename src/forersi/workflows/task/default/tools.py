@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -48,6 +49,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
     ReferenceLandmark,
     read_reference_landmarks,
     write_discovered_landmarks,
@@ -67,6 +69,7 @@ from .state_machine import (
     ExplorerSlot,
     ExplorerStep,
     PendingCheckSubmission,
+    compute_smoothed_work_checkin_threshold,
 )
 
 if TYPE_CHECKING:
@@ -299,6 +302,97 @@ class ExplorerAgent(BaseAgent):
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
+
+    def _resolve_work_checkin_context(
+        self,
+        *,
+        step: str,
+    ) -> tuple[ExplorerSlot, ExplorationItem, tuple[str, int], float, float | None, int] | None:
+        """Return `(slot, item, stretch_key, threshold_s, empirical_avg_s, sample_count)` when eligible."""
+        if step != str(ExplorerStep.WORK):
+            return None
+        slot = self.bound_slot
+        if slot is None or not slot.active_item_id or slot.active_item_id == BASELINE_ID:
+            return None
+        eid = slot.active_item_id
+        try:
+            item = self.workflow.exploration_pool.get(eid)
+        except FileNotFoundError:
+            return None
+        if not item.direction_committed:
+            return None
+        stretch_key = (eid, len(item.experiment_results))
+        if slot.work_checkin_sent_key == stretch_key:
+            return None
+        rev = self.workflow.task.current_task
+        initial_seconds = (
+            rev.task_submission.constraints.work_checkin_interval_seconds
+            if rev is not None
+            else DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS
+        )
+        if initial_seconds <= 0:
+            return None
+        threshold, empirical, sample_count = compute_smoothed_work_checkin_threshold(
+            self.workflow.exploration_pool.list(),
+            initial_seconds=float(initial_seconds),
+        )
+        if threshold <= 0.0:
+            return None
+        return slot, item, stretch_key, threshold, empirical, sample_count
+
+    def resolve_soft_checkin_delay_seconds(self, *, step: str) -> float | None:
+        """Schedule one non-preemptive self-check once the current `WORK` stretch reaches the smoothed session pace."""
+        resolved = self._resolve_work_checkin_context(step=step)
+        if resolved is None:
+            return None
+        slot, _, stretch_key, threshold, _, _ = resolved
+        if slot.work_stretch_key != stretch_key or slot.work_stretch_started_at is None:
+            slot.work_stretch_key = stretch_key
+            slot.work_stretch_started_at = time.monotonic()
+        already_spent = max(0.0, time.monotonic() - slot.work_stretch_started_at)
+        return max(1.0, threshold - already_spent)
+
+    def build_soft_checkin_message(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        delay_seconds: float,
+    ) -> str | None:
+        """Build a one-shot neutral, two-sided `WORK` self-check steer and latch it for this stretch."""
+        _ = delay_seconds
+        resolved = self._resolve_work_checkin_context(step=step)
+        if resolved is None:
+            return None
+        slot, item, stretch_key, threshold, empirical, sample_count = resolved
+        slot.work_checkin_sent_key = stretch_key
+        stretch_elapsed = max(
+            elapsed_seconds,
+            time.monotonic() - (slot.work_stretch_started_at or time.monotonic()),
+        )
+        elapsed_min = max(1, round(stretch_elapsed / 60.0))
+        if empirical is not None and sample_count >= 1:
+            pace_anchor = (
+                f"session settled `WORK` average ~{max(1, round(empirical / 60.0))}m "
+                f"across {sample_count} node(s)"
+            )
+        else:
+            pace_anchor = f"initial {max(1, round(threshold / 60.0))}m self-check pace"
+        eval_context = (
+            "with no formal evaluation submitted yet"
+            if len(item.experiment_results) == 0
+            else "since the last returned evaluation"
+        )
+        return (
+            f"Quick neutral check-in: you have spent ~{elapsed_min}m in `WORK` on `#{item.exploration_id}` "
+            f"{eval_context} ({pace_anchor}). "
+            "If you are advancing solid model training, a deep derivation, or a complex build whose "
+            "local probes show steady progress, stay focused and finish cleanly rather than rushing a "
+            "half-baked submission. "
+            "If instead you are spinning in uncalibrated local search, hand-rebuilding infrastructure "
+            "that an allowed mature library or a clean settled parent already covers, or wrestling with "
+            "a cracked premise, queue a minimal testable slice to `Experimenter` or pivot promptly."
+        )
 
     def handoff_state_lines(self) -> tuple[str, ...]:
         """Surface active slot step, node checkout, record, and artifacts on Turn-1 rotation."""

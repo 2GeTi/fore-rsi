@@ -20,13 +20,16 @@ Explorer nonlinear 6-step graph:
 
 from __future__ import annotations
 
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     resolve_top_level_root_map,
 )
@@ -37,15 +40,91 @@ if TYPE_CHECKING:
 
 __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
+    "EXPLORATION_LENSES",
     "EXPLORER_STATE_GRAPH",
     "ExperimenterStep",
     "ExplorerSlot",
     "ExplorerStep",
     "PendingCheckSubmission",
+    "choose_exploration_lens",
     "collect_peer_slot_activities",
     "compute_desired_active_explorers",
+    "compute_smoothed_work_checkin_threshold",
     "summarize_lineage_concentration",
 ]
+
+EXPLORATION_LENSES: tuple[tuple[str, str, str], ...] = (
+    (
+        "first_principles_reframe",
+        "First-Principles De-Anchoring",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): "
+            "temporarily set aside existing trunk and public-baseline conventions, return directly "
+            "to the official objective, hard rules, and hardest failures, and pinpoint a shared "
+            "non-rule assumption worth breaking. Verify motivation firsthand (profiling, a "
+            "motivating experiment, or logical derivation), weigh multiple structurally distinct "
+            "routes on problem-method fit (using contrasting-perspective read-only subagent "
+            "critique on major pivots when helpful), pick the best-fit parent, and reuse allowed "
+            "mature libraries and clean shared infrastructure before hand-writing low-level wheels."
+        ),
+    ),
+    (
+        "cross_domain_transfer",
+        "Cross-Domain Analogy & Ecosystem Transfer",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): strip "
+            "away task-specific jargon to abstract the underlying mathematical, algorithmic, or "
+            "systems structure of the bottleneck, then look to adjacent disciplines and mature "
+            "open-source ecosystems for proven mechanisms and allowed libraries that fit that "
+            "structure rather than recycling the same public baseline. Still de-anchor from shared "
+            "trunk assumptions, ground your choice in firsthand motivation evidence across multiple "
+            "distinct routes (using contrasting-perspective read-only subagent critique on major "
+            "pivots when helpful), and mount the change on the best-fit clean parent."
+        ),
+    ),
+    (
+        "failure_forensics_deepening",
+        "Firsthand Failure & Cost Forensics",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): start "
+            "from raw `artifacts/` and the dominant error or cost tail to diagnose what actually "
+            "governs current performance and where real untapped headroom sits, verifying the "
+            "cause via profiling, a motivating experiment, or logical derivation before touching "
+            "code. Challenge shared assumptions limiting the trunk, compare multiple distinct "
+            "technical routes (or clean orthogonal synthesis of complementary winners) on "
+            "problem-method fit, choose the best-fit settled parent, and leverage allowed mature "
+            "libraries and shared base modules over ad-hoc patches or rebuilding from `#0`."
+        ),
+    ),
+    (
+        "paradigm_and_representation_shift",
+        "Representation, Formulation & Modeling Shift",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): examine "
+            "whether the input representation, supervision or training signal, optimization "
+            "formulation, or core solver architecture caps progress even under ideal tuning, and "
+            "whether changing the core mechanism (or pairing clean shared infrastructure with an "
+            "allowed mature library) opens a higher ceiling. Verify motivation upfront via "
+            "profiling, a motivating experiment, or logical reasoning, de-anchor from legacy "
+            "habits while comparing multiple structurally distinct routes (with optional "
+            "contrasting-perspective read-only subagent critique), and pick the best-fit parent."
+        ),
+    ),
+    (
+        "shared_infrastructure_leverage",
+        "Shared Infrastructure, Mature Libraries & Clean Architecture",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): inspect "
+            "whether duplicated hand-rolled scaffolding, slow inner loops, or tangled trunks are "
+            "holding the team back, and whether clean shared base modules, allowed mature library "
+            "adoption, or pure behavior-preserving speedup/decoupling unlocks stronger work for "
+            "everyone (jumping straight onto a sharper algorithmic bottleneck whenever evidence "
+            "points there). Keep motivation verified via profiling, a motivating experiment, or "
+            "logical derivation, de-anchor from legacy habits to compare multiple distinct "
+            "options, and pick the best-fit parent."
+        ),
+    ),
+)
 
 
 class ExplorerStep(StrEnum):
@@ -287,6 +366,19 @@ class ExplorerSlot:
     preferred_settings: Any = None
     preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
     pending_check: PendingCheckSubmission | None = None
+    work_stretch_key: tuple[str, int] | None = None
+    work_stretch_started_at: float | None = None
+    work_checkin_sent_key: tuple[str, int] | None = None
+    exploration_lens_item_id: str | None = None
+    exploration_lens_key: str | None = None
+
+    def clear_active_node_tracking(self) -> None:
+        """Reset transient per-node `WORK` check-in and lens tracking when a node clears."""
+        self.work_stretch_key = None
+        self.work_stretch_started_at = None
+        self.work_checkin_sent_key = None
+        self.exploration_lens_item_id = None
+        self.exploration_lens_key = None
 
     def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
         """Return `True` when bound to an in-flight candidate at an external wait `step`."""
@@ -519,3 +611,64 @@ def collect_peer_slot_activities(
             )
         )
     return activities
+
+
+def compute_smoothed_work_checkin_threshold(
+    items: Sequence[ExplorationItem],
+    *,
+    initial_seconds: float,
+    prior_decay_samples: int = 6,
+) -> tuple[float, float | None, int]:
+    """Smoothly transition the one-shot `WORK` self-check threshold from `initial_seconds` to the session average.
+
+    Returns `(threshold_seconds, empirical_average_seconds, sample_count)`. As settled non-baseline
+    nodes accumulate (`0 -> prior_decay_samples`), the weight on `initial_seconds` decays linearly
+    to `0`, leaving a pure trimmed empirical session average once `sample_count >= prior_decay_samples`.
+    """
+    prior = float(initial_seconds)
+    if prior <= 0.0:
+        return 0.0, None, 0
+    samples = sorted(
+        float(work_s)
+        for item in items
+        if item.exploration_id != BASELINE_ID
+        and item.status in SETTLED_EXPLORATION_STATUSES
+        and (work_s := item.active_work_seconds) is not None
+        and work_s >= 30.0
+    )
+    sample_count = len(samples)
+    if sample_count == 0:
+        return prior, None, 0
+    if sample_count >= 4:
+        trim = max(1, sample_count // 10)
+        core = samples[trim : sample_count - trim] or samples
+        empirical = sum(core) / len(core)
+    elif sample_count == 3:
+        empirical = samples[1]
+    else:
+        empirical = sum(samples) / sample_count
+    decay = max(1, int(prior_decay_samples))
+    prior_weight = max(0.0, (decay - sample_count) / float(decay))
+    smoothed = prior_weight * prior + (1.0 - prior_weight) * empirical
+    floor = min(300.0, prior)
+    return max(floor, smoothed), empirical, sample_count
+
+
+def choose_exploration_lens(
+    *,
+    active_slot: ExplorerSlot,
+    item_id: str | None,
+) -> tuple[str, str, str]:
+    """Randomly pick (and keep per node) an optional exploration framing lens."""
+    by_key = {key: (key, label, guidance) for key, label, guidance in EXPLORATION_LENSES}
+    if (
+        item_id is not None
+        and active_slot.exploration_lens_item_id == item_id
+        and active_slot.exploration_lens_key in by_key
+    ):
+        return by_key[active_slot.exploration_lens_key]
+
+    chosen = random.choice(EXPLORATION_LENSES)
+    active_slot.exploration_lens_item_id = item_id
+    active_slot.exploration_lens_key = chosen[0]
+    return chosen

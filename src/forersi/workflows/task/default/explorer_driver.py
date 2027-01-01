@@ -43,6 +43,7 @@ from .state_machine import (
     ExplorerSlot,
     ExplorerStep,
     PendingCheckSubmission,
+    choose_exploration_lens,
     collect_peer_slot_activities,
     compute_desired_active_explorers,
     summarize_lineage_concentration,
@@ -487,6 +488,7 @@ class ExplorerPoolDriver:
                     )
                 slot.active_item_id = None
                 slot.pending_check = None
+                slot.clear_active_node_tracking()
                 origins = EXPLORER_STATE_GRAPH.reset_origins
                 nxt = (
                     slot.kick_reset_target
@@ -570,6 +572,7 @@ class ExplorerPoolDriver:
                 slot.active_item_id = None
                 slot.pending_check = None
                 slot.experiment_return_step = None
+                slot.clear_active_node_tracking()
                 slot.feedback = f"Node #{eid} became `{live_status}` during blind check."
                 EXPLORER_STATE_GRAPH.validate_transition(
                     ExplorerStep.BLIND_CHECK, ExplorerStep.SELECT_DIRECTION
@@ -725,6 +728,7 @@ class ExplorerPoolDriver:
                     )
             wf.notify_knowledge_curation_progress()
             slot.active_item_id, slot.pending_check, slot.experiment_return_step = None, None, None
+            slot.clear_active_node_tracking()
             slot.feedback = (
                 f"Node #{eid} ({raw_out}) Checker feedback: {feedback}" if feedback else None
             )
@@ -1147,6 +1151,18 @@ class ExplorerPoolDriver:
             if (active is not None and slot.active_item_id)
             else None
         )
+        lens_label: str | None = None
+        lens_guidance: str | None = None
+        if (
+            slot.state in (ExplorerStep.STUDY, ExplorerStep.SELECT_DIRECTION)
+            and not is_opening_baseline
+            and not slot.suggested_direction
+            and (active is None or not active.direction_committed)
+        ):
+            _, lens_label, lens_guidance = choose_exploration_lens(
+                active_slot=slot,
+                item_id=slot.active_item_id,
+            )
         if slot.state == ExplorerStep.STUDY:
             ctx.update(
                 study_rounds=wf.checkpoint.study_rounds,
@@ -1154,6 +1170,8 @@ class ExplorerPoolDriver:
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
                 experiment_results=active.results_for_viewer("explorer") if active else [],
+                exploration_lens_label=lens_label,
+                exploration_lens_guidance=lens_guidance,
             )
         elif slot.state == ExplorerStep.REFLECT:
             ctx.update(
@@ -1168,6 +1186,8 @@ class ExplorerPoolDriver:
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
                 experiment_results=active.results_for_viewer("explorer") if active else [],
+                exploration_lens_label=lens_label,
+                exploration_lens_guidance=lens_guidance,
             )
         elif slot.state == ExplorerStep.WORK and active and slot.active_item_id:
             assert active_item_dir is not None
@@ -1237,6 +1257,7 @@ class ExplorerPoolDriver:
                         wf.notify_knowledge_curation_progress()
             slot.active_item_id = slot.pending_check = slot.feedback = None
             slot.experiment_return_step = None
+            slot.clear_active_node_tracking()
             if self._return_direction(slot):
                 self.wake_all()
             origins = EXPLORER_STATE_GRAPH.reset_origins

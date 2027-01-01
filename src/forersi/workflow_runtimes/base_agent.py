@@ -1839,6 +1839,22 @@ class BaseAgent:
         _ = step, elapsed_seconds, timeout_seconds
         return None
 
+    def resolve_soft_checkin_delay_seconds(self, *, step: str) -> float | None:
+        """Return an optional one-shot delay (seconds) for a non-destructive mid-turn check-in."""
+        _ = step
+        return None
+
+    def build_soft_checkin_message(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        delay_seconds: float,
+    ) -> str | None:
+        """Return an optional non-destructive one-shot self-check steer once `delay_seconds` elapses."""
+        _ = step, elapsed_seconds, delay_seconds
+        return None
+
     def record_turn_timeout_diagnostic(
         self,
         *,
@@ -1941,6 +1957,49 @@ class BaseAgent:
                 step_label,
             )
 
+        async def send_soft_checkin(delay_seconds: float) -> None:
+            await asyncio.sleep(delay_seconds)
+            if (
+                self.base_workflow.shutting_down
+                or self.agent_runtime.closed
+                or self.agent_runtime.step_completed
+                or self.state != AgentState.RUNNING
+            ):
+                return
+            calls = self.active_step_calls
+            step_label = (
+                calls.expected.step if calls is not None else (self.active_step_name or "unscoped")
+            )
+            checkin_msg = self.build_soft_checkin_message(
+                step=step_label,
+                elapsed_seconds=time.monotonic() - started,
+                delay_seconds=delay_seconds,
+            )
+            cleaned_checkin = checkin_msg.strip() if checkin_msg else ""
+            if not cleaned_checkin:
+                return
+            ephemeral_workflow_steers.add(cleaned_checkin)
+            try:
+                await self.agent_runtime.send_message(
+                    cleaned_checkin,
+                    mode="steer",
+                    sender="workflow",
+                )
+            except TURN_RUNTIME_EXCEPTIONS as error:
+                logger.warning(
+                    "Could not deliver soft check-in steer to {} during `{}`: {}",
+                    self.get_full_name(),
+                    step_label,
+                    error,
+                )
+                return
+            logger.info(
+                "Delivered one-shot soft check-in nudge to {} at {:.0f}s during `{}`",
+                self.get_full_name(),
+                time.monotonic() - started,
+                step_label,
+            )
+
         watcher = asyncio.create_task(log_pending_turn())
         linger_settler = asyncio.create_task(self.agent_runtime.settle_lingering_completed_turn())
         usage_refresher = asyncio.create_task(
@@ -1959,6 +2018,26 @@ class BaseAgent:
                     effective_timeout,
                 )
             )
+        active_step_label = (
+            self.active_step_calls.expected.step
+            if self.active_step_calls is not None
+            else (self.active_step_name or "unscoped")
+        )
+        soft_checkin_task: asyncio.Task[None] | None = None
+        checkin_delay = self.resolve_soft_checkin_delay_seconds(step=active_step_label)
+        if checkin_delay is not None and checkin_delay > 0:
+            wrapup_cutoff = (
+                effective_timeout * self.turn_soft_wrapup_ratio
+                if (
+                    effective_timeout is not None
+                    and effective_timeout > 0
+                    and self.turn_soft_wrapup_ratio is not None
+                    and 0.0 < self.turn_soft_wrapup_ratio < 1.0
+                )
+                else effective_timeout
+            )
+            if wrapup_cutoff is None or checkin_delay < wrapup_cutoff:
+                soft_checkin_task = asyncio.create_task(send_soft_checkin(checkin_delay))
         settled_cleanly = False
         timed_out = False
         try:
@@ -2030,6 +2109,8 @@ class BaseAgent:
             helpers: list[asyncio.Task[Any]] = [watcher, linger_settler, usage_refresher]
             if soft_wrapup_task is not None:
                 helpers.append(soft_wrapup_task)
+            if soft_checkin_task is not None:
+                helpers.append(soft_checkin_task)
             for helper in helpers:
                 helper.cancel()
             try:
