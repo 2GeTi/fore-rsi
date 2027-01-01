@@ -1425,6 +1425,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "pending_checks": self.explorers.snapshot_pending_checks(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
+                "coordinator_settled_event_ids": list(self.coordinator_settled_event_ids),
                 "coordinator_decision_log": list(self.coordinator_decision_log),
                 "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
             }
@@ -1517,6 +1518,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.checkpoint.pending_closeout_candidate_id = None
             self.checkpoint.pending_stop_condition = None
             self.checkpoint.pending_stop_evidence = None
+            self._record_active_coordinator_event_ids()
             self.save_checkpoint()
             return {"approved": True, "candidate_id": cid, "summary": summary}
 
@@ -1541,6 +1543,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             f"Hold off on closing out `#{cid or '?'}`: items still open:\n{summary}",
             sender="coordinator",
         )
+        self._record_active_coordinator_event_ids()
         self.save_checkpoint()
         return {"approved": False, "candidate_id": cid, "followup_directions": cleaned_dirs}
 

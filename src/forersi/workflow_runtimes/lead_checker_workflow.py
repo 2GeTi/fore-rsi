@@ -143,6 +143,7 @@ class LeadCheckerCheckpoint(BaseModel):
     pending_closeout_stop_condition: str | None = None
     pending_closeout_evidence: str | None = None
     pending_closeout_due: bool = False
+    coordinator_settled_event_ids: list[str] = Field(default_factory=list)
     coordinator_decision_log: list[str] = Field(default_factory=list)
     coordinator_open_watchpoints: list[str] = Field(default_factory=list)
     prenode_settled_at_elapsed: float = 0.0
@@ -260,6 +261,8 @@ class LeadCheckerPoolWorkflow[
 
     def after_checkpoint_restored(self) -> None:
         """Run optional workflow-specific state sync after `restore_saved_checkpoint` completes."""
+        self.coordinator_settled_event_ids = []
+        self.record_settled_coordinator_events(self.checkpoint.coordinator_settled_event_ids)
         self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
         self.coordinator_open_watchpoints = list(self.checkpoint.coordinator_open_watchpoints)
 
@@ -331,6 +334,8 @@ class LeadCheckerPoolWorkflow[
             self.checkpoint.pending_closeout_candidate_id = None
             self.checkpoint.pending_closeout_stop_condition = None
             self.checkpoint.pending_closeout_evidence = None
+        self._record_active_coordinator_event_ids()
+        self.checkpoint.coordinator_settled_event_ids = list(self.coordinator_settled_event_ids)
         self.checkpoint.coordinator_decision_log = list(self.coordinator_decision_log)
         self.checkpoint.coordinator_open_watchpoints = list(self.coordinator_open_watchpoints)
 
@@ -2851,6 +2856,7 @@ class LeadCheckerPoolWorkflow[
             "workgroup_members": workgroup_members,
             "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
             "retired_records": retired_records,
+            "coordinator_settled_event_ids": list(self.coordinator_settled_event_ids),
             "coordinator_decision_log": list(self.coordinator_decision_log),
             "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
         }
