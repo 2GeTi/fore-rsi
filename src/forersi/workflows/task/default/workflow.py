@@ -1420,6 +1420,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
                 "queued_experiments": self.experiments.snapshot_queue(),
+                "queued_run_dirs": self.experiments.snapshot_queued_run_dirs(),
                 "experiment_return_steps": self.explorers.snapshot_experiment_return_steps(),
                 "pending_checks": self.explorers.snapshot_pending_checks(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),

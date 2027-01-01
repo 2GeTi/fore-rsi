@@ -1784,7 +1784,10 @@ class ExperimenterAgent(BaseAgent):
         attached command is advisory only. Experimenter holds full authority to optimize, batch,
         tier, warm-reuse, or replace execution commands (using `label` + `#0` re-run if criteria change).
         """
-        entries = self.workflow.experiments.list_queue(observer_seat=self.agent_name)
+        entries = await asyncio.to_thread(
+            self.workflow.experiments.list_queue,
+            observer_seat=self.agent_name,
+        )
         return {
             "count": len(entries),
             "queue": entries,
@@ -1819,8 +1822,9 @@ class ExperimenterAgent(BaseAgent):
         Pass `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
         Set `keep_queued=True` when reporting an intermediate fast-screen / stage result and
         immediately continuing a follow-up full evaluation on the same checkout without waking
-        or bouncing back to the Explorer. Default `keep_queued=False` settles the queue entry
-        and wakes the Explorer immediately.
+        or bouncing back to the Explorer; the response includes `next_run_directory` for the
+        next stage's outputs. Default `keep_queued=False` settles the queue entry and wakes
+        the Explorer immediately.
         """
         self.require_tool_submission("submit_result", allow_multiple=True)
         batch: list[ExperimentResultRecord] = []

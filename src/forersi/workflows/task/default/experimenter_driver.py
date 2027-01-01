@@ -115,6 +115,7 @@ _EVAL_CLEANUP_GRANTS_DIR_NAME = "eval-cleanup-grants"
 _CLEANUP_TIMEOUT_SECONDS = 30.0
 _NEW_QUEUE_DEBOUNCE_SECONDS = 60.0
 _ACTIVE_EVAL_STATUSES = ("queued_for_experiment", "experimenting")
+_RUN_DIR_NAME_RE = re.compile(r"^run-(\d+)$")
 _LOWER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
     {
         "loss",
@@ -829,6 +830,7 @@ class ExperimenterDriver:
         self.workflow = workflow
         self.fifo_queue: deque[str] = deque()
         self.queued_modes: dict[str, EvaluationMode] = {}
+        self._queued_run_dirs: dict[str, str] = {}
         self.item_events: dict[str, asyncio.Event] = {}
         self._item_event_epochs: dict[str, int] = {}
         self.env_ready: bool = False
@@ -979,6 +981,29 @@ class ExperimenterDriver:
 
         self._run_on_loop_threadsafe(_do_notify)
 
+    def _run_dir_path(self, exploration_id: str, run_name: str) -> Path:
+        """Return the resolved per-run artifact subdirectory path for `exploration_id`."""
+        return (
+            self.workflow.exploration_pool.item_directory(exploration_id) / "artifacts" / run_name
+        ).resolve()
+
+    def _mint_next_run_dir_name(self, exploration_id: str) -> str:
+        """Allocate the next collision-free `run-NN` name under `artifacts/` (caller holds `_state_lock`)."""
+        artifacts_dir = (
+            self.workflow.exploration_pool.item_directory(exploration_id) / "artifacts"
+        ).resolve()
+        max_index = 0
+        if (current := self._queued_run_dirs.get(exploration_id)) and (
+            match := _RUN_DIR_NAME_RE.fullmatch(current)
+        ):
+            max_index = max(max_index, int(match.group(1)))
+        if artifacts_dir.is_dir():
+            with suppress(OSError):
+                for entry in artifacts_dir.iterdir():
+                    if (match := _RUN_DIR_NAME_RE.fullmatch(entry.name)) is not None:
+                        max_index = max(max_index, int(match.group(1)))
+        return f"run-{max_index + 1:02d}"
+
     def enqueue_experiment(
         self,
         exploration_id: str,
@@ -988,11 +1013,20 @@ class ExperimenterDriver:
         """Add `exploration_id` to the open evaluation queue and wake Experimenters."""
         if not (eid := exploration_id.strip().lstrip("#")):
             return
+        normalized_mode = (evaluation_mode or "full").strip() or "full"
         with self._state_lock:
             self._returned_reasons.pop(eid, None)
-            self.queued_modes[eid] = (evaluation_mode or "full").strip() or "full"
-            if eid not in self.fifo_queue:
+            prev_mode = self.queued_modes.get(eid)
+            already_queued = eid in self.fifo_queue
+            self.queued_modes[eid] = normalized_mode
+            if not already_queued:
                 (self.fifo_queue.appendleft if eid == BASELINE_ID else self.fifo_queue.append)(eid)
+            if (
+                not already_queued
+                or eid not in self._queued_run_dirs
+                or prev_mode != normalized_mode
+            ):
+                self._queued_run_dirs[eid] = self._mint_next_run_dir_name(eid)
             self._queue_epoch += 1
         self._signal_item_event(eid)
         self.workflow.save_checkpoint()
@@ -1007,6 +1041,7 @@ class ExperimenterDriver:
                 self.fifo_queue.remove(eid)
                 removed = True
             self.queued_modes.pop(eid, None)
+            self._queued_run_dirs.pop(eid, None)
             self._experiment_started_at_elapsed.pop(eid, None)
             for slot in self._slots.values():
                 had_claim = (
@@ -1202,6 +1237,7 @@ class ExperimenterDriver:
                 "not_queued": [str(raw).strip().lstrip("#") for raw in candidate_ids],
             }
         claimed: list[str] = []
+        claimed_run_dirs: dict[str, Path] = {}
         already_claimed_by: dict[str, str] = {}
         not_queued: list[str] = []
         seen: set[str] = set()
@@ -1222,16 +1258,26 @@ class ExperimenterDriver:
                     continue
                 slot.claimed_ids.add(cid)
                 slot.turn_claimed_ids.add(cid)
+                if not (run_name := self._queued_run_dirs.get(cid)):
+                    run_name = self._mint_next_run_dir_name(cid)
+                    self._queued_run_dirs[cid] = run_name
+                claimed_run_dirs[cid] = self._run_dir_path(cid, run_name)
                 claimed.append(cid)
+        for run_dir in claimed_run_dirs.values():
+            with suppress(OSError):
+                run_dir.mkdir(parents=True, exist_ok=True)
         if claimed:
             self._sync_queue_experimenting_statuses()
             self.workflow.save_checkpoint()
-        return {
+        out: dict[str, object] = {
             "owner": logical_seat,
             "claimed": claimed,
             "already_claimed_by": already_claimed_by,
             "not_queued": not_queued,
         }
+        if claimed_run_dirs:
+            out["run_directories"] = {cid: str(path) for cid, path in claimed_run_dirs.items()}
+        return out
 
     def claimed_candidate_ids_for_seat(self, seat_name: str) -> tuple[str, ...]:
         """Return candidate IDs currently claimed or monitored by `seat_name`'s worker slot."""
@@ -1305,6 +1351,7 @@ class ExperimenterDriver:
                 for eid in stale:
                     with suppress(ValueError):
                         self.fifo_queue.remove(eid)
+                    self._queued_run_dirs.pop(eid, None)
             fifo_snapshot = [
                 eid
                 for eid in self.fifo_queue
@@ -1320,6 +1367,12 @@ class ExperimenterDriver:
             modes_snapshot = dict(self.queued_modes)
             started_snapshot = dict(self._experiment_started_at_elapsed)
             owners_snapshot = {eid: self._claim_owner_for_candidate(eid) for eid in ordered}
+            run_dirs_snapshot: dict[str, str] = {}
+            for eid in ordered:
+                if not (run_name := self._queued_run_dirs.get(eid)):
+                    run_name = self._mint_next_run_dir_name(eid)
+                    self._queued_run_dirs[eid] = run_name
+                run_dirs_snapshot[eid] = run_name
 
         entries: list[dict[str, object]] = []
         now_elapsed = float(self.workflow.task.elapsed_seconds)
@@ -1351,6 +1404,12 @@ class ExperimenterDriver:
         for eid in ordered:
             item = by_id[eid]
             item_dir = self.workflow.exploration_pool.item_directory(eid).resolve()
+            artifacts_dir = (item_dir / "artifacts").resolve()
+            run_name = run_dirs_snapshot.get(eid)
+            run_dir = (artifacts_dir / run_name).resolve() if run_name else None
+            if run_dir is not None:
+                with suppress(OSError):
+                    run_dir.mkdir(parents=True, exist_ok=True)
             declared_est = (
                 int(item.expected_duration_seconds)
                 if (
@@ -1392,7 +1451,8 @@ class ExperimenterDriver:
                     "author": item.explorer_name or "",
                     "code_workspace_path": item.code_workspace_path or "",
                     "item_directory": str(item_dir),
-                    "artifacts_directory": str((item_dir / "artifacts").resolve()),
+                    "artifacts_directory": str(artifacts_dir),
+                    "run_directory": str(run_dir) if run_dir is not None else None,
                     "record_path": str((item_dir / item.exploration_record_path).resolve()),
                     "experiment_spec": item.experiment_spec or "",
                     "target_metrics": [tm.model_dump(mode="json") for tm in item.target_metrics],
@@ -1424,13 +1484,17 @@ class ExperimenterDriver:
     async def _list_queue_async(
         self, *, observer_seat: str | None = None
     ) -> list[dict[str, object]]:
-        """Read SQLite pool off-loop and reconcile `fifo_queue` safely on the event loop."""
+        """Read SQLite pool and prepare queue entries off the event loop."""
         with self._state_lock:
             epoch_before = self._queue_epoch
-        items = await asyncio.to_thread(self.workflow.exploration_pool.list)
-        return self._build_queue_entries(
-            items, observer_seat=observer_seat, epoch_before=epoch_before
-        )
+
+        def _load_and_build() -> list[dict[str, object]]:
+            items = self.workflow.exploration_pool.list()
+            return self._build_queue_entries(
+                items, observer_seat=observer_seat, epoch_before=epoch_before
+            )
+
+        return await asyncio.to_thread(_load_and_build)
 
     def record_result(
         self,
@@ -1701,16 +1765,21 @@ class ExperimenterDriver:
             transition_to_exploring=not keep_queued,
             extra_updates_fn=_merge_in_transaction,
         )
+        next_run_directory: str | None = None
         if not keep_queued:
             with self._state_lock:
                 self._returned_reasons.pop(cid, None)
             self.remove_from_queue(cid)
         else:
+            next_run_path: Path | None = None
             with self._state_lock:
                 if cid in self.fifo_queue:
                     self._experiment_started_at_elapsed[cid] = float(
                         self.workflow.task.elapsed_seconds
                     )
+                    next_run_name = self._mint_next_run_dir_name(cid)
+                    self._queued_run_dirs[cid] = next_run_name
+                    next_run_path = self._run_dir_path(cid, next_run_name)
                     w_idx = self._worker_index_for_seat(submitted_by)
                     if w_idx is not None:
                         owner = self._claim_owner_for_candidate(cid)
@@ -1720,10 +1789,14 @@ class ExperimenterDriver:
                             submitter_slot.keep_queued_ids.add(cid)
                             submitter_slot.claimed_ids.add(cid)
                             submitter_slot.turn_claimed_ids.add(cid)
+            if next_run_path is not None:
+                with suppress(OSError):
+                    next_run_path.mkdir(parents=True, exist_ok=True)
+                next_run_directory = str(next_run_path)
         self.workflow.request_report_refresh()
         self.workflow.save_checkpoint()
         self.workflow.explorers.wake_all()
-        return {
+        outcome: dict[str, object] = {
             "candidate_id": cid,
             "label": normalized_record.label,
             "keep_queued": keep_queued,
@@ -1731,6 +1804,9 @@ class ExperimenterDriver:
             "checks_recorded": len(normalized_record.checks),
             "hidden_details_stored": len(cleaned_hidden),
         }
+        if next_run_directory is not None:
+            outcome["next_run_directory"] = next_run_directory
+        return outcome
 
     def return_experiment(
         self,
@@ -2063,6 +2139,19 @@ class ExperimenterDriver:
         with self._state_lock:
             return [(eid, self.queued_modes.get(eid, "full")) for eid in self.fifo_queue]
 
+    def snapshot_queued_run_dirs(self) -> dict[str, str]:
+        """Serialize active per-run artifact subdirectory names for queued candidates."""
+        with self._state_lock:
+            active_fifo = set(self.fifo_queue)
+            for eid in list(self._queued_run_dirs):
+                if eid not in active_fifo:
+                    self._queued_run_dirs.pop(eid, None)
+            return {
+                eid: run_name
+                for eid, run_name in sorted(self._queued_run_dirs.items())
+                if eid in active_fifo and _RUN_DIR_NAME_RE.fullmatch(run_name) is not None
+            }
+
     def snapshot_checkins(self) -> dict[str, str]:
         """Serialize active background check-in notes for pause/resume continuity."""
         with self._state_lock:
@@ -2187,6 +2276,17 @@ class ExperimenterDriver:
                     restored_started[eid] = float(raw_started)
             self._experiment_started_at_elapsed = restored_started
             ckpt.experiment_started_at_elapsed = dict(restored_started)
+            restored_run_dirs: dict[str, str] = {}
+            for raw_eid, raw_run_name in (ckpt.queued_run_dirs or {}).items():
+                eid = str(raw_eid).strip().lstrip("#")
+                run_name = str(raw_run_name).strip() if isinstance(raw_run_name, str) else ""
+                if eid and eid in active_fifo and _RUN_DIR_NAME_RE.fullmatch(run_name) is not None:
+                    restored_run_dirs[eid] = run_name
+            self._queued_run_dirs = restored_run_dirs
+            for eid in self.fifo_queue:
+                if eid not in self._queued_run_dirs:
+                    self._queued_run_dirs[eid] = self._mint_next_run_dir_name(eid)
+            ckpt.queued_run_dirs = dict(self._queued_run_dirs)
 
     async def run_experimenter_worker(self, worker_index: int, workspace_id: str) -> None:
         """Drive one `Experimenter` seat across `STUDY_ENVIRONMENT -> AWAIT_QUEUE <-> RUN_EXPERIMENT`."""
