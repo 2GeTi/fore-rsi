@@ -16,6 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
@@ -61,7 +62,7 @@ from forersi.workflow_runtimes.workspaces.reclamation import (
     reclaim_retired_workspaces,
 )
 
-from .checkpoint import EvaluationMode
+from .checkpoint import EXPLORERS_WORKGROUP_NAME, EvaluationMode
 from .state_machine import (
     ExplorerSlot,
     ExplorerStep,
@@ -1574,7 +1575,13 @@ class ExplorerAgent(BaseAgent):
                     raise ToolError(
                         f"Multi-parent merge cannot supersede queued `#{sup_id}` whose parents are not covered."
                     )
-            elif sup_item.explorer_name != self.agent_name and sup_parents != parent_set:
+            elif (
+                resolve_logical_seat_identity(
+                    EXPLORERS_WORKGROUP_NAME, sup_item.explorer_name or ""
+                )[0]
+                != resolve_logical_seat_identity(EXPLORERS_WORKGROUP_NAME, self.agent_name)[0]
+                and sup_parents != parent_set
+            ):
                 raise ToolError(
                     f"Single-parent submission cannot supersede peer queued item `#{sup_id}`."
                 )

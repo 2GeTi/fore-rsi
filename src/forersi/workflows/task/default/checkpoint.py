@@ -4,9 +4,9 @@
 """Minimal durable checkpointing and seat identity recovery for `TaskDefaultWorkflow`.
 
 Active node ownership and lifecycle status live solely in `explorations/lineage.sqlite3`;
-`checkpoint.json` persists only seat name counters/identities, queued evaluation labels
-and run directories, inboxes, retired transcript pointers, and closeout coordination flags.
-Tolerates retired fields from older releases via `extra="ignore"`.
+`checkpoint.json` persists only seat name counters/identities, active Explorer steps,
+queued evaluation labels and run directories, inboxes, retired transcript pointers, and
+closeout coordination flags. Tolerates retired fields from older releases via `extra="ignore"`.
 """
 
 from __future__ import annotations
@@ -87,6 +87,7 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     experiment_started_at_elapsed: dict[str, float] = Field(default_factory=dict)
     queued_experiments: list[tuple[str, EvaluationMode]] = Field(default_factory=list)
     queued_run_dirs: dict[str, str] = Field(default_factory=dict)
+    explorer_active_steps: dict[str, str] = Field(default_factory=dict)
     experiment_return_steps: dict[str, str] = Field(default_factory=dict)
     pending_checks: dict[str, PendingCheckCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)

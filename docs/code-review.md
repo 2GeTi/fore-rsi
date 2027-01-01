@@ -26,7 +26,9 @@ Inspect primary code, `git log -S/-L`, recent Issues/PRs, and run records upfron
 
 Verify that the change physically blocks the main failure mode without creating maintenance liability or defensive branches for hypothetical edge cases. If the root cause sits upstream in a prompt, external protocol, or environment setup, or no longer reproduces on `main`, stop with zero added code.
 
-### 2. Simplest state ownership and official framework idioms
+### 2. Expected working logic, simplest state ownership, and official framework idioms
+
+Before editing or approving code, state transitions, or `.j2` prompts, write down the expected end-to-end working logic in plain words: what each step and role should do on the happy path, what must hold across pause/resume, compaction/rotation, retries, and concurrent peers, and where responsibilities divide across stages. Verify that the implementation and rendered prompts fulfill that expected logic cleanly without hidden step resets, seat mismatches, busy-polling loops, or contradictory rules fighting each other.
 
 Before adding new code or wrappers, verify whether simplifying the single upstream state owner removes the inconsistency outright, and sweep every downstream reader and writer together so no half-migrated state or conflicting layer remains.
 

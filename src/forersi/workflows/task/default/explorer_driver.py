@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState
@@ -750,7 +751,7 @@ class ExplorerPoolDriver:
     # Single-source SQLite recovery, scaling, and prompt assembly
 
     def restore_from_checkpoint(self) -> None:
-        """Restore seat names from `checkpoint.json` and derive ALL active bindings from `lineage.sqlite3`."""
+        """Restore seat names and active steps from `checkpoint.json` with 3-tier slot matching."""
         wf, pool, dstep = self.workflow, self.workflow.exploration_pool, self.default_reset_origin()
         self.slots = [
             ExplorerSlot(
@@ -760,6 +761,15 @@ class ExplorerPoolDriver:
             )
             for i, n in enumerate(wf.checkpoint.explorer_pool_agents)
         ]
+        saved_active_steps = wf.checkpoint.explorer_active_steps or {}
+        pending_assignments: list[
+            tuple[
+                ExplorationItem,
+                ExplorerStep,
+                PendingCheckSubmission | None,
+                ExplorerStep | None,
+            ]
+        ] = []
         for item in pool.list():
             eid = item.exploration_id
             if not eid or item.status not in ACTIVE_EXPLORATION_STATUSES:
@@ -771,6 +781,7 @@ class ExplorerPoolDriver:
             )
             restored_pending: PendingCheckSubmission | None = None
             restored_return_step: ExplorerStep | None = None
+            saved_step = saved_active_steps.get(eid)
             if item.status == "pending_confirmation":
                 if saved_pending is not None:
                     restored_pending = PendingCheckSubmission(
@@ -808,24 +819,52 @@ class ExplorerPoolDriver:
                         else ExplorerStep.SELECT_DIRECTION
                     )
             elif item.status == "selecting":
-                step = (
-                    ExplorerStep.STUDY
-                    if (eid == BASELINE_ID and wf.checkpoint.study_rounds == 0)
-                    else ExplorerStep.SELECT_DIRECTION
-                )
+                if saved_step in (
+                    str(ExplorerStep.STUDY),
+                    str(ExplorerStep.SELECT_DIRECTION),
+                    str(ExplorerStep.REFLECT),
+                ):
+                    step = ExplorerStep(saved_step)
+                else:
+                    step = (
+                        ExplorerStep.STUDY
+                        if (eid == BASELINE_ID and wf.checkpoint.study_rounds == 0)
+                        else ExplorerStep.SELECT_DIRECTION
+                    )
             elif item.status == "approved" and not item.direction_committed:
-                step = ExplorerStep.SELECT_DIRECTION
+                if saved_step in (
+                    str(ExplorerStep.STUDY),
+                    str(ExplorerStep.SELECT_DIRECTION),
+                    str(ExplorerStep.REFLECT),
+                ):
+                    step = ExplorerStep(saved_step)
+                else:
+                    step = ExplorerStep.SELECT_DIRECTION
             else:
-                step = ExplorerStep.WORK
-            free = [s for s in self.slots if s.active_item_id is None]
-            matched = [
-                s for s in free if item.explorer_name and s.saved_agent_name == item.explorer_name
-            ]
-            target = matched[0] if matched else (free[0] if free else None)
-            if target is None:
-                target = ExplorerSlot(slot_index=len(self.slots), state=step)
-                self.slots.append(target)
-            target.active_item_id = eid
+                if saved_step in (
+                    str(ExplorerStep.STUDY),
+                    str(ExplorerStep.REFLECT),
+                    str(ExplorerStep.WORK),
+                ):
+                    step = ExplorerStep(saved_step)
+                else:
+                    step = ExplorerStep.WORK
+            pending_assignments.append((item, step, restored_pending, restored_return_step))
+
+        def _logical_seat(name: str | None) -> str:
+            cleaned = (name or "").strip()
+            if not cleaned:
+                return ""
+            return resolve_logical_seat_identity(EXPLORERS_WORKGROUP_NAME, cleaned)[0]
+
+        def _bind_to_slot(
+            target: ExplorerSlot,
+            item: ExplorationItem,
+            step: ExplorerStep,
+            restored_pending: PendingCheckSubmission | None,
+            restored_return_step: ExplorerStep | None,
+        ) -> None:
+            target.active_item_id = item.exploration_id
             target.state = step
             target.pending_check = restored_pending
             target.experiment_return_step = restored_return_step
@@ -833,7 +872,96 @@ class ExplorerPoolDriver:
                 target.saved_agent_name = self.resolve_slot_seat_name(
                     target.slot_index, item.explorer_name
                 )
+
+        # Tier 1: exact generation seat name match.
+        unassigned: list[
+            tuple[
+                ExplorationItem,
+                ExplorerStep,
+                PendingCheckSubmission | None,
+                ExplorerStep | None,
+            ]
+        ] = []
+        for entry in pending_assignments:
+            item, step, restored_pending, restored_return_step = entry
+            exact = next(
+                (
+                    s
+                    for s in self.slots
+                    if s.active_item_id is None
+                    and item.explorer_name
+                    and s.saved_agent_name == item.explorer_name
+                ),
+                None,
+            )
+            if exact is not None:
+                _bind_to_slot(exact, item, step, restored_pending, restored_return_step)
+            else:
+                unassigned.append(entry)
+
+        # Tier 2: logical seat match (preserves slot ownership across `-2 -> -3` rotations).
+        orphans: list[
+            tuple[
+                ExplorationItem,
+                ExplorerStep,
+                PendingCheckSubmission | None,
+                ExplorerStep | None,
+            ]
+        ] = []
+        for entry in unassigned:
+            item, step, restored_pending, restored_return_step = entry
+            item_logical = _logical_seat(item.explorer_name)
+            logical_match = (
+                next(
+                    (
+                        s
+                        for s in self.slots
+                        if s.active_item_id is None
+                        and _logical_seat(
+                            s.saved_agent_name or self.resolve_slot_seat_name(s.slot_index, None)
+                        )
+                        == item_logical
+                    ),
+                    None,
+                )
+                if item_logical
+                else None
+            )
+            if logical_match is not None:
+                _bind_to_slot(logical_match, item, step, restored_pending, restored_return_step)
+            else:
+                orphans.append(entry)
+
+        # Tier 3: fallback only for genuinely orphaned items (e.g. shrunk slot quota).
+        for item, step, restored_pending, restored_return_step in orphans:
+            target = next((s for s in self.slots if s.active_item_id is None), None)
+            if target is None:
+                target = ExplorerSlot(slot_index=len(self.slots), state=step)
+                self.slots.append(target)
+            _bind_to_slot(target, item, step, restored_pending, restored_return_step)
+
         self._trim_idle_slots(wf.authorized_explorer_slots())
+
+    def snapshot_active_steps(self) -> dict[str, str]:
+        """Serialize active Explorer cognitive steps (`study`, `select_direction`, `reflect`, `work`)."""
+        persistable = (
+            ExplorerStep.STUDY,
+            ExplorerStep.SELECT_DIRECTION,
+            ExplorerStep.REFLECT,
+            ExplorerStep.WORK,
+        )
+        out: dict[str, str] = {}
+        for slot in self.slots:
+            if slot.active_item_id is None:
+                continue
+            step = (
+                slot.agent.step_next_state
+                if (slot.agent is not None and slot.agent.step_next_state is not None)
+                else slot.state
+            )
+            if step in persistable:
+                out[slot.active_item_id] = str(step)
+        return out
 
     def snapshot_experiment_return_steps(self) -> dict[str, str]:
         """Serialize active and mid-turn `AWAIT_EXPERIMENT` return steps for pause/resume continuity."""
