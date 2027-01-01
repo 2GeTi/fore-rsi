@@ -12,17 +12,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
 import subprocess
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import median
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from forersi.agent_runtimes.usage.saved_transcript import (
     count_member_tool_breakdown,
@@ -43,6 +44,10 @@ from forersi.reporting import BASELINE_ID
 from forersi.sessions.location import is_foreign_os_path, read_session_workflow_record
 from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.evaluation.metrics import (
+    ComparisonKey,
+    match_active_landmarks_for_key,
+)
 from forersi.workflow_runtimes.evaluation.report import (
     PRIVATE_EVAL_CONTAINER_NAME,
     resolve_existing_private_eval_directory,
@@ -57,6 +62,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     database_commit_token,
     is_unprobed_draft_retirement,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.loader import read_active_workflow_state
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
 if TYPE_CHECKING:
@@ -64,6 +71,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "READ_TOOL_TOKENS",
+    "CacheSubdirs",
     "MemberSnapshot",
     "NodeSnapshot",
     "SessionMonitor",
@@ -85,6 +93,7 @@ __all__ = [
     "read_pool_items_safe",
     "resolve_cache_subdirs",
     "resolve_monitored_session_target",
+    "summarize_external_landmarks",
     "write_workflow_telemetry_summary",
 ]
 
@@ -132,6 +141,7 @@ class MemberSnapshot:
     model: str = ""
     effort: str = ""
     subworkflow: str = ""
+    harness: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +183,7 @@ class SessionSnapshot:
     active_workflow_dir: str | None = None
     active_workflow_error: str | None = None
     pool_read_error: str = ""
+    external_landmark_lines: tuple[str, ...] = ()
 
     @property
     def total_items(self) -> int:
@@ -323,17 +334,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
     workflow_spec = str(rec.get("workflow_spec") or rec.get("workflow_name") or "").strip()
     stop_reason = str(rec.get("stop_reason") or "")
 
-    active_wf_status: str | None = None
-    active_wf_dir: str | None = None
-    active_wf_err: str | None = None
-    active_wf_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
-    if active_wf_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            raw_aw = json.loads(active_wf_file.read_text(encoding="utf-8"))
-            if isinstance(raw_aw, dict):
-                active_wf_status = str(raw_aw.get("status") or "").strip() or None
-                active_wf_dir = str(raw_aw.get("workflow_dir") or "").strip() or None
-                active_wf_err = str(raw_aw.get("error") or "").strip() or None
+    active_wf_status, active_wf_dir, active_wf_err = read_active_workflow_state(resolved)
 
     pool_error = ""
     items: list[ExplorationItem] = []
@@ -356,13 +357,20 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
             (m.condition or m.metric or "metric", m.value, m.status) for m in it.measurements
         ]
         if not metrics_list and it.experiment_results:
-            for rec in it.experiment_results:
-                for mk, mv in rec.metrics.items():
-                    metrics_list.append((f"{rec.label}:{mk}" if rec.label else mk, mv, "valid"))
+            for exp_rec in it.experiment_results:
+                rec_status = (
+                    "reference"
+                    if exp_rec.early_stopped or any(v is False for v in exp_rec.checks.values())
+                    else "valid"
+                )
+                for mk, mv in exp_rec.metrics.items():
+                    metrics_list.append(
+                        (f"{exp_rec.label}:{mk}" if exp_rec.label else mk, mv, rec_status)
+                    )
         metrics_tuple = tuple(metrics_list)
         if eid == BASELINE_ID and (
             it.status in SETTLED_EXPLORATION_STATUSES
-            or bool(it.experiment_results)
+            or it.has_clean_experiment_result()
             or any(
                 m.status in ("valid", "reference") and m.value is not None for m in it.measurements
             )
@@ -415,6 +423,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
                 model=str(row.get("model") or "").strip(),
                 effort=str(row.get("effort") or "").strip(),
                 subworkflow=str(row.get("subworkflow") or "").strip(),
+                harness=str(row.get("harness") or "").strip(),
             )
         )
 
@@ -442,6 +451,7 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         and it.status in SETTLED_EXPLORATION_STATUSES
         and not is_unprobed_draft_retirement(it)
     )
+    landmark_lines, _ = summarize_external_landmarks(resolved, items=items)
     return SessionSnapshot(
         session_directory=resolved,
         session_name=resolved.name,
@@ -464,13 +474,282 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
         active_workflow_dir=active_wf_dir,
         active_workflow_error=active_wf_err,
         pool_read_error=pool_error,
+        external_landmark_lines=landmark_lines,
     )
+
+
+def summarize_external_landmarks(
+    session_directory: Path,
+    *,
+    items: Sequence[ExplorationItem] | None = None,
+) -> tuple[tuple[str, ...], bool]:
+    """Summarize active external landmarks (including unmatched axes) and whether any remain unbeaten."""
+    resolved = session_directory.expanduser().resolve()
+    active_landmarks = [
+        lm for lm in read_reference_landmarks(resolved) if not lm.falsified_by_checker
+    ]
+    if not active_landmarks:
+        return (), False
+
+    resolved_items = list(items) if items is not None else read_pool_items_safe(resolved)
+    best_by_key: dict[ComparisonKey, float] = {}
+    for item in resolved_items:
+        eid = (item.exploration_id or "").strip()
+        if eid != BASELINE_ID and item.status not in ("mature", "reference"):
+            continue
+        for meas in item.measurements:
+            if (
+                meas.status not in ("valid", "reference")
+                or meas.value is None
+                or not math.isfinite(meas.value)
+            ):
+                continue
+            key: ComparisonKey = (meas.condition, meas.metric, meas.unit, meas.direction)
+            val = float(meas.value)
+            prev = best_by_key.get(key)
+            if prev is None or (val > prev if meas.direction == "higher" else val < prev):
+                best_by_key[key] = val
+
+    kind_priority = {
+        "leaderboard_target": 0,
+        "paper_sota": 1,
+        "oss_floor": 2,
+        "theoretical_bound": 3,
+        "official_reference": 4,
+    }
+    scored_entries: list[tuple[tuple[int, int, int], str]] = []
+    has_unbeaten = False
+    for idx, lm in enumerate(active_landmarks):
+        axis = (
+            f"{lm.condition}/{lm.metric}"
+            if lm.condition and lm.metric
+            else (lm.metric or lm.condition or "metric")
+        )
+        unit_suffix = f" {lm.unit}" if lm.unit else ""
+        dir_part = f", {lm.direction}" if lm.direction else ""
+        matched_keys = [
+            key for key in best_by_key if lm in match_active_landmarks_for_key(key, (lm,))
+        ]
+        kp = kind_priority.get(lm.kind, 3)
+        if matched_keys:
+            direction = lm.direction or matched_keys[0][3]
+            best_val = (
+                max(best_by_key[k] for k in matched_keys)
+                if direction == "higher"
+                else min(best_by_key[k] for k in matched_keys)
+            )
+            beaten = (best_val >= lm.value) if direction == "higher" else (best_val <= lm.value)
+            if not beaten:
+                has_unbeaten = True
+            scored_entries.append(
+                (
+                    (1 if beaten else 0, kp, idx),
+                    f"{lm.label}={lm.value:g}{unit_suffix} ({axis}{dir_part}, {lm.kind}; "
+                    f"best={best_val:g}, {'beaten' if beaten else 'unbeaten'})",
+                )
+            )
+        else:
+            has_unbeaten = True
+            scored_entries.append(
+                (
+                    (0, kp, idx),
+                    f"{lm.label}={lm.value:g}{unit_suffix} ({axis}{dir_part}, {lm.kind}; unmatched)",
+                )
+            )
+    scored_entries.sort(key=lambda pair: pair[0])
+    return tuple(text for _, text in scored_entries), has_unbeaten
+
+
+def _top_level_root_id(
+    node_id: str,
+    parent_map: Mapping[str, tuple[str, ...]],
+) -> str:
+    """Resolve the top-level non-baseline root branch ancestor for `node_id`."""
+    cur = node_id
+    seen: set[str] = {cur}
+    while True:
+        parents = [p for p in parent_map.get(cur, ()) if p and p != BASELINE_ID]
+        if not parents:
+            return cur
+        nxt = parents[0]
+        if nxt in seen or nxt not in parent_map:
+            return cur
+        seen.add(nxt)
+        cur = nxt
+
+
+def _format_lineage_summary(nodes: Sequence[NodeSnapshot]) -> str:
+    """Render a compact single-line root-lineage concentration summary for non-baseline nodes."""
+    non_baseline = [
+        n
+        for n in nodes
+        if n.exploration_id != BASELINE_ID
+        and n.status != "rejected"
+        and not (n.status == "selecting" and not n.parent_ids)
+    ]
+    if not non_baseline:
+        return ""
+    parent_map = {n.exploration_id: n.parent_ids for n in nodes if n.status != "rejected"}
+    roots_by_id = {
+        n.exploration_id: _top_level_root_id(n.exploration_id, parent_map) for n in non_baseline
+    }
+
+    last_new_root_idx: int | None = None
+    for idx, node in enumerate(non_baseline):
+        if roots_by_id[node.exploration_id] == node.exploration_id:
+            last_new_root_idx = idx
+    since_last_root = (
+        len(non_baseline) - 1 - last_new_root_idx
+        if last_new_root_idx is not None
+        else len(non_baseline)
+    )
+
+    parts: list[str] = []
+    active = [n for n in non_baseline if n.status not in SETTLED_EXPLORATION_STATUSES]
+    if active:
+        active_counts = Counter(roots_by_id[n.exploration_id] for n in active)
+        top_root, top_count = active_counts.most_common(1)[0]
+        root_word = "root" if len(active_counts) == 1 else "roots"
+        parts.append(
+            f"active={top_count}/{len(active)} on root #{top_root} ({len(active_counts)} {root_word})"
+        )
+    recent_settled = [n for n in non_baseline if n.status in SETTLED_EXPLORATION_STATUSES][-10:]
+    if recent_settled:
+        settled_counts = Counter(roots_by_id[n.exploration_id] for n in recent_settled)
+        top_root, top_count = settled_counts.most_common(1)[0]
+        root_word = "root" if len(settled_counts) == 1 else "roots"
+        parts.append(
+            f"recent_settled={top_count}/{len(recent_settled)} on root #{top_root} "
+            f"({len(settled_counts)} {root_word})"
+        )
+    parts.append(f"nodes_since_last_new_root={since_last_root}")
+    return "Lineage: " + ", ".join(parts) + "."
+
+
+def _format_model_families_summary(members: Sequence[MemberSnapshot]) -> str:
+    """Render active builder vs Checker model families so Watchdog spots same-family fallback immediately."""
+    live = [m for m in members if m.state not in ("retired", "failed")]
+    builder_roles = ("Explorer", "Supervisor", "Maintainer")
+    builders = [m for m in live if m.role in builder_roles]
+    checkers = [m for m in live if m.role == "Checker"]
+    if not builders or not checkers:
+        return ""
+    from forersi.workflow_runtimes.agent_scheduler import infer_model_family
+
+    builder_label = "/".join(dict.fromkeys(m.role for m in builders))
+    builder_fams = sorted(
+        {
+            fam
+            for m in builders
+            if (fam := infer_model_family(m.harness, m.model)) and fam != "unknown"
+        }
+    )
+    checker_fams = sorted(
+        {
+            fam
+            for m in checkers
+            if (fam := infer_model_family(m.harness, m.model)) and fam != "unknown"
+        }
+    )
+    if not builder_fams or not checker_fams:
+        return ""
+    overlap = sorted(set(builder_fams) & set(checker_fams))
+    status = f"same-family overlap: {', '.join(overlap)}" if overlap else "cross-family"
+    return (
+        f"Model families: {builder_label}={','.join(builder_fams)}, "
+        f"Checker={','.join(checker_fams)} ({status})."
+    )
+
+
+_MAX_SETTLED_KEY_NODES = 24
+_MAX_RECENT_OTHER_SETTLED_KEY_NODES = 6
+_MAX_SNAPSHOT_SEATS = 24
+
+
+def _read_subworkflow_elapsed_seconds(session_dir: Path, subworkflow: str) -> float | None:
+    """Read active elapsed seconds from `<session>/subworkflows/<subworkflow>/runtime/task/elapsed.json`."""
+    elapsed_file = (
+        session_dir
+        / "subworkflows"
+        / subworkflow
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / "task"
+        / "elapsed.json"
+    )
+    if not elapsed_file.is_file():
+        return None
+    with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        raw = json.loads(elapsed_file.read_text(encoding="utf-8"))
+        val = raw.get("elapsed_seconds") if isinstance(raw, dict) else None
+        if (
+            isinstance(val, int | float)
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+            and float(val) >= 0.0
+        ):
+            return float(val)
+    return None
+
+
+def _format_turn_age_clause(
+    member: MemberSnapshot,
+    *,
+    snapshot: SessionSnapshot,
+    sub_elapsed_cache: dict[str, float | None],
+) -> str:
+    """Format ` turn=Xm` (or ` turn=Xs`) for a running seat with a recorded turn start timestamp."""
+    if member.state != "running" or member.turn_started_at_seconds is None:
+        return ""
+    current_elapsed = snapshot.usage.active_seconds
+    if member.subworkflow:
+        if member.subworkflow not in sub_elapsed_cache:
+            sub_elapsed_cache[member.subworkflow] = _read_subworkflow_elapsed_seconds(
+                snapshot.session_directory, member.subworkflow
+            )
+        if sub_elapsed_cache[member.subworkflow] is not None:
+            current_elapsed = sub_elapsed_cache[member.subworkflow]
+    if current_elapsed is None or current_elapsed < member.turn_started_at_seconds:
+        return ""
+    age_seconds = max(0.0, current_elapsed - member.turn_started_at_seconds)
+    if age_seconds >= 60.0:
+        return f" turn={int(age_seconds // 60)}m"
+    return f" turn={round(age_seconds)}s"
+
+
+def _read_text_view_and_cached_full_stats(text_view: Path, full_raw: Path) -> tuple[str, str]:
+    """Compute `(text_stats, full_stats)` from a single read of `text_view` (zero re-reads of `full_raw`)."""
+    raw = b""
+    with suppress(OSError):
+        raw = text_view.read_bytes()
+    text_size = len(raw)
+    text_lines = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+    text_size_label = f"{round(text_size / 1_024):,}KB" if text_size >= 1_024 else f"{text_size:,}B"
+    text_stats = f"({text_lines}L, {text_size_label})"
+
+    full_stats = ""
+    for raw_line in raw.split(b"\n", 4)[:4]:
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if line.startswith("- Complete raw transcript: "):
+            _, sep, tail = line.rpartition("` ")
+            if sep and tail.startswith("(") and tail.endswith(")"):
+                full_stats = tail
+            break
+    if not full_stats:
+        full_size = 0
+        with suppress(OSError):
+            full_size = full_raw.stat().st_size
+        full_size_label = (
+            f"{round(full_size / 1_024):,}KB" if full_size >= 1_024 else f"{full_size:,}B"
+        )
+        full_stats = f"({full_size_label})"
+    return text_stats, full_stats
 
 
 def format_session_snapshot(
     snapshot: SessionSnapshot,
     *,
     include_spend: bool = True,
+    include_private_eval: bool = True,
     focus_node_ids: Sequence[str] = (),
     verification_workspaces: Mapping[str, Path] | None = None,
     transcript_text_view_dir: Path | None = None,
@@ -490,11 +769,17 @@ def format_session_snapshot(
             f"Spend: {format_usd(total.cost_usd)} ({format_token_count(total.total_tokens)} tok, "
             f"active={round(snapshot.usage.active_seconds or 0.0)}s)."
         )
+    if lineage_line := _format_lineage_summary(snapshot.nodes):
+        lines.append(lineage_line)
+    if snapshot.external_landmark_lines:
+        lines.append("External landmarks: " + "; ".join(snapshot.external_landmark_lines[:8]) + ".")
+    if fam_line := _format_model_families_summary(snapshot.members):
+        lines.append(fam_line)
     if snapshot.pool_read_error:
         lines.append(f"SQLite pool warning: {snapshot.pool_read_error}")
     if snapshot.eval_workers_dir is not None:
         lines.append(f"Eval workers dir: `{snapshot.eval_workers_dir}`")
-    if snapshot.private_eval_dir is not None:
+    if include_private_eval and snapshot.private_eval_dir is not None:
         lines.append(f"Private holdout eval dir (restricted): `{snapshot.private_eval_dir}`")
     exploration_map_path = (
         snapshot.session_directory / "explorations" / "exploration_map.md"
@@ -506,12 +791,17 @@ def format_session_snapshot(
     if snapshot.session_knowledge_dir is not None:
         lines.append(f"Session knowledge dir: `{snapshot.session_knowledge_dir}`")
 
-    live_members = [m for m in snapshot.members if m.state != "retired"]
+    live_members = [m for m in snapshot.members if m.state not in ("retired", "failed")]
     if live_members:
-        lines.append("Seats:")
-        for m in live_members[:24]:
+        omitted_seats = max(0, len(live_members) - _MAX_SNAPSHOT_SEATS)
+        lines.append(f"Seats (+{omitted_seats} more):" if omitted_seats > 0 else "Seats:")
+        sub_elapsed_cache: dict[str, float | None] = {}
+        for m in live_members[:_MAX_SNAPSHOT_SEATS]:
             item_clause = f" items=[{','.join('#' + i for i in m.item_ids)}]" if m.item_ids else ""
             step_clause = f" step={m.step}" if m.step else ""
+            turn_clause = _format_turn_age_clause(
+                m, snapshot=snapshot, sub_elapsed_cache=sub_elapsed_cache
+            )
             sub_clause = f" [{m.subworkflow}]" if m.subworkflow else ""
             tx_clause = ""
             if m.transcript_path:
@@ -522,45 +812,46 @@ def format_session_snapshot(
                         output_dir=transcript_text_view_dir,
                         stem_hint=f"{snapshot.session_name}_{m.member}",
                     )
-                    full_stats = format_transcript_file_stats(full_raw)
                     if text_view is not None and text_view.is_file():
-                        text_stats = format_transcript_file_stats(text_view)
+                        text_stats, full_stats = _read_text_view_and_cached_full_stats(
+                            text_view, full_raw
+                        )
                         tx_clause = (
-                            f" text=`{text_view}` {text_stats} "
-                            f"full=`{full_raw}` {full_stats}"
+                            f" text=`{text_view}` {text_stats} full=`{full_raw}` {full_stats}"
                         )
                     else:
+                        full_stats = format_transcript_file_stats(full_raw)
                         tx_clause = f" transcript=`{full_raw}` {full_stats}"
                 else:
                     tx_clause = f" transcript=`{m.transcript_path}`"
             lines.append(
                 f"  - {m.member}{sub_clause} ({m.role or 'seat'}, {m.state}{step_clause}"
-                f"{item_clause}, tools={m.tool_calls}{tx_clause})"
+                f"{turn_clause}{item_clause}, tools={m.tool_calls}{tx_clause})"
             )
 
     focus_set = {cid.strip().lstrip("#") for cid in focus_node_ids if cid.strip()}
-    nodes_to_show: list[NodeSnapshot] = []
-    seen_ids: set[str] = set()
+    selected_ids: set[str] = set()
     for node in snapshot.nodes:
         if (
             node.exploration_id == BASELINE_ID
             or node.exploration_id in focus_set
-            or node.status in ("mature", "reference")
+            or node.status not in SETTLED_EXPLORATION_STATUSES
         ):
-            nodes_to_show.append(node)
-            seen_ids.add(node.exploration_id)
-    non_mature_added = 0
-    for node in reversed(snapshot.nodes):
-        if non_mature_added >= 10:
-            break
-        if node.exploration_id not in seen_ids:
-            nodes_to_show.append(node)
-            seen_ids.add(node.exploration_id)
-            non_mature_added += 1
+            selected_ids.add(node.exploration_id)
+    remaining_settled = [n for n in snapshot.nodes if n.exploration_id not in selected_ids]
+    other_settled = [n for n in remaining_settled if n.status not in ("mature", "reference")]
+    mature_ref_settled = [n for n in remaining_settled if n.status in ("mature", "reference")]
+    recent_other = other_settled[-_MAX_RECENT_OTHER_SETTLED_KEY_NODES:]
+    mature_ref_budget = max(0, _MAX_SETTLED_KEY_NODES - len(recent_other))
+    recent_mature_ref = mature_ref_settled[-mature_ref_budget:] if mature_ref_budget > 0 else []
+    for node in (*recent_mature_ref, *recent_other):
+        selected_ids.add(node.exploration_id)
+    nodes_to_show = [node for node in snapshot.nodes if node.exploration_id in selected_ids]
     if nodes_to_show:
         omitted = max(0, len(snapshot.nodes) - len(nodes_to_show))
         header = (
-            f"Key nodes (all mature + active/recent; {omitted} older non-mature in exploration_map.md):"
+            f"Key nodes (baseline + focus + all active + recent settled; "
+            f"{omitted} older settled in exploration_map.md):"
             if omitted > 0
             else "Key nodes:"
         )
@@ -592,6 +883,7 @@ def build_status_header(
     *,
     candidate_ids: Sequence[str] = (),
     include_spend: bool = True,
+    include_private_eval: bool = True,
     verification_workspaces: Mapping[str, Path] | None = None,
     first_lap_summary: Mapping[str, object] | None = None,
     **_unused: object,
@@ -600,6 +892,7 @@ def build_status_header(
     text = format_session_snapshot(
         capture_session_snapshot(session_directory),
         include_spend=include_spend,
+        include_private_eval=include_private_eval,
         focus_node_ids=candidate_ids,
         verification_workspaces=verification_workspaces,
     )
@@ -645,7 +938,10 @@ def build_checker_header(
 
 def build_session_overview(workflow: BaseWorkflow) -> str:
     """Render a concise factual overview of `workflow.session_directory` for Coordinator."""
-    return format_session_snapshot(capture_session_snapshot(workflow.session_directory))
+    return format_session_snapshot(
+        capture_session_snapshot(workflow.session_directory),
+        include_private_eval=False,
+    )
 
 
 def collect_session_telemetry_metrics(session_directory: Path) -> dict[str, int | float | str]:
@@ -730,9 +1026,12 @@ class SessionMonitor:
         wake_after_events: int = 1,
         interrupt_event: asyncio.Event | None = None,
         on_poll: Callable[[], None] | None = None,
-        **_unused: object,
     ) -> tuple[SessionSnapshot | None, list[str]]:
         """Sleep at 0 tokens until settled progress, terminal exit, interrupt, or timeout."""
+        if timeout_seconds is None and interrupt_event is None:
+            raise ValueError(
+                "wait_for_wakeup requires either `timeout_seconds` or `interrupt_event` to bound waiting."
+            )
         targets = [r.strip() for r in (session_ref, *extra_session_refs) if r and r.strip()]
         baselines: dict[str, SessionSnapshot] = {}
         primary: SessionSnapshot | None = None
@@ -743,7 +1042,9 @@ class SessionMonitor:
                     primary = snap
                 baselines[ref] = snap
 
-        deadline = monotonic() + float(timeout_seconds) if timeout_seconds is not None else None
+        deadline = (
+            monotonic() + max(0.0, float(timeout_seconds)) if timeout_seconds is not None else None
+        )
         event_target = max(1, int(wake_after_events))
         while True:
             if interrupt_event is not None and interrupt_event.is_set():
@@ -760,9 +1061,11 @@ class SessionMonitor:
                 if base is None:
                     baselines[ref] = cur
                     continue
-                if cur.active_workflow_status in ("rolled_back", "rejected") and (
-                    cur.active_workflow_status != base.active_workflow_status
-                ):
+                if cur.active_workflow_status in (
+                    "rolled_back",
+                    "rejected",
+                    "rollback_failed",
+                ) and (cur.active_workflow_status != base.active_workflow_status):
                     return primary, [f"overlay_{cur.active_workflow_status}"]
                 if base.state == "running" and cur.state != "running":
                     return primary, [f"inner_session_{cur.state}"]
@@ -806,18 +1109,65 @@ def collect_target_accessible_directories(
         return ()
     resolved_target = target_dir.resolve()
     legacy_private = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval"
+    resolved_legacy_private = legacy_private.resolve()
+    existing_private_eval = (
+        resolve_existing_private_eval_directory(resolved_target) if exclude_private_eval else None
+    )
+
+    def _points_to_private_eval(candidate: Path) -> bool:
+        try:
+            resolved_cand = candidate.resolve()
+        except OSError:
+            return True
+        return (
+            PRIVATE_EVAL_CONTAINER_NAME in resolved_cand.parts
+            or resolved_cand.is_relative_to(resolved_legacy_private)
+            or (
+                existing_private_eval is not None
+                and resolved_cand.is_relative_to(existing_private_eval)
+            )
+        )
+
+    if exclude_private_eval and _points_to_private_eval(resolved_target):
+        return ()
+
     dirs: list[Path] = []
-    if exclude_private_eval and legacy_private.exists():
-        # Historical reference session contains `<ref>/runtime/private_eval`; expose non-private
-        # subdirectories individually instead of mounting `<ref>` as one covering root.
+    needs_split = False
+    if exclude_private_eval:
+        if legacy_private.exists() or legacy_private.is_symlink():
+            needs_split = True
+        else:
+            runtime_root = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
+            for scan_dir in (resolved_target, runtime_root):
+                if not scan_dir.is_dir():
+                    continue
+                with suppress(OSError):
+                    for entry in scan_dir.iterdir():
+                        if entry.is_symlink() and _points_to_private_eval(entry):
+                            needs_split = True
+                            break
+                if needs_split:
+                    break
+
+    if exclude_private_eval and needs_split:
+        # Session contains legacy `runtime/private_eval` or a symlink targeting `private_eval`;
+        # expose safe non-private subdirectories individually instead of mounting one covering root.
         with suppress(OSError):
             for child in sorted(resolved_target.iterdir()):
-                if child.is_dir() and child.name != WorkflowConfig.RUNTIME_DIR_NAME:
+                if (
+                    child.is_dir()
+                    and child.name != WorkflowConfig.RUNTIME_DIR_NAME
+                    and not _points_to_private_eval(child)
+                ):
                     dirs.append(child.resolve())
             runtime_root = resolved_target / WorkflowConfig.RUNTIME_DIR_NAME
-            if runtime_root.is_dir():
+            if runtime_root.is_dir() and not _points_to_private_eval(runtime_root):
                 for rt_child in sorted(runtime_root.iterdir()):
-                    if rt_child.is_dir() and rt_child.name != "private_eval":
+                    if (
+                        rt_child.is_dir()
+                        and rt_child.name != "private_eval"
+                        and not _points_to_private_eval(rt_child)
+                    ):
                         dirs.append(rt_child.resolve())
     else:
         dirs.append(resolved_target)
@@ -829,13 +1179,9 @@ def collect_target_accessible_directories(
             continue
         ws_path = Path(raw_ws)
         if ws_path.is_dir():
-            resolved_ws = ws_path.resolve()
-            if exclude_private_eval and (
-                PRIVATE_EVAL_CONTAINER_NAME in resolved_ws.parts
-                or resolved_ws.is_relative_to(legacy_private.resolve())
-            ):
+            if exclude_private_eval and _points_to_private_eval(ws_path):
                 continue
-            dirs.append(resolved_ws)
+            dirs.append(ws_path.resolve())
     if (
         include_private_eval
         and not exclude_private_eval
@@ -858,13 +1204,29 @@ def filter_non_report_primary_paths(paths: Sequence[str]) -> list[str]:
     return primary
 
 
-def resolve_cache_subdirs(session_directory: Path) -> tuple[Path, Path]:
-    """Resolve `(repos_dir, literature_dir)` under the session's shared cache root."""
-    for base in (session_directory / "cache", session_directory.parent / "cache"):
+class CacheSubdirs(NamedTuple):
+    """Resolved shared cache subdirectories (`repos_dir`, `literature_dir`) for a session."""
+
+    repos_dir: Path
+    literature_dir: Path
+
+
+def resolve_cache_subdirs(session_directory: Path) -> CacheSubdirs:
+    """Resolve `CacheSubdirs(repos_dir, literature_dir)` preferring session-scoped `runtime/research`."""
+    for base in (
+        session_directory / "runtime" / "research",
+        session_directory / "cache",
+    ):
         if base.is_dir():
-            return (base / "repos").resolve(), (base / "literature").resolve()
-    default_base = (session_directory / "cache").resolve()
-    return default_base / "repos", default_base / "literature"
+            return CacheSubdirs(
+                repos_dir=(base / "repos").resolve(),
+                literature_dir=(base / "literature").resolve(),
+            )
+    default_base = (session_directory / "runtime" / "research").resolve()
+    return CacheSubdirs(
+        repos_dir=default_base / "repos",
+        literature_dir=default_base / "literature",
+    )
 
 
 def summarize_full_evaluation_durations(

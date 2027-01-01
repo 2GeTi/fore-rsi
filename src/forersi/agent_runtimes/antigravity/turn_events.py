@@ -6,8 +6,10 @@
 import json
 import os
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -47,7 +49,7 @@ def main() -> None:
         raw_cid = payload.get("conversationId")
         if isinstance(raw_cid, str) and raw_cid.strip():
             with suppress(OSError):
-                Path(ephemeral_id_path).write_text(raw_cid.strip() + "\n", encoding="utf-8")
+                _atomic_write_private_text(Path(ephemeral_id_path), raw_cid.strip() + "\n")
         deny_reason = (
             os.environ.get(EPHEMERAL_DENY_REASON_ENV, "").strip()
             or "Tool is disabled in an isolated ephemeral subagent."
@@ -96,6 +98,38 @@ def post_turn_event(address_file: Path, payload: dict[str, object]) -> dict[str,
     with build_opener(ProxyHandler({})).open(request, timeout=5.0) as reply:
         body = reply.read()
     return json.loads(body) if body.strip() else {}
+
+
+def _atomic_write_private_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 `text` (`0o600`) via a sibling temp file using stdlib only."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False
+        ) as handle:
+            tmp_path = Path(handle.name)
+            if os.name != "nt":
+                with suppress(OSError):
+                    os.chmod(tmp_path, 0o600)
+            handle.write(text)
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.15, 0.25, None):
+            try:
+                tmp_path.replace(path)
+                tmp_path = None
+                return
+            except OSError as error:
+                if (
+                    os.name != "nt"
+                    or getattr(error, "winerror", None) not in {5, 32}
+                    or delay is None
+                ):
+                    raise
+                time.sleep(delay)
+    finally:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

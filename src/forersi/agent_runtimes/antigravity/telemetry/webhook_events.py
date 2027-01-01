@@ -84,6 +84,10 @@ def apply_agy_status_snapshot(
         int(raw_pending) if isinstance(raw_pending, int | float | str) and raw_pending != "" else 0
     )
     runtime.tool_confirmation_pending = bool(snapshot.get("tool_confirmation_pending", False))
+    raw_sub = snapshot.get("active_subagents")
+    runtime.status_active_subagents = (
+        max(0, int(raw_sub)) if isinstance(raw_sub, int) and not isinstance(raw_sub, bool) else None
+    )
     runtime.record_model_selection(snapshot.get("model"), snapshot.get("effort"))
 
     cost_val = snapshot.get("cost_usd")
@@ -187,7 +191,10 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                             +-- `!fullyIdle` & `!step_completed` --> arm `awaiting_background_tasks`
                             +-- settled / `step_completed` --> `workflow_turn_active = False`
     """
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except (ClientDisconnect, ValueError):
+        return JSONResponse({})
     if not isinstance(payload, dict):
         return JSONResponse({})
     event_name = str(payload.get("hookEventName") or "")
@@ -333,6 +340,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 # `run_agy_headless_turn_loop` owns `active_turn` and `workflow_turn_active`
                 # until the `agy --print` subprocess exits and unlocks `<conversation_id>.db`.
                 runtime.headless_in_flight_steps.clear()
+                runtime.headless_stop_received = True
                 if (
                     accepted
                     and reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"}

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Decompressing Multi-head Latent Attention (MLA) keys and values during autoregressive decode expands a 576-element latent cache entry into $2 \times H \times d_h$ full per-head vectors, destroying MLA's memory-bandwidth advantage. Absorbing key and value up-projections ($W_{UK}$ and $W_{UV}$) into query and output projections during decode, gating fused value-expand quantization by L2 cache capacity, and switching back to unabsorbed multi-head projections during compute-bound prefill cut KV cache HBM reads by over 90% and lift arithmetic intensity onto the matrix-engine roof.
 
-## Motivation
+## Background and Motivation
 
 On long-context autoregressive decoding, reading historical Key-Value (KV) caches across $L_{\text{ctx}}$ tokens dominates HBM bandwidth. Standard Grouped-Query Attention (GQA with $g = 8$ KV heads and head dimension $d_h = 128$) stores $2 \times 8 \times 128 = 2048$ elements per token per layer. DeepSeek-V2 [1] and DeepSeek-V3 [2] introduced Multi-head Latent Attention (MLA), compressing all $H = 128$ heads jointly into one low-rank latent vector $c_t^{KV} \in \mathbb{R}^{d_c}$ ($d_c = 512$) plus one shared decoupled RoPE key $k_t^{R} \in \mathbb{R}^{d_r}$ ($d_r = 64$), totaling 576 elements per token (93.3% smaller than standard 128-head MHA and 71.9% smaller than 8-head GQA).
 

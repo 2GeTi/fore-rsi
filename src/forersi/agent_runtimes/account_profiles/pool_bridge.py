@@ -19,15 +19,17 @@ import asyncio
 import base64
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
     read_latest_task_revision,
@@ -128,9 +130,14 @@ _WORKGROUP_DISPLAY_ORDER = {
     "watchdogs": 45,
 }
 _FAMILY_SLUGS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("agy", "Gemini"): ("gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro-high"),
-    ("agy", "Gemini Flash"): ("gemini-4-hydrogen", "gemini-4-helium", "gemini-3-flash"),
-    ("agy", "Claude"): ("claude-opus-4-6-thinking", "claude-sonnet-4-6"),
+    ("agy", "Gemini"): (
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.1-pro",
+    ),
+    ("agy", "Claude"): ("claude-opus-5-5", "claude-sonnet-5-5"),
     ("codex", "Codex"): ("gpt-5.4",),
     ("codex", "Codex Spark"): ("gpt-5.3-codex-spark",),
     ("claude", "Claude Sonnet"): ("claude-sonnet-4-6",),
@@ -253,29 +260,20 @@ class _HarnessAccountPoolView(BaseModel):
         data = dict(value)
         harness = str(data.get("harness") or "")
         node_label = str(data.get("node_label") or "local")
-        merged_quotas: dict[str, object] = (
-            dict(raw_quotas)
-            if isinstance(raw_quotas := data.get("quotas_by_profile"), Mapping)
-            else {}
-        )
         if isinstance(raw_profiles := data.get("profiles"), Sequence) and not isinstance(
             raw_profiles, str | bytes
         ):
-            normalized_profiles: list[object] = []
-            for item in raw_profiles:
-                if isinstance(item, Mapping):
-                    profile_dict = {"harness": harness, "config_directory": None, **item}
-                    profile_id = str(profile_dict.get("profile_id") or "").strip()
-                    if profile_id and "quota" in profile_dict and profile_id not in merged_quotas:
-                        merged_quotas[profile_id] = profile_dict.get("quota")
-                    normalized_profiles.append(profile_dict)
-                else:
-                    normalized_profiles.append(item)
-            data["profiles"] = normalized_profiles
-        data["quotas_by_profile"] = merged_quotas
+            data["profiles"] = [
+                {"harness": harness, "config_directory": None, **item}
+                if isinstance(item, Mapping)
+                else item
+                for item in raw_profiles
+            ]
         if isinstance(health_raw := data.get("pool_health"), Mapping):
             data["pool_health"] = {"harness": harness, **health_raw}
-        if not data.get("enabled_profile_ids") and data.get("profiles"):
+        if ("enabled_profile_ids" not in data or data["enabled_profile_ids"] is None) and data.get(
+            "profiles"
+        ):
             data["enabled_profile_ids"] = [
                 profile_id
                 for entry in data["profiles"]
@@ -324,13 +322,11 @@ def load_account_pool_snapshot(
     *,
     remote_ssh: bool = False,
     remote_ssh_target: str | None = None,
-    owns_local_storage: bool = True,
     target_harness: str | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> AccountPoolSnapshot:
     """Build a read-only `AccountPoolSnapshot` from local state or synced `--ssh` JSON."""
-    del owns_local_storage
     base_now = time.time() if now is None else now
     node_label = _normalize_node_host(remote_ssh_target) or _default_node_label()
     harnesses = (
@@ -461,7 +457,7 @@ def apply_account_pool_action(
         ):
             pool = _set_session_profile_enabled(harness, owning_dir, profile_id, enabled=True)
         return (True, False, len(pool.enabled_profiles))
-    if action in ("set_seat_assignment", "assign_seat") and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "set_seat_assignment" and harness in ISOLATED_PROFILE_HARNESSES:
         workgroup = str(action_payload.get("workgroup") or "").strip()
         active_agent = str(
             action_payload.get("active_agent")
@@ -503,7 +499,11 @@ def apply_account_pool_action(
         )
         return (True, deferred, len(pool.enabled_profiles))
     if action == "clear_seat_assignments" and harness in ISOLATED_PROFILE_HARNESSES:
-        pool = _configure_session_oauth_profiles(harness, owning_dir, assignments={})
+        for coupled_dir in _coupled_session_dirs(owning_dir):
+            _configure_session_oauth_profiles(
+                harness, coupled_dir, assignments={}, sync_coupled_sessions=False
+            )
+        pool = describe_session_oauth_pool(harness, owning_dir)
         return (True, False, len(pool.enabled_profiles))
     if action == "set_membership_expiry" and harness in ISOLATED_PROFILE_HARNESSES:
         updated = set_profile_membership_expiry(
@@ -691,13 +691,10 @@ def healthy_family_canonical_slugs(
     short_harness: str,
     family: str,
     *,
-    is_api_key: bool,
     default_harness: str | None = None,
     entry_model: str | None = None,
-    home: Path | None = None,
 ) -> tuple[str, ...]:
     """Return canonical model slugs belonging to `(short_harness, family)`."""
-    del is_api_key, home
     slugs = list(_FAMILY_SLUGS.get((short_harness.strip().lower(), family), ()))
     if (
         entry_model
@@ -832,6 +829,16 @@ def is_member_mid_conversation(
 # -------------------------------------------------------------------------
 
 
+def _run_coro_sync[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Run `coro` safely from synchronous code whether or not an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coro).result()
+
+
 def _snapshot_remote_account_pools(
     session_directory: Path, *, refresh_quotas: bool = False, target_harness: str | None = None
 ) -> Path:
@@ -844,13 +851,19 @@ def _snapshot_remote_account_pools(
         for harness in harnesses:
             profiles = list_session_enabled_profiles(harness, session_directory)
             if profiles:
-                with suppress(Exception):
-                    asyncio.run(
+                try:
+                    _run_coro_sync(
                         ensure_session_pool_quotas_fresh(
                             session_directory, harness, profiles, min_checked_at=time.time()
                         )
                     )
-    snapshot = load_account_pool_snapshot(session_directory, target_harness=target_harness)
+                except Exception as error:
+                    logger.warning(
+                        "Failed to refresh remote account pool quotas for {}: {}",
+                        harness,
+                        error,
+                    )
+    snapshot = load_account_pool_snapshot(session_directory, target_harness=None)
     dumped = snapshot.model_dump(
         mode="json",
         exclude={"harnesses": {"__all__": {"profiles": {"__all__": {"config_directory"}}}}},
@@ -879,10 +892,10 @@ def _enqueue_remote_account_control(
 ) -> None:
     outbox = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
     outbox.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with outbox.open("a", encoding="utf-8") as handle:
-        handle.write(
-            json.dumps(dict(action_payload), ensure_ascii=False, separators=(",", ":")) + "\n"
-        )
+    lock_file = outbox.parent / f".{outbox.name}.lock"
+    line = json.dumps(dict(action_payload), ensure_ascii=False, separators=(",", ":")) + "\n"
+    with exclusive_file_lock(lock_file), outbox.open("a", encoding="utf-8") as handle:
+        handle.write(line)
 
 
 def _iter_active_companion_state_dirs(scope_dir: Path) -> list[Path]:
@@ -959,29 +972,6 @@ def _extract_leased_host(raw_unit: object) -> str | None:
     return None
 
 
-def _resolve_scope_member_nodes(scope_dir: Path) -> dict[str, str]:
-    states = read_stat_cached_json(
-        scope_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-    )
-    if not isinstance(states, Mapping) or not isinstance(
-        leases := states.get("hardware_leases"), list
-    ):
-        return {}
-    node_map: dict[str, str] = {}
-    for row in leases:
-        if isinstance(row, Mapping):
-            holder = str(row.get("holder") or row.get("member") or "").strip().lower()
-            raw_host = row.get("host") or row.get("node")
-            host = (
-                _normalize_node_host(str(raw_host))
-                if isinstance(raw_host, str) and raw_host.strip()
-                else _extract_leased_host(row.get("unit_id"))
-            )
-            if holder and host:
-                node_map[holder] = host
-    return node_map
-
-
 def _collect_scope_raw_seats(
     normalized: str,
     *,
@@ -1005,7 +995,6 @@ def _collect_scope_raw_seats(
     )
     session_state = str(workflow_record.get("state") or "").strip().lower()
     default_node = _default_node_label()
-    leased_nodes = _resolve_scope_member_nodes(scope_dir)
 
     seats: dict[str, dict[str, Any]] = {}
     foreign_seats: set[str] = set()
@@ -1123,10 +1112,7 @@ def _collect_scope_raw_seats(
                         else None
                     ),
                     node_label=(
-                        _extract_leased_host(entry.get("node") or entry.get("host"))
-                        or leased_nodes.get(base_full)
-                        or leased_nodes.get(f"{workgroup_raw}/{agent_raw}".lower())
-                        or default_node
+                        _extract_leased_host(entry.get("node") or entry.get("host")) or default_node
                     ),
                 )
 
@@ -1204,7 +1190,7 @@ def _collect_scope_raw_seats(
                         role_name=role_key.strip(),
                         model=slot_model or default_model,
                         state="paused" if session_state == "stopped" else "unspawned",
-                        node_label=leased_nodes.get(base_full, default_node),
+                        node_label=default_node,
                     )
 
     if default_harness == normalized:
@@ -1226,7 +1212,7 @@ def _collect_scope_raw_seats(
                     has_conversation=_has_persisted_member_conversation(
                         normalized, scope_dir, saved_workgroup, saved_agent
                     ),
-                    node_label=leased_nodes.get(base_full, default_node),
+                    node_label=default_node,
                 )
 
     if pool is not None:
@@ -1239,7 +1225,7 @@ def _collect_scope_raw_seats(
                     agent_part,
                     agent_part,
                     state="paused" if session_state == "stopped" else "sleeping",
-                    node_label=leased_nodes.get(seat_key, default_node),
+                    node_label=default_node,
                 )
 
     return seats, active_models, session_state
@@ -1300,9 +1286,14 @@ def _discover_session_seat_bindings(
     for scope_dir in _coupled_session_dirs(owning_dir):
         if describe_session_auth(normalized, scope_dir).mode == "api_key":
             continue
+        scope_pool = (
+            pool
+            if scope_dir == owning_dir
+            else describe_session_oauth_pool(normalized, scope_dir, home=home, now=base_now)
+        )
         scope_label = "" if scope_dir == owning_dir else scope_dir.name
         seat_records, _, session_state = _collect_scope_raw_seats(
-            normalized, scope_dir=scope_dir, pool=pool
+            normalized, scope_dir=scope_dir, pool=scope_pool
         )
         inactive_all = session_state in _STOPPED_SESSION_STATES
         ordered_keys = sorted(
@@ -1330,7 +1321,7 @@ def _discover_session_seat_bindings(
                 inactive_all=inactive_all,
             )
             assigned_id = match_seat_assignment(
-                pool.assignments,
+                scope_pool.assignments,
                 clean_group=workgroup,
                 clean_agent=active_agent.lower(),
                 base_agent=base_agent,
@@ -1344,7 +1335,7 @@ def _discover_session_seat_bindings(
                 else None
             )
             live_profile_id = row["live_profile_id"]
-            lease = pool.seat_leases.get(full_key)
+            lease = scope_pool.seat_leases.get(full_key)
             if live_profile_id and live_profile_id in saved_by_id:
                 active_profile = saved_by_id[live_profile_id]
             elif lease and lease.profile_id in enabled_by_id:

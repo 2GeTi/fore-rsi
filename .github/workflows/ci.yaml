@@ -46,8 +46,11 @@ jobs:
             DIFF_BASE="$BEFORE_SHA"
           fi
           if [ -z "$DIFF_BASE" ]; then
-            echo "e2e=true" >> "$GITHUB_OUTPUT"
-            echo "terminal=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "e2e=true"
+              echo "terminal=true"
+              echo "knowledge=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           CHANGED=$(git diff --name-only "$DIFF_BASE...HEAD")
@@ -56,10 +59,15 @@ jobs:
           else
             echo "e2e=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$CHANGED" | grep -qE '^(terminal/|docs/assets/|setup\.py$|pyproject\.toml$|\.pre-commit-config\.yaml$|\.github/workflows/ci\.yaml$)'; then
+          if echo "$CHANGED" | grep -qE '^(terminal/|docs/assets/|setup\.py$|pyproject\.toml$|MANIFEST\.in$|uv\.lock$|\.pre-commit-config\.yaml$|\.github/workflows/(ci|release)\.yaml$)'; then
             echo "terminal=true" >> "$GITHUB_OUTPUT"
           else
             echo "terminal=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -qE '^(knowledge/|scripts/verify_local\.py$|\.github/workflows/ci\.yaml$)'; then
+            echo "knowledge=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "knowledge=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: astral-sh/setup-uv@v7
@@ -112,6 +120,15 @@ jobs:
           else
             SKIP=forersi-terminal-format,forersi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
           fi
+
+      - name: Run knowledge verification probes
+        if: steps.changes.outputs.knowledge == 'true' || steps.changes.outputs.e2e == 'true'
+        run: uv run --no-sync python scripts/verify_local.py --knowledge-probes-only
+
+      - name: Run Rust terminal tests
+        if: steps.changes.outputs.terminal == 'true'
+        working-directory: terminal
+        run: cargo test --locked
 
       - name: Build wheel and run clean-room pytest suite
         if: steps.changes.outputs.e2e == 'true'

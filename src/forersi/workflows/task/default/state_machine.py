@@ -8,9 +8,9 @@ for `Explorer` and `Experimenter` live in `EXPLORER_STATE_GRAPH` and `EXPERIMENT
 
 Explorer nonlinear 6-step graph:
     STUDY <--> REFLECT <--> SELECT_DIRECTION <--> WORK <--> AWAIT_EXPERIMENT
-      ^          ^                                  |
-      |          +----------------------------------+
-      |          +-------- BLIND_CHECK <------------+
+      ^          ^   |                             |          ^
+      |          |   +-----------------------------+----------+
+      |          +-------- BLIND_CHECK <-----------+
       +-------------------------|
                                 +--> SELECT_DIRECTION (accepted cleanly)
                                 +--> REFLECT          (Checker-routed expectation/assumption check)
@@ -20,14 +20,18 @@ Explorer nonlinear 6-step graph:
 
 from __future__ import annotations
 
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
+    resolve_top_level_root_map,
 )
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
@@ -36,14 +40,91 @@ if TYPE_CHECKING:
 
 __all__ = [
     "EXPERIMENTER_STATE_GRAPH",
+    "EXPLORATION_LENSES",
     "EXPLORER_STATE_GRAPH",
     "ExperimenterStep",
     "ExplorerSlot",
     "ExplorerStep",
     "PendingCheckSubmission",
+    "choose_exploration_lens",
     "collect_peer_slot_activities",
     "compute_desired_active_explorers",
+    "compute_smoothed_work_checkin_threshold",
+    "summarize_lineage_concentration",
 ]
+
+EXPLORATION_LENSES: tuple[tuple[str, str, str], ...] = (
+    (
+        "first_principles_reframe",
+        "First-Principles De-Anchoring",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): "
+            "temporarily set aside existing trunk and public-baseline conventions, return directly "
+            "to the official objective, hard rules, and hardest failures, and pinpoint a shared "
+            "non-rule assumption worth breaking. Verify motivation firsthand (profiling, a "
+            "motivating experiment, or logical derivation), weigh multiple structurally distinct "
+            "routes on problem-method fit (using contrasting-perspective read-only subagent "
+            "critique on major pivots when helpful), pick the best-fit parent, and reuse allowed "
+            "mature libraries and clean shared infrastructure before hand-writing low-level wheels."
+        ),
+    ),
+    (
+        "cross_domain_transfer",
+        "Cross-Domain Analogy & Ecosystem Transfer",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): strip "
+            "away task-specific jargon to abstract the underlying mathematical, algorithmic, or "
+            "systems structure of the bottleneck, then look to adjacent disciplines and mature "
+            "open-source ecosystems for proven mechanisms and allowed libraries that fit that "
+            "structure rather than recycling the same public baseline. Still de-anchor from shared "
+            "trunk assumptions, ground your choice in firsthand motivation evidence across multiple "
+            "distinct routes (using contrasting-perspective read-only subagent critique on major "
+            "pivots when helpful), and mount the change on the best-fit clean parent."
+        ),
+    ),
+    (
+        "failure_forensics_deepening",
+        "Firsthand Failure & Cost Forensics",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): start "
+            "from raw `artifacts/` and the dominant error or cost tail to diagnose what actually "
+            "governs current performance and where real untapped headroom sits, verifying the "
+            "cause via profiling, a motivating experiment, or logical derivation before touching "
+            "code. Challenge shared assumptions limiting the trunk, compare multiple distinct "
+            "technical routes (or clean orthogonal synthesis of complementary winners) on "
+            "problem-method fit, choose the best-fit settled parent, and leverage allowed mature "
+            "libraries and shared base modules over ad-hoc patches or rebuilding from `#0`."
+        ),
+    ),
+    (
+        "paradigm_and_representation_shift",
+        "Representation, Formulation & Modeling Shift",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): examine "
+            "whether the input representation, supervision or training signal, optimization "
+            "formulation, or core solver architecture caps progress even under ideal tuning, and "
+            "whether changing the core mechanism (or pairing clean shared infrastructure with an "
+            "allowed mature library) opens a higher ceiling. Verify motivation upfront via "
+            "profiling, a motivating experiment, or logical reasoning, de-anchor from legacy "
+            "habits while comparing multiple structurally distinct routes (with optional "
+            "contrasting-perspective read-only subagent critique), and pick the best-fit parent."
+        ),
+    ),
+    (
+        "shared_infrastructure_leverage",
+        "Shared Infrastructure, Mature Libraries & Clean Architecture",
+        (
+            "Optional lens (follow whichever real bottleneck firsthand evidence supports): inspect "
+            "whether duplicated hand-rolled scaffolding, slow inner loops, or tangled trunks are "
+            "holding the team back, and whether clean shared base modules, allowed mature library "
+            "adoption, or pure behavior-preserving speedup/decoupling unlocks stronger work for "
+            "everyone (jumping straight onto a sharper algorithmic bottleneck whenever evidence "
+            "points there). Keep motivation verified via profiling, a motivating experiment, or "
+            "logical derivation, de-anchor from legacy habits to compare multiple distinct "
+            "options, and pick the best-fit parent."
+        ),
+    ),
+)
 
 
 class ExplorerStep(StrEnum):
@@ -81,7 +162,14 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                 "pre-commit profiling or disproof checks, and update target_profile.md or landmarks."
             ),
             template="explorer/study.j2",
-            exit_tools=frozenset({"complete_study", "submit_experiment", "submit_for_check"}),
+            exit_tools=frozenset(
+                {
+                    "complete_study",
+                    "submit_exploration_item",
+                    "submit_experiment",
+                    "submit_for_check",
+                }
+            ),
             allowed_next=frozenset(
                 {
                     ExplorerStep.STUDY,
@@ -97,15 +185,24 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             purpose=(
                 "Lock-free focused reflection (on-demand via Explorer or routed by Checker): "
                 "reconcile expectation vs reality, update assumptions, notify peers or "
-                "knowledge-1 if useful, then route to SELECT_DIRECTION, WORK, or STUDY."
+                "knowledge-1 if useful, then route to SELECT_DIRECTION, WORK, STUDY, "
+                "AWAIT_EXPERIMENT (via submit_exploration_item), or BLIND_CHECK (via submit_for_check)."
             ),
             template="explorer/reflect.j2",
-            exit_tools=frozenset({"complete_reflection"}),
+            exit_tools=frozenset(
+                {
+                    "complete_reflection",
+                    "submit_exploration_item",
+                    "submit_for_check",
+                }
+            ),
             allowed_next=frozenset(
                 {
                     ExplorerStep.SELECT_DIRECTION,
                     ExplorerStep.WORK,
                     ExplorerStep.STUDY,
+                    ExplorerStep.AWAIT_EXPERIMENT,
+                    ExplorerStep.BLIND_CHECK,
                 }
             ),
         ),
@@ -140,8 +237,9 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
         StepSpec(
             state=ExplorerStep.WORK,
             purpose=(
-                "Implement, run local diagnostics, inspect raw experiment results, then enter "
-                "STUDY or REFLECT, queue an experiment (AWAIT_EXPERIMENT), or submit to BLIND_CHECK."
+                "Implement, run local diagnostics, optionally update parent metadata "
+                "(`set_parents`), inspect raw experiment results, then enter STUDY or REFLECT, "
+                "queue an experiment (AWAIT_EXPERIMENT), or submit to BLIND_CHECK."
             ),
             template="explorer/work.j2",
             exit_tools=frozenset(
@@ -248,6 +346,7 @@ class PendingCheckSubmission:
     exploration_id: str
     summary: str = ""
     reusable_contributions: tuple[str, ...] | None = None
+    submission_token: str = ""
 
 
 @dataclass(slots=True)
@@ -267,6 +366,19 @@ class ExplorerSlot:
     preferred_settings: Any = None
     preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
     pending_check: PendingCheckSubmission | None = None
+    work_stretch_key: tuple[str, int] | None = None
+    work_stretch_started_at: float | None = None
+    work_checkin_sent_key: tuple[str, int] | None = None
+    exploration_lens_item_id: str | None = None
+    exploration_lens_key: str | None = None
+
+    def clear_active_node_tracking(self) -> None:
+        """Reset transient per-node `WORK` check-in and lens tracking when a node clears."""
+        self.work_stretch_key = None
+        self.work_stretch_started_at = None
+        self.work_checkin_sent_key = None
+        self.exploration_lens_item_id = None
+        self.exploration_lens_key = None
 
     def is_waiting_externally_at(self, step: ExplorerStep | None = None) -> bool:
         """Return `True` when bound to an in-flight candidate at an external wait `step`."""
@@ -329,6 +441,102 @@ def compute_desired_active_explorers(
     )
 
 
+_PLACEHOLDER_DESCRIPTIONS: frozenset[str] = frozenset(
+    {
+        "Selecting exploration direction.",
+        "Preparing baseline #0.",
+    }
+)
+
+
+def _format_peer_item_activity(
+    label: str,
+    item: ExplorationItem,
+    *,
+    step_label: str,
+    root_id: str | None = None,
+    suggested_direction: str | None = None,
+    focus_snippet: str = "",
+) -> str:
+    """Format one active peer node with name, hypothesis, parents, root, and focus."""
+    parents = ", ".join(f"#{pid}" for pid in dict.fromkeys(item.parent_exploration_ids)) or (
+        "unset" if not item.direction_committed else "root"
+    )
+    root_part = f", root `#{root_id}`" if root_id else ""
+    raw_desc = " ".join((item.description or "").split())
+    hypothesis = raw_desc[:140] if (raw_desc and raw_desc not in _PLACEHOLDER_DESCRIPTIONS) else ""
+    if not hypothesis and suggested_direction and not item.direction_committed:
+        hypothesis = " ".join(suggested_direction.split())[:140]
+    hypothesis_part = f", hypothesis: {hypothesis}" if hypothesis else ""
+    focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
+    status_part = (
+        "selecting" if (item.status == "selecting" and not item.direction_committed) else ""
+    )
+    title_part = f"{item.name}, {status_part}" if status_part else item.name
+    return (
+        f"`explorers/{label}` on `#{item.exploration_id}` ({title_part}, "
+        f"parents: {parents}{root_part}, step `{step_label}`{hypothesis_part}{focus_part})"
+    )
+
+
+def summarize_lineage_concentration(items: Sequence[ExplorationItem]) -> str:
+    """Return a compact 1-line summary of top-level root share across active seats and recent settled nodes."""
+    root_map = resolve_top_level_root_map(items)
+    if len(root_map) < 2:
+        return ""
+    by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    rooted_ids: list[str] = []
+    active_roots: list[str] = []
+    settled_roots: list[str] = []
+    for it in items:
+        eid = it.exploration_id
+        if not eid or eid not in root_map:
+            continue
+        rid = root_map[eid]
+        rooted_ids.append(eid)
+        if it.status in ACTIVE_EXPLORATION_STATUSES:
+            active_roots.append(rid)
+        elif it.status in ("mature", "reference", "retired"):
+            settled_roots.append(rid)
+    if not active_roots and not settled_roots:
+        return ""
+    recent_settled = settled_roots[-10:]
+    all_roots = sorted(set(root_map.values()))
+    top_root = max(
+        all_roots,
+        key=lambda rid: (
+            active_roots.count(rid),
+            recent_settled.count(rid),
+            settled_roots.count(rid),
+            -(int(rid) if rid.isdigit() else 10**9),
+        ),
+    )
+    root_item = by_id.get(top_root)
+    root_name = " ".join((root_item.name or "").split())[:32] if root_item else ""
+    root_tag = f"`#{top_root}` ({root_name})" if root_name else f"`#{top_root}`"
+    last_new_idx = max(
+        (idx for idx, eid in enumerate(rooted_ids) if root_map.get(eid) == eid),
+        default=len(rooted_ids) - 1,
+    )
+    last_new_root_id = rooted_ids[last_new_idx]
+    since_new = max(0, len(rooted_ids) - 1 - last_new_idx)
+    clauses: list[str] = []
+    if active_roots:
+        clauses.append(f"{active_roots.count(top_root)}/{len(active_roots)} active seats")
+    if recent_settled:
+        total_part = (
+            f" ({settled_roots.count(top_root)}/{len(settled_roots)} overall)"
+            if len(settled_roots) > len(recent_settled)
+            else ""
+        )
+        clauses.append(
+            f"{recent_settled.count(top_root)}/{len(recent_settled)} recent settled{total_part}"
+        )
+    clauses.append(f"{len(all_roots)} total root(s)")
+    clauses.append(f"{since_new} node(s) since last new root (`#{last_new_root_id}`)")
+    return f"top root {root_tag}: {', '.join(clauses)}"
+
+
 def collect_peer_slot_activities(
     slots: Sequence[ExplorerSlot],
     items: Sequence[ExplorationItem],
@@ -337,6 +545,14 @@ def collect_peer_slot_activities(
 ) -> list[str]:
     """List sibling Explorer seats and their current SQLite directions for direct coordination."""
     by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    root_map = resolve_top_level_root_map(items)
+    viewer_item_id = next(
+        (s.active_item_id for s in slots if s.slot_index == viewer_slot_index),
+        None,
+    )
+    seen_item_ids: set[str] = set()
+    if viewer_item_id:
+        seen_item_ids.add(viewer_item_id)
     activities: list[str] = []
     for peer in slots:
         if peer.slot_index == viewer_slot_index:
@@ -354,25 +570,17 @@ def collect_peer_slot_activities(
         if (active_it := by_id.get(peer.active_item_id or "")) is not None:
             if active_it.status not in ACTIVE_EXPLORATION_STATUSES:
                 continue
-            fam = f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
-            parents = (
-                ", ".join(f"#{pid}" for pid in dict.fromkeys(active_it.parent_exploration_ids))
-                or ("unset" if not active_it.direction_committed else "root")
-            )
-            focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
-            status_part = (
-                "selecting"
-                if (active_it.status == "selecting" and not active_it.direction_committed)
-                else ""
-            )
-            title_part = (
-                f"{active_it.name}{fam}, {status_part}"
-                if status_part
-                else f"{active_it.name}{fam}"
-            )
+            if peer.active_item_id:
+                seen_item_ids.add(peer.active_item_id)
             activities.append(
-                f"`explorers/{label}` on `#{peer.active_item_id}` ({title_part}, "
-                f"parents: {parents}, step `{peer.state}`{focus_part})"
+                _format_peer_item_activity(
+                    label,
+                    active_it,
+                    step_label=str(peer.state),
+                    root_id=root_map.get(active_it.exploration_id or ""),
+                    suggested_direction=peer.suggested_direction,
+                    focus_snippet=focus_snippet,
+                )
             )
         elif peer.state == ExplorerStep.STUDY and (peer.agent or peer.saved_agent_name):
             hint = f": {focus_snippet}" if focus_snippet else ""
@@ -380,10 +588,87 @@ def collect_peer_slot_activities(
         elif peer.state == ExplorerStep.REFLECT and (peer.agent or peer.saved_agent_name):
             hint = f": {focus_snippet}" if focus_snippet else ""
             activities.append(f"`explorers/{label}` in `reflect`{hint}")
-        elif (
-            peer.state == ExplorerStep.SELECT_DIRECTION
-            and (peer.agent or peer.suggested_direction)
+        elif peer.state == ExplorerStep.SELECT_DIRECTION and (
+            peer.agent or peer.suggested_direction
         ):
             hint = f": {peer.suggested_direction[:120]}" if peer.suggested_direction else ""
             activities.append(f"`explorers/{label}` selecting direction{hint}")
+    for it in items:
+        if (
+            not it.exploration_id
+            or it.exploration_id in seen_item_ids
+            or it.status not in ACTIVE_EXPLORATION_STATUSES
+        ):
+            continue
+        seen_item_ids.add(it.exploration_id)
+        label = it.explorer_name or "peer"
+        activities.append(
+            _format_peer_item_activity(
+                label,
+                it,
+                step_label=it.status,
+                root_id=root_map.get(it.exploration_id),
+            )
+        )
     return activities
+
+
+def compute_smoothed_work_checkin_threshold(
+    items: Sequence[ExplorationItem],
+    *,
+    initial_seconds: float,
+    prior_decay_samples: int = 6,
+) -> tuple[float, float | None, int]:
+    """Smoothly transition the one-shot `WORK` self-check threshold from `initial_seconds` to the session average.
+
+    Returns `(threshold_seconds, empirical_average_seconds, sample_count)`. As settled non-baseline
+    nodes accumulate (`0 -> prior_decay_samples`), the weight on `initial_seconds` decays linearly
+    to `0`, leaving a pure trimmed empirical session average once `sample_count >= prior_decay_samples`.
+    """
+    prior = float(initial_seconds)
+    if prior <= 0.0:
+        return 0.0, None, 0
+    samples = sorted(
+        float(work_s)
+        for item in items
+        if item.exploration_id != BASELINE_ID
+        and item.status in SETTLED_EXPLORATION_STATUSES
+        and (work_s := item.active_work_seconds) is not None
+        and work_s >= 30.0
+    )
+    sample_count = len(samples)
+    if sample_count == 0:
+        return prior, None, 0
+    if sample_count >= 4:
+        trim = max(1, sample_count // 10)
+        core = samples[trim : sample_count - trim] or samples
+        empirical = sum(core) / len(core)
+    elif sample_count == 3:
+        empirical = samples[1]
+    else:
+        empirical = sum(samples) / sample_count
+    decay = max(1, int(prior_decay_samples))
+    prior_weight = max(0.0, (decay - sample_count) / float(decay))
+    smoothed = prior_weight * prior + (1.0 - prior_weight) * empirical
+    floor = min(300.0, prior)
+    return max(floor, smoothed), empirical, sample_count
+
+
+def choose_exploration_lens(
+    *,
+    active_slot: ExplorerSlot,
+    item_id: str | None,
+) -> tuple[str, str, str]:
+    """Randomly pick (and keep per node) an optional exploration framing lens."""
+    by_key = {key: (key, label, guidance) for key, label, guidance in EXPLORATION_LENSES}
+    if (
+        item_id is not None
+        and active_slot.exploration_lens_item_id == item_id
+        and active_slot.exploration_lens_key in by_key
+    ):
+        return by_key[active_slot.exploration_lens_key]
+
+    chosen = random.choice(EXPLORATION_LENSES)
+    active_slot.exploration_lens_item_id = item_id
+    active_slot.exploration_lens_key = chosen[0]
+    return chosen

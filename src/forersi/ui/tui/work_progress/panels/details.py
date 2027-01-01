@@ -72,7 +72,9 @@ from forersi.ui.tui.work_progress.panels.overview_tab import (
     render_overview_view,
 )
 from forersi.ui.tui.work_progress.session.node_timing import provisional_timing_signature
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.knowledge.shared_docs import MESSAGE_HEADER_RE
 from forersi.workflow_runtimes.knowledge.store import HTML_COMMENT_RE
 from forersi.workflow_runtimes.types import BASELINE_ID
 
@@ -81,12 +83,25 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
     from forersi.workflow_runtimes.knowledge.store import CompanionAsset, KnowledgeEntry
 
-__all__ = ["SESSION_TABS", "LiveWorkspaceProgress", "ProgressDetails"]
+type DetailTabId = Literal[
+    "overview-tab",
+    "cost-tab",
+    "shared-tab",
+    "knowledge-tab",
+    "proposal-tab",
+    "experiment",
+    "watchdog-tab",
+]
+type NodeTabId = Literal["proposal-tab", "experiment", "watchdog-tab"]
+
+__all__ = ["SESSION_TABS", "TAB_PANES", "DetailTabId", "NodeTabId", "ProgressDetails"]
 
 _LIVE_PROGRESS_STATUSES = frozenset(
     {"selecting", "exploring", "queued_for_experiment", "pending_confirmation"}
 )
 _WORKSPACE_PROGRESS_TTL_SECONDS = 5.0
+_MAX_FILE_CACHE = 128
+_MAX_WORKSPACE_PROGRESS_CACHE = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +124,9 @@ def _probe_live_workspace_progress(ws_path: Path) -> LiveWorkspaceProgress | Non
             ["git", "-C", str(ws_path), "status", "--porcelain=v1", "--untracked-files=normal"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=BACKGROUND_PROCESS_FLAGS,
             timeout=1.5,
             check=False,
         )
@@ -118,6 +136,9 @@ def _probe_live_workspace_progress(ws_path: Path) -> LiveWorkspaceProgress | Non
             ["git", "-C", str(ws_path), "diff", "--numstat", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=BACKGROUND_PROCESS_FLAGS,
             timeout=1.5,
             check=False,
         )
@@ -170,8 +191,14 @@ def _probe_live_workspace_progress(ws_path: Path) -> LiveWorkspaceProgress | Non
         preview_lines=tuple(preview),
     )
 
-SESSION_TABS = ("overview-tab", "cost-tab", "shared-tab", "knowledge-tab")
-_TAB_META = (
+
+SESSION_TABS: tuple[DetailTabId, ...] = (
+    "overview-tab",
+    "cost-tab",
+    "shared-tab",
+    "knowledge-tab",
+)
+_TAB_META: tuple[tuple[DetailTabId, str, str, str], ...] = (
     ("overview-tab", "overview-pane", "overview-body", "Overview"),
     ("cost-tab", "cost-pane", "cost-body", "Cost & usage"),
     ("shared-tab", "shared-pane", "shared-body", "Message space"),
@@ -180,20 +207,7 @@ _TAB_META = (
     ("experiment", "experiment-pane", "experiment-body", "Experiments"),
     ("watchdog-tab", "watchdog-pane", "watchdog-body", "Watchdog report"),
 )
-TAB_PANES: dict[str, tuple[str, str]] = {t: (p, b) for t, p, b, _ in _TAB_META}
-_MSG_HEAD_RE = re.compile(
-    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+"
-    r"`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
-    flags=re.MULTILINE,
-)
-_SHARED_GROUPS = {
-    "benchmarks": "Shared benchmarks",
-    "profiles": "Shared profiles",
-    "tools": "Shared tools",
-    "sim": "Shared simulators",
-    "scripts": "Shared scripts",
-    "fixtures": "Shared fixtures",
-}
+TAB_PANES: dict[DetailTabId, tuple[str, str]] = {t: (p, b) for t, p, b, _ in _TAB_META}
 
 
 def _file_kind_and_lexer(suffix: str) -> tuple[str, str]:
@@ -227,14 +241,20 @@ class ProgressDetails(Vertical):
 
     def __init__(self) -> None:
         super().__init__(id="details")
-        self.tab, self.node_tab, self.pinned_session_tab = "overview-tab", "proposal-tab", True
+        self.tab: DetailTabId = "overview-tab"
+        self.node_tab: NodeTabId = "proposal-tab"
+        self.pinned_session_tab = True
         self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_knowledge_asset_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
-        self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
-        self.workspace_progress_cache: dict[Path, tuple[float, LiveWorkspaceProgress | None]] = {}
+        self.file_cache: OrderedDict[Path, tuple[int, int, str, RenderableType | None]] = (
+            OrderedDict()
+        )
+        self.workspace_progress_cache: OrderedDict[
+            Path, tuple[float, LiveWorkspaceProgress | None]
+        ] = OrderedDict()
         self.markdown_cache: OrderedDict[str, Markdown] = OrderedDict()
         self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
         self.pane_signatures: dict[str, object] = {}
@@ -437,7 +457,8 @@ class ProgressDetails(Vertical):
                 app.session_progress,
                 tuple(active_prenode_activities(self)),
                 app.active_nodes_timing_signature(include_minutes=True),
-                tuple(app.items),
+                app.pool_version,
+                len(app.items),
                 app.root_inner_sessions if app.is_root_view else (),
                 getattr(app, "inner_experiment_pulse", None) if app.is_root_view else None,
                 getattr(app, "resource_telemetry", None),
@@ -690,12 +711,13 @@ class ProgressDetails(Vertical):
 
     @on(Tabs.TabActivated, "#detail-tabs")
     async def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
-        if event.tab.id is None:
+        if event.tab.id is None or event.tab.id not in TAB_PANES:
             return
-        self.tab = event.tab.id
+        tab_id = cast("DetailTabId", event.tab.id)
+        self.tab = tab_id
         self.pinned_session_tab = self.tab in SESSION_TABS
-        if self.tab in ("proposal-tab", "experiment"):
-            self.node_tab = self.tab
+        if tab_id in ("proposal-tab", "experiment"):
+            self.node_tab = cast("NodeTabId", tab_id)
         self.read_error = ""
         self.show_selection()
         await self.refresh_file()
@@ -909,8 +931,7 @@ class ProgressDetails(Vertical):
         if entry.key in self.toggled_shared_keys:
             return entry.key in self.expanded_shared_keys
         return entry.key in self.expanded_shared_keys or (
-            entry.key == "runtime/messages/global.md"
-            and entry.message_count > 0
+            entry.key == "runtime/messages/global.md" and entry.message_count > 0
         )
 
     def render_shared_view(self) -> RenderableType:
@@ -922,15 +943,13 @@ class ProgressDetails(Vertical):
             by_grp[e.group].append(e)
 
         def _rank(g: str) -> tuple[int, str]:
-            return (
-                (0, "")
-                if g == "messages (global)"
-                else (
-                    (1, g)
-                    if g.startswith("workgroup:")
-                    else ((2, "") if g == "messages (direct)" else ((3, "") if g == "" else (4, g)))
-                )
-            )
+            if g == "messages (global)":
+                return (0, "")
+            if g.startswith("workgroup:"):
+                return (1, g)
+            if g == "messages (direct)":
+                return (2, "")
+            return (3, g)
 
         parts: list[RenderableType] = []
         for grp in sorted(by_grp, key=_rank):
@@ -939,9 +958,7 @@ class ProgressDetails(Vertical):
                 continue
             if parts:
                 parts.append(Text(""))
-            if grp == "":
-                hd_t = tr("Global shared")
-            elif grp == "messages (global)":
+            if grp == "messages (global)":
                 hd_t = tr("Global messages")
             elif grp.startswith("workgroup:"):
                 hd_t = tr("Workgroup {name}").format(
@@ -949,14 +966,8 @@ class ProgressDetails(Vertical):
                 )
             elif grp == "messages (direct)":
                 hd_t = tr("Direct messages")
-            elif fk := _SHARED_GROUPS.get(grp):
-                hd_t = tr(fk)
             else:
-                hd_t = (
-                    tr("Shared module {name}").format(name=grp)
-                    if self.app.language == "zh"
-                    else grp
-                )
+                hd_t = grp or tr("Global messages")
             gh, ge = self.collapsible_section_heading(
                 hd_t, section_key=f"shared:group:{grp or 'global'}", subtitle=str(len(ges))
             )
@@ -978,20 +989,13 @@ class ProgressDetails(Vertical):
                 )
                 if exp:
                     fb = tr("Loading file…")
-                    body = (
-                        self.render_disclosed_message_channel(e.path, fallback=fb)
-                        if e.is_message_channel
-                        else self.render_disclosed_document(
-                            e.path, fallback=fb, title=(e.title if e.is_markdown else None)
-                        )
-                    )
+                    body = self.render_disclosed_message_channel(e.path, fallback=fb)
                     fsig = self.file_cache.get(e.path, (0, 0))[:2]
-                    mw = PROSE_MAX_WIDTH if e.is_markdown else TABLE_MAX_WIDTH
                     ckey = ("shared", e.key, fsig, self.app.language) if fsig != (0, 0) else None
                     parts.append(
                         DisclosureBody(
                             body,
-                            max_width=mw,
+                            max_width=PROSE_MAX_WIDTH,
                             cache_key=ckey,
                             cache_store=self.disclosed_lines_cache,
                         )
@@ -1016,9 +1020,10 @@ class ProgressDetails(Vertical):
         lines = src.splitlines()
         if lines and lines[0].lstrip().startswith("# "):
             src = "\n".join(lines[1:]).strip()
-        matches = list(_MSG_HEAD_RE.finditer(src))
+        matches = list(MESSAGE_HEADER_RE.finditer(src))
         if not matches:
             return self.cached_markdown(src) if src else Text(fallback, style="dim")
+        lead_notice = src[: matches[0].start()].strip()
         msgs = []
         for i, m in enumerate(matches):
             body = src[
@@ -1026,7 +1031,10 @@ class ProgressDetails(Vertical):
             ].strip()
             hd = f"#### {_msg_endpoint(m.group(3), self.app.language, self.app.tr)} → {_msg_endpoint(m.group(4), self.app.language, self.app.tr)}   {m.group(2).strip()}"
             msgs.append(f"{hd}\n\n{body}" if body else hd)
-        comb = "\n\n---\n\n".join(reversed(msgs)).strip()
+        ordered = list(reversed(msgs))
+        if lead_notice.startswith("*… ("):
+            ordered.append(lead_notice)
+        comb = "\n\n---\n\n".join(ordered).strip()
         return self.cached_markdown(comb) if comb else Text(fallback, style="dim")
 
     def render_disclosed_document(
@@ -1231,6 +1239,8 @@ class ProgressDetails(Vertical):
             if outcome == "missing" or sig is None:
                 return (self.file_cache.pop(path, None) is not None, "")
             if outcome == "unchanged":
+                if path in self.file_cache:
+                    self.file_cache.move_to_end(path)
                 return (False, "")
             if pre is not None:
                 self.markdown_cache[pre[0]] = pre[1]
@@ -1238,6 +1248,9 @@ class ProgressDetails(Vertical):
                 while len(self.markdown_cache) > 256:
                     self.markdown_cache.popitem(last=False)
             self.file_cache[path] = (sig[0], sig[1], txt, doc)
+            self.file_cache.move_to_end(path)
+            while len(self.file_cache) > _MAX_FILE_CACHE:
+                self.file_cache.popitem(last=False)
             return (True, "")
         except (OSError, UnicodeError) as exc:
             self.file_cache.pop(path, None)
@@ -1293,7 +1306,10 @@ class ProgressDetails(Vertical):
             return None
         ws_path = Path(item.code_workspace_path).expanduser()
         entry = self.workspace_progress_cache.get(ws_path)
-        return entry[1] if entry is not None else None
+        if entry is None:
+            return None
+        self.workspace_progress_cache.move_to_end(ws_path)
+        return entry[1]
 
     async def cache_workspace_progress(self, ws_path: Path) -> bool:
         """Refresh `workspace_progress_cache[ws_path]` off-thread with a short TTL."""
@@ -1301,9 +1317,13 @@ class ProgressDetails(Vertical):
         now = time.monotonic()
         prev = self.workspace_progress_cache.get(resolved)
         if prev is not None and (now - prev[0]) < _WORKSPACE_PROGRESS_TTL_SECONDS:
+            self.workspace_progress_cache.move_to_end(resolved)
             return False
         latest = await asyncio.to_thread(_probe_live_workspace_progress, resolved)
         self.workspace_progress_cache[resolved] = (now, latest)
+        self.workspace_progress_cache.move_to_end(resolved)
+        while len(self.workspace_progress_cache) > _MAX_WORKSPACE_PROGRESS_CACHE:
+            self.workspace_progress_cache.popitem(last=False)
         return prev is None or prev[1] != latest
 
 
@@ -1356,8 +1376,6 @@ def _msg_endpoint(raw: str, language: str, tr: object) -> str:
 
 def _shared_title(details: ProgressDetails, entry: SharedDocEntry) -> str:
     app = details.app
-    if not entry.is_message_channel:
-        return entry.title
     if entry.scope in ("global", "workgroup"):
         return app.tr("Team broadcast" if entry.scope == "global" else "Group channel")
     if "/" in entry.audience:
@@ -1370,20 +1388,10 @@ def _shared_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:
     tr = details.app.tr
     size_part = entry.badge.rpartition("  ")[2].strip() or entry.badge
     bits: list[str] = []
-    if entry.is_message_channel:
-        if entry.message_count > 0:
-            bits.append(tr("{count} msgs").format(count=entry.message_count))
-        if entry.latest_timestamp:
-            bits.append(tr("latest {time}").format(time=entry.latest_timestamp))
-    else:
-        if kk := _file_kind_and_lexer(entry.path.suffix)[0]:
-            bits.append(tr(kk))
-        if entry.scope == "member" or (
-            entry.scope == "workgroup" and not entry.group.startswith("workgroup:")
-        ):
-            bits.append(entry.audience)
-        if entry.title != entry.path.name:
-            bits.append(entry.key)
+    if entry.message_count > 0:
+        bits.append(tr("{count} msgs").format(count=entry.message_count))
+    if entry.latest_timestamp:
+        bits.append(tr("latest {time}").format(time=entry.latest_timestamp))
     if size_part:
         bits.append(size_part)
     return "  ".join(bits)

@@ -15,16 +15,18 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
+import tempfile
 from collections import Counter
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
+from uuid import uuid4
 
 from loguru import logger
 
 from forersi.utils.paths import (
+    exclusive_file_lock,
     remove_directory_tree,
     replace_path,
     write_private_bytes,
@@ -41,6 +43,7 @@ __all__ = [
     "clean_git_subprocess_env",
     "commit_dirty_git_checkout",
     "compute_workspace_fingerprint",
+    "ensure_workspace_git_metadata",
     "frontier_leader_exploration_ids",
     "has_nested_git_marker",
     "init_standalone_git_from_fetch",
@@ -117,8 +120,7 @@ FINGERPRINT_SKIPPED_DIRS = frozenset(
     }
 )
 
-GIT_WORKTREE_GUARD = threading.Lock()
-GIT_WORKTREE_LOCKS: dict[str, threading.Lock] = {}
+_GIT_WORKTREE_LOCK_TIMEOUT_SECONDS = 120.0
 
 
 class BytesHasher(Protocol):
@@ -147,7 +149,7 @@ def provision_workspace_checkout(
     Provisioning flow:
         validate `source_workspace` & `dest_workspace` (non-overlapping; empty unless `overwrite_non_empty`)
             +-- `(src / ".git").exists()` --> `clone_git_worktree_with_overlay` (locked per `common_dir`)
-            +-- plain directory / fallback --> APFS `cp -cR` / Linux `cp --reflink=auto` CoW clone
+            +-- plain directory / fallback --> APFS `cp -cR` / Linux `cp --reflink=always` CoW clone
                                                --> fallback `shutil.copytree` (excluding `.git`/caches)
     """
     return materialize_workspace_checkout(
@@ -198,7 +200,7 @@ def prune_git_worktrees(repo_or_worktree: Path) -> None:
 
 def prune_git_common_dir(common_dir: Path) -> None:
     """Execute `git worktree prune` while holding the per-repository lock for `common_dir`."""
-    with acquire_git_worktree_lock(common_dir), suppress(OSError, subprocess.SubprocessError):
+    with suppress(OSError, subprocess.SubprocessError), acquire_git_worktree_lock(common_dir):
         run_git(common_dir, ["worktree", "prune"], timeout=15)
 
 
@@ -314,31 +316,15 @@ def remove_git_worktree(common_dir: Path, backup: Path) -> None:
 @contextmanager
 def acquire_git_worktree_lock(common_dir: Path) -> Generator[None]:
     """Serialize `git worktree` mutations per `common_dir` across threads and OS processes."""
-    key = str(common_dir.resolve())
-    with GIT_WORKTREE_GUARD:
-        thread_lock = GIT_WORKTREE_LOCKS.get(key)
-        if thread_lock is None:
-            thread_lock = threading.Lock()
-            GIT_WORKTREE_LOCKS[key] = thread_lock
-    with thread_lock:
-        lock_file = common_dir / "forersi-worktree.lock"
-        fd: int | None = None
-        if os.name != "nt" and common_dir.is_dir():
-            import fcntl
-
-            with suppress(OSError):
-                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
+    resolved = common_dir.resolve()
+    if resolved.is_dir():
+        with exclusive_file_lock(
+            resolved / "forersi-worktree.lock",
+            timeout_seconds=_GIT_WORKTREE_LOCK_TIMEOUT_SECONDS,
+        ):
             yield
-        finally:
-            if fd is not None:
-                import fcntl
-
-                with suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                with suppress(OSError):
-                    os.close(fd)
+    else:
+        yield
 
 
 def clean_git_subprocess_env() -> dict[str, str]:
@@ -421,6 +407,7 @@ def init_standalone_git_from_fetch(
     try:
         dest.mkdir(parents=True, exist_ok=True)
         run_git(dest, ["init", "--quiet"], timeout=30, check=True)
+        run_git(dest, ["config", "core.autocrlf", "false"], timeout=15, check=True)
         run_git(
             dest,
             ["fetch", "--no-tags", "--quiet", str(source), refspec],
@@ -466,10 +453,48 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
     """Return the resolved Git `common_dir` for `checkout`, or `None` if not a Git repository."""
     if not checkout.exists():
         return None
+    dot_git = checkout / ".git"
+    if not dot_git.exists():
+        return None
+    with suppress(OSError):
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if dot_git.is_file():
+            raw_line = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
+            first = raw_line[0].strip() if raw_line else ""
+            if first.startswith("gitdir:"):
+                gitdir_raw = first[len("gitdir:") :].strip()
+                if gitdir_raw:
+                    gitdir_path = Path(gitdir_raw)
+                    if not gitdir_path.is_absolute():
+                        gitdir_path = checkout / gitdir_path
+                    resolved_gitdir = gitdir_path.resolve()
+                    commondir_file = resolved_gitdir / "commondir"
+                    if commondir_file.is_file():
+                        common_raw = commondir_file.read_text(
+                            encoding="utf-8", errors="ignore"
+                        ).strip()
+                        if common_raw:
+                            common_path = Path(common_raw)
+                            if not common_path.is_absolute():
+                                common_path = resolved_gitdir / common_path
+                            return common_path.resolve()
+                    if resolved_gitdir.is_dir():
+                        return resolved_gitdir
     with suppress(OSError, subprocess.SubprocessError):
-        proc = run_git(checkout, ["rev-parse", "--git-common-dir"], timeout=10, check=True)
+        resolved_checkout = checkout.resolve()
+        proc = run_git(
+            resolved_checkout,
+            ["rev-parse", "--git-common-dir"],
+            env={
+                **clean_git_subprocess_env(),
+                "GIT_CEILING_DIRECTORIES": str(resolved_checkout.parent),
+            },
+            timeout=10,
+            check=True,
+        )
         if raw := proc.stdout.strip():
-            return (checkout / raw).resolve()
+            return (resolved_checkout / raw).resolve()
     return None
 
 
@@ -478,7 +503,17 @@ def resolve_git_head(checkout: Path) -> str | None:
     if not (checkout / ".git").exists():
         return None
     with suppress(OSError, subprocess.SubprocessError):
-        proc = run_git(checkout, ["rev-parse", "HEAD"], timeout=10, check=True)
+        resolved_checkout = checkout.resolve()
+        proc = run_git(
+            resolved_checkout,
+            ["rev-parse", "HEAD"],
+            env={
+                **clean_git_subprocess_env(),
+                "GIT_CEILING_DIRECTORIES": str(resolved_checkout.parent),
+            },
+            timeout=10,
+            check=True,
+        )
         if sha := proc.stdout.strip():
             return sha
     return None
@@ -523,11 +558,157 @@ def commit_dirty_git_checkout(checkout: Path, commit_message: str) -> None:
         run_git(resolved, ["add", "-A"], timeout=15, check=True)
         run_git(
             resolved,
-            ["commit", "-q", "--no-gpg-sign", "-m", commit_message],
+            ["commit", "-q", "--no-gpg-sign", "--no-verify", "-m", commit_message],
             git_flags=("-c", "user.name=ForeRSI", "-c", "user.email=forersi@local"),
             timeout=15,
             check=True,
         )
+
+
+def ensure_workspace_git_metadata(
+    workspace: Path,
+    *,
+    parent_workspace: Path | None = None,
+    repo_checkout: Path | None = None,
+) -> bool:
+    """Attach linked `.git` worktree metadata to a populated `workspace` whose `.git` was stripped.
+
+    Called before snapshotting, archiving, or submitting a populated workspace so accidental
+    `cp -a` / `rsync --delete` overwrites recover fast Git lineage without touching any working-tree
+    files. Leaves plain non-Git sessions untouched when neither `parent_workspace` nor `repo_checkout`
+    points to a valid Git checkout.
+
+    Repair flow:
+        validate populated non-symlink `workspace` missing `.git`
+            --> resolve durable `(common_dir, head_rev)` from `parent_workspace` or `repo_checkout`
+            --> lock `common_dir` --> `git worktree prune`
+            --> `git worktree add --no-checkout --detach <tmp_wt> <head_rev>`
+            --> bind `workspace/.git` <-> `<admin_dir>/gitdir` --> `git reset --mixed -q HEAD`
+        [any error] --> unlink `workspace/.git` if newly created & prune `common_dir` (files untouched)
+    """
+    if workspace.is_symlink() or not is_populated_checkout_directory(workspace):
+        return False
+    resolved = workspace.resolve()
+    resolved_git = resolved / ".git"
+    if resolved_git.exists() or resolved_git.is_symlink():
+        common = resolve_git_common_dir(resolved) if resolved_git.exists() else None
+        if common is not None:
+            admin = read_git_worktree_admin_dir(resolved, common)
+            if admin is None:
+                return True
+            back_ptr = admin / "gitdir"
+            if back_ptr.is_file():
+                with suppress(OSError):
+                    raw_recorded = back_ptr.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw_recorded:
+                        recorded = Path(raw_recorded)
+                        resolved_recorded = (
+                            recorded.resolve()
+                            if recorded.is_absolute()
+                            else (admin / recorded).resolve()
+                        )
+                        if resolved_recorded == resolved_git.resolve():
+                            return True
+            # Copied sibling `.git` file pointing at another worktree's admin dir; unlink & repair cleanly.
+            if resolved_git.is_file() or resolved_git.is_symlink():
+                with suppress(OSError):
+                    resolved_git.unlink(missing_ok=True)
+        elif resolved_git.is_file() or resolved_git.is_symlink():
+            with suppress(OSError):
+                resolved_git.unlink(missing_ok=True)
+        else:
+            return False
+    if resolved_git.exists() or resolved_git.is_symlink():
+        return False
+
+    anchor_common: Path | None = None
+    anchor_head: str | None = None
+    for candidate in (parent_workspace, repo_checkout):
+        if candidate is None or candidate.is_symlink() or not candidate.is_dir():
+            continue
+        resolved_anchor = candidate.resolve()
+        if (
+            same_directory(resolved_anchor, resolved)
+            or inside_directory(resolved_anchor, resolved)
+            or not (resolved_anchor / ".git").exists()
+        ):
+            continue
+        common_dir = resolve_git_common_dir(resolved_anchor)
+        head_rev = resolve_git_head(resolved_anchor)
+        if (
+            common_dir is not None
+            and head_rev is not None
+            and not same_directory(common_dir, resolved)
+            and not inside_directory(common_dir, resolved)
+        ):
+            anchor_common = common_dir
+            anchor_head = head_rev
+            break
+    if anchor_common is None or anchor_head is None:
+        return False
+
+    created_git_pointer = False
+    try:
+        with acquire_git_worktree_lock(anchor_common):
+            if resolved_git.exists():
+                return resolve_git_common_dir(resolved) is not None
+            with tempfile.TemporaryDirectory(prefix="forersi-git-repair-") as temp_root:
+                temp_wt = Path(temp_root) / (resolved.name or f"wt-{uuid4().hex[:8]}")
+                run_git(anchor_common, ["worktree", "prune"], timeout=15)
+                run_git(
+                    anchor_common,
+                    ["worktree", "add", "--no-checkout", "--detach", str(temp_wt), anchor_head],
+                    timeout=30,
+                    check=True,
+                )
+                admin_dir = read_git_worktree_admin_dir(temp_wt, anchor_common)
+                if admin_dir is None:
+                    raise OSError(f"Missing Git worktree admin dir for {temp_wt}")
+                resolved_admin = admin_dir.resolve()
+                write_private_text(
+                    resolved_git,
+                    f"gitdir: {resolved_admin.as_posix()}\n",
+                    newline="\n",
+                )
+                created_git_pointer = True
+                write_private_text(
+                    resolved_admin / "gitdir",
+                    f"{resolved_git.as_posix()}\n",
+                    newline="\n",
+                )
+        # Rebuild the worktree's private index OUTSIDE the shared `common_dir` lock.
+        if not resolved_git.is_file():
+            raise OSError(f"Missing repaired .git pointer at {resolved_git}")
+        run_git(
+            resolved,
+            ["reset", "--mixed", "-q", "HEAD"],
+            env={**clean_git_subprocess_env(), "GIT_CEILING_DIRECTORIES": str(resolved.parent)},
+            timeout=30,
+            check=True,
+        )
+        if (
+            resolve_git_head(resolved) != anchor_head
+            or resolve_git_common_dir(resolved) != anchor_common
+        ):
+            raise OSError(f"Repaired Git metadata failed verification for {resolved}")
+        logger.info(
+            "Repaired missing .git worktree metadata for {} from {} (HEAD={}).",
+            resolved,
+            anchor_common,
+            anchor_head[:12],
+        )
+        return True
+    except (OSError, subprocess.SubprocessError) as error:
+        if created_git_pointer:
+            with suppress(OSError):
+                resolved_git.unlink(missing_ok=True)
+        with (
+            suppress(OSError, subprocess.SubprocessError),
+            acquire_git_worktree_lock(anchor_common),
+        ):
+            run_git(anchor_common, ["worktree", "prune"], timeout=15)
+        logger.warning("Could not repair missing .git metadata for {}: {}", resolved, error)
+        return False
 
 
 def frontier_leader_exploration_ids(
@@ -556,19 +737,14 @@ def is_imported_code_snapshot(pool: ExplorationPool, item: ExplorationItem) -> b
         return False
     if item.code_workspace_path:
         return True
-    return (pool.item_directory(item.exploration_id, item.name) / "workspace.patch").is_file()
+    return (pool.item_directory(item.exploration_id) / "workspace.patch").is_file()
 
 
 def settled_trunk_exploration_ids(
     pool: ExplorationPool,
     items_by_id: Mapping[str, ExplorationItem],
-    *,
-    leader_ids: Collection[str] | None = None,
 ) -> set[str]:
-    """Return baseline `#0`, `mature` and `reference` nodes, preserved retired frontier leaders, and imported `--reference` code snapshots."""
-    resolved_leaders = (
-        set(leader_ids) if leader_ids is not None else frontier_leader_exploration_ids(pool)
-    )
+    """Return baseline `#0`, `mature` and `reference` nodes, and imported `--reference` code snapshots."""
     return {
         exploration_id
         for exploration_id, existing_item in items_by_id.items()
@@ -577,9 +753,7 @@ def settled_trunk_exploration_ids(
         or (
             existing_item.status == "retired"
             and not existing_item.cleanup_pending
-            and (
-                exploration_id in resolved_leaders or is_imported_code_snapshot(pool, existing_item)
-            )
+            and is_imported_code_snapshot(pool, existing_item)
         )
     }
 
@@ -699,10 +873,28 @@ def list_non_ignored_workspace_files(
     skipped_set = frozenset(skipped_dirs)
     lower_suffixes = tuple(suffix.lower() for suffix in ignored_suffixes)
     resolved_excluded = tuple(path.resolve() for path in excluded_roots)
+    excluded_prefixes: tuple[str, ...] = ()
+    if resolved_excluded:
+        if any(
+            resolved_root == excluded or resolved_root.is_relative_to(excluded)
+            for excluded in resolved_excluded
+        ):
+            return []
+        excluded_prefixes = tuple(
+            excluded.relative_to(resolved_root).as_posix()
+            for excluded in resolved_excluded
+            if excluded.is_relative_to(resolved_root)
+        )
+
+    def is_excluded_rel_posix(rel_posix: str) -> bool:
+        return bool(excluded_prefixes) and any(
+            rel_posix == prefix or rel_posix.startswith(f"{prefix}/")
+            for prefix in excluded_prefixes
+        )
 
     def is_excluded_path(candidate: Path) -> bool:
         return bool(resolved_excluded) and any(
-            same_directory(candidate, excluded) or inside_directory(candidate, excluded)
+            candidate == excluded or candidate.is_relative_to(excluded)
             for excluded in resolved_excluded
         )
 
@@ -745,14 +937,14 @@ def list_non_ignored_workspace_files(
                         rel_posix = raw_entry.decode("utf-8", errors="surrogateescape").replace(
                             "\\", "/"
                         )
-                        if rel_posix in seen_paths or is_skipped_rel_path(
-                            rel_posix, apply_skipped_dirs=apply_skipped_dirs
+                        if (
+                            rel_posix in seen_paths
+                            or is_excluded_rel_posix(rel_posix)
+                            or is_skipped_rel_path(rel_posix, apply_skipped_dirs=apply_skipped_dirs)
                         ):
                             continue
                         candidate = resolved_root / rel_posix
                         if candidate.is_symlink() or not candidate.is_file():
-                            continue
-                        if is_excluded_path(candidate):
                             continue
                         seen_paths.add(rel_posix)
                         git_paths.append(rel_posix)
@@ -999,6 +1191,42 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
             dest_entry.unlink(missing_ok=True)
 
 
+_COW_UNSUPPORTED_DEV_PAIRS: set[tuple[int, int]] = set()
+
+
+def _cow_dev_pair(src: Path, dest_parent: Path) -> tuple[int, int] | None:
+    try:
+        probe = dest_parent
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        return (src.stat().st_dev, probe.stat().st_dev)
+    except OSError:
+        return None
+
+
+def _is_cow_unsupported_cp_error(error: subprocess.CalledProcessError) -> bool:
+    """Return True when `cp -cR` / `cp --reflink=always` failed due to unsupported CoW semantics."""
+    raw_stderr = error.stderr
+    stderr_text = (
+        raw_stderr.decode("utf-8", errors="replace")
+        if isinstance(raw_stderr, bytes)
+        else str(raw_stderr or "")
+    ).lower()
+    return any(
+        needle in stderr_text
+        for needle in (
+            "operation not supported",
+            "not supported",
+            "cross-device link",
+            "function not implemented",
+            "failed to clone",
+            "illegal option",
+            "unrecognized option",
+            "invalid option",
+        )
+    )
+
+
 def clone_cow_git_worktree(
     src: Path,
     dest: Path,
@@ -1008,6 +1236,9 @@ def clone_cow_git_worktree(
     """Provision a detached `git worktree` at `dest` via APFS `clonefile` / Linux `reflink` CoW."""
     if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
         return False
+    dev_pair = _cow_dev_pair(src, dest.parent)
+    if dev_pair is not None and dev_pair in _COW_UNSUPPORTED_DEV_PAIRS:
+        return False
     if has_nested_git_marker(src):
         return False
     entries = [str(entry) for entry in src.iterdir() if entry.name not in IGNORED_OVERLAY_PARTS]
@@ -1016,6 +1247,9 @@ def clone_cow_git_worktree(
             if dest.exists():
                 remove_directory_tree(dest, ignore_errors=True)
             dest.parent.mkdir(parents=True, exist_ok=True)
+            dev_pair = _cow_dev_pair(src, dest.parent) or dev_pair
+            if dev_pair is not None and dev_pair in _COW_UNSUPPORTED_DEV_PAIRS:
+                return False
             run_git(common_dir, ["worktree", "prune"], timeout=15)
             run_git(
                 common_dir,
@@ -1027,18 +1261,30 @@ def clone_cow_git_worktree(
             cp_cmd = (
                 ["cp", "-cR", *entries, f"{dest}/"]
                 if sys.platform == "darwin"
-                else ["cp", "--reflink=auto", "-R", "-p", *entries, f"{dest}/"]
+                else ["cp", "--reflink=always", "-R", "-p", *entries, f"{dest}/"]
             )
-            subprocess.run(
-                cp_cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=60,
-                check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
+            try:
+                subprocess.run(
+                    cp_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    env={**os.environ, "LC_ALL": "C"},
+                    timeout=60,
+                    check=True,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+            except subprocess.CalledProcessError as cp_error:
+                if dev_pair is not None and _is_cow_unsupported_cp_error(cp_error):
+                    _COW_UNSUPPORTED_DEV_PAIRS.add(dev_pair)
+                raise
         sanitize_cow_worktree_tree(src, dest)
-        run_git(dest, ["reset", "--mixed", "-q", "HEAD"], timeout=30, check=True)
+        run_git(
+            dest,
+            ["reset", "--mixed", "-q", "HEAD"],
+            env={**clean_git_subprocess_env(), "GIT_CEILING_DIRECTORIES": str(dest.parent)},
+            timeout=30,
+            check=True,
+        )
         return True
     except (OSError, subprocess.SubprocessError):
         remove_provisioned_workspace(dest, src)
@@ -1046,14 +1292,17 @@ def clone_cow_git_worktree(
 
 
 def clone_cow_directory(src: Path, dest: Path) -> bool:
-    """Clone `src` to `dest` via APFS `cp -cR` or Linux `cp --reflink=auto` when supported."""
+    """Clone `src` to `dest` via APFS `cp -cR` or Linux `cp --reflink=always` when supported."""
     if dest.exists() or (src / ".git").exists() or has_nested_git_marker(src):
+        return False
+    dev_pair = _cow_dev_pair(src, dest.parent)
+    if dev_pair is not None and dev_pair in _COW_UNSUPPORTED_DEV_PAIRS:
         return False
     cmd: list[str] | None = None
     if sys.platform == "darwin":
         cmd = ["cp", "-cR", str(src), str(dest)]
     elif sys.platform.startswith("linux"):
-        cmd = ["cp", "--reflink=auto", "-R", "-p", str(src), str(dest)]
+        cmd = ["cp", "--reflink=always", "-R", "-p", str(src), str(dest)]
     if cmd is None:
         return False
     try:
@@ -1061,11 +1310,18 @@ def clone_cow_directory(src: Path, dest: Path) -> bool:
             cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env={**os.environ, "LC_ALL": "C"},
             timeout=60,
             check=True,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+    except subprocess.CalledProcessError as cp_error:
+        if dev_pair is not None and _is_cow_unsupported_cp_error(cp_error):
+            _COW_UNSUPPORTED_DEV_PAIRS.add(dev_pair)
+        remove_directory_tree(dest, ignore_errors=True)
+        return False
     except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
         return False
     sanitize_cow_worktree_tree(src, dest)
     return dest.is_dir()
@@ -1073,11 +1329,12 @@ def clone_cow_directory(src: Path, dest: Path) -> bool:
 
 def has_nested_git_marker(root: Path) -> bool:
     """Return True if `root` has any `.git` entry below its top-level directory."""
+    skip_dirs = IGNORED_OVERLAY_PARTS | FINGERPRINT_SKIPPED_DIRS
     with suppress(OSError):
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             if Path(dirpath) != root and (".git" in dirnames or ".git" in filenames):
                 return True
-            dirnames[:] = [d for d in dirnames if d not in IGNORED_OVERLAY_PARTS]
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
     return False
 
 

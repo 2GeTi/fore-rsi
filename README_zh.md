@@ -32,6 +32,8 @@ forersi --session my-task --harness claude
 
 若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。默认后端为 `pi`，通过 `--harness` 与 `--model` 可切换为 `claude`、`codex` 或 `agy`（`agy` 默认 `gemini-4-neon` 与 `high` 推理强度，其余后端默认 `medium`）。
 
+没有内置网页抓取能力的后端（`agy` 与 `pi`）在装有 Node.js 时会自动共享一个会话级无头 `@playwright/mcp` 浏览器。ForeRSI 首次使用时会自动将其安装到本地状态缓存，并复用系统 Chrome、Chromium、Edge、Brave 或 Playwright Chromium；离线或 HPC 环境可提前运行 `npm install -g @playwright/mcp` 实现秒级启动。
+
 <details>
 <summary>更多安装方式（pip、源码可编辑安装、更新卸载与 HTTP 代理）</summary>
 
@@ -188,7 +190,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | --- | --- | --- |
 | Coordinator | 会话入口 | 解析任务目标与约束，运行中调整团队规模与预算，转达用户指令 |
 | Explorer | 探索池 | 调研外部一手源码与已挂载知识，在独立工作区用探针核验假设，对照测量数据结项 |
-| Checker | 独立审查 | 在全新上下文中独立核对基线、代码改动、评测一致性、知识修订与任务结束条件 |
+| Checker | 独立审查 | 在全新上下文中独立核对基线、代码改动、评测一致性与任务结束条件 |
 | Experimenter | 实验池 | 主动演进评测基建、统筹全局需求调度以打满共享硬件槽位、按需调研高效评测与复用方案，并核实进程与设备清理干净 |
 | Watchdog | 全程巡检 | 在物理进度异常时唤醒，核对代码改动与退出码，向健康槽位同步客观事实，打断跑偏回合以干净交接书重开，并修正无效测量记录 |
 | Knowledge | 知识池 | 基于一手源码与实验轨迹提炼经核验的九小节知识文章，写时原地修订或删除已被推翻的旧结论，并异步主动拓荒未覆盖主瓶颈 |
@@ -260,7 +262,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
              Jounghoon Kim and Jia Zhu and Jiajie Xu and Yaguang Wu and
              Xiaofang Zhou},
   year    = {2026},
-  version = {0.1.0},
+  version = {0.1.1},
   url     = {https://github.com/shiweijiezero/fore-rsi}
 }
 ```

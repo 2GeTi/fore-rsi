@@ -23,18 +23,25 @@ __all__ = [
 EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
     {
         ".git",
+        ".mypy_cache",
+        ".nox",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
         ".venv",
+        ".zig-cache",
         "_site",
         "__pycache__",
         "build",
-        "dist",
-        "target",
-        "node_modules",
-        "vendor",
-        "outputs",
         "cache",
+        "dist",
         "local",
+        "node_modules",
+        "outputs",
+        "target",
         "tmp",
+        "vendor",
+        "venv",
     }
 )
 
@@ -104,22 +111,18 @@ def check_workflow_hygiene(
 
     src_package_dir = root / "src" / "forersi"
     ghost_base = src_package_dir if src_package_dir.is_dir() else root
-    for directory in sorted(ghost_base.rglob("*")):
-        if not (
-            directory.is_dir()
-            and directory.name != "__pycache__"
-            and (directory / "__pycache__").is_dir()
+    for current_root, dirnames, _filenames in os.walk(ghost_base, followlinks=False):
+        dirnames.sort()
+        directory = Path(current_root)
+        has_pycache_child = "__pycache__" in dirnames and (directory / "__pycache__").is_dir()
+        dirnames[:] = [name for name in dirnames if name not in EXCLUDED_WALK_DIRECTORIES]
+        if (
+            directory == ghost_base
+            or not has_pycache_child
+            or has_excluded_directory(directory, relative_to=ghost_base)
         ):
             continue
-        if has_excluded_directory(directory, relative_to=ghost_base):
-            continue
-        has_real_file = any(
-            entry.is_file()
-            and "__pycache__" not in entry.relative_to(directory).parts
-            and not entry.name.endswith((".pyc", ".pyo", ".DS_Store"))
-            for entry in directory.rglob("*")
-        )
-        if not has_real_file:
+        if not _directory_has_real_file(directory):
             relative_ghost = (
                 directory.relative_to(root).as_posix()
                 if directory.is_relative_to(root)
@@ -148,19 +151,27 @@ def check_workflow_hygiene(
                 knowledge_roots.add(outer_kb)
             elif _is_knowledge_root(entry_path, relative_base=relative_base):
                 knowledge_roots.add(entry_path.resolve())
-            for marker in (*entry_path.rglob("index.md"), *entry_path.rglob("workflow.py")):
-                candidate_kb = (
-                    marker.parent if marker.name == "index.md" else (marker.parent / "knowledge")
+            if has_excluded_directory(entry_path, relative_to=relative_base):
+                continue
+            for current_root, dirnames, filenames in os.walk(entry_path, followlinks=False):
+                dirnames[:] = sorted(
+                    name for name in dirnames if name not in EXCLUDED_WALK_DIRECTORIES
                 )
-                if _is_knowledge_root(candidate_kb, relative_base=relative_base):
-                    knowledge_roots.add(candidate_kb.resolve())
-            for candidate_file in sorted(entry_path.rglob("*")):
-                if (
-                    candidate_file.is_file()
-                    and candidate_file.suffix in {".py", ".j2"}
-                    and not has_excluded_directory(candidate_file, relative_to=relative_base)
-                ):
-                    source_files.append(candidate_file.resolve())
+                current_dir = Path(current_root)
+                for filename in sorted(filenames):
+                    if filename == "index.md":
+                        if _is_knowledge_root(current_dir, relative_base=relative_base):
+                            knowledge_roots.add(current_dir.resolve())
+                    elif filename == "workflow.py":
+                        candidate_kb = current_dir / "knowledge"
+                        if _is_knowledge_root(candidate_kb, relative_base=relative_base):
+                            knowledge_roots.add(candidate_kb.resolve())
+                    if filename.endswith((".py", ".j2")):
+                        candidate_file = current_dir / filename
+                        if candidate_file.is_file() and not has_excluded_directory(
+                            candidate_file, relative_to=relative_base
+                        ):
+                            source_files.append(candidate_file.resolve())
 
     if knowledge_roots:
         from forersi.workflow_runtimes.knowledge.store import (
@@ -225,6 +236,20 @@ def check_workflow_hygiene(
                 _check_dunder_all_exports(relative_path, tree, violations)
 
     return WorkflowHygieneReport(str(root), tuple(inspected), tuple(violations))
+
+
+def _directory_has_real_file(directory: Path) -> bool:
+    """Return `True` when `directory` holds any non-bytecode file outside `__pycache__`."""
+    for current_root, dirnames, filenames in os.walk(directory, followlinks=False):
+        dirnames[:] = [name for name in dirnames if name != "__pycache__"]
+        current_dir = Path(current_root)
+        for filename in filenames:
+            if (
+                not filename.endswith((".pyc", ".pyo", ".DS_Store"))
+                and (current_dir / filename).is_file()
+            ):
+                return True
+    return False
 
 
 def _find_enclosing_knowledge_package_root(

@@ -18,10 +18,12 @@ from forersi.agent_runtimes.usage.summary import (
     format_model_rate,
     format_token_count,
     format_usd,
+    normalize_harness_usage_map,
     resolve_model_pricing,
     session_overhead_usage,
 )
-from forersi.reporting import comparison_key, format_improvement_percent, improvement_percent
+from forersi.reporting import format_improvement_percent
+from forersi.reporting.task_report import summarize_session_yield
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -56,6 +58,7 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
     format_oauth_pool_family_counts,
 )
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration, format_seconds
+from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
@@ -92,15 +95,28 @@ def _pill(label: str, val: str, style: str = "", tail: str = "") -> Text:
     return out
 
 
+def _effective_budget_view(
+    app: object,
+    summary: SessionUsageSummary,
+    budgets: TaskBudgets,
+) -> tuple[TaskBudgets, SessionUsageSummary, float | None]:
+    eff = getattr(getattr(app, "read_model", None), "effective_budget", None)
+    if eff is not None and getattr(eff, "is_coupled", False):
+        return eff.budgets, eff.combined_usage, eff.effective_elapsed_seconds
+    return budgets, summary, summary.active_seconds
+
+
 def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> RenderableType:
     """Render KPI pills (including `--pause-after-cost`), host/slot telemetry, and usage tables."""
-    app, budgets, tr = details.app, details.app.task_budgets, details.app.tr
+    app, tr = details.app, details.app.tr
+    budgets, kpi_summary, eff_elapsed = _effective_budget_view(app, summary, app.task_budgets)
     res: ResourceTelemetrySnapshot = (
         getattr(app, "resource_telemetry", None) or ResourceTelemetrySnapshot()
     )
     pause_cost: float | None = getattr(app, "pause_at_cost_usd", None)
     if (
         summary.is_empty
+        and kpi_summary.is_empty
         and not budgets.has_any
         and pause_cost is None
         and not res.configured_count
@@ -110,7 +126,13 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
 
     aw, tot = details.available_content_width(), summary.total
     parts: list[RenderableType] = _build_kpi_rows(
-        details, summary, pause_cost, min(TABLE_MAX_WIDTH, aw)
+        details,
+        summary,
+        pause_cost,
+        min(TABLE_MAX_WIDTH, aw),
+        budgets=budgets,
+        budget_usage=kpi_summary,
+        effective_elapsed_seconds=eff_elapsed,
     )
     if eff_rows := _build_efficiency_yield_rows(details, summary, min(TABLE_MAX_WIDTH, aw)):
         parts.extend(eff_rows)
@@ -133,14 +155,23 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         if exp:
             parts.extend(_render_compute_section(details, res, aw))
 
-    h_keys = list(dict.fromkeys([*summary.by_harness, *budgets.harness_budgets]))
+    norm_by_harness = normalize_harness_usage_map(kpi_summary.by_harness)
+    h_keys = list(dict.fromkeys([*norm_by_harness, *budgets.harness_budgets]))
     if h_keys:
         hd, exp = details.collapsible_section_heading(
             tr("By harness & budget"), section_key="cost:by_harness", subtitle=str(len(h_keys))
         )
         parts.extend((Text(""), hd))
         if exp:
-            parts.append(_build_harness_table(details, summary, h_keys, aw))
+            parts.append(
+                _build_harness_table(
+                    details,
+                    norm_by_harness,
+                    h_keys,
+                    aw,
+                    budgets=budgets,
+                )
+            )
 
     if summary.unpriced_models:
         msg = tr("{models} (set rates in ~/.config/forersi/pricing.toml)").format(
@@ -194,24 +225,54 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
 
 
 def _build_kpi_rows(
-    details: ProgressDetails, summary: SessionUsageSummary, pause_cost: float | None, max_w: int
+    details: ProgressDetails,
+    summary: SessionUsageSummary,
+    pause_cost: float | None,
+    max_w: int,
+    *,
+    budgets: TaskBudgets | None = None,
+    budget_usage: SessionUsageSummary | None = None,
+    effective_elapsed_seconds: float | None = None,
 ) -> list[RenderableType]:
-    app, budgets, tot, tr = details.app, details.app.task_budgets, summary.total, details.app.tr
+    app, tr = details.app, details.app.tr
+    eff_budgets = budgets if budgets is not None else app.task_budgets
+    eff_usage = budget_usage if budget_usage is not None else summary
+    tot = eff_usage.total
+    act_s = (
+        float(effective_elapsed_seconds)
+        if effective_elapsed_seconds is not None
+        else float(eff_usage.active_seconds or summary.active_seconds or 0.0)
+    )
+    has_unpriced = bool(summary.unpriced_models or eff_usage.unpriced_models)
     pills: list[Text] = []
     if (
         tot.total_tokens > 0
-        or budgets.cost_budget is not None
-        or budgets.token_budget is not None
+        or eff_budgets.cost_budget is not None
+        or eff_budgets.token_budget is not None
         or pause_cost is not None
     ):
-        if tot.has_cost or budgets.cost_budget is not None:
-            val = format_usd(tot.cost_usd, partial=bool(summary.unpriced_models))
+        if tot.has_cost or eff_budgets.cost_budget is not None:
+            val = format_usd(tot.cost_usd, partial=has_unpriced)
             tail = (
-                f" / {format_usd(budgets.cost_budget)}"
-                if budgets.cost_budget is not None
+                f" / {format_usd(eff_budgets.cost_budget)}"
+                if eff_budgets.cost_budget is not None
                 else f" / {tr('Unlimited')}"
             )
-            pills.append(_pill(tr("Estimated cost"), val, f"bold {COLOR_GREEN}", tail))
+            cost_exhausted = (
+                eff_budgets.cost_budget is not None and tot.cost_usd >= eff_budgets.cost_budget
+            )
+            cost_warning = (
+                not cost_exhausted
+                and eff_budgets.cost_budget is not None
+                and eff_budgets.cost_budget > 0.0
+                and tot.cost_usd >= 0.9 * eff_budgets.cost_budget
+            )
+            c_style = (
+                f"bold {COLOR_ROSE}"
+                if cost_exhausted
+                else (f"bold {COLOR_AMBER}" if cost_warning else f"bold {COLOR_GREEN}")
+            )
+            pills.append(_pill(tr("Estimated cost"), val, c_style, tail))
         else:
             pills.append(_pill(tr("Estimated cost"), tr("Unpriced"), f"bold {COLOR_AMBER}"))
         if pause_cost is not None:
@@ -235,30 +296,50 @@ def _build_kpi_rows(
                 )
             )
         tail = (
-            f" / {format_token_count(budgets.token_budget)}"
-            if budgets.token_budget is not None
+            f" / {format_token_count(eff_budgets.token_budget)}"
+            if eff_budgets.token_budget is not None
             else ""
         )
         if tot.turns > 0:
             tail += f" ({tr('{turns} calls').format(turns=f'{tot.turns:,}')})"
-        pills.append(_pill(tr("Total tokens"), format_token_count(tot.total_tokens), "bold", tail))
+        tok_exhausted = (
+            eff_budgets.token_budget is not None and tot.total_tokens >= eff_budgets.token_budget
+        )
+        tok_warning = (
+            not tok_exhausted
+            and eff_budgets.token_budget is not None
+            and eff_budgets.token_budget > 0
+            and tot.total_tokens >= 0.9 * eff_budgets.token_budget
+        )
+        t_style = (
+            f"bold {COLOR_ROSE}"
+            if tok_exhausted
+            else (f"bold {COLOR_AMBER}" if tok_warning else "bold")
+        )
+        pills.append(_pill(tr("Total tokens"), format_token_count(tot.total_tokens), t_style, tail))
         if tot.cache_hit_rate is not None:
             pct = tot.cache_hit_rate * 100.0
             st = f"bold {COLOR_GREEN}" if pct >= 50.0 else (COLOR_AMBER if pct >= 20.0 else "dim")
             pills.append(_pill(tr("Cache hit"), f"{pct:.0f}%", st))
-    if (
-        summary.active_seconds is not None and summary.active_seconds >= 1.0
-    ) or budgets.time_budget is not None:
+    if act_s >= 1.0 or eff_budgets.time_budget is not None:
         tail = (
-            f" / {format_seconds(round(budgets.time_budget))}"
-            if budgets.time_budget is not None
+            f" / {format_seconds(round(eff_budgets.time_budget))}"
+            if eff_budgets.time_budget is not None
             else f" / {tr('Unlimited')}"
         )
-        pills.append(
-            _pill(
-                tr("Active runtime"), format_seconds(round(summary.active_seconds or 0.0)), "", tail
-            )
+        time_exhausted = eff_budgets.time_budget is not None and act_s >= eff_budgets.time_budget
+        time_warning = (
+            not time_exhausted
+            and eff_budgets.time_budget is not None
+            and eff_budgets.time_budget > 0.0
+            and act_s >= 0.9 * eff_budgets.time_budget
         )
+        rt_style = (
+            f"bold {COLOR_ROSE}"
+            if time_exhausted
+            else (f"bold {COLOR_AMBER}" if time_warning else "")
+        )
+        pills.append(_pill(tr("Active runtime"), format_seconds(round(act_s)), rt_style, tail))
     if summary.experiment_seconds > 0:
         wall = format_seconds(summary.experiment_seconds)
         if summary.experiment_unit_seconds > summary.experiment_seconds:
@@ -299,41 +380,34 @@ def _build_efficiency_yield_rows(
     """Summarize frontier net gain and stall/failure distribution (Option A #139)."""
     app = details.app
     zh = app.language == "zh"
-    non_base = [it for it in app.items if it.exploration_id and it.exploration_id != BASELINE_ID]
     stalled_members = sum(
         1 for m in app.team_snapshot.members if m.state in ("quota_exhausted", "auth_required")
     )
-    if not non_base and stalled_members == 0:
+    y = summarize_session_yield(app.items)
+    if y.non_base_count == 0 and stalled_members == 0:
         return []
 
-    mature = [it for it in non_base if it.status == "mature"]
-    reference = sum(1 for it in non_base if it.status == "reference")
-    rejected = sum(1 for it in non_base if it.status == "rejected")
-    retired = sum(1 for it in non_base if it.status == "retired")
-    blocked = sum(1 for it in non_base if it.cleanup_pending or bool(it.branch_stop_reason))
-    failed_evals = sum(1 for it in non_base if any(m.status == "failed" for m in it.measurements))
-    best_gain: float | None = None
-    for it in mature:
-        for m in it.measurements:
-            if m.status != "valid" or m.value is None:
-                continue
-            g = improvement_percent(m, app.effective_baselines.get(comparison_key(m)))
-            if g is not None and (best_gain is None or g > best_gain):
-                best_gain = g
+    mature = y.mature_non_base
+    reference = y.reference_count
+    rejected = y.rejected_count
+    retired = y.retired_count
+    blocked = y.blocked_count
+    failed_evals = y.failed_evals
+    best_gain = y.best_gain
 
     pills: list[Text] = []
     if best_gain is not None and best_gain > 0.05:
         gain_val = format_improvement_percent(best_gain)
         gain_style = f"bold {COLOR_GREEN}"
     elif mature:
-        gain_val, gain_style = f"{len(mature)}/{len(non_base)}", COLOR_SKY
+        gain_val, gain_style = f"{mature}/{y.non_base_count}", COLOR_SKY
     else:
         gain_val, gain_style = ("0 成熟" if zh else "0 mature"), "dim"
     gain_tail = (
-        f" ({len(mature)}/{len(non_base)} {'成熟' if zh else 'mature'}"
+        f" ({mature}/{y.non_base_count} {'成熟' if zh else 'mature'}"
         + (f", {reference} {'参考' if zh else 'ref'}" if reference else "")
         + (
-            f", {format_usd(summary.total.cost_usd / len(mature))}/{'节点' if zh else 'gain'}"
+            f", {format_usd(summary.total.cost_usd / mature)}/{'节点' if zh else 'gain'}"
             if (mature and summary.total.has_cost and summary.total.cost_usd > 0.0)
             else ""
         )
@@ -535,13 +609,19 @@ def _harness_status(
 
 
 def _build_harness_table(
-    details: ProgressDetails, summary: SessionUsageSummary, h_keys: Sequence[str], budget: int
+    details: ProgressDetails,
+    by_harness: Mapping[str, TokenUsage],
+    h_keys: Sequence[str],
+    budget: int,
+    *,
+    budgets: TaskBudgets | None = None,
 ) -> RenderableType:
     app, tr, zh, narrow = details.app, details.app.tr, details.app.language == "zh", budget < 66
+    eff_budgets = budgets if budgets is not None else app.task_budgets
     pools = getattr(app.team_snapshot, "oauth_pools", ()) or ()
     rows, tok_strs = [], []
     for hk in h_keys:
-        u, hb = summary.by_harness.get(hk, TokenUsage()), app.task_budgets.harness_budgets.get(hk)
+        u, hb = by_harness.get(hk, TokenUsage()), eff_budgets.harness_budgets.get(hk)
         badge = display_harness_badge(hk)
         pool = next(
             (

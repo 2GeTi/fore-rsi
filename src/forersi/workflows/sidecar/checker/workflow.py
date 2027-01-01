@@ -59,6 +59,7 @@ from .checker import (
     CoordinatorAgent,
     PublicationCandidateSpec,
     PublicationVerdict,
+    is_verified_zero_code_diff_candidate,
     provision_verification_workspace,
 )
 from .checkpoint import (
@@ -122,6 +123,7 @@ class SidecarCheckerWorkflow(
         self._checker_last_dispatched_at: dict[str, float] = {}
         self._checker_dispatch_counts: dict[str, int] = {}
         self._spawning_checkers: int = 0
+        self._pending_baseline_waiters: int = 0
         self._preempted_in_turn: dict[str, list[str]] = {}
         self._inflight_reviews: dict[str, tuple[str, bool, str]] = {}
 
@@ -146,10 +148,8 @@ class SidecarCheckerWorkflow(
                 "or pass `target_session` via `submit_task`, then resume."
             )
             return
-        pool_items = await asyncio.to_thread(
-            lambda td: ExplorationPool(td, read_only=True).list(),
-            target_dir,
-        )
+        target_pool = ExplorationPool(target_dir, read_only=True)
+        pool_items = await asyncio.to_thread(target_pool.list)
         directive_texts = await self._collect_standalone_directive_texts(target_dir)
         candidates = _select_standalone_verification_candidates(pool_items, directive_texts)
         if not candidates:
@@ -210,6 +210,13 @@ class SidecarCheckerWorkflow(
                         for offset, item in enumerate(batch_items, start=1):
                             assert item.exploration_id is not None
                             seq_idx = batch_start + offset
+                            is_base = item.exploration_id == BASELINE_ID
+                            zero_diff = await asyncio.to_thread(
+                                is_verified_zero_code_diff_candidate,
+                                target_pool,
+                                item,
+                                is_baseline=is_base,
+                            )
                             verify_ws = (
                                 await asyncio.to_thread(
                                     provision_verification_workspace,
@@ -218,7 +225,8 @@ class SidecarCheckerWorkflow(
                                     sequence_number=base_review_number * 100 + seq_idx,
                                     exploration_id=item.exploration_id,
                                 )
-                                if item.code_workspace_path
+                                if not zero_diff
+                                and item.code_workspace_path
                                 and Path(item.code_workspace_path).is_dir()
                                 else None
                             )
@@ -227,9 +235,10 @@ class SidecarCheckerWorkflow(
                             specs.append(
                                 PublicationCandidateSpec(
                                     exploration_id=item.exploration_id,
-                                    is_baseline=(item.exploration_id == BASELINE_ID),
+                                    is_baseline=is_base,
                                     author_claim_headline=item.description,
                                     verification_workspace=verify_ws,
+                                    is_zero_code_diff=zero_diff,
                                 )
                             )
                         checker, result = await self.run_resilient_checker_turn(
@@ -347,8 +356,7 @@ class SidecarCheckerWorkflow(
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
-            hook = getattr(parent, "active_prompt_context", None)
-            raw = hook() if callable(hook) else parent.extra_prompt_context()
+            raw = parent.extra_prompt_context()
             if isinstance(raw, Mapping):
                 inherited.update(raw)
         target_root = self.resolve_target_session_dir()
@@ -374,7 +382,7 @@ class SidecarCheckerWorkflow(
             return None
         target_rev = read_latest_task_revision(target_dir)
         if isinstance(target_rev, Mapping):
-            sub_map = target_rev.get("task_submission")
+            sub_map = target_rev.get("task_submission", target_rev)
             team_map = sub_map.get("agent_team") if isinstance(sub_map, Mapping) else None
             roles_map = team_map.get("roles") if isinstance(team_map, Mapping) else None
             if isinstance(roles_map, Mapping):
@@ -569,6 +577,7 @@ class SidecarCheckerWorkflow(
         infer_default_author_family: bool = False,
         max_parallel_cap: int | None = None,
         allow_quota_failover: bool = False,
+        is_baseline: bool = False,
         is_stopping: Callable[[], bool] | None = None,
     ) -> CheckerAgent:
         """Single-owner cross-family `CheckerAgent` lease pool shared by attached and standalone flows."""
@@ -589,6 +598,47 @@ class SidecarCheckerWorkflow(
                 or self.is_operator_host_stopping()
             )
 
+        def _record_seat_claim(member: CheckerAgent) -> CheckerAgent:
+            self._busy_checkers.add(member)
+            self._checker_last_dispatched_at[member.agent_name] = time.monotonic()
+            self._checker_dispatch_counts[member.agent_name] = (
+                self._checker_dispatch_counts.get(member.agent_name, 0) + 1
+            )
+            return member
+
+        if is_baseline:
+            self._pending_baseline_waiters += 1
+        try:
+            return await self._acquire_checker_seat_once(
+                group=group,
+                eff_workspace=eff_workspace,
+                eff_author_family=eff_author_family,
+                max_parallel_cap=max_parallel_cap,
+                allow_quota_failover=allow_quota_failover,
+                is_baseline=is_baseline,
+                seat_stopping=_seat_stopping,
+                record_seat_claim=_record_seat_claim,
+            )
+        finally:
+            if is_baseline:
+                self._pending_baseline_waiters = max(0, self._pending_baseline_waiters - 1)
+                async with self._pool_condition:
+                    self._pool_condition.notify_all()
+
+    async def _acquire_checker_seat_once(
+        self,
+        *,
+        group: Any,
+        eff_workspace: str,
+        eff_author_family: str | None,
+        max_parallel_cap: int | None,
+        allow_quota_failover: bool,
+        is_baseline: bool,
+        seat_stopping: Callable[[], bool],
+        record_seat_claim: Callable[[CheckerAgent], CheckerAgent],
+    ) -> CheckerAgent:
+        _seat_stopping = seat_stopping
+        _record_seat_claim = record_seat_claim
         while True:
             if _seat_stopping():
                 raise asyncio.CancelledError(
@@ -602,6 +652,9 @@ class SidecarCheckerWorkflow(
                     raise asyncio.CancelledError(
                         "`sidecar-checker` is stopping while acquiring a Checker seat."
                     )
+                if not is_baseline and self._pending_baseline_waiters > 0:
+                    await self._pool_condition.wait()
+                    continue
                 idle = sorted(
                     (
                         m
@@ -634,43 +687,35 @@ class SidecarCheckerWorkflow(
                     else (idle[0] if idle else None)
                 )
                 if chosen is not None:
-                    self._busy_checkers.add(chosen)
-                    self._checker_last_dispatched_at[chosen.agent_name] = time.monotonic()
-                    self._checker_dispatch_counts[chosen.agent_name] = (
-                        self._checker_dispatch_counts.get(chosen.agent_name, 0) + 1
-                    )
-                    return chosen
+                    return _record_seat_claim(chosen)
 
                 raw_cap = self.agent_scheduler.max_concurrent_role(CheckerAgent)
-                if raw_cap == "unlimited":
-                    can_spawn = max_parallel_cap is None or (
-                        sum(
-                            1
-                            for m in group.members_of_role(CheckerAgent)
-                            if not m.agent_runtime.closed and not m.state.is_terminal
-                        )
-                        + self._spawning_checkers
-                        < max_parallel_cap
-                    )
-                else:
-                    eff_cap = max(1, int(raw_cap))
-                    if max_parallel_cap is not None:
-                        eff_cap = min(max_parallel_cap, eff_cap)
-                    live_count = (
-                        sum(
-                            1
-                            for m in group.members_of_role(CheckerAgent)
-                            if not m.agent_runtime.closed and not m.state.is_terminal
-                        )
-                        + self._spawning_checkers
-                    )
-                    can_spawn = live_count < eff_cap
-
                 live_members = [
                     m
                     for m in group.members_of_role(CheckerAgent)
                     if not m.agent_runtime.closed and not m.state.is_terminal
                 ]
+                has_zero_cap = raw_cap != "unlimited" and int(raw_cap) <= 0
+                if raw_cap == "unlimited":
+                    can_spawn = (
+                        max_parallel_cap is None
+                        or len(live_members) + self._spawning_checkers < max_parallel_cap
+                    )
+                else:
+                    eff_cap = max(0, int(raw_cap))
+                    if max_parallel_cap is not None:
+                        eff_cap = min(max_parallel_cap, eff_cap)
+                    can_spawn = len(live_members) + self._spawning_checkers < eff_cap
+
+                def _raise_if_checker_quota_starved(*, zero_cap: bool) -> None:
+                    if self._busy_checkers or self._spawning_checkers > 0:
+                        return
+                    if zero_cap or not self.agent_scheduler.has_healthy_role_quota(CheckerAgent):
+                        raise AgentQuotaExhaustedError(
+                            "No healthy Checker quota available while acquiring a Checker seat.",
+                            quota_reported=True,
+                        )
+
                 if eff_author_family is not None:
                     sched = self.agent_scheduler
                     has_cross_slot = sched.has_healthy_cross_family_slot(
@@ -684,7 +729,8 @@ class SidecarCheckerWorkflow(
                         self._spawning_checkers += 1
                     else:
                         has_live_cross = any(
-                            infer_model_family(
+                            (m in self._busy_checkers or m.state.is_dispatchable_idle)
+                            and infer_model_family(
                                 canonical_harness_name(m.agent_runtime.agent_config.harness),
                                 m.agent_runtime.agent_config.model,
                             )
@@ -698,16 +744,9 @@ class SidecarCheckerWorkflow(
                             evict_same_family = idle[0]
                             self._busy_checkers.add(evict_same_family)
                         elif idle:
-                            fallback = idle[0]
-                            self._busy_checkers.add(fallback)
-                            self._checker_last_dispatched_at[fallback.agent_name] = (
-                                time.monotonic()
-                            )
-                            self._checker_dispatch_counts[fallback.agent_name] = (
-                                self._checker_dispatch_counts.get(fallback.agent_name, 0) + 1
-                            )
-                            return fallback
+                            return _record_seat_claim(idle[0])
                         elif not can_spawn:
+                            _raise_if_checker_quota_starved(zero_cap=has_zero_cap)
                             await self._pool_condition.wait()
                             continue
                         else:
@@ -715,15 +754,8 @@ class SidecarCheckerWorkflow(
                 else:
                     if not can_spawn:
                         if idle:
-                            fallback = idle[0]
-                            self._busy_checkers.add(fallback)
-                            self._checker_last_dispatched_at[fallback.agent_name] = (
-                                time.monotonic()
-                            )
-                            self._checker_dispatch_counts[fallback.agent_name] = (
-                                self._checker_dispatch_counts.get(fallback.agent_name, 0) + 1
-                            )
-                            return fallback
+                            return _record_seat_claim(idle[0])
+                        _raise_if_checker_quota_starved(zero_cap=has_zero_cap)
                         await self._pool_condition.wait()
                         continue
                     self._spawning_checkers += 1
@@ -738,22 +770,13 @@ class SidecarCheckerWorkflow(
                 continue
 
             constructed_holder: list[CheckerAgent] = []
-            unconstructed_claimed = False
 
             def _claim_constructed(
                 member: CheckerAgent,
                 holder: list[CheckerAgent] = constructed_holder,
             ) -> None:
-                nonlocal unconstructed_claimed
                 holder.append(member)
-                self._busy_checkers.add(member)
-                self._checker_last_dispatched_at[member.agent_name] = time.monotonic()
-                self._checker_dispatch_counts[member.agent_name] = (
-                    self._checker_dispatch_counts.get(member.agent_name, 0) + 1
-                )
-                if not unconstructed_claimed:
-                    unconstructed_claimed = True
-                    self._spawning_checkers = max(0, self._spawning_checkers - 1)
+                _record_seat_claim(member)
 
             spawned: CheckerAgent | None = None
             try:
@@ -789,8 +812,7 @@ class SidecarCheckerWorkflow(
                 raise
             finally:
                 async with self._pool_condition:
-                    if not unconstructed_claimed:
-                        self._spawning_checkers = max(0, self._spawning_checkers - 1)
+                    self._spawning_checkers = max(0, self._spawning_checkers - 1)
                     if spawned is not None:
                         self._busy_checkers.add(spawned)
                         self.checkpoint.checker_name = spawned.agent_name
@@ -922,7 +944,6 @@ class SidecarCheckerWorkflow(
         )
         async with self._steering_lock:
             self.checkpoint.steering_revision += 1
-            self.checkpoint.pending_cycle_state.clear()
             self.checkpoint.pending_batch_verdicts.clear()
             if merged_directive and merged_directive not in self.checkpoint.operator_directives:
                 self.checkpoint.operator_directives.append(merged_directive)

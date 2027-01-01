@@ -98,7 +98,7 @@ EXPLORATION_NAME_FIELD_DESCRIPTION = (
 
 
 def normalize_external_ref_entry(raw_entry: str) -> str:
-    """Normalize an external reference cleanly, collapsing cached repo/literature paths to relative form."""
+    """Normalize an external reference cleanly, dropping internal session paths and shortening research/cache paths."""
     text = " ".join(str(raw_entry).strip().split()).strip("`'\"")
     if not text:
         return ""
@@ -108,13 +108,23 @@ def normalize_external_ref_entry(raw_entry: str) -> str:
     while normalized.startswith("./"):
         normalized = normalized[2:]
     lower = normalized.lower()
-    for marker in ("cache/repos/", "cache/literature/"):
+    for internal_prefix in ("workspaces/", "explorations/", "knowledge/"):
+        if lower.startswith(internal_prefix) or f"/{internal_prefix}" in lower:
+            return ""
+    for marker, short_prefix in (
+        ("runtime/research/repos/", "research/repos/"),
+        ("runtime/research/literature/", "research/literature/"),
+        ("research/repos/", "research/repos/"),
+        ("research/literature/", "research/literature/"),
+        ("cache/repos/", "cache/repos/"),
+        ("cache/literature/", "cache/literature/"),
+    ):
         if lower.startswith(marker):
-            return normalized
+            return short_prefix + normalized[len(marker) :]
         nested = f"/{marker}"
         pos = lower.rfind(nested)
         if pos >= 0:
-            return normalized[pos + 1 :]
+            return short_prefix + normalized[pos + len(nested) :]
     return normalized
 
 
@@ -178,9 +188,10 @@ class ExplorationSubmission(BaseModel):
     expected_outcome: str = Field(
         default="",
         description=(
-            "Optional concise 1-2 sentence plain-human expectation stating which slice/metric should "
-            "improve, approximate magnitude, and expected runtime or resource cost (reconciled "
-            "later by Checker against firsthand measurements)."
+            "Optional concise 1-2 sentence plain-human expectation anchored in observed bottleneck "
+            "error or cost headroom (which slice/metric should improve, approximate magnitude, "
+            "runtime or resource cost, and the primary condition that could make it neutral or "
+            "worse), reconciled later by Checker against firsthand measurements."
         ),
     )
 
@@ -191,7 +202,7 @@ class ExplorationSubmission(BaseModel):
             "whose checkout initializes the candidate workspace. The initial baseline has no parents."
         ),
     )
-    code_workspace_path: RequiredText | None = Field(
+    code_workspace_path: SingleLineText | None = Field(
         default=None,
         description="Absolute path of the source checkout, if one has been prepared.",
     )
@@ -219,14 +230,6 @@ class ExplorationSubmission(BaseModel):
     target_metrics: list[MetricTarget] = Field(
         default_factory=list,
         description="Canonical (condition, metric, unit, direction) targets declared for comparable runs.",
-    )
-    mechanism_family: str = Field(
-        default="",
-        max_length=120,
-        description=(
-            "Optional concise underlying mathematical representation or algorithmic family label "
-            "illuminating mechanism diversity across the exploration frontier."
-        ),
     )
     external_refs: list[SingleLineText] = Field(
         default_factory=list,
@@ -258,19 +261,13 @@ class ExplorationSubmission(BaseModel):
     reusable_contributions: list[SingleLineText] = Field(
         default_factory=list,
         description=(
-            "Optional concise list of reusable assets left behind by this node (for any node, "
-            "whether dedicated infrastructure or not, and whether promoted or retired), such as "
+            "Optional concise list of verified reusable assets preserved on `mature` or `reference` "
+            "nodes (cleared automatically on `retired` or `rejected` nodes), such as "
             "C/C++/CUDA/Rust rewrites, alternative algorithmic or mathematical formulations, "
             "decoupled modules, data/feature/placement pipelines, reusable probes or evaluation "
             "scripts, or verified sub-stage findings with their paths."
         ),
     )
-
-    @field_validator("mechanism_family")
-    @classmethod
-    def normalize_mechanism_family(cls, value: str) -> str:
-        """Collapse whitespace so mechanism-family labels group cleanly across nodes."""
-        return " ".join(value.split())
 
     @field_validator("probe_command", "probe_summary", "expected_outcome")
     @classmethod
@@ -322,7 +319,7 @@ class ExplorationItem(ExplorationSubmission):
     direction_committed: bool = Field(
         default=True,
         description=(
-            "True once `submit_exploration_item` commits the direction and freezes parent anchors; "
+            "True once `submit_exploration_item` commits the direction into `WORK`; "
             "False while auto-allocated in `selecting`."
         ),
     )
@@ -511,6 +508,13 @@ class ExplorationItem(ExplorationSubmission):
         ):
             return self
         return self.model_copy(update={"experiment_results": projected})
+
+    def has_clean_experiment_result(self) -> bool:
+        """Return True when at least one non-early-stopped result passed all checks."""
+        return any(
+            not rec.early_stopped and (not rec.checks or all(rec.checks.values()))
+            for rec in self.experiment_results
+        )
 
     def drifted_during_measurement(self) -> bool:
         """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
@@ -938,17 +942,13 @@ class SessionProgress:
     blocked_experiments: frozenset[str] = frozenset()
 
 
-
-
 def exploration_item_directory(
     explorations_directory: Path,
     exploration_id: str,
-    name: str,
 ) -> Path:
-    """Return `<explorations_directory>/<encoded-id>-<sanitized-name>` for one exploration item."""
+    """Return `<explorations_directory>/<encoded-id>` for one exploration item."""
     key = quote(exploration_id, safe="").replace(".", "%2E").replace("-", "%2D")
-    label = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]|[ .]+$', "-", name)
-    return explorations_directory / f"{key}-{label}"
+    return explorations_directory / key
 
 
 def format_seconds(seconds: int) -> str:

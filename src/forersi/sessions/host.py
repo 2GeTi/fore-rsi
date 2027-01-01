@@ -16,7 +16,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Thread
 from time import monotonic
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, cast
 
 import psutil
 from loguru import logger
@@ -43,8 +43,8 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.utils.paths import expand_user_path, resolve_project_path, write_private_text
-from forersi.utils.process import process_create_time
+from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
+from forersi.utils.process import process_create_time, terminate_local_pid_tree_sync
 from forersi.utils.terminal import (
     run_terminal,
     terminal_attached_clients,
@@ -126,7 +126,7 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                     config.workflow.workflow_name
                 )
                 config.workflow.references = tuple(
-                    str(expand_user_path(ref).resolve()) if expand_user_path(ref).is_dir() else ref
+                    str(safe_expanduser(ref).resolve()) if safe_expanduser(ref).is_dir() else ref
                     for ref in config.workflow.references
                 )
 
@@ -400,6 +400,21 @@ async def mount_saved_member_panes(
     )
 
 
+def _open_private_binary_log(path: Path, *, append: bool) -> IO[bytes]:
+    """Open a binary host log file with `0o600` permissions on POSIX."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    flags |= int(getattr(os, "O_BINARY", 0))
+    fd = os.open(path, flags, 0o600)
+    try:
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(path, 0o600)
+        return os.fdopen(fd, "ab" if append else "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 async def start_interactive_host(
     config: Config,
     record: Path,
@@ -410,7 +425,7 @@ async def start_interactive_host(
 ) -> None:
     """Spawn the detached workflow host subprocess and wait until it publishes `runtime/workflow.json`."""
     session_dir = WorkflowRunner.session_directory(config.output_dir, cast(str, config.session))
-    log_path = expand_user_path(config.logging.file or WorkflowRunner.host_log_path(session_dir))
+    log_path = safe_expanduser(config.logging.file or WorkflowRunner.host_log_path(session_dir))
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     boot_log_path = log_path.with_name(".workflow-boot.log")
     from forersi.workflow_runtimes.handoffs.quota_recovery import detached_recovery_process_env
@@ -419,7 +434,7 @@ async def start_interactive_host(
         extra={HOST_CONFIG_ENV_VAR: _serialize_host_config(config)}
     )
     sanitized_args = strip_pause_after_cost_args(arguments)
-    with boot_log_path.open("wb") as boot_diagnostics:
+    with _open_private_binary_log(boot_log_path, append=False) as boot_diagnostics:
         host = subprocess.Popen(
             [sys.executable, "-P", "-m", __name__, mode, workspace_id, *sanitized_args],
             stdin=subprocess.DEVNULL,
@@ -482,15 +497,8 @@ async def start_interactive_host(
 
     async def terminate_unstarted_host() -> None:
         if host.poll() is None:
-            with suppress(OSError):
-                host.terminate()
-            try:
-                await asyncio.wait_for(asyncio.to_thread(host.wait), timeout=2.0)
-            except TimeoutError:
-                with suppress(OSError):
-                    host.kill()
-                await asyncio.to_thread(host.wait)
-        else:
+            await asyncio.to_thread(terminate_local_pid_tree_sync, host.pid, grace_seconds=2.0)
+        with suppress(OSError):
             await asyncio.to_thread(host.wait)
 
     published = timed_out = False
@@ -513,7 +521,7 @@ async def start_interactive_host(
     if timed_out or not published or (status is not None and status != 0):
         with suppress(OSError):
             if boot_log_path.is_file() and (boot_bytes := boot_log_path.read_bytes()):
-                with log_path.open("ab") as log_stream:
+                with _open_private_binary_log(log_path, append=True) as log_stream:
                     log_stream.write(boot_bytes)
             boot_log_path.unlink(missing_ok=True)
         if timed_out:
@@ -570,8 +578,12 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
     resume = mode in ("resume", "standby")
     if mode == "resume":
         from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
+        from forersi.workflow_runtimes.monitoring.budget_pacing import (
+            clear_triggered_operator_pause_state,
+        )
 
         activate_due_quota_profile(session_dir)
+        clear_triggered_operator_pause_state(session_dir)
     if resume:
         if (saved := WorkflowRunner.read_workflow_session(session_dir)) is not None:
             saved_wd = saved.get("working_directory")

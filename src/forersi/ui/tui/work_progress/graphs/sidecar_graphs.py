@@ -45,11 +45,13 @@ from forersi.ui.tui.work_progress.i18n import (
     clean_model_label,
     translate,
 )
+from forersi.ui.tui.work_progress.i18n import bilingual_text as _bi
 from forersi.ui.tui.work_progress.session.subworkflows import (
     file_stat_signature,
     read_json_object,
     resolve_session_ref_dir,
 )
+from forersi.ui.tui.work_progress.session.subworkflows import parse_strict_int as _strict_int
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, read_task_stop
 from forersi.workflow_runtimes.handoffs.roster import (
@@ -108,7 +110,7 @@ _REL_MD = re.compile(
 )
 _NID_RE = re.compile(r"(?<![A-Za-z0-9_/.-])#(\d{1,4})(?![A-Za-z0-9_.-])")
 _SEAT_RE = re.compile(
-    r"(?:[a-z][a-z0-9_-]*/)?((?:explorer|experimenter|checker|watchdog|knowledge|coordinator|supervisor|maintainer)(?:-\d+){0,2})\b"
+    r"(?<![A-Za-z0-9_/-])(?:[a-z][a-z0-9_-]*+/)?((?:explorer|experimenter|checker|watchdog|knowledge|coordinator|supervisor|maintainer)(?:-\d+){0,2})\b"
 )
 _CLEAN_RE = re.compile(r"[（(]内部团队已接手[^）)]*[）)][:：]?|^(?:#{1,6}\s+|[-*]\s+|\d+[.)]\s+)+")
 _REL_H = frozenset({"Related Work", "相关工作与知识关联"})
@@ -131,10 +133,6 @@ _PREFIXES: tuple[tuple[str, _Fam, str], ...] = (
 )
 
 
-def _strict_int(v: object) -> int | None:
-    return v if isinstance(v, int) and not isinstance(v, bool) else None
-
-
 def _as_map(v: object) -> Mapping[str, Any]:
     return v if isinstance(v, Mapping) else {}
 
@@ -145,10 +143,6 @@ def _list(m: Mapping[str, Any], k: str) -> list[Any]:
 
 def _strs(seq: Sequence[object]) -> tuple[str, ...]:
     return tuple(str(v) for v in seq if v is not None and str(v) != "")
-
-
-def _bi(zh: bool, z: str, e: str) -> str:
-    return z if zh else e
 
 
 def _members(d: Path) -> list[Mapping[str, Any]]:
@@ -373,134 +367,165 @@ def _is_done(d: Path) -> bool:
 def read_companion_sidecar_bundle(
     session_directory: Path, *, items: Sequence[ExplorationItem], language: UiLanguage
 ) -> CompanionSidecarBundle:
-    subs = _sidecar_dirs(session_directory)
-    if not subs:
-        return CompanionSidecarBundle()
-    res, zh, idle = (
-        session_directory.resolve(),
-        language == "zh",
-        PAUSED_PANE_STATES | TERMINAL_PANE_STATES,
-    )
-    p_done = _is_done(res)
-    p_live = any(str(m.get("state") or "ready") not in idle for m in _members(res))
-    raw_m: list[tuple[str, Mapping[str, Any]]] = []
-    notes: dict[str, str] = {}
-    deliv: dict[str, int] = {}
-    crevs: dict[str, int] = defaultdict(int)
-    act_c: dict[str, tuple[str, ...]] = {}
-    for it in items:
-        if (
-            it.checker_name
-            and it.status in ("mature", "reference", "rejected", "retired")
-            and (b := split_member_reference(it.checker_name)[1])
-        ):
-            crevs[b] += 1
+    """Collect attached sidecar members, delivery counts, and status notes for a parent session.
 
-    for sd, fam in subs:
-        ckpt, ents = _ckpt(sd), _members(sd)
-        rec = {
-            (w, a)
-            for m in ents
-            if (w := str(m.get("workgroup") or "").strip())
-            and (a := str(m.get("agent") or "").strip())
+    Called by `SessionReadModel._poll_team` off the UI event loop when viewing a non-sidecar
+    session so attached `sidecar-{checker,watchdog,knowledge-*}` seats appear in the Agent Team
+    canvas alongside their live review/curation progress.
+    """
+    sidecars = _sidecar_dirs(session_directory)
+    if not sidecars:
+        return CompanionSidecarBundle()
+    resolved_session = session_directory.resolve()
+    is_zh = language == "zh"
+    idle_states = PAUSED_PANE_STATES | TERMINAL_PANE_STATES
+    parent_done = _is_done(resolved_session)
+    parent_live = any(
+        str(m.get("state") or "ready") not in idle_states for m in _members(resolved_session)
+    )
+    raw_members: list[tuple[str, Mapping[str, Any]]] = []
+    workgroup_notes: dict[str, str] = {}
+    workgroup_deliveries: dict[str, int] = {}
+    checker_reviews: dict[str, int] = defaultdict(int)
+    active_checker_items: dict[str, tuple[str, ...]] = {}
+    for item in items:
+        if (
+            item.checker_name
+            and item.status in ("mature", "reference", "rejected", "retired")
+            and (bare_checker := split_member_reference(item.checker_name)[1])
+        ):
+            checker_reviews[bare_checker] += 1
+
+    for sidecar_dir, family in sidecars:
+        checkpoint, recorded_entries = _ckpt(sidecar_dir), _members(sidecar_dir)
+        recorded_pairs = {
+            (wg, ag)
+            for m in recorded_entries
+            if (wg := str(m.get("workgroup") or "").strip())
+            and (ag := str(m.get("agent") or "").strip())
         }
-        disc = discover_saved_members(sd)
-        act, ret = (
+        discovered_pairs = discover_saved_members(sidecar_dir)
+        active_roster, retired_roster = (
             reconcile_checkpoint_seat_rosters(
-                ckpt,
-                discovered_pairs=disc,
-                recorded_state_pairs=rec,
-                role_quota_caps=read_saved_role_quota_caps(sd),
+                checkpoint,
+                discovered_pairs=discovered_pairs,
+                recorded_state_pairs=recorded_pairs,
+                role_quota_caps=read_saved_role_quota_caps(sidecar_dir),
             )
-            if ckpt
+            if checkpoint
             else (set(), set())
         )
-        live = p_live or any(
-            str(m.get("state") or "ready") not in idle
-            for m in ents
+        sidecar_live = parent_live or any(
+            str(m.get("state") or "ready") not in idle_states
+            for m in recorded_entries
             if m.get("workgroup") and m.get("agent")
         )
-        done = p_done or _is_done(sd)
-        live_set = set() if done else act - ret
-        seen: set[tuple[str, str]] = set()
-        for rm in ents:
-            wg, ag = str(rm.get("workgroup") or "").strip(), str(rm.get("agent") or "").strip()
-            if wg == "global" or not wg or not ag or (wg, ag) in seen:
-                continue
-            seen.add((wg, ag))
-            st, ent = str(rm.get("state") or ""), rm
-            if st == "retired" and (wg, ag) in live_set:
-                ent = {**rm, "state": "sleeping" if live else "paused"}
-            elif not live and not done and (wg, ag) in ret and st != "failed":
-                ent = {**rm, "state": "retired"}
-            raw_m.append((sd.name, ent))
+        sidecar_done = parent_done or _is_done(sidecar_dir)
+        live_seat_set = set() if sidecar_done else active_roster - retired_roster
+        seen_pairs: set[tuple[str, str]] = set()
+        for raw_member in recorded_entries:
+            workgroup = str(raw_member.get("workgroup") or "").strip()
+            agent = str(raw_member.get("agent") or "").strip()
             if (
-                wg == "checkers"
-                and str(ent.get("state") or "") in ("running", "queued")
-                and str(ent.get("step") or "")
-                not in ("check_knowledge", "check_reference_adoption")
-                and (cids := _strs(_list(ent, "item_ids")))
+                workgroup == "global"
+                or not workgroup
+                or not agent
+                or (workgroup, agent) in seen_pairs
             ):
-                act_c[ag] = cids
-        for wg, ag in sorted((disc | live_set) - seen):
-            if wg != "global" and wg and ag:
-                st_fb = ("sleeping" if live else "paused") if (wg, ag) in live_set else "retired"
-                raw_m.append(
+                continue
+            seen_pairs.add((workgroup, agent))
+            state_val, entry = str(raw_member.get("state") or ""), raw_member
+            if state_val == "retired" and (workgroup, agent) in live_seat_set:
+                entry = {**raw_member, "state": "sleeping" if sidecar_live else "paused"}
+            elif (
+                not sidecar_live
+                and not sidecar_done
+                and (workgroup, agent) in retired_roster
+                and state_val != "failed"
+            ):
+                entry = {**raw_member, "state": "retired"}
+            raw_members.append((sidecar_dir.name, entry))
+            if (
+                workgroup == "checkers"
+                and str(entry.get("state") or "") in ("running", "queued")
+                and str(entry.get("step") or "")
+                not in ("check_knowledge", "check_reference_adoption")
+                and (checked_ids := _strs(_list(entry, "item_ids")))
+            ):
+                active_checker_items[agent] = checked_ids
+        for workgroup, agent in sorted((discovered_pairs | live_seat_set) - seen_pairs):
+            if workgroup != "global" and workgroup and agent:
+                fallback_state = (
+                    ("sleeping" if sidecar_live else "paused")
+                    if (workgroup, agent) in live_seat_set
+                    else "retired"
+                )
+                raw_members.append(
                     (
-                        sd.name,
+                        sidecar_dir.name,
                         {
-                            "workgroup": wg,
-                            "agent": ag,
-                            "role": infer_role_name(f"{wg}/{ag}", {}),
-                            "state": st_fb,
+                            "workgroup": workgroup,
+                            "agent": agent,
+                            "role": infer_role_name(f"{workgroup}/{agent}", {}),
+                            "state": fallback_state,
                         },
                     )
                 )
 
-        if fam == "watchdog":
-            pubs = _md_list(session_directory / "watchdog" / "published.json")
-            latest = max(
-                _strict_int(ckpt.get("review_number")) or 0,
-                extract_watchdog_review_number(Path(pubs[-1]), fallback=len(pubs)) if pubs else 0,
+        if family == "watchdog":
+            published = _md_list(session_directory / "watchdog" / "published.json")
+            latest_review = max(
+                _strict_int(checkpoint.get("review_number")) or 0,
+                extract_watchdog_review_number(Path(published[-1]), fallback=len(published))
+                if published
+                else 0,
             )
-            iv = _wd_interval(session_directory, sd, ckpt)
-            deliv["watchdogs"] = len(pubs)
-            if latest > 0:
-                notes["watchdogs"] = f"#{latest}" + (
-                    _bi(zh, f"  每{iv}轮反思", f"  reflect/{iv}") if iv > 0 else ""
+            reflect_interval = _wd_interval(session_directory, sidecar_dir, checkpoint)
+            workgroup_deliveries["watchdogs"] = len(published)
+            if latest_review > 0:
+                workgroup_notes["watchdogs"] = f"#{latest_review}" + (
+                    _bi(is_zh, f"  每{reflect_interval}轮反思", f"  reflect/{reflect_interval}")
+                    if reflect_interval > 0
+                    else ""
                 )
-        elif fam == "knowledge":
-            cn = len(KnowledgeStore(session_directory).list_session())
-            settled = sum(
+        elif family == "knowledge":
+            card_count = len(KnowledgeStore(session_directory).list_session())
+            settled_count = sum(
                 1
-                for it in items
-                if it.exploration_id
-                and it.exploration_id != BASELINE_ID
-                and it.status in ("mature", "reference", "retired", "rejected")
+                for item in items
+                if item.exploration_id
+                and item.exploration_id != BASELINE_ID
+                and item.status in ("mature", "reference", "retired", "rejected")
             )
-            deliv["knowledge"] = cn
-            if settled:
-                raw_seen = _strict_int(ckpt.get("last_seen_settled_count"))
+            workgroup_deliveries["knowledge"] = card_count
+            if settled_count:
+                raw_seen = _strict_int(checkpoint.get("last_seen_settled_count"))
                 archived = (
                     max(0, raw_seen)
                     if raw_seen is not None
-                    else len(_list(ckpt, "processed_node_ids"))
+                    else len(_list(checkpoint, "processed_node_ids"))
                 )
-                d_n = min(settled, archived)
-                notes["knowledge"] = _bi(zh, f"已归档 {d_n}/{settled}", f"{d_n}/{settled} archived")
-            elif cn:
-                notes["knowledge"] = _bi(zh, f"已成卡 {cn} 篇", f"{cn} cards")
-        elif fam == "checker":
-            for cag, cnt in _checker_durs(sd)[1].items():
-                crevs[cag] = max(crevs[cag], cnt)
-            if (tot := sum(crevs.values())) > 0:
-                deliv["checkers"] = tot
+                done_count = min(settled_count, archived)
+                workgroup_notes["knowledge"] = _bi(
+                    is_zh,
+                    f"已归档 {done_count}/{settled_count}",
+                    f"{done_count}/{settled_count} archived",
+                )
+            elif card_count:
+                workgroup_notes["knowledge"] = _bi(
+                    is_zh, f"已成卡 {card_count} 篇", f"{card_count} cards"
+                )
+        elif family == "checker":
+            for checker_agent, review_count in _checker_durs(sidecar_dir)[1].items():
+                checker_reviews[checker_agent] = max(checker_reviews[checker_agent], review_count)
+            if (total_reviews := sum(checker_reviews.values())) > 0:
+                workgroup_deliveries["checkers"] = total_reviews
     return CompanionSidecarBundle(
-        tuple(raw_m),
-        tuple(notes.items()),
-        tuple(deliv.items()),
-        tuple(crevs.items()),
-        tuple(act_c.items()),
+        tuple(raw_members),
+        tuple(workgroup_notes.items()),
+        tuple(workgroup_deliveries.items()),
+        tuple(checker_reviews.items()),
+        tuple(active_checker_items.items()),
     )
 
 
@@ -569,7 +594,7 @@ class SidecarGraphPollCache:
             loaded, root = pool.list(), pool.directory.resolve()
             recs = {
                 it.exploration_id: (
-                    pool.exploration_record_path(it.exploration_id, name=it.name),
+                    pool.exploration_record_path(it.exploration_id),
                     root,
                 )
                 for it in loaded
@@ -662,7 +687,7 @@ class SidecarGraphPollCache:
                 else translate("Completed session distillation", lang)
             )
         else:
-            lit_d, rep_d = resolve_cache_subdirs(sdir)
+            rep_d, lit_d = resolve_cache_subdirs(sdir)
             dl, dr = count_cached_corpus_entries(literature_dir=lit_d, repos_dir=rep_d)
             ln, rn, tn = (
                 max(dl, len(_list(ckpt, "cached_literature"))),
@@ -1035,18 +1060,6 @@ class SidecarGraphPollCache:
             for it in items
             if it.exploration_id is not None and it.status == "queued_for_experiment"
         ]
-        units: list[str] = []
-        for ls in _list(
-            _as_map(read_json_object(tdir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"))
-            if tdir
-            else {},
-            "hardware_leases",
-        ):
-            if isinstance(ls, Mapping):
-                lid = "" if ls.get("item_id") is None else str(ls.get("item_id")).strip()
-                if lid and lid not in runs:
-                    runs.append(lid)
-                units.extend(u for u in _strs(_list(ls, "units")) if u not in units)
 
         latest = nodes[-1].review_number if nodes else (_strict_int(ckpt.get("review_number")) or 0)
         pos, snz = (
@@ -1113,9 +1126,9 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 "downstream",
                 "Monitored target session",
-                units[0] if units else _bi(zh, "实验与硬件队列", "Experiment & lease queue"),
+                _bi(zh, "实验队列", "Experiment queue"),
                 translate("Eval pipeline", lang),
-                f"{len(units)} {_bi(zh, '槽占用', 'leased')}" if units else "",
+                "",
                 "●" if runs else ("◷" if qs else "✓"),
                 q_st,
                 q_col,
@@ -1168,7 +1181,9 @@ class SidecarGraphPollCache:
                             else ("reference" if tag_u.startswith("REFERENCE") else "rejected")
                         )
                         cid, rsn = hm.group(1).strip(), ""
-                    elif cid is not None and s.startswith(("- Verdict reason:", "- Firsthand basis:")):
+                    elif cid is not None and s.startswith(
+                        ("- Verdict reason:", "- Firsthand basis:")
+                    ):
                         rsn = s.split(":", 1)[1].strip()
                 if cid is not None:
                     vs.append(_VerdictRow(cid, out_v, rsn, cag, rn, path))

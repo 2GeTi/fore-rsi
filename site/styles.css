@@ -116,7 +116,7 @@ button:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 24px;
+  gap: 16px;
 }
 
 .brand-group {
@@ -157,22 +157,29 @@ button:focus-visible {
 .nav {
   display: flex;
   align-items: center;
-  gap: 26px;
+  gap: 4px;
+  margin-right: auto;
+  padding-left: 16px;
+  border-left: 1px solid var(--rail);
 }
 
 .nav a {
   display: inline-flex;
   align-items: center;
   height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
   color: var(--ink-2);
   text-decoration: none;
-  font-size: 13.8px;
+  font-size: 13.5px;
   font-weight: 500;
-  transition: color 0.14s;
+  white-space: nowrap;
+  transition: color 0.14s, background-color 0.14s;
 }
 
 .nav a:hover {
   color: var(--ink);
+  background: rgba(20, 20, 19, 0.055);
 }
 
 .nav-right {
@@ -2056,10 +2063,14 @@ html[lang="zh-CN"] .qs-copy h2 {
 
 @media (max-width: 1100px) {
   .topbar-inner {
-    gap: 14px;
+    gap: 12px;
   }
   .nav {
-    gap: 16px;
+    gap: 2px;
+    padding-left: 12px;
+  }
+  .nav a {
+    padding: 0 8px;
   }
   .nav-right {
     gap: 3px;
@@ -2097,10 +2108,12 @@ html[lang="zh-CN"] .qs-copy h2 {
     display: none;
   }
   .nav {
-    gap: 15px;
+    gap: 2px;
+    padding-left: 10px;
   }
   .nav a {
     font-size: 13px;
+    padding: 0 7px;
   }
   .cite-pre {
     font-size: 10.6px;

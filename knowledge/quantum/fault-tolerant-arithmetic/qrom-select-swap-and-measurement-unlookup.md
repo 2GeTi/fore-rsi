@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Standard unary-iteration Quantum Read-Only Memory (`QROM`) spends $L - 1$ Toffoli gates regardless of word width $b$, while mirroring the forward circuit to uncompute $b$-bit tables doubles non-Clifford cost. Splitting the address into high and low registers via `SelectSwapQROM` reduces forward lookup to $\lceil L / \lambda \rceil + b(\lambda - 1)$ Toffolis, $X$-basis measurement `unlookup` collapses reverse cleanup to $\lceil L / \lambda_u \rceil + (\lambda_u - 1) \approx 2\sqrt{L}$ Toffolis independent of $b$, and multi-output Boolean XOR-AND graph (XAG) plus separable-coset table synthesis compress dense wide-word loaders further under tight ancilla caps.
 
-## Motivation
+## Background and Motivation
 
 Classical-to-quantum data loading sits on the critical path of block-encoded chemistry simulations (`PREPARE` alias tables and Givens rotation loaders [2, 3, 4]), piecewise polynomial function tables [5], and windowed arithmetic [6]. Default unary-iteration `QROM` [7] suffers three severe inefficiencies:
 

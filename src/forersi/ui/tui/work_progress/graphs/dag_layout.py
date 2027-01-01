@@ -9,7 +9,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -56,6 +56,7 @@ __all__ = [
     "CARD_HEIGHT",
     "GUTTER_WIDTH",
     "MAX_BASELINE_CARD_METRIC_ROWS",
+    "MAX_CARDS_PER_COLUMN",
     "MAX_CARD_METRIC_ROWS",
     "MAX_ELASTIC_BOX_WIDTH",
     "ROW_GAP",
@@ -69,7 +70,6 @@ __all__ = [
     "RenderedCard",
     "abbreviate_metric_name",
     "bake_node_card",
-    "cell_width",
     "compact_condition_label",
     "filter_distinct_reference_measurements",
     "format_card_delta",
@@ -80,7 +80,6 @@ __all__ = [
     "layout",
     "layout_card_rows",
     "layout_elastic_dag",
-    "layout_parent_dag",
     "measure_card_natural_width",
     "merge_branch_rows",
     "nodes_equal",
@@ -132,6 +131,8 @@ _SINGLE_LINE_TITLE_MAX = 48
 CARD_HEIGHT = 5
 MAX_CARD_METRIC_ROWS = 5
 MAX_BASELINE_CARD_METRIC_ROWS = 8
+MAX_CARDS_PER_COLUMN = 30
+_MAX_LAYOUT_SWEEPS = 12
 WATCHDOG_BOX_WIDTH = 20
 WATCHDOG_CARD_HEIGHT = 3
 WATCHDOG_GUTTER_WIDTH = 5
@@ -280,6 +281,7 @@ def layout(
     column_step: int = _COLUMN_STEP,
     card_height: int = CARD_HEIGHT,
     row_gap: int = ROW_GAP,
+    max_cards_per_column: int = MAX_CARDS_PER_COLUMN,
 ) -> _DagResult:
     by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
     parents = {k: list(dict.fromkeys(it.parent_exploration_ids)) for k, it in by_id.items()}
@@ -297,7 +299,107 @@ def layout(
         column_step=column_step,
         card_height=card_height,
         row_gap=row_gap,
+        max_cards_per_column=max_cards_per_column,
     )
+
+
+def _acyclic_topological_order(
+    raw_parents: Mapping[str, Sequence[str]],
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Sanitize `raw_parents` and return `(acyclic_parents, topo_order)`, breaking cycles gracefully."""
+    parents = {
+        k: list(dict.fromkeys(p for p in ps if p and p != k)) for k, ps in raw_parents.items()
+    }
+    if not parents:
+        return {}, []
+    try:
+        return parents, list(TopologicalSorter(parents).static_order())
+    except CycleError:
+        pass
+
+    all_nodes = sorted(
+        {*parents, *(p for ps in parents.values() for p in ps)},
+        key=node_sort_key,
+    )
+    visit_state: dict[str, int] = {}
+    acyclic_parents: dict[str, list[str]] = {k: [] for k in parents}
+    stack: list[tuple[str, int]] = []
+    for root in all_nodes:
+        if visit_state.get(root, 0) != 0:
+            continue
+        visit_state[root] = 1
+        stack.append((root, 0))
+        while stack:
+            node, idx = stack[-1]
+            ps = parents.get(node, ())
+            if idx < len(ps):
+                stack[-1] = (node, idx + 1)
+                par = ps[idx]
+                pst = visit_state.get(par, 0)
+                if pst == 1:
+                    continue
+                acyclic_parents.setdefault(node, []).append(par)
+                if pst == 0:
+                    visit_state[par] = 1
+                    stack.append((par, 0))
+            else:
+                visit_state[node] = 2
+                stack.pop()
+    return acyclic_parents, list(TopologicalSorter(acyclic_parents).static_order())
+
+
+def _assign_visual_columns(
+    parents: Mapping[str, Sequence[str]],
+    topo_order: Sequence[str],
+    *,
+    max_cards_per_column: int = MAX_CARDS_PER_COLUMN,
+) -> tuple[dict[str, int], dict[int, int]]:
+    """Map every real card node to its visual column index and per-layer sub-column offset.
+
+    Topological depth layers with at most `max_cards_per_column` real cards occupy one visual
+    column; wider layers wrap uniformly into adjacent sub-columns and shift deeper layers right
+    so every edge `(parent, child)` strictly satisfies `visual_col[parent] < visual_col[child]`.
+    """
+    cap = max(1, max_cards_per_column)
+    topo_depths: dict[str, int] = {}
+    layers: dict[int, list[str]] = defaultdict(list)
+    for key in topo_order:
+        if key in topo_depths:
+            continue
+        ps = parents.get(key, ())
+        for par in ps:
+            if par not in topo_depths:
+                topo_depths[par] = 0
+                layers[0].append(par)
+        d = max((topo_depths.get(p, -1) + 1 for p in ps), default=0)
+        topo_depths[key] = d
+        layers[d].append(key)
+
+    visual_col: dict[str, int] = {}
+    subcol_index: dict[int, int] = {}
+    layer_rank: dict[str, float] = {}
+    next_col = 0
+    for d in sorted(layers):
+        nodes = layers[d]
+        if d == 0:
+            ordered = sorted(nodes, key=node_sort_key)
+        else:
+
+            def _layer_sort_key(k: str) -> tuple[float, tuple[int, int, str]]:
+                ps = [p for p in parents.get(k, ()) if p in layer_rank]
+                avg = (sum(layer_rank[p] for p in ps) / len(ps)) if ps else float("inf")
+                return (round(avg, 6), node_sort_key(k))
+
+            ordered = sorted(nodes, key=_layer_sort_key)
+        for pos_idx, k in enumerate(ordered):
+            layer_rank[k] = float(pos_idx)
+        for sub_idx, start in enumerate(range(0, len(ordered), cap)):
+            vc = next_col + sub_idx
+            subcol_index[vc] = sub_idx
+            for k in ordered[start : start + cap]:
+                visual_col[k] = vc
+        next_col += (len(ordered) + cap - 1) // cap
+    return visual_col, subcol_index
 
 
 def layout_elastic_dag(
@@ -310,38 +412,39 @@ def layout_elastic_dag(
     row_gap: int,
     measure_natural_width: Callable[[str], int] | None,
     body_row_counts_for_widths: Callable[[Mapping[int, int], Mapping[str, int]], Mapping[str, int]],
+    max_cards_per_column: int = MAX_CARDS_PER_COLUMN,
 ) -> tuple[_PosMap, _EdgeList, dict[object, int], dict[object, int], _LineageMap, dict[int, int]]:
+    """Compute variable-width DAG column geometry using wrapped visual columns."""
     if not raw_parents:
         return {}, [], {}, {}, {}, {}
-    t_depths: dict[str, int] = {}
-    for key in TopologicalSorter(raw_parents).static_order():
-        ps = [p for p in raw_parents.get(key, ()) if p and p != key]
-        for p in ps:
-            t_depths.setdefault(p, 0)
-        t_depths[key] = max((t_depths.get(p, -1) + 1 for p in ps), default=0)
+    clean_parents, topo_order = _acyclic_topological_order(raw_parents)
+    visual_cols, _ = _assign_visual_columns(
+        clean_parents, topo_order, max_cards_per_column=max_cards_per_column
+    )
     col_w: dict[int, int] = defaultdict(lambda: min_box_width)
-    for key, d in t_depths.items():
+    for key, vc in visual_cols.items():
         w = (
             min_box_width
             if (measure_natural_width is None or min_box_width >= max_box_width)
             else measure_natural_width(key)
         )
-        col_w[d] = max(col_w[d], w)
-    rows = body_row_counts_for_widths(col_w, t_depths)
+        col_w[vc] = max(col_w[vc], w)
+    rows = body_row_counts_for_widths(col_w, visual_cols)
     base_pos, edges, heights, _, depths, lineages = layout_parent_dag(
-        raw_parents,
+        clean_parents,
         body_row_counts=rows,
         column_step=min_box_width + gutter_width,
         card_height=card_height,
         row_gap=row_gap,
+        max_cards_per_column=max_cards_per_column,
     )
     if not base_pos:
         return {}, [], {}, {}, {}, dict(col_w)
     col_x: dict[int, int] = {}
     cx = CANVAS_PAD_X
-    for d in range(max(depths.values()) + 1):
-        col_x[d] = cx
-        cx += col_w[d] + gutter_width
+    for vc in range(max(depths.values()) + 1):
+        col_x[vc] = cx
+        cx += col_w[vc] + gutter_width
     return (
         {k: (col_x[depths[k]], y) for k, (_, y) in base_pos.items()},
         edges,
@@ -359,19 +462,30 @@ def layout_parent_dag(
     column_step: int = _COLUMN_STEP,
     card_height: int = CARD_HEIGHT,
     row_gap: int = ROW_GAP,
+    max_cards_per_column: int = MAX_CARDS_PER_COLUMN,
 ) -> _DagResult:
-    parents = {
-        k: list(dict.fromkeys(p for p in ps if p and p != k)) for k, ps in raw_parents.items()
-    }
+    """Compute parent-aligned 2D coordinates for a lineage DAG with staggered layer wrapping.
+
+    Pipeline:
+        topological layers --> uniform sub-column wrapping (<= max_cards_per_column per column)
+                           --> pass-through waypoint insertion & barycenter column ordering
+                           --> symmetric weighted Gauss-Seidel PAVA spring minimization
+                           --> zero-distortion component skyline compaction (iterative Tarjan SCC)
+                           --> slack-bounded waypoint straightening --> canvas-padded coordinates
+    """
+    parents, topo_order = _acyclic_topological_order(raw_parents)
     if not parents:
         return {}, [], {}, parents, {}, {}
 
+    # Stage 1: Assign visual columns (wrapping layers > max_cards_per_column) and waypoints.
+    visual_cols, subcol_index = _assign_visual_columns(
+        parents, topo_order, max_cards_per_column=max_cards_per_column
+    )
     cols: dict[int, list[object]] = defaultdict(list)
     depths: dict[object, int] = {}
-    for key in TopologicalSorter(parents).static_order():
-        d = max((depths.get(p, -1) + 1 for p in parents.get(key, ())), default=0)
-        depths[key] = d
-        cols[d].append(key)
+    for key, vc in visual_cols.items():
+        depths[key] = vc
+        cols[vc].append(key)
 
     edges: _EdgeList = []
     seen_e: set[tuple[object, object]] = set()
@@ -389,14 +503,11 @@ def layout_parent_dag(
 
     for child, srcs in parents.items():
         for par in srcs:
-            if par not in depths:
-                depths[par] = 0
-                cols[0].append(par)
             prev: object = par
-            for d in range(depths[par] + 1, depths[child]):
-                if (wp := (par, d)) not in depths:
-                    depths[wp] = d
-                    cols[d].append(wp)
+            for vc in range(depths[par] + 1, depths[child]):
+                if (wp := (par, vc)) not in depths:
+                    depths[wp] = vc
+                    cols[vc].append(wp)
                 _add(prev, wp, par, child)
                 prev = wp
             _add(prev, child, par, child)
@@ -413,6 +524,12 @@ def layout_parent_dag(
             heights[k] = max(min_h, deg_h)
 
     max_d = max(cols)
+    stagger = (card_height + row_gap) // 2
+    col_floor = {
+        vc: (stagger if subcol_index.get(vc, 0) % 2 == 1 else 0) for vc in range(max_d + 1)
+    }
+
+    # Stage 2: Order nodes within each visual column by incoming barycenter and subtree weight.
     desc: dict[object, set[object]] = {}
     for d in range(max_d, -1, -1):
         for k in cols[d]:
@@ -447,39 +564,89 @@ def layout_parent_dag(
         for i, k in enumerate(cols[d]):
             rank[k] = float(i)
 
+    # Stage 3: Symmetric weighted Gauss-Seidel PAVA minimizing convex quadratic spring energy.
     ys: dict[object, int] = {}
-    cur = 0
+    cur = col_floor[0]
     for k in cols[0]:
         ys[k], cur = cur, cur + heights[k] + row_gap
-    mid_of = lambda k: node_midpoint(ys[k], heights[k])  # noqa: E731
 
-    for _ in range(3):
-        for d in range(1, max_d + 1):
-            des = {k: sum(mid_of(s) for s in inc[k]) / len(inc[k]) for k in cols[d] if inc.get(k)}
-            ys.update(_place_column_toward_targets(cols[d], heights, des, row_gap=row_gap))
-        for d in range(max_d - 1, -1, -1):
-            des = {}
-            for k in cols[d]:
-                if chs := out.get(k):
-                    ms = [mid_of(c) for c in chs]
-                    tw = sum(max(1, weights.get(c, 1)) for c in chs)
-                    wm = sum(mid_of(c) * max(1, weights.get(c, 1)) for c in chs) / tw
-                    des[k] = 0.25 * (min(ms) + max(ms)) + 0.5 * wm
-                else:
-                    des[k] = float(mid_of(k))
-            ys.update(_place_column_toward_targets(cols[d], heights, des, row_gap=row_gap))
+    def mid_of(node_key: object) -> int:
+        return node_midpoint(ys[node_key], heights[node_key])
+
+    def _edge_weight(u: object, v: object) -> float:
+        return 2.0 if (isinstance(u, tuple) or isinstance(v, tuple)) else 1.0
 
     for d in range(1, max_d + 1):
-        des = {}
+        des: dict[object, float] = {}
+        tws: dict[object, float] = {}
         for k in cols[d]:
-            s = inc.get(k, ())
-            if isinstance(k, tuple) and s:
-                des[k] = float(mid_of(s[0]))
-            elif s and not out.get(k):
-                des[k] = sum(mid_of(x) for x in s) / len(s)
-            else:
-                des[k] = float(mid_of(k))
-        ys.update(_place_column_toward_targets(cols[d], heights, des, row_gap=row_gap))
+            if srcs := inc.get(k):
+                w_sum = 0.0
+                m_sum = 0.0
+                for s in srcs:
+                    w = _edge_weight(s, k)
+                    w_sum += w
+                    m_sum += w * mid_of(s)
+                des[k] = m_sum / w_sum
+                tws[k] = w_sum
+        ys.update(
+            _place_column_toward_targets(
+                cols[d], heights, des, tws, row_gap=row_gap, floor=col_floor[d]
+            )
+        )
+
+    def _relax_column(d: int) -> None:
+        des: dict[object, float] = {}
+        tws: dict[object, float] = {}
+        for k in cols[d]:
+            w_sum = 0.0
+            m_sum = 0.0
+            for nbr in inc.get(k, ()):
+                w = _edge_weight(nbr, k)
+                w_sum += w
+                m_sum += w * mid_of(nbr)
+            for nbr in out.get(k, ()):
+                w = _edge_weight(k, nbr)
+                w_sum += w
+                m_sum += w * mid_of(nbr)
+            if w_sum > 0.0:
+                des[k] = m_sum / w_sum
+                tws[k] = w_sum
+        ys.update(
+            _place_column_toward_targets(
+                cols[d], heights, des, tws, row_gap=row_gap, floor=col_floor[d]
+            )
+        )
+
+    for _ in range(_MAX_LAYOUT_SWEEPS):
+        prev_ys = ys.copy()
+        for d in range(max_d, -1, -1):
+            _relax_column(d)
+        for d in range(1, max_d + 1):
+            _relax_column(d)
+        if ys == prev_ys:
+            break
+
+    # Stage 4: Zero-distortion component skyline compaction eliminating horizontal voids.
+    _compact_components(cols, edges, heights, depths, ys, row_gap=row_gap, col_floor=col_floor)
+
+    # Stage 5: Slack-bounded waypoint straightening keeping skip bridges cleanly horizontal.
+    for d in range(1, max_d + 1):
+        col = cols[d]
+        for i, k in enumerate(col):
+            if not isinstance(k, tuple):
+                continue
+            srcs = inc.get(k)
+            if not srcs:
+                continue
+            y_new = mid_of(srcs[0])
+            if i > 0:
+                prev_k = col[i - 1]
+                y_new = max(ys[prev_k] + heights[prev_k] + row_gap, y_new)
+            if i + 1 < len(col):
+                next_k = col[i + 1]
+                y_new = min(ys[next_k] - heights[k] - row_gap, y_new)
+            ys[k] = y_new
 
     shift = CANVAS_PAD_Y - min(ys.values(), default=0)
     pos = {k: (CANVAS_PAD_X + depths[k] * column_step, y + shift) for k, y in ys.items()}
@@ -488,41 +655,200 @@ def layout_parent_dag(
 
 def _place_column_toward_targets(
     col: Sequence[object],
-    heights: dict[object, int],
-    targets: dict[object, float],
+    heights: Mapping[object, int],
+    targets: Mapping[object, float],
+    target_weights: Mapping[object, float] | None = None,
     *,
     row_gap: int = ROW_GAP,
+    floor: int = 0,
 ) -> dict[object, int]:
+    """Place one column via weighted PAVA minimizing quadratic distance to `targets`.
+
+    Unconstrained leading nodes (`m not in targets`) merge tightly above the first anchored
+    block; unconstrained middle/trailing nodes stick tightly to their preceding block; an
+    entirely unconstrained column starts at `floor` (preserving odd sub-column staggering).
+    """
     blocks: list[list[object]] = []
-    starts: list[float] = []
+    starts: list[float | None] = []
 
     def _span(ms: Sequence[object]) -> int:
         return sum(heights[m] for m in ms) + row_gap * (len(ms) - 1)
 
-    def _ideal(ms: Sequence[object]) -> float:
-        off, ds = 0, []
+    def _ideal(ms: Sequence[object]) -> float | None:
+        off, w_sum, weighted_sum = 0, 0.0, 0.0
         for m in ms:
             if m in targets:
-                ds.append(targets[m] - (off + heights[m] // 2))
+                w = target_weights.get(m, 1.0) if target_weights is not None else 1.0
+                if w > 0.0:
+                    w_sum += w
+                    weighted_sum += w * (targets[m] - (off + heights[m] // 2))
             off += heights[m] + row_gap
-        return sum(ds) / len(ds) if ds else 0.0
+        return (weighted_sum / w_sum) if w_sum > 0.0 else None
 
     for k in col:
+        if k not in targets and blocks:
+            blocks[-1].append(k)
+            continue
         blocks.append([k])
         starts.append(_ideal(blocks[-1]))
-        while len(blocks) >= 2 and starts[-2] + _span(blocks[-2]) + row_gap > starts[-1]:
-            merged = blocks[-2] + blocks[-1]
-            blocks[-2:], starts[-2:] = [merged], [_ideal(merged)]
+        while len(blocks) >= 2:
+            prev_st, cur_st = starts[-2], starts[-1]
+            if prev_st is None:
+                if cur_st is None:
+                    merged = blocks[-2] + blocks[-1]
+                    blocks[-2:], starts[-2:] = [merged], [None]
+                else:
+                    # Pack leading unconstrained roots tightly right above the first anchored block.
+                    merged = blocks[-2] + blocks[-1]
+                    blocks[-2:], starts[-2:] = [merged], [_ideal(merged)]
+                continue
+            if cur_st is not None and prev_st + _span(blocks[-2]) + row_gap > cur_st:
+                merged = blocks[-2] + blocks[-1]
+                blocks[-2:], starts[-2:] = [merged], [_ideal(merged)]
+                continue
+            break
 
     ys: dict[object, int] = {}
     prev_bot: int | None = None
     for ms, st in zip(blocks, starts, strict=True):
-        cur = max(round(st), prev_bot + row_gap) if prev_bot is not None else round(st)
+        anchor = float(floor) if st is None else st
+        cur = max(round(anchor), prev_bot + row_gap) if prev_bot is not None else round(anchor)
         for m in ms:
             ys[m] = cur
             cur += heights[m] + row_gap
         prev_bot = cur - row_gap
     return ys
+
+
+def _compact_components(
+    cols: Mapping[int, Sequence[object]],
+    edges: Sequence[tuple[object, object]],
+    heights: Mapping[object, int],
+    depths: Mapping[object, int],
+    ys: dict[object, int],
+    *,
+    row_gap: int,
+    col_floor: Mapping[int, int],
+) -> None:
+    """Slide weakly connected components upward without distorting edges or creating overlaps.
+
+    Builds the column-adjacency precedence graph over weakly connected components, collapses
+    any interleaved-component cycles via iterative Tarjan SCC, and slides each SCC upward in
+    top-to-bottom topological order by the exact minimum clearance against earlier SCCs.
+    """
+    if len(ys) <= 1:
+        return
+
+    # Stage 1: Partition all cards and waypoints into weakly connected components.
+    adj: dict[object, list[object]] = defaultdict(list)
+    for u, v in edges:
+        adj[u].append(v)
+        adj[v].append(u)
+
+    comp_of: dict[object, int] = {}
+    comp_members: list[list[object]] = []
+    for node in ys:
+        if node in comp_of:
+            continue
+        cid = len(comp_members)
+        members: list[object] = []
+        queue = [node]
+        comp_of[node] = cid
+        while queue:
+            cur = queue.pop()
+            members.append(cur)
+            for nbr in adj.get(cur, ()):
+                if nbr not in comp_of and nbr in ys:
+                    comp_of[nbr] = cid
+                    queue.append(nbr)
+        comp_members.append(members)
+
+    num_comps = len(comp_members)
+    if num_comps <= 1:
+        return
+
+    # Stage 2: Build column-adjacency precedence graph (upper component -> lower component).
+    col_pred: dict[object, object | None] = {}
+    prec_sets: list[set[int]] = [set() for _ in range(num_comps)]
+    for col in cols.values():
+        prev: object | None = None
+        for node in col:
+            col_pred[node] = prev
+            if prev is not None:
+                cp, cc = comp_of[prev], comp_of[node]
+                if cp != cc:
+                    prec_sets[cp].add(cc)
+            prev = node
+    prec: list[list[int]] = [sorted(s) for s in prec_sets]
+
+    # Stage 3: Iterative Tarjan SCC; reversing emitted order yields top-to-bottom topo order.
+    index_counter = 0
+    indices = [-1] * num_comps
+    lowlink = [0] * num_comps
+    on_stack = [False] * num_comps
+    tarjan_stack: list[int] = []
+    sccs: list[list[int]] = []
+
+    for start in range(num_comps):
+        if indices[start] != -1:
+            continue
+        call_stack: list[tuple[int, int]] = [(start, 0)]
+        indices[start] = lowlink[start] = index_counter
+        index_counter += 1
+        tarjan_stack.append(start)
+        on_stack[start] = True
+        while call_stack:
+            v, ni = call_stack[-1]
+            nbrs = prec[v]
+            if ni < len(nbrs):
+                call_stack[-1] = (v, ni + 1)
+                w = nbrs[ni]
+                if indices[w] == -1:
+                    indices[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(w)
+                    on_stack[w] = True
+                    call_stack.append((w, 0))
+                elif on_stack[w] and indices[w] < lowlink[v]:
+                    lowlink[v] = indices[w]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent_v = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent_v]:
+                        lowlink[parent_v] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    scc: list[int] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack[w] = False
+                        scc.append(w)
+                        if w == v:
+                            break
+                    sccs.append(scc)
+
+    sccs.reverse()
+    scc_of = [0] * num_comps
+    for sid, scc in enumerate(sccs):
+        for cid in scc:
+            scc_of[cid] = sid
+
+    # Stage 4: Slide each SCC upward in top-to-bottom order without distorting internal edges.
+    base_top = min(ys[m] - col_floor.get(depths[m], 0) for m in ys)
+    for sid, scc in enumerate(sccs):
+        members = [m for cid in scc for m in comp_members[cid]]
+        min_slack: int | None = None
+        for m in members:
+            pred = col_pred.get(m)
+            if pred is not None and scc_of[comp_of[pred]] != sid:
+                slack = ys[m] - (ys[pred] + heights[pred] + row_gap)
+                if min_slack is None or slack < min_slack:
+                    min_slack = slack
+        if min_slack is None:
+            min_slack = min(ys[m] - (base_top + col_floor.get(depths[m], 0)) for m in members)
+        if min_slack > 0:
+            for m in members:
+                ys[m] -= min_slack
 
 
 def merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int]:
@@ -573,7 +899,7 @@ def node_sort_key(node: object) -> tuple[int, int, str]:
 
 
 def _cond_key(cond: str) -> str:
-    return compact_condition_label(cond) or cond
+    return cond.strip().lower()
 
 
 def _lead_metric(
@@ -845,19 +1171,10 @@ def format_parent_lineage_tag(
 
 
 def compact_condition_label(condition: str) -> str:
-    clean = re.sub(r"\s*[（(][^（）()]*[)）]", "", condition).strip()
+    clean = condition.strip()
     if clean.lower() in _TRIVIAL_CONDS:
         return ""
-    if cell_len(clean) <= 6 and " " not in clean:
-        return clean
-    if m := re.search(r"(?<![A-Za-z0-9])([A-Za-z]{1,4}=\d+)(?![A-Za-z0-9])", clean):
-        return m.group(1)
-    if m := re.search(r"(?:^|[-_\s])((?:c|bs|tp|dp|ep|pp|b|n|k)\d+)(?:$|[-_\s])", clean, re.I):
-        return m.group(1)
-    t = Text(re.split(r"[-_\s/]+", clean)[0] or clean, no_wrap=True)
-    if t.cell_len > 6:
-        t.truncate(6, overflow="ellipsis")
-    return t.plain
+    return clean
 
 
 def abbreviate_metric_name(metric: str, language: UiLanguage) -> str:
@@ -963,6 +1280,9 @@ def pad_cells(text: str, width: int, *, right: bool = False) -> str:
     return f"{fill}{text}" if right else f"{text}{fill}"
 
 
+_MIN_BASELINE_LABEL_WIDTH = 12
+
+
 def layout_card_rows(
     rows: Sequence[CardMetricRow | Text], *, inner_width: int = _INNER_WIDTH
 ) -> tuple[Text, ...]:
@@ -978,6 +1298,7 @@ def layout_card_rows(
         max(cell_len(r.baseline_delta) for r in mrows),
     )
     bsuf = f" #{BASELINE_ID}"
+    min_baseline_lw = min(lw, _MIN_BASELINE_LABEL_WIDTH)
 
     gap, vals, ancs, fw, bcw = 0, [""], [""], 0, 0
     for gap, sf, wu, wa, wb in _FIT_STEPS:
@@ -992,7 +1313,8 @@ def layout_card_rows(
             + (1 + aw if aw else 0)
             + (gap + bcw if bcw else 0)
         )
-        if lw + fw <= inner_width:
+        req_lw = min_baseline_lw if (wb and bcw and gap == 1) else lw
+        if req_lw + fw <= inner_width:
             break
     vw, aw, lbud = (
         max(cell_len(v) for v in vals),

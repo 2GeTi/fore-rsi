@@ -23,7 +23,7 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 | 任务层 | `task-default` | 单层直接运行的多分支探索、实验评测与独立审查晋级 | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | 任务层 | `task-inference` | 单层直接运行的显卡瓶颈分析与大模型推理服务优化 | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | 基础设施层 | `forersi-maintain` | 在独立 Git 工作树中演进 ForeRSI 运行时、终端与文档 | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
-| 通用子工作流 | `sidecar-checker` | 在全新会话中审查基线、历史导入、候选晋级与知识修订差异 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
+| 通用子工作流 | `sidecar-checker` | 在全新会话中审查基线、历史导入与候选晋级 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | 通用子工作流 | `sidecar-watchdog` | 执行轻量增量熔断巡检与周期战略反思，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 | 通用子工作流 | `sidecar-knowledge-distill` | 从 `--reference` 历史会话提炼可迁移机制与边界，合入持久知识包 | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
@@ -196,8 +196,8 @@ super().__init__(
 `BaseWorkflow` 提供三个清理周期不同的目录：
 
 - `self.session_directory`：面向用户的报告和最终产物，位于 `<output-dir>/<session>/`。
-- `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`。
-- `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话与隔离工作目录，保留 `self.shared_cache`。
+- `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`（同级会话隔离的 `self.research_directory` 位于 `<session>/runtime/research/{literature,repos}`，存放本场下载的外部论文原文与克隆代码仓，随会话删除自动清理）。
+- `self.shared_cache`：跨会话复用的重型宿主机基建缓存（`SharedCache.envs_dir` 虚拟环境、模型权重、数据集、`SharedCache.workflow_dir(name)` 编译/JIT 缓存，以及断网模式可选预置目录）。运行 `forersi delete` 只删除会话与隔离工作目录，保留 `self.shared_cache`。
 
 默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文，而 `self.working_directory` 保留宿主启动目录。只有工作流本身用于维护启动仓库并继承其规则时（如 `forersi-maintain`），才设置 `binds_launch_repository_cwd = True`。
 
@@ -220,7 +220,7 @@ super().__init__(
 
 如果任务符合多路并行探索、实验评测与审查晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，只需少量代码叠加领域提示词、知识包与提交校验：
 
-- 5 步非线性 `Explorer` 状态图：内置 `STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`，以 `WORK -> BLIND_CHECK` 作为唯一出口。各分支可从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）检出独立 CoW 工作区，退役导出 `workspace.patch` 后自动回收大体积目录。
+- 6 步非线性 `Explorer` 状态图：覆盖 `STUDY`、`REFLECT`、`SELECT_DIRECTION`、`WORK`、`AWAIT_EXPERIMENT` 与 `BLIND_CHECK`，支持从 `STUDY`、`SELECT_DIRECTION` 或 `WORK` 进入 `BLIND_CHECK` 结算。各分支可从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）准备独立工作区，退役导出 `workspace.patch` 后自动回收大体积目录。
 - 双源一手调研与错卡即时修订：结合 `SharedCache` 外部源码论文与已挂载 `knowledge/` 的九小节正文卡片和 `<category>/<slug>/` 探针。全角色将卡片、技能、论文、第三方库与前序结论都视为可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒原地修订或删除。
 - 第一性建模与干净重构并重：平等支持直面问题结构与错例的原创建模、从干净父节点或 `#0` 做大减法重建、跨分支合流互补收益与无锁 `STUDY` 调研。`WORK` 中低成本验证关键假设、通过 `submit_experiment` 提交待测问题、通读原始日志与 `artifacts/`，最终经独立 `Checker` 写下官方结论。
 - 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将全树因果总览表投影到 `explorations/exploration_map.md`。
@@ -229,7 +229,7 @@ super().__init__(
 from pathlib import Path
 from typing import ClassVar
 from forersi import TaskDefaultWorkflow, WorkflowValidationError
-from forersi.workflow_runtimes import ExperimentReport, ExplorationItem
+from forersi.workflow_runtimes import ExplorationItem
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -255,14 +255,22 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             "kernel_cache_dir": str(self.shared_cache.root),
         }
 
-    def validate_experiment_report(
+    def validate_exploration_submission(
         self,
         item: ExplorationItem,
-        report: ExperimentReport,
+        *,
+        record_markdown: str | None = None,
+        experiment_spec: str | None,
+        evaluation_mode: str | None,
     ) -> None:
-        super().validate_experiment_report(item, report)
-        if any(m.status == "valid" for m in report.measurements) and not report.summary:
-            raise WorkflowValidationError("请补充简明的实验结果摘要。")
+        super().validate_exploration_submission(
+            item,
+            record_markdown=record_markdown,
+            experiment_spec=experiment_spec,
+            evaluation_mode=evaluation_mode,
+        )
+        if evaluation_mode == "full" and not (experiment_spec or "").strip():
+            raise WorkflowValidationError("请在 `experiment_spec` 中写明具体的算子评测工况。")
 ```
 
 放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/work.j2" %}`（或 `study.j2` / `select_direction.j2`）覆盖指定模板块。
@@ -271,7 +279,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ### 评测编排与垫脚石晋级
 
-每个有资格启动的 `Explorer` 槽位在周期伊始即自动分配真实 `#N`（`status="selecting"`）与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）。探索者可直接从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在提交方向前按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件；调用 `submit_exploration_item` 提交进入 `WORK` 后即锁定父节点），也可在 `SELECT_DIRECTION` 或 `STUDY` 直接调用 `submit_experiment` 跑剖析/边界预实验（完成后回到原步并保持 `selecting`）或通过 `submit_for_check` 交由独立 `Checker` 结算为 `reference` 或 `retire`。
+每个有资格启动的 `Explorer` 槽位在周期伊始即自动分配真实 `#N`（`status="selecting"`）与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）。探索者可直接从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在结项前随时按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件），也可在 `SELECT_DIRECTION` 或 `STUDY` 直接调用 `submit_experiment` 跑剖析/边界预实验（完成后回到原步并保持 `selecting`）或通过 `submit_for_check` 交由独立 `Checker` 结算为 `reference` 或 `retire`。
 
 评测编排、并发批跑与后台盯防归口给 `Experimenter`。每个席位在各自的 `runtime/eval/workers/<seat>/` 目录维护脚本与日志（写隔离、同伴可读且可直发消息），通过 `list_experiment_queue()` 查看全队列，按实况单跑、并发批跑或先快筛后全量，长跑期间用 `schedule_checkin` 定时自查，空闲时零 Token 休眠。
 
@@ -279,7 +287,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 暂停会话（含 `--pause-after-cost`）不中断在跑后台实验与热服务，仅在显式停止或删除会话时执行各席位可选的 `cleanup.sh`。采纳全局 `mature` 工况须具备对齐正式数据并通过跨家族独立审查。
 
-垫脚石成果、已验可复用算子与工具、旧父节点上的正交子模块突破、正确性或评测保真度修复、高上限新范式的干净首版地基以及高价值剖析或证伪结论均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点。`starting_anchors` 与 `explorations/exploration_map.md` 会单列未合流参考节点、正交成熟分支与可复现退役节点，直到被新主干吸纳。
+垫脚石成果、已验可复用算子及剖析与诊断工具、旧父节点上的正交子模块突破、正确性或评测保真度修复以及高上限新范式的干净首版地基均以 `reference` 参考节点入树，完整保留工作区与 `git_lineage`（默认不折叠），不覆盖正式 `mature` 前沿节点；不含可复用代码或工具的纯负结果证伪实验直接结算为 `retire`，并在 `reason` 中清晰记录证伪结论。`starting_anchors` 与 `explorations/exploration_map.md` 会单列未合流参考节点与正交成熟分支，直到被新主干吸纳。
 
 基类提交钩子默认核验父节点锚点、硬件释放状态、有效测量对应的非空 `artifacts/` 目录及工作区一致性。子类覆盖时先调 `super()`，对不合规参数抛 `WorkflowValidationError` 即可当轮修正重试；未捕获异常会在 1 ms 内把热切换工作流回滚到上一版快照。
 

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Adding a $b$-bit integer register coherently into a reusable catalytic phase-gradient state $|\mathrm{grad}_b\rangle = 2^{-b/2}\sum_{k=0}^{2^b-1} e^{-2\pi i k / 2^b}|k\rangle$ executes arbitrary diagonal, Givens, and discrete Fourier phase rotations in $b - 1$ Toffolis with zero per-call continuous $R_z(\theta)$ decomposition. When a circuit lacks a persistent gradient register, combining dyadic variable-spaced piecewise minimax (Remez) polynomials, Hamming-weight rotation coalescing, parked-exponent normalization, and global minimax error-margin linear programming minimizes both arithmetic width and single-qubit Clifford+$T$ synthesis cost.
 
-## Motivation
+## Background and Motivation
 
 Fault-tolerant simulation of chemistry Hamiltonians, Quantum Fourier Transforms (`QFT`), and fixed-point diagonal phase oracles $|x\rangle \mapsto \exp(2\pi i f(x))|x\rangle$ repeatedly hit an expensive continuous-rotation wall [1, 3, 5, 6]:
 

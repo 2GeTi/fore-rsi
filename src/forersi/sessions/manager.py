@@ -6,12 +6,11 @@
 from __future__ import annotations
 
 import asyncio
-import errno
 import hashlib
 import json
-import os
 import sqlite3
 import subprocess
+import threading
 from collections.abc import Generator
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
@@ -25,12 +24,18 @@ from forersi.sessions.location import (
     is_relocated_session_directory,
     is_valid_terminal_session_name,
 )
-from forersi.utils.paths import resolve_project_path
+from forersi.utils.paths import (
+    open_lock_file_handle,
+    resolve_project_path,
+    try_lock_file_nonblocking,
+    unlock_file,
+)
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "SessionLockedError",
     "bind_session_storage",
     "delete_session",
     "find_terminal_session",
@@ -47,13 +52,20 @@ __all__ = [
     "unbind_session_storage",
 ]
 
+
+class SessionLockedError(RuntimeError):
+    """Raised when `session_startup` cannot acquire the non-blocking lock for a session."""
+
+
 EXPECTED_SESSIONS_COLUMNS = frozenset({"session_name", "output_dir"})
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 INITIALIZED_SESSION_INDEXES: set[Path] = set()
+_SESSION_INDEX_INIT_LOCK = threading.Lock()
 
 
-async def list_sessions(output_dir: Path) -> None:
-    """Print a combined table of workflow records and local terminal server sessions to stdout."""
+def _collect_local_sessions(
+    output_dir: Path,
+) -> tuple[dict[str, Path], dict[str, dict[str, object]]]:
     bindings = read_session_bindings()
     canonical_bindings = {k: resolve_project_path(v).resolve() for k, v in bindings.items()}
     canonical_default = resolve_project_path(output_dir).resolve()
@@ -66,6 +78,12 @@ async def list_sessions(output_dir: Path) -> None:
             name = str(session["session_name"])
             if canonical_bindings.get(name, canonical_default) == canonical_dir:
                 workflows[name] = session
+    return bindings, workflows
+
+
+async def list_sessions(output_dir: Path) -> None:
+    """Print a combined table of workflow records and local terminal server sessions to stdout."""
+    bindings, workflows = await asyncio.to_thread(_collect_local_sessions, output_dir)
     result = await run_terminal(["session", "list", "--json"], capture_output=True)
     terminals = {s["name"]: s for s in json.loads(result.stdout)["sessions"]}
 
@@ -94,8 +112,7 @@ async def list_sessions(output_dir: Path) -> None:
         print("  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)).rstrip())
 
 
-async def stop_session(name: str, output_dir: Path, *, honor_binding: bool = True) -> None:
-    """Stop `name`'s workflow host and terminal server while preserving all saved session data."""
+def _resolve_stop_target(name: str, output_dir: Path, *, honor_binding: bool) -> tuple[Path, bool]:
     bound_dir = read_session_bindings().get(name)
     if honor_binding:
         output_dir = resolve_session_storage(name, output_dir)
@@ -108,6 +125,14 @@ async def stop_session(name: str, output_dir: Path, *, honor_binding: bool = Tru
         or bound_dir is None
         or not bound_exists
         or resolve_project_path(bound_dir).resolve() == resolve_project_path(output_dir).resolve()
+    )
+    return output_dir, owns_terminal
+
+
+async def stop_session(name: str, output_dir: Path, *, honor_binding: bool = True) -> None:
+    """Stop `name`'s workflow host and terminal server while preserving all saved session data."""
+    output_dir, owns_terminal = await asyncio.to_thread(
+        _resolve_stop_target, name, output_dir, honor_binding=honor_binding
     )
     session = await find_terminal_session(name) if owns_terminal else None
     workflow_state = await stop_workflow_and_terminal(
@@ -123,9 +148,9 @@ async def stop_session(name: str, output_dir: Path, *, honor_binding: bool = Tru
 
 async def stop_inactive_session(name: str, output_dir: Path) -> bool:
     """Stop `name`'s standby host and terminal server when unattached and not actively `RUNNING`."""
-    output_dir = resolve_session_storage(name, output_dir)
+    output_dir = await asyncio.to_thread(resolve_session_storage, name, output_dir)
     session_dir = WorkflowRunner.session_directory(output_dir, name)
-    if _read_workflow_state(session_dir) == WorkflowState.RUNNING.value:
+    if await asyncio.to_thread(_read_workflow_state, session_dir) == WorkflowState.RUNNING.value:
         return False
 
     deadline = monotonic() + 0.3
@@ -136,7 +161,7 @@ async def stop_inactive_session(name: str, output_dir: Path) -> bool:
     if attached is not None and attached > 0:
         return False
 
-    if _read_workflow_state(session_dir) == WorkflowState.RUNNING.value:
+    if await asyncio.to_thread(_read_workflow_state, session_dir) == WorkflowState.RUNNING.value:
         return False
 
     terminal_session = await find_terminal_session(name)
@@ -145,12 +170,13 @@ async def stop_inactive_session(name: str, output_dir: Path) -> bool:
         spawn_detached_quota_resume_watcher,
     )
 
-    spawn_detached_quota_resume_watcher(name, session_dir)
+    await asyncio.to_thread(spawn_detached_quota_resume_watcher, name, session_dir)
     return True
 
 
-async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = True) -> None:
-    """Stop `name` and remove its terminal session, session output directory, and storage binding."""
+def _resolve_delete_target(
+    name: str, output_dir: Path, *, honor_binding: bool
+) -> tuple[Path, Path, Path | None, bool, bool, bool]:
     bound_dir = read_session_bindings().get(name)
     if honor_binding and bound_dir is not None:
         output_dir = bound_dir
@@ -165,23 +191,35 @@ async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = T
     owns_terminal = not is_relocated_session_directory(session_dir) and (
         honor_binding or not bound_exists or matches_binding
     )
+    has_session_record = WorkflowRunner.session_record_path(output_dir, name).exists()
+    return output_dir, session_dir, bound_dir, matches_binding, owns_terminal, has_session_record
+
+
+async def delete_session(name: str, output_dir: Path, *, honor_binding: bool = True) -> None:
+    """Stop `name` and remove its terminal session, session output directory, and storage binding."""
+    (
+        output_dir,
+        session_dir,
+        bound_dir,
+        matches_binding,
+        owns_terminal,
+        has_session_record,
+    ) = await asyncio.to_thread(
+        _resolve_delete_target, name, output_dir, honor_binding=honor_binding
+    )
     session = await find_terminal_session(name) if owns_terminal else None
-    workflow_state = await stop_workflow_and_terminal(name, output_dir, session, best_effort=True)
-    if (
-        session is None
-        and workflow_state is None
-        and not (honor_binding and bound_dir is not None)
-        and not matches_binding
-        and not session_dir.exists()
-    ):
+    has_binding = (honor_binding and bound_dir is not None) or matches_binding
+    if not (has_session_record or has_binding or session is not None):
         raise ValueError(f"Session {name!r} was not found.")
+    await stop_workflow_and_terminal(name, output_dir, session, best_effort=True)
     if session is not None:
         await run_terminal(["session", "delete", "--", name], capture_output=True)
 
-    cleanup_session_agent_working_directories(session_dir)
-    await WorkflowRunner.delete_workflow_session(name, output_dir)
+    if has_session_record or has_binding:
+        await asyncio.to_thread(cleanup_session_agent_working_directories, session_dir)
+        await WorkflowRunner.delete_workflow_session(name, output_dir)
     if bound_dir is not None and (honor_binding or matches_binding):
-        unbind_session_storage(name, bound_dir)
+        await asyncio.to_thread(unbind_session_storage, name, bound_dir)
     print(f"deleted session {name}")
 
 
@@ -196,23 +234,19 @@ def session_startup(name: str) -> Generator[None]:
     )
     lock_path = session_index_path().parent / "session-locks" / f"{lock_stem}.lock"
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with lock_path.open("ab") as lock:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-            else:
-                import fcntl
-
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            if error.errno not in (errno.EACCES, errno.EAGAIN):
-                raise
-            raise SystemExit(
-                f"forersi: Session {name!r} is already being opened or managed."
-            ) from None
+    handle = open_lock_file_handle(lock_path)
+    locked = False
+    try:
+        locked = try_lock_file_nonblocking(handle)
+        if not locked:
+            raise SessionLockedError(f"Session {name!r} is already being opened or managed.")
         yield
+    finally:
+        try:
+            if locked:
+                unlock_file(handle)
+        finally:
+            handle.close()
 
 
 def resolve_session_storage(session_name: str | None, output_dir: Path) -> Path:
@@ -260,6 +294,11 @@ def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
         ) as select_cursor:
             row = select_cursor.fetchone()
         existing_dir = Path(row[0])
+        if resolve_project_path(existing_dir).resolve() != resolved_output.resolve():
+            raise RuntimeError(
+                f"Session {name!r} was bound to {row[0]!r} by another startup. "
+                "Run the command again to use that location."
+            )
         if not existing_dir.is_absolute():
             with closing(
                 index.execute(
@@ -268,12 +307,6 @@ def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
                 )
             ):
                 pass
-            existing_dir = resolved_output
-        if resolve_project_path(existing_dir).resolve() != resolved_output.resolve():
-            raise RuntimeError(
-                f"Session {name!r} was bound to {row[0]!r} by another startup. "
-                "Run the command again to use that location."
-            )
         return was_inserted
 
 
@@ -317,33 +350,38 @@ def open_session_index(*, write: bool = False) -> Generator[sqlite3.Connection]:
     index_path = session_index_path()
     index_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_index = index_path.resolve()
-    needs_init = resolved_index not in INITIALIZED_SESSION_INDEXES or not resolved_index.is_file()
+    with _SESSION_INDEX_INIT_LOCK:
+        file_missing = not resolved_index.is_file()
+        needs_init = resolved_index not in INITIALIZED_SESSION_INDEXES or file_missing
     with closing(sqlite3.connect(resolved_index, timeout=30.0, isolation_level=None)) as index:
         for pragma_sql in (
-            "PRAGMA journal_mode=WAL",
-            "PRAGMA synchronous=NORMAL",
             f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}",
+            "PRAGMA synchronous=NORMAL",
             "PRAGMA foreign_keys=ON",
         ):
             with closing(index.execute(pragma_sql)):
                 pass
         if needs_init:
-            with immediate_sqlite_transaction(index):
-                with closing(
-                    index.execute(
-                        "CREATE TABLE IF NOT EXISTS sessions ("
-                        "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
-                    )
-                ):
-                    pass
-                with closing(index.execute("PRAGMA table_info(sessions)")) as cursor:
-                    columns = {row[1] for row in cursor.fetchall()}
-                if columns != EXPECTED_SESSIONS_COLUMNS:
-                    raise RuntimeError(
-                        f"Session index at {index_path} uses an incompatible schema; "
-                        f"remove {index_path} and retry."
-                    )
-            INITIALIZED_SESSION_INDEXES.add(resolved_index)
+            with _SESSION_INDEX_INIT_LOCK:
+                if resolved_index not in INITIALIZED_SESSION_INDEXES or file_missing:
+                    with closing(index.execute("PRAGMA journal_mode=WAL")):
+                        pass
+                    with immediate_sqlite_transaction(index):
+                        with closing(
+                            index.execute(
+                                "CREATE TABLE IF NOT EXISTS sessions ("
+                                "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
+                            )
+                        ):
+                            pass
+                        with closing(index.execute("PRAGMA table_info(sessions)")) as cursor:
+                            columns = {row[1] for row in cursor.fetchall()}
+                        if columns != EXPECTED_SESSIONS_COLUMNS:
+                            raise RuntimeError(
+                                f"Session index at {index_path} uses an incompatible schema; "
+                                f"remove {index_path} and retry."
+                            )
+                    INITIALIZED_SESSION_INDEXES.add(resolved_index)
         if write:
             with immediate_sqlite_transaction(index):
                 yield index

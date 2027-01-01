@@ -23,7 +23,6 @@ from forersi.utils.process import process_create_time
 from forersi.utils.terminal import ensure_terminal_pane, terminal_socket_path
 
 __all__ = [
-    "RESUMABLE_STATES",
     "enclosing_viewer_pane_alive",
     "ensure_work_progress_pane",
     "run_embedded_page",
@@ -36,14 +35,59 @@ _SHUTDOWN_SIGNAL_RECEIVED = False
 
 async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> str:
     """Create or reuse the session's `Work progress` pane and return its `workspace_id`."""
+    from forersi.config import read_ui_language, ui_language_path
+    from forersi.ui.tui.work_progress.panels.sidebar_controls import format_sidebar_workflow_status
+    from forersi.ui.tui.work_progress.session.pause_recovery import (
+        diagnose_session_pause,
+        resolve_sidebar_budget_attention,
+    )
     from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
+    from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     entry = [str(archive)] if archive is not None else ["-m", __name__]
     session_dir = get_workflow_session_directory(session_name).resolve()
     wf = WorkflowRunner.read_workflow_session(session_dir)
     state = str(wf.get("state")) if wf is not None else ""
+    wf_state = WorkflowState(state) if state in {s.value for s in WorkflowState} else None
+    stop_reason = str(wf.get("stop_reason")) if wf and wf.get("stop_reason") else None
+    raw_stopping = wf.get("stopping_mode") if wf else None
+    stopping_mode: str | None = (
+        raw_stopping
+        if wf_state == WorkflowState.RUNNING
+        and isinstance(raw_stopping, str)
+        and raw_stopping in ("pause", "finish")
+        else None
+    )
     stop = read_task_stop(session_dir)
+    diag = diagnose_session_pause(
+        session_dir,
+        state_value=state or None,
+        stop_reason=stop_reason,
+        task_stop=stop,
+        language=read_ui_language(ui_language_path()),
+    )
+    workflow_status = format_sidebar_workflow_status(
+        workflow_state=wf_state,
+        task_stop=stop,
+        stopping_mode=stopping_mode,
+        pause_diagnostic=diag,
+    )
+    budget_attention = resolve_sidebar_budget_attention(
+        root_diag=diag,
+        child_diag=None,
+        quota_notices=(),
+    )
+    can_resume = stopping_mode is None and (
+        state in RESUMABLE_STATES
+        or (state == "running" and stop is not None and stop.is_budget_limit)
+    )
+    can_pause = state == "running" and stop is None and stopping_mode is None
+    can_finish = (
+        stopping_mode is None
+        and (stop is None or stop.is_budget_limit)
+        and state in {"running", "stopped", "failed", "interrupted"}
+    )
     pane_env: dict[str, str | None] = {
         "HERDR_SESSION": session_name,
         **({"PYTHONPATH": str(archive)} if archive is not None else {}),
@@ -57,14 +101,11 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
             "forersi_view": "progress",
             "forersi_session_dir": str(session_dir),
             "forersi_root_session_dir": str(session_dir),
-            "forersi_can_resume": "1" if state in RESUMABLE_STATES else "0",
-            "forersi_can_pause": "1" if (state == "running" and stop is None) else "0",
-            "forersi_can_finish": "1"
-            if (
-                (stop is None or stop.is_budget_limit)
-                and state in {"running", "stopped", "failed", "interrupted"}
-            )
-            else "0",
+            "forersi_workflow_status": workflow_status,
+            "forersi_budget_attention": budget_attention,
+            "forersi_can_resume": "1" if can_resume else "0",
+            "forersi_can_pause": "1" if can_pause else "0",
+            "forersi_can_finish": "1" if can_finish else "0",
         },
         command=[sys.executable, "-P", *entry, session_name],
         environment=pane_env,

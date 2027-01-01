@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Classifying serving-engine edits by their hardware binding radius lets resident GPU workers update host-read scheduler policies in under 0.1 seconds and swap graphed Python or kernel callables in 1.5 to 5.6 seconds without reloading multi-hundred-gigabyte checkpoints. Synchronizing target and speculative device-graph recapture under copy-in Custom AllReduce, pointer-layout, and mutable-cache rollback guards prevents stale-graph replay, fixed IPC table overflow, and silent warm-state drift.
 
-## Motivation
+## Background and Motivation
 
 Iterative optimization of 70B to 1T parameter language model serving engines tests dozens of localized changes across continuous-batching admission rules, attention wrappers, Triton or C++ kernels, and speculative verification loops. None of these edits alter pretrained weights or communicator ranks, yet treating the server as an opaque OS process turns every 15-line patch into a 60 to 330 second restart spent rereading weights, re-establishing collectives, and warming JIT caches.
 

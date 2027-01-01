@@ -6,9 +6,13 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import secrets
 import shutil
 import sqlite3
-import tempfile
+import threading
+from collections.abc import Sequence
 from contextlib import closing, suppress
 from pathlib import Path
 
@@ -28,12 +32,14 @@ from forersi.sessions.location import (
     resolve_local_workflow_spec_dir,
 )
 from forersi.utils.paths import (
-    expand_user_path,
+    AGENT_ACCESSIBLE_DIR_MODE,
     remove_directory_tree,
     replace_path,
+    safe_expanduser,
     write_private_bytes,
     write_private_text,
 )
+from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.git_lineage import snapshot_portable_git_lineage
 from forersi.workflow_runtimes.exploration_pool.starter_tasks import builtin_task_data_files
 from forersi.workflow_runtimes.workspaces.provisioning import list_non_ignored_workspace_files
@@ -44,6 +50,12 @@ __all__ = [
     "snapshot_portable_harness_storage",
     "snapshot_portable_session_assets",
 ]
+
+_PORTABLE_WORKFLOW_META_NAME = ".portable-workflow.json"
+_PORTABLE_ACTIVE_WORKFLOW_META_NAME = ".portable-active-workflow.json"
+_STAGE_PID_RE = re.compile(r"-p(\d+)-")
+_ACTIVE_STAGING_LOCK = threading.Lock()
+_ACTIVE_STAGING_DIRS: set[Path] = set()
 
 # Untracked/non-Git cache directories skipped during portable snapshots.
 # Git-tracked files inside `build/`, `target/`, or `dist/` are ALWAYS preserved (#35).
@@ -80,7 +92,7 @@ def snapshot_portable_session_assets(
     snapshot_ok = True
 
     if task_path is not None:
-        source_task = expand_user_path(task_path)
+        source_task = safe_expanduser(task_path)
         portable_task = runtime_dir / "task" / PORTABLE_TASK_FILENAME
         if source_task.is_file():
             try:
@@ -100,17 +112,13 @@ def snapshot_portable_session_assets(
         spec_dir = resolve_local_workflow_spec_dir(workflow_spec)
         if spec_dir is not None and not is_inside(spec_dir, session_root):
             portable_workflow = runtime_dir / PORTABLE_WORKFLOW_DIR_NAME
-            if (
-                _copy_portable_directory_atomic(
-                    spec_dir,
-                    portable_workflow,
-                    session_root=session_root,
-                    replace_existing=True,
-                    mark_git_pointer=False,
-                )
-                is None
-            ):
-                snapshot_ok = False
+            _, workflow_ok = _sync_portable_workflow_directory(
+                spec_dir,
+                portable_workflow,
+                session_root=session_root,
+                meta_path=runtime_dir / _PORTABLE_WORKFLOW_META_NAME,
+            )
+            snapshot_ok &= workflow_ok
 
     _, overlay_ok = _snapshot_active_workflow_overlay_checked(session_root)
     snapshot_ok &= overlay_ok
@@ -123,7 +131,7 @@ def snapshot_portable_session_assets(
 
 
 def snapshot_active_workflow_overlay(session_directory: Path) -> Path | None:
-    """Snapshot an external `.workflow-switch` `active_workflow.json` directory into `runtime/portable_active_workflow`."""
+    """Snapshot an external `runtime/active_workflow.json` workflow directory into `runtime/portable_active_workflow`."""
     copied, _ = _snapshot_active_workflow_overlay_checked(session_directory.resolve())
     return copied
 
@@ -132,6 +140,7 @@ def _snapshot_active_workflow_overlay_checked(session_root: Path) -> tuple[Path 
     runtime_dir = session_root / WorkflowConfig.RUNTIME_DIR_NAME
     active_path = runtime_dir / "active_workflow.json"
     portable_active = runtime_dir / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
+    meta_path = runtime_dir / _PORTABLE_ACTIVE_WORKFLOW_META_NAME
     if not active_path.is_file():
         return None, True
     try:
@@ -148,15 +157,15 @@ def _snapshot_active_workflow_overlay_checked(session_root: Path) -> tuple[Path 
     if spec_dir is None or is_inside(spec_dir, session_root):
         if portable_active.exists():
             remove_directory_tree(portable_active, ignore_errors=True)
+        with suppress(OSError):
+            meta_path.unlink(missing_ok=True)
         return None, True
-    copied = _copy_portable_directory_atomic(
+    return _sync_portable_workflow_directory(
         spec_dir,
         portable_active,
         session_root=session_root,
-        replace_existing=True,
-        mark_git_pointer=False,
+        meta_path=meta_path,
     )
-    return copied, copied is not None
 
 
 def snapshot_external_baseline_workspace(
@@ -194,7 +203,7 @@ def _snapshot_external_baseline_workspace_checked(
         return None, False
     if not raw_baseline_path:
         return None, True
-    source_dir = expand_user_path(raw_baseline_path)
+    source_dir = safe_expanduser(raw_baseline_path)
     if not source_dir.is_dir() or is_inside(source_dir, session_root):
         return None, True
 
@@ -221,13 +230,18 @@ def _snapshot_external_baseline_workspace_checked(
     ):
         return None, True
 
-    signature = _compute_portable_source_signature(resolved_source, session_root=session_root)
+    signature, relative_files = _compute_portable_source_signature_and_files(
+        resolved_source, session_root=session_root
+    )
     if (
         portable_target.is_dir()
         and saved_meta.get("source") == str(resolved_source)
         and saved_meta.get("signature") == signature
     ):
-        if baseline_status == "mature" and saved_meta.get("settled_mature") is not True:
+        if baseline_status == "mature" and (
+            saved_meta.get("settled_mature") is not True
+            or saved_meta.get("record_mtime_ns") != record_mtime_ns
+        ):
             meta_ok = _write_portable_baseline_meta(
                 meta_path,
                 resolved_source=resolved_source,
@@ -244,6 +258,7 @@ def _snapshot_external_baseline_workspace_checked(
         session_root=session_root,
         replace_existing=True,
         mark_git_pointer=(resolved_source / ".git").exists(),
+        relative_files=relative_files,
     )
     if copied is None:
         return None, False
@@ -382,7 +397,7 @@ def _collect_portable_excluded_roots(resolved_source: Path, session_root: Path) 
                 and isinstance(raw.get("cache_dir"), str)
                 and raw["cache_dir"].strip()
             ):
-                candidates.append(expand_user_path(raw["cache_dir"]).resolve())
+                candidates.append(safe_expanduser(raw["cache_dir"]).resolve())
     sibling_cache = (output_root.parent / "cache").resolve()
     if any((sibling_cache / s).exists() for s in ("repos", "workflows", "build", "envs")):
         candidates.append(sibling_cache)
@@ -395,6 +410,88 @@ def _collect_portable_excluded_roots(resolved_source: Path, session_root: Path) 
     )
 
 
+def _read_portable_meta(meta_path: Path) -> dict[str, object]:
+    """Read a portable snapshot metadata JSON file, returning `{}` on miss or parse error."""
+    if not meta_path.is_file():
+        return {}
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def _sync_portable_workflow_directory(
+    source_directory: Path,
+    target_directory: Path,
+    *,
+    session_root: Path,
+    meta_path: Path,
+) -> tuple[Path | None, bool]:
+    """Copy `source_directory` into `target_directory` only when its source signature changed."""
+    resolved_source = safe_expanduser(source_directory).resolve()
+    saved_meta = _read_portable_meta(meta_path)
+    signature, relative_files = _compute_portable_source_signature_and_files(
+        resolved_source, session_root=session_root
+    )
+    if (
+        target_directory.is_dir()
+        and (target_directory / "workflow.py").is_file()
+        and saved_meta.get("source") == str(resolved_source)
+        and saved_meta.get("signature") == signature
+    ):
+        return target_directory, True
+
+    copied = _copy_portable_directory_atomic(
+        resolved_source,
+        target_directory,
+        session_root=session_root,
+        replace_existing=True,
+        mark_git_pointer=False,
+        relative_files=relative_files,
+    )
+    if copied is None:
+        return None, False
+    try:
+        meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(
+            meta_path,
+            json.dumps(
+                {"source": str(resolved_source), "signature": signature},
+                ensure_ascii=False,
+            )
+            + "\n",
+        )
+        return copied, True
+    except OSError as error:
+        logger.warning("Failed to write portable workflow metadata {}: {}", meta_path, error)
+        return copied, False
+
+
+def _prune_orphaned_staging_dirs(parent_dir: Path, *, target_name: str) -> None:
+    """Remove leftover `.stage-<target_name>-*` directories from prior crashed/SIGKILL runs."""
+    if not parent_dir.is_dir():
+        return
+    prefix = f".stage-{target_name}-"
+    current_pid = os.getpid()
+    with suppress(OSError):
+        entries = list(parent_dir.iterdir())
+    for entry in entries:
+        if not entry.name.startswith(prefix) or entry.is_symlink() or not entry.is_dir():
+            continue
+        with suppress(OSError):
+            resolved = entry.resolve()
+            with _ACTIVE_STAGING_LOCK:
+                if resolved in _ACTIVE_STAGING_DIRS:
+                    continue
+            pid_match = _STAGE_PID_RE.search(entry.name[len(prefix) - 1 :])
+            if pid_match is not None:
+                owner_pid = int(pid_match.group(1))
+                if owner_pid != current_pid and is_pid_alive(owner_pid):
+                    continue
+            remove_directory_tree(entry, ignore_errors=True)
+
+
 def _copy_portable_directory_atomic(
     source_directory: Path,
     target_directory: Path,
@@ -402,34 +499,40 @@ def _copy_portable_directory_atomic(
     session_root: Path,
     replace_existing: bool,
     mark_git_pointer: bool,
+    relative_files: Sequence[str] | None = None,
 ) -> Path | None:
     """Atomically snapshot `source_directory` into `target_directory`, honoring Git tracking."""
-    resolved_source = expand_user_path(source_directory).resolve()
-    excluded_roots = _collect_portable_excluded_roots(resolved_source, session_root)
-    relative_files = list_non_ignored_workspace_files(
-        resolved_source,
-        skipped_dirs=_UNTRACKED_SNAPSHOT_IGNORE,
-        excluded_roots=excluded_roots,
-        use_git_ls_files=True,
-    )
+    resolved_source = safe_expanduser(source_directory).resolve()
+    if relative_files is None:
+        excluded_roots = _collect_portable_excluded_roots(resolved_source, session_root)
+        relative_files = list_non_ignored_workspace_files(
+            resolved_source,
+            skipped_dirs=_UNTRACKED_SNAPSHOT_IGNORE,
+            excluded_roots=excluded_roots,
+            use_git_ls_files=True,
+        )
 
     staging_parent: Path | None = None
+    resolved_staging: Path | None = None
     try:
-        target_directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        staging_parent = Path(
-            tempfile.mkdtemp(
-                prefix=f".stage-{target_directory.name}-",
-                dir=str(target_directory.parent),
-            )
+        target_directory.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+        _prune_orphaned_staging_dirs(target_directory.parent, target_name=target_directory.name)
+        staging_parent = (
+            target_directory.parent
+            / f".stage-{target_directory.name}-p{os.getpid()}-{secrets.token_hex(6)}"
         )
+        staging_parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, exist_ok=False)
+        resolved_staging = staging_parent.resolve()
+        with _ACTIVE_STAGING_LOCK:
+            _ACTIVE_STAGING_DIRS.add(resolved_staging)
         staged = staging_parent / target_directory.name
-        staged.mkdir(mode=0o700, parents=True, exist_ok=True)
+        staged.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         for rel_posix in relative_files:
             src_file = resolved_source / rel_posix
             if src_file.is_symlink() or not src_file.is_file():
                 continue
             dst_file = staged / rel_posix
-            dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst_file.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
             shutil.copy2(src_file, dst_file)
         if mark_git_pointer:
             write_private_text(staged / ".git", "gitdir: ./portable-external-baseline\n")
@@ -453,24 +556,24 @@ def _copy_portable_directory_atomic(
     finally:
         if staging_parent is not None:
             remove_directory_tree(staging_parent, ignore_errors=True)
+        if resolved_staging is not None:
+            with _ACTIVE_STAGING_LOCK:
+                _ACTIVE_STAGING_DIRS.discard(resolved_staging)
 
 
 def _baseline_record_mtime(session_root: Path) -> int:
-    """Return `mtime_ns` of `<session>/explorations/0-*/record.md` (or `0` when absent)."""
-    explorations_dir = session_root / "explorations"
-    if not explorations_dir.is_dir():
-        return 0
+    """Return `mtime_ns` of `<session>/explorations/0/record.md` (or `0` when absent)."""
+    record_md = session_root / "explorations" / "0" / "record.md"
     with suppress(OSError):
-        for entry in explorations_dir.iterdir():
-            if entry.is_dir() and (entry.name == "0" or entry.name.startswith("0-")):
-                record_md = entry / "record.md"
-                if record_md.is_file():
-                    return int(record_md.stat().st_mtime_ns)
+        if record_md.is_file():
+            return int(record_md.stat().st_mtime_ns)
     return 0
 
 
-def _compute_portable_source_signature(resolved_source: Path, *, session_root: Path) -> list[int]:
-    """Compute `[file_count, total_bytes, xor_digest]` across portable `#0` files."""
+def _compute_portable_source_signature_and_files(
+    resolved_source: Path, *, session_root: Path
+) -> tuple[list[int], list[str]]:
+    """Return `([file_count, total_bytes, xor_digest], relative_files)` across portable files."""
     excluded_roots = _collect_portable_excluded_roots(resolved_source, session_root)
     relative_files = list_non_ignored_workspace_files(
         resolved_source,
@@ -491,4 +594,4 @@ def _compute_portable_source_signature(resolved_source: Path, *, session_root: P
             digest ^= (
                 (int(st.st_mtime_ns) * 1_000_003) ^ (int(st.st_size) * 97_531) ^ path_hash
             ) & ((1 << 63) - 1)
-    return [file_count, total_bytes, digest]
+    return [file_count, total_bytes, digest], relative_files

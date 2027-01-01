@@ -9,12 +9,15 @@ bundle caches, and never falls back to in-process rendering if the worker subpro
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
 import os
+import queue
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, replace
@@ -23,7 +26,11 @@ from typing import Literal
 
 from loguru import logger
 
-from forersi.utils.paths import write_private_bytes, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    write_private_bytes,
+    write_private_text,
+)
 
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .chart_layout import (
@@ -71,14 +78,12 @@ def render_progress_charts(
     y_mode: ChartYMode = "raw",
     only_kind: Literal["milestones", "search"] | None = None,
     write_svg: bool = True,
-    animate: bool = True,
     dpi: int = 240,
     wide_layout: bool = False,
     viewport_aspect: float | None = None,
     cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.{png,svg}` and `<stem>-search.{png,svg}` via off-process worker."""
-    _ = animate
     eff_meta = meta or infer_fallback_meta(title, observations)
     has_time = has_meaningful_time_axis(observations, baseline, eff_meta)
     m_axis: ResolvedXAxis = "step" if x_axis == "auto" else x_axis
@@ -245,49 +250,189 @@ def prepare_chart_pair_jobs(
     return jobs, digests
 
 
+class _PersistentChartWorker:
+    """Single reusable off-process `_chart_worker --serve` daemon (1x matplotlib/font init per host)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._responses: queue.Queue[bytes | None] | None = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._terminate_locked()
+
+    def _terminate_locked(self) -> None:
+        proc, self._proc, self._responses = self._proc, None, None
+        if proc is None:
+            return
+        with suppress(OSError):
+            if proc.stdin is not None:
+                proc.stdin.close()
+        if proc.poll() is None:
+            with suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    proc.kill()
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
+        with suppress(OSError):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        with suppress(OSError):
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    def _ensure_started_locked(self) -> tuple[subprocess.Popen[bytes], queue.Queue[bytes | None]]:
+        if self._proc is not None and self._proc.poll() is None and self._responses is not None:
+            return self._proc, self._responses
+        self._terminate_locked()
+        env = dict(os.environ)
+        src_root = str(Path(__file__).resolve().parents[2])
+        existing_pp = env.get("PYTHONPATH", "")
+        if src_root not in existing_pp.split(os.pathsep):
+            env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+        proc = subprocess.Popen(
+            [sys.executable, "-P", "-m", "forersi.reporting._chart_worker", "--serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        resp_queue: queue.Queue[bytes | None] = queue.Queue()
+
+        def _pump_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    resp_queue.put(line)
+            except OSError:
+                pass
+            finally:
+                resp_queue.put(None)
+
+        threading.Thread(
+            target=_pump_stdout,
+            name="forersi-chart-worker-reader",
+            daemon=True,
+        ).start()
+        self._proc = proc
+        self._responses = resp_queue
+        self._cold_start = True
+        return proc, resp_queue
+
+    def render_job_status(
+        self, job: Mapping[str, object], *, timeout_seconds: float
+    ) -> Literal["ok", "job_error", "worker_crash"]:
+        line = (json.dumps({"jobs": [job]}, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._lock:
+            try:
+                proc, resp_queue = self._ensure_started_locked()
+                effective_timeout = (
+                    max(timeout_seconds, 60.0)
+                    if getattr(self, "_cold_start", False)
+                    else timeout_seconds
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except OSError as error:
+                logger.warning("Failed writing to persistent chart worker: {}", error)
+                self._terminate_locked()
+                return "worker_crash"
+            try:
+                reply = resp_queue.get(timeout=effective_timeout)
+            except queue.Empty:
+                logger.warning(
+                    "Off-process chart worker timed out after {:.0f}s on job {!r}; restarting worker.",
+                    effective_timeout,
+                    job.get("output_png"),
+                )
+                self._terminate_locked()
+                return "worker_crash"
+            self._cold_start = False
+            if reply is None:
+                logger.warning(
+                    "Persistent chart worker exited unexpectedly; restarting on next job."
+                )
+                self._terminate_locked()
+                return "worker_crash"
+            try:
+                parsed = json.loads(reply.decode("utf-8", errors="replace"))
+            except ValueError:
+                self._terminate_locked()
+                return "worker_crash"
+            if not isinstance(parsed, dict) or not parsed.get("ok"):
+                logger.warning(
+                    "Off-process chart worker failed on {!r}: {}",
+                    job.get("output_png"),
+                    parsed.get("error") if isinstance(parsed, dict) else reply[:200],
+                )
+                return "job_error"
+            return "ok"
+
+    def render_job(self, job: Mapping[str, object], *, timeout_seconds: float) -> bool:
+        return self.render_job_status(job, timeout_seconds=timeout_seconds) == "ok"
+
+
+_PERSISTENT_CHART_WORKER = _PersistentChartWorker()
+atexit.register(_PERSISTENT_CHART_WORKER.close)
+
+_MAX_CONSECUTIVE_WORKER_CRASHES = 2
+
+
+def _render_chart_jobs_with_results(
+    jobs: Sequence[Mapping[str, object]],
+    *,
+    timeout_seconds: float = CHART_WORKER_TIMEOUT_SECONDS,
+) -> tuple[bool, set[str]]:
+    """Run jobs on the persistent worker, recording succeeded paths and bailing after 2 consecutive crashes."""
+    if not jobs:
+        return True, set()
+    all_ok = True
+    succeeded: set[str] = set()
+    consecutive_crashes = 0
+    for idx, job in enumerate(jobs):
+        status = _PERSISTENT_CHART_WORKER.render_job_status(job, timeout_seconds=timeout_seconds)
+        if status == "ok":
+            consecutive_crashes = 0
+            if out_png := job.get("output_png"):
+                succeeded.add(str(out_png))
+        else:
+            all_ok = False
+            if status == "worker_crash":
+                consecutive_crashes += 1
+                if consecutive_crashes >= _MAX_CONSECUTIVE_WORKER_CRASHES:
+                    remaining = len(jobs) - idx - 1
+                    if remaining > 0:
+                        logger.warning(
+                            "Bailing out of remaining {} chart job(s) after {} consecutive worker crashes.",
+                            remaining,
+                            consecutive_crashes,
+                        )
+                    break
+            else:
+                consecutive_crashes = 0
+    return all_ok, succeeded
+
+
 def render_chart_jobs_in_subprocess(
     jobs: Sequence[Mapping[str, object]],
     *,
     timeout_seconds: float = CHART_WORKER_TIMEOUT_SECONDS,
 ) -> bool:
-    """Execute one or more chart jobs in a fresh `_chart_worker` subprocess (never in-process fallback).
+    """Execute chart jobs sequentially on a persistent off-process `_chart_worker --serve` daemon.
 
     Timeout or worker crash terminates/reaps the child and returns `False` cleanly without ever
-    importing `matplotlib` into the main host/TUI process (#59/#69).
+    importing `matplotlib` into the main host/TUI process (#59/#69). Bails out after 2 consecutive
+    worker crashes to avoid multi-minute respawn storms.
     """
-    if not jobs:
-        return True
-    payload = json.dumps({"jobs": list(jobs)}, separators=(",", ":")).encode("utf-8")
-    env = dict(os.environ)
-    src_root = str(Path(__file__).resolve().parents[2])
-    existing_pp = env.get("PYTHONPATH", "")
-    if src_root not in existing_pp.split(os.pathsep):
-        env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-P", "-m", "forersi.reporting._chart_worker"],
-            input=payload,
-            capture_output=True,
-            timeout=timeout_seconds,
-            check=False,
-            env=env,
-            creationflags=_SUBPROCESS_FLAGS,
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning(
-            "Off-process chart worker timed out after {:.0f}s for {} job(s); skipping without main-process fallback.",
-            timeout_seconds,
-            len(jobs),
-        )
-        return False
-    except OSError as error:
-        logger.warning("Failed spawning off-process chart worker: {}", error)
-        return False
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
-        logger.warning("Off-process chart worker exited with status {}: {}", proc.returncode, err)
-        return False
-    return True
+    all_ok, _ = _render_chart_jobs_with_results(jobs, timeout_seconds=timeout_seconds)
+    return all_ok
 
 
 def record_disk_chart_digests(
@@ -328,7 +473,7 @@ def _render_pair_via_worker(
     viewport_aspect: float | None,
     cache_directory: Path | None,
 ) -> tuple[str, str]:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     jobs, digests = prepare_chart_pair_jobs(
         directory,
         milestones_name=milestones_name,
@@ -349,9 +494,19 @@ def _render_pair_via_worker(
         viewport_aspect=viewport_aspect,
         cache_directory=cache_directory,
     )
-    ok = render_chart_jobs_in_subprocess(jobs) if jobs else True
-    if ok and digests:
-        record_disk_chart_digests(directory, cache_directory or directory, digests)
+    pending_names = {Path(str(job["output_png"])).name for job in jobs}
+    if jobs:
+        _, succeeded_paths = _render_chart_jobs_with_results(jobs)
+        succeeded_names = {Path(path).name for path in succeeded_paths}
+    else:
+        succeeded_names = set()
+    ready_digests = {
+        name: dig
+        for name, dig in digests.items()
+        if (name not in pending_names or name in succeeded_names) and (directory / name).is_file()
+    }
+    if ready_digests:
+        record_disk_chart_digests(directory, cache_directory or directory, ready_digests)
     return milestones_name, search_name
 
 
@@ -403,6 +558,39 @@ def _quantize_active_seconds(
     return max(max_t, 7200.0, math.floor(active_seconds / 600.0) * 600.0)
 
 
+def _axis_resource_signature(axis: ResolvedXAxis, meta: ChartSessionMeta) -> object:
+    """Return axis-specific spend, call, token, compute, or activity signature for cache keys."""
+    if axis == "time":
+        return meta.activity_timeline.cache_digest if meta.activity_timeline else ""
+    if axis == "cost":
+        return (
+            round(meta.total_cost_usd, 4),
+            tuple(
+                (e.exploration_id, e.stage, e.placed, round(e.cost_usd, 4))
+                for e in meta.resource_ledger
+            ),
+        )
+    if axis == "calls":
+        return (
+            meta.total_turns,
+            tuple((e.exploration_id, e.stage, e.placed, e.turns) for e in meta.resource_ledger),
+        )
+    if axis == "tokens":
+        return (
+            meta.total_tokens,
+            tuple((e.exploration_id, e.stage, e.placed, e.tokens) for e in meta.resource_ledger),
+        )
+    if axis == "compute":
+        return (
+            meta.experiment_unit_seconds,
+            tuple(
+                (e.exploration_id, e.stage, e.placed, e.compute_unit_seconds)
+                for e in meta.resource_ledger
+            ),
+        )
+    return ""
+
+
 def _pair_digests(
     *,
     milestones_axis: ResolvedXAxis,
@@ -427,13 +615,26 @@ def _pair_digests(
         if (q_sec is not None and meta.active_seconds != q_sec)
         else meta
     )
+    obs_ids = {o.exploration_id for o in observations}
+    series_disqualified_ids = tuple(
+        sorted(
+            {
+                e.exploration_id
+                for e in meta.resource_ledger
+                if e.is_disqualified and e.exploration_id in obs_ids
+            }
+            | {o.exploration_id for o in observations if getattr(o, "is_disqualified", False)}
+        )
+    )
     obs_sig = tuple(
         (
             o.exploration_id,
             o.index,
+            tuple(o.parent_ids),
             o.measurement.value,
             o.measurement.status,
             o.adopted,
+            bool(getattr(o, "is_disqualified", False)),
             round(o.measured_at_seconds, 2) if o.measured_at_seconds is not None else None,
             o.evaluation_step,
             o.stage,
@@ -441,7 +642,7 @@ def _pair_digests(
         for o in observations
     )
     base_sig = (
-        "v30",
+        "v33",
         title,
         direction,
         y_mode,
@@ -454,23 +655,23 @@ def _pair_digests(
         meta.dark_theme,
         meta.baseline_name,
         meta.reference_lines,
+        series_disqualified_ids,
         write_svg,
         dpi,
         wide_layout,
         round(viewport_aspect, 2) if viewport_aspect else None,
         obs_sig,
     )
-    tl_dig = meta.activity_timeline.cache_digest if meta.activity_timeline else ""
+    m_axis_sig = _axis_resource_signature(milestones_axis, meta)
+    s_axis_sig = _axis_resource_signature(search_axis, meta)
+    m_q_sec = None if milestones_axis == "step" else q_sec
+    s_q_sec = None if search_axis == "step" else q_sec
     m_dig = hashlib.blake2b(
-        repr(
-            ("m", milestones_axis, q_sec, tl_dig if milestones_axis == "time" else "", base_sig)
-        ).encode("utf-8"),
+        repr(("m", milestones_axis, m_q_sec, m_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     s_dig = hashlib.blake2b(
-        repr(("s", search_axis, q_sec, tl_dig if search_axis == "time" else "", base_sig)).encode(
-            "utf-8"
-        ),
+        repr(("s", search_axis, s_q_sec, s_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     return render_meta, m_dig, s_dig
@@ -570,6 +771,9 @@ def _build_worker_job(
         x_by_row, base_x, end_x, x_label, unit_suffix = resolve_search_coordinates(
             observations, baseline, meta, x_axis=x_axis
         )
+        disqualified_ids = frozenset(
+            e.exploration_id for e in meta.resource_ledger if e.is_disqualified
+        )
         jumps, step_xs, step_ys = compute_search_frontier(
             valid_rows,
             baseline,
@@ -578,13 +782,21 @@ def _build_worker_job(
             x_by_row=x_by_row,
             baseline_x=base_x,
             end_x=end_x,
+            disqualified_ids=disqualified_ids,
         )
         jump_ids = {j.exploration_id for j in jumps if not j.is_baseline}
         trials = [
-            [x_by_row[id(r)], scale.transform(r.measurement.value)]
+            [
+                x_by_row[id(r)],
+                ty,
+                bool(getattr(r, "is_disqualified", False)) or r.exploration_id in disqualified_ids,
+            ]
             for r in (*valid_rows, *ref_rows)
-            if (r.exploration_id != BASELINE_ID and r.exploration_id not in jump_ids)
-            or r.measurement.status == "reference"
+            if (
+                (r.exploration_id != BASELINE_ID and r.exploration_id not in jump_ids)
+                or r.measurement.status == "reference"
+            )
+            and (ty := scale.transform(r.measurement.value)) is not None
         ]
         common.update(
             {
@@ -594,7 +806,7 @@ def _build_worker_job(
                 "end_x": end_x,
                 "step_xs": step_xs,
                 "step_ys": step_ys,
-                "trials": [[tx, ty] for tx, ty in trials if ty is not None],
+                "trials": trials,
                 "jumps": [
                     {
                         "x": j.x,

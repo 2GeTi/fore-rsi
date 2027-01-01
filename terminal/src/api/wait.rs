@@ -35,16 +35,15 @@ pub(super) fn wait_for_output(
         crate::api::types::OutputMatch::Regex { value } => match Regex::new(value) {
             Ok(regex) => Some(regex),
             Err(err) => {
-                return Ok(Some(
-                    serde_json::to_string(&ErrorResponse {
-                        id: request_id,
-                        error: ErrorBody {
-                            code: "invalid_regex".into(),
-                            message: err.to_string(),
-                        },
-                    })
-                    .unwrap(),
-                ));
+                return serde_json::to_string(&ErrorResponse {
+                    id: request_id,
+                    error: ErrorBody {
+                        code: "invalid_regex".into(),
+                        message: err.to_string(),
+                    },
+                })
+                .map(Some)
+                .map_err(std::io::Error::other);
             }
         },
         crate::api::types::OutputMatch::Substring { .. } => None,
@@ -75,54 +74,53 @@ pub(super) fn wait_for_output(
         if value.get("error").is_some() {
             let mut value = value;
             value["id"] = serde_json::Value::String(request_id.clone());
-            return Ok(Some(serde_json::to_string(&value).unwrap()));
+            return serde_json::to_string(&value)
+                .map(Some)
+                .map_err(std::io::Error::other);
         }
 
         let read_value = value["result"]["read"].clone();
         let Ok(read) = serde_json::from_value::<crate::api::types::PaneReadResult>(read_value)
         else {
-            return Ok(Some(
-                serde_json::to_string(&ErrorResponse {
-                    id: request_id,
-                    error: ErrorBody {
-                        code: "internal_error".into(),
-                        message: "failed to decode pane read result".into(),
-                    },
-                })
-                .unwrap(),
-            ));
+            return serde_json::to_string(&ErrorResponse {
+                id: request_id,
+                error: ErrorBody {
+                    code: "internal_error".into(),
+                    message: "failed to decode pane read result".into(),
+                },
+            })
+            .map(Some)
+            .map_err(std::io::Error::other);
         };
 
         let matched_line = match_output(&read.text, &params.r#match, regex.as_ref());
         if matched_line.is_some() {
             let revision = read.revision;
             crate::logging::api_wait_completed(&request_id, &params.pane_id, "matched");
-            return Ok(Some(
-                serde_json::to_string(&SuccessResponse {
-                    id: request_id,
-                    result: ResponseResult::OutputMatched {
-                        pane_id: read.pane_id.clone(),
-                        revision,
-                        matched_line,
-                        read,
-                    },
-                })
-                .unwrap(),
-            ));
+            return serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::OutputMatched {
+                    pane_id: read.pane_id.clone(),
+                    revision,
+                    matched_line,
+                    read,
+                },
+            })
+            .map(Some)
+            .map_err(std::io::Error::other);
         }
 
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             crate::logging::api_wait_timed_out(&request_id, &params.pane_id);
-            return Ok(Some(
-                serde_json::to_string(&ErrorResponse {
-                    id: request_id,
-                    error: ErrorBody {
-                        code: "timeout".into(),
-                        message: "timed out waiting for output match".into(),
-                    },
-                })
-                .unwrap(),
-            ));
+            return serde_json::to_string(&ErrorResponse {
+                id: request_id,
+                error: ErrorBody {
+                    code: "timeout".into(),
+                    message: "timed out waiting for output match".into(),
+                },
+            })
+            .map(Some)
+            .map_err(std::io::Error::other);
         }
 
         std::thread::sleep(CONNECTION_POLL_INTERVAL);
@@ -229,14 +227,11 @@ pub(super) fn prompt_agent(
         id: request_id.clone(),
         method: Method::AgentPrompt(params),
     };
-    #[cfg(windows)]
     let prompt_response = dispatch_to_app_with_caller_timeout(
         prompt_request,
         api_tx,
         remaining_timeout_ms(wait.timeout_ms, wait_started).map(std::time::Duration::from_millis),
     );
-    #[cfg(not(windows))]
-    let prompt_response = dispatch_to_app_with_timeout(prompt_request, api_tx, None);
     let Ok(prompted) = agent_from_response(&request_id, &prompt_response) else {
         return Ok(Some(prompt_response));
     };
@@ -756,7 +751,11 @@ pub(super) fn wait_for_event(
 
     let subscription = match event_match_subscription(&request_id, params.match_event) {
         Ok(subscription) => subscription,
-        Err(response) => return Ok(Some(serde_json::to_string(&response).unwrap())),
+        Err(response) => {
+            return serde_json::to_string(&response)
+                .map(Some)
+                .map_err(std::io::Error::other);
+        }
     };
     let mut active = match ActiveSubscription::new(
         subscription,
@@ -767,7 +766,11 @@ pub(super) fn wait_for_event(
         event_hub.current_sequence(),
     ) {
         Ok(active) => active,
-        Err(response) => return Ok(Some(serde_json::to_string(&response).unwrap())),
+        Err(response) => {
+            return serde_json::to_string(&response)
+                .map(Some)
+                .map_err(std::io::Error::other);
+        }
     };
 
     loop {
@@ -776,7 +779,7 @@ pub(super) fn wait_for_event(
         }
 
         match active.poll_for_wait(api_tx, event_hub) {
-            Ok(Some(event)) => return Ok(Some(wait_matched_response(&request_id, event))),
+            Ok(Some(event)) => return wait_matched_response(&request_id, event).map(Some),
             Ok(None) => {}
             Err(mut response) if response.error.code == "pane_not_found" => {
                 response.id = request_id;
@@ -788,16 +791,15 @@ pub(super) fn wait_for_event(
         }
 
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Ok(Some(
-                serde_json::to_string(&ErrorResponse {
-                    id: request_id,
-                    error: ErrorBody {
-                        code: "timeout".into(),
-                        message: "timed out waiting for event match".into(),
-                    },
-                })
-                .unwrap(),
-            ));
+            return serde_json::to_string(&ErrorResponse {
+                id: request_id,
+                error: ErrorBody {
+                    code: "timeout".into(),
+                    message: "timed out waiting for event match".into(),
+                },
+            })
+            .map(Some)
+            .map_err(std::io::Error::other);
         }
 
         std::thread::sleep(CONNECTION_POLL_INTERVAL);
@@ -826,7 +828,7 @@ fn event_match_subscription(
     }
 }
 
-fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
+fn wait_matched_response(request_id: &str, event: serde_json::Value) -> std::io::Result<String> {
     let Ok(event) = serde_json::from_value::<SubscriptionEventEnvelope>(event) else {
         return serde_json::to_string(&ErrorResponse {
             id: request_id.into(),
@@ -835,7 +837,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
                 message: "failed to decode matched event".into(),
             },
         })
-        .unwrap();
+        .map_err(std::io::Error::other);
     };
 
     let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
@@ -846,7 +848,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
                 message: "events.wait currently supports pane agent status matches".into(),
             },
         })
-        .unwrap();
+        .map_err(std::io::Error::other);
     };
 
     serde_json::to_string(&SuccessResponse {
@@ -866,7 +868,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
             },
         },
     })
-    .unwrap()
+    .map_err(std::io::Error::other)
 }
 
 #[cfg(test)]

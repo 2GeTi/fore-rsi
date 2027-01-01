@@ -53,7 +53,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     managed_inner_sessions: list[str] = Field(default_factory=list)
     candidate_inner_sessions: dict[str, list[str]] = Field(default_factory=dict)
     observing_candidate_id: str | None = None
-    next_check_after_seconds: int = 1800
+    next_check_after_seconds: int | None = None
     wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS
     last_review_elapsed_seconds: float | None = None
     sleep_started_elapsed_seconds: float | None = None
@@ -64,7 +64,6 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     staged_inner_task_file: str | None = None
     auto_launch_inner_session: bool | None = None
     last_reviewed_issues_bytes: int = 0
-    pause_cost_baseline_usd: float = 0.0
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod

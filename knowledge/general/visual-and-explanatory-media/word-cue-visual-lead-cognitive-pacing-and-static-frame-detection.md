@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Hardcoding animation frame numbers before speech synthesis or locking visual highlights to exact word onset causes voiceover truncation, late visual signaling behind ocular saccade latency, abrupt zero-hold scene cuts, and frozen slide-show videos masquerading as animations. Synthesizing narration first to map inline `[cue]` anchors via word-boundary timestamps with a 120 to 200 millisecond visual lead, reserving a 350 to 600 millisecond post-climax breathing window, and auditing three canonical frames per beat (15%, 70%, and 92%) for pixel evolution keeps audio-visual pacing tight and eliminates static fake videos.
 
-## Motivation
+## Background and Motivation
 
 Explanatory video pipelines and multi-agent lecture generators [6, 7] frequently pass code compilation and TTS synthesis checks while delivering exhausting or deceptive viewer experiences due to three temporal defects:
 
@@ -29,7 +29,7 @@ Spoken script with [cue] tags --> Strip tags -> TTS synthesis -> WordBoundary in
 
 1. Cross-engine universal invariants: audio-first timeline sizing, inline `[cue]` bookmark stripping prior to TTS synthesis [3], reactive-saccade visual lead $\Delta t_{\text{lead}} \in [120, 200]\text{ ms}$ [1, 2], post-climax breathing holds $\Delta t_{\text{hold}} \in [350, 600]\text{ ms}$ [5], dual-channel separation (concise visual symbols on stage, full spoken caption outside the canvas [1]), and tri-phase (15%, 70%, and 92%) inter-frame motion verification apply across Remotion, Motion Canvas, Revideo, Manim, and HTML5 Canvas players.
 2. Sub-15-second probe recalibration parameters: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ranges combine additively across Chinese Han ideographs (3.2 to 5.2 syllables/s, ceiling 5.8 syllables/s [9]), Japanese Hiragana/Katakana moras (5.3 to 7.5 moras/s across instructional and broadcast speech, ceiling 8.0 moras/s [9, 10]), and space-delimited word scripts such as English and Korean Hangul eojeol (2.2 to 3.6 words/s, ceiling 4.2 words/s).
-3. Provider timestamp and normalization contracts: neural TTS streams such as Edge TTS emit 100-nanosecond WordBoundary events with explicit character start offsets (`text_offset`) while omitting the source character end offset. Pass `char_start` directly whenever the synthesizer expands digits, percentages, tight ASCII units ("150ms", "2.5x", "30km/s"), or technical identifiers ("C++", "C#"); consecutive spoken tokens sharing the same `char_start`, such as "100" spoken as "one" and "hundred" or "3.5%" spoken as two Chinese tokens, merge into one source interval bounded by the next aligned token onset and clean-text punctuation rather than spoken word length. Providers returning raw audio bytes without word alignments fall back to punctuation-weighted character-offset interpolation over the measured beat duration [3].
+3. Provider timestamp and normalization contracts: neural TTS streams such as Edge TTS emit 100-nanosecond WordBoundary events with explicit `text_offset` starts while omitting source end offsets. Pass `char_start` directly whenever the synthesizer expands digits, percentages, tight units ("150ms", "2.5x"), or identifiers ("C++", "C#"); consecutive spoken tokens sharing `char_start` merge into one source interval bounded by the next aligned onset and punctuation rather than spoken word length. Providers returning raw audio without word alignments fall back to punctuation-weighted character-offset interpolation over the measured beat duration [3].
 
 ## Principles and Analysis
 
@@ -43,7 +43,7 @@ $$
 t_{\text{vis}} = \max\!\bigl(t_{\text{beat,start}},\; t_{\text{word}} - \Delta t_{\text{lead}}\bigr), \qquad \Delta t_{\text{lead}} \in [120, 200]\text{ ms}
 $$
 
-When the TTS engine returns ordered word alignments $\{(c_{k,\text{start}}, c_{k,\text{end}}, t_{k,\text{start}}, t_{k,\text{end}})\}_{k=0}^{M-1}$ pairing clean-text character spans $[c_{k,\text{start}}, c_{k,\text{end}})$ (either directly via provider `text_offset` fields or via bounded-lookahead word-boundary matching so normalized digits never jump ahead to later duplicate words) with audio intervals $[t_{k,\text{start}}, t_{k,\text{end}}]$, let $k$ be the first token with $c^* < c_{k,\text{end}}$. Any bookmark `[name]` placed at token onset, after leading beat silence, or across an inter-word prosodic pause ($c^* \le c_{k,\text{start}}$) resolves directly to $t_{k,\text{start}}$, whereas bookmarks strictly inside a compound multi-character token ($c_{k,\text{start}} < c^* < c_{k,\text{end}}$) interpolate linearly (`TimeInterpolator` [3]):
+When the TTS engine returns ordered word alignments $\{(c_{k,\text{start}}, c_{k,\text{end}}, t_{k,\text{start}}, t_{k,\text{end}})\}_{k=0}^{M-1}$ pairing clean-text spans $[c_{k,\text{start}}, c_{k,\text{end}})$ (via provider `text_offset` or bounded-lookahead matching) with audio intervals $[t_{k,\text{start}}, t_{k,\text{end}}]$, let $k$ be the first token with $c^* < c_{k,\text{end}}$. Bookmarks at token onset or across an inter-word pause ($c^* \le c_{k,\text{start}}$) resolve directly to $t_{k,\text{start}}$, whereas interior bookmarks ($c_{k,\text{start}} < c^* < c_{k,\text{end}}$) interpolate linearly (`TimeInterpolator` [3]):
 
 $$
 \hat{t}(c^*) = \begin{cases} t_{k,\text{start}}, & c^* \le c_{k,\text{start}} \\[4pt] t_{k,\text{start}} + \dfrac{c^* - c_{k,\text{start}}}{c_{k,\text{end}} - c_{k,\text{start}}} \bigl(t_{k,\text{end}} - t_{k,\text{start}}\bigr), & c_{k,\text{start}} < c^* < c_{k,\text{end}} \end{cases}
@@ -66,114 +66,48 @@ $$
 F_{b,\text{enter}} = F_{b,0} + \lfloor 0.15 L_b \rfloor, \qquad F_{b,\text{climax}} = F_{b,0} + \lfloor 0.70 L_b \rfloor, \qquad F_{b,\text{hold}} = F_{b,0} + \lfloor 0.92 L_b \rfloor
 $$
 
-Here $15\%$ inspects visual-lead signaling and entrance staging, $70\%$ inspects the settled primary diagram or morphed formula for AABB collisions, and $92\%$ verifies the post-climax breathing hold. To eliminate leading/trailing blind spots and discrete step quantization leaks (while staying invariant to unsorted beat inputs), unconditionally anchor clip boundaries $F_{\min} = \min_b F_{b,0}$ and $F_{\max} = \max_b (F_{b,0} + L_b - 1)$ alongside all beat checkpoints, sort their union strictly in ascending order $F^{(0)} < F^{(1)} < \dots < F^{(R-1)}$, and subdivide any adjacent gap exceeding $\Delta F_{\max} = \max(1, \lfloor \frac{1}{10} \Delta t_{\text{freeze,cap}} \cdot \mathrm{fps} \rfloor)$ (9 frames or 0.30 s at 30 fps for $\Delta t_{\text{freeze,cap}} = 3.0\text{ s}$). Across consecutive sampled stage rasters $I^{(r)}, I^{(r+1)} \in [0, 255]^{H \times W \times C}$ (cropping out any external player scrubber or subtitle bar [5]), define the normalized L1 inter-frame pixel difference:
+Here $15\%$ inspects visual-lead signaling and entrance staging, $70\%$ inspects the settled primary diagram or morphed formula for AABB collisions, and $92\%$ verifies the post-climax breathing hold. To eliminate boundary blind spots and quantization leaks regardless of beat order, anchor $F_{\min} = \min_b F_{b,0}$ and $F_{\max} = \max_b (F_{b,0} + L_b - 1)$ alongside all beat checkpoints, sort their union strictly as $F^{(0)} < \dots < F^{(R-1)}$, and subdivide any gap exceeding $\Delta F_{\max} = \max(1, \lfloor \frac{1}{10} \Delta t_{\text{freeze,cap}} \cdot \mathrm{fps} \rfloor)$ (9 frames or 0.30 s at 30 fps for $\Delta t_{\text{freeze,cap}} = 3.0\text{ s}$). Across consecutive stage rasters $I^{(r)}, I^{(r+1)} \in [0, 255]^{H \times W \times C}$ (cropped inside the stage container without external scrubbers or subtitle bars [5]), define the normalized L1 inter-frame pixel difference:
 
 $$
 \Delta_{\text{pix}}\bigl(I^{(r)}, I^{(r+1)}\bigr) = \frac{1}{255 \cdot H W C} \sum_{y,x,c} \bigl|I^{(r)}_{y,x,c} - I^{(r+1)}_{y,x,c}\bigr|
 $$
 
-For each maximal contiguous static window $F^{(a)}, \dots, F^{(b)}$ ($b > a$) where both adjacent steps $\Delta_{\text{pix}}(I^{(r-1)}, I^{(r)}) < \epsilon_{\text{static}}$ and cumulative drift from the window anchor $\Delta_{\text{pix}}(I^{(a)}, I^{(r)}) < \epsilon_{\text{static}}$ hold for all $r \in (a, b]$ ($\epsilon_{\text{static}} \approx 0.0015$ [5], keeping slow continuous motion scale-invariant as $\Delta F_{\max}$ shrinks), let $F_{\text{prev}} = F^{(a-1)} + 1$ when $a > 0$ (else $F^{(0)}$) and $F_{\text{next}} = F^{(b+1)} - 1$ when $b < R - 1$ (else $F^{(R-1)}$). The observed static span $\Delta t_{\text{obs}} = (F^{(b)} - F^{(a)}) / \mathrm{fps}$ and discrete upper-bound span $\Delta t_{\text{upper}} = (F_{\text{next}} - F_{\text{prev}}) / \mathrm{fps}$ bracket the true freeze duration within $2(\Delta F_{\max} - 1) / \mathrm{fps} < 0.20\,\Delta t_{\text{freeze,cap}}$. Because $\Delta_{\text{pix}}$ is a metric on $[0, 255]^{H \times W \times C}$ and any later anchor $a' > a$ with right endpoint $b' \le b$ yields strictly smaller observed and upper-bound spans, combining monotone right-endpoint dominance with forward path-sum jumps, remembered interior violation witnesses, and lazy reference-pivot block maxima evaluates $\max_{[a, b]} \Delta t_{\text{upper}}$ in $O(R)$ raster comparisons across plateaus, sub-threshold micro-noise, zero-velocity smoothstep ramps, and non-monotone swing-back trajectories. Arbitrary $H W C$-dimensional L1 inputs still retain an $O(R^2)$ theoretical worst-case metric-comparison bound on adversarial orthogonal vectors. On any clip of duration $\ge \Delta t_{\text{freeze,cap}}$, reject the stage as a frozen or jump-cut "fake video PPT" whenever $\max_{[a, b]} \Delta t_{\text{upper}} > \Delta t_{\text{freeze,cap}}$ (guaranteeing 100% capture of freezes $> 3.0\text{ s}$ while passing every pedagogical hold $\le 2.4\text{ s}$), whenever any multi-second beat ($L_b / \mathrm{fps} \ge 2.0\text{ s}$) lacks 15% to 70% evolution, or whenever fewer than $\lceil B / 2 \rceil$ beats evolve across 15% to 70% (blocking short-beat jump-cut static slide decks).
+For each maximal contiguous static window $F^{(a)}, \dots, F^{(b)}$ ($b > a$) where both adjacent steps $\Delta_{\text{pix}}(I^{(r-1)}, I^{(r)}) < \epsilon_{\text{static}}$ and anchor drift $\Delta_{\text{pix}}(I^{(a)}, I^{(r)}) < \epsilon_{\text{static}}$ hold for all $r \in (a, b]$ ($\epsilon_{\text{static}} \approx 0.0015$ [5]), let $F_{\text{prev}} = F^{(a-1)} + 1$ when $a > 0$ (else $F^{(0)}$) and $F_{\text{next}} = F^{(b+1)} - 1$ when $b < R - 1$ (else $F^{(R-1)}$). The observed span $\Delta t_{\text{obs}} = (F^{(b)} - F^{(a)}) / \mathrm{fps}$ and upper bound $\Delta t_{\text{upper}} = (F_{\text{next}} - F_{\text{prev}}) / \mathrm{fps}$ bracket the true freeze duration within $2(\Delta F_{\max} - 1) / \mathrm{fps} < 0.20\,\Delta t_{\text{freeze,cap}}$. Monotone right-endpoint dominance with forward path-sum pruning evaluates $\max_{[a, b]} \Delta t_{\text{upper}}$ in $O(R)$ typical raster comparisons ($O(R^2)$ worst-case on adversarial orthogonal vectors; full solver in [visual_lead_and_frame_audit.py](./word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/visual_lead_and_frame_audit.py)). On any clip of duration $\ge \Delta t_{\text{freeze,cap}}$, reject the stage as a frozen or jump-cut "fake video PPT" whenever $\max_{[a, b]} \Delta t_{\text{upper}} > \Delta t_{\text{freeze,cap}}$ (capturing 100% of freezes $> 3.0\text{ s}$ while passing holds $\le 2.4\text{ s}$), whenever any multi-second beat ($L_b / \mathrm{fps} \ge 2.0\text{ s}$) lacks 15% to 70% evolution, or whenever fewer than $\lceil B / 2 \rceil$ beats evolve across 15% to 70%.
 
 ## Method and Implementation
 
-The companion directory provides the `[cue]` bookmark extractor, word-boundary and fallback interpolator, visual-lead beat scheduler, cognitive load auditor, and tri-phase static-frame detector in [visual_lead_and_frame_audit.py](./word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/visual_lead_and_frame_audit.py), pinned upstream coordinates in [code_refs.md](./word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/code_refs.md), and a sub-second falsification probe in [verify_probe.py](./word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/verify_probe.py):
+The companion directory provides the full `[cue]` extractor (`extract_cues_and_clean_text`), word-boundary and fallback interpolator, visual-lead beat scheduler, cognitive load auditor, and tri-phase static-frame detector in [visual_lead_and_frame_audit.py](./word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/visual_lead_and_frame_audit.py), pinned upstream coordinates in [code_refs.md](./word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/code_refs.md), and a sub-second falsification probe in [verify_probe.py](./word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/verify_probe.py). The core sampling contract below anchors every beat at 15%, 70%, and 92% and bounds sample gaps below one tenth of `max_freeze_seconds`:
 
 ```python
-from __future__ import annotations
-
 import math
-import re
 from collections.abc import Sequence
-from dataclasses import dataclass
-
-_CUE_TAG_RE = re.compile(r"\[([a-zA-Z][a-zA-Z0-9_-]{0,31})\]")
-
-
-@dataclass(frozen=True, slots=True)
-class WordAlignment:
-    """Word-boundary timestamp interval in ms relative to beat start (with optional char span)."""
-
-    text: str
-    start_ms: int
-    end_ms: int
-    char_start: int | None = None
-    char_end: int | None = None
-
-
-def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
-    """Strip unique inline `[cue]` tags (collapsing splice double spaces) and record clean offsets."""
-    cues: dict[str, int] = {}
-    clean_parts: list[str] = []
-    clean_len = 0
-    cursor = 0
-    after_tag = False
-    for match in _CUE_TAG_RE.finditer(marked_text):
-        cue_name = match.group(1)
-        if cue_name in cues:
-            raise ValueError(f"Duplicate [cue] tag {cue_name!r} in marked_text.")
-        segment = marked_text[cursor : match.start()]
-        if after_tag and clean_parts and clean_parts[-1][-1].isspace():
-            segment = segment.lstrip(" \t")
-        if segment:
-            clean_parts.append(segment)
-            clean_len += len(segment)
-        cues[cue_name] = clean_len
-        cursor = match.end()
-        after_tag = True
-    tail = marked_text[cursor:]
-    if after_tag and clean_parts and clean_parts[-1][-1].isspace():
-        tail = tail.lstrip(" \t")
-    if tail:
-        clean_parts.append(tail)
-    raw_clean = "".join(clean_parts)
-    leading_ws = len(raw_clean) - len(raw_clean.lstrip())
-    stripped_clean = raw_clean.strip()
-    shifted = {
-        name: min(len(stripped_clean), max(0, pos - leading_ws)) for name, pos in cues.items()
-    }
-    return stripped_clean, shifted
 
 
 def tri_phase_beat_frames(start_frame: int, duration_in_frames: int) -> tuple[int, int, int]:
     """Return `(enter_15pct, climax_70pct, hold_92pct)` frame indices for one beat."""
-    if start_frame < 0 or duration_in_frames <= 0:
-        raise ValueError("Require start_frame >= 0 and duration_in_frames > 0.")
     last = start_frame + duration_in_frames - 1
-    return (
-        min(last, start_frame + (duration_in_frames * 15) // 100),
-        min(last, start_frame + (duration_in_frames * 70) // 100),
-        min(last, start_frame + (duration_in_frames * 92) // 100),
-    )
+    return tuple(min(last, start_frame + (duration_in_frames * pct) // 100) for pct in (15, 70, 92))
 
 
 def plan_motion_sample_frames(
     beat_intervals: Sequence[tuple[int, int]], *, fps: int = 30, max_freeze_seconds: float = 3.0
 ) -> tuple[int, ...]:
-    """Return strictly sorted, boundary-anchored beat sample frames (`gap <= max_freeze_seconds / 10`)."""
+    """Return sorted, boundary-anchored sample frames (`gap <= max_freeze_seconds / 10`)."""
     max_gap = max(1, int((max_freeze_seconds * fps) / 10.0))
-    min_s = min(s for s, _ in beat_intervals)
-    max_e = max(s + d for s, d in beat_intervals)
-    anchors = sorted(
-        {min_s, max_e - 1, *(f for s, d in beat_intervals for f in tri_phase_beat_frames(s, d))}
-    )
+    anchors = sorted({
+        min(s for s, _ in beat_intervals),
+        max(s + d for s, d in beat_intervals) - 1,
+        *(f for s, d in beat_intervals for f in tri_phase_beat_frames(s, d)),
+    })
     samples = set(anchors)
-    for idx in range(len(anchors) - 1):
-        fa, fb = anchors[idx], anchors[idx + 1]
+    for fa, fb in zip(anchors, anchors[1:], strict=False):
         if fb - fa > max_gap:
             steps = math.ceil((fb - fa) / float(max_gap))
             samples.update(fa + round(((fb - fa) * k) / float(steps)) for k in range(1, steps))
     return tuple(sorted(samples))
-
-
-def mean_normalized_frame_diff(frame_a: Sequence[int], frame_b: Sequence[int]) -> float:
-    """Compute normalized L1 pixel difference in `[0, 1]` between equal-length 8-bit rasters."""
-    if not frame_a or len(frame_a) != len(frame_b):
-        raise ValueError("Rasters must be non-empty and equal in length.")
-    total = sum(abs(int(a) - int(b)) for a, b in zip(frame_a, frame_b, strict=True))
-    return total / (255.0 * len(frame_a))
 ```
 
-Execute the standalone falsification probe under zero-bytecode mode to verify `[cue]` extraction, word-boundary interpolation, fallback alignment without word timestamps, visual-lead compensation, cognitive overload rejection, and static fake-video PPT interception in sub-second wall time:
+Execute the standalone falsification probe under zero-bytecode mode to verify `[cue]` extraction, word-boundary and fallback alignment, visual-lead compensation, cognitive load rejection, and static fake-video PPT interception in sub-second wall time:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 uv run --no-sync python -B knowledge/general/visual-and-explanatory-media/word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/verify_probe.py
@@ -183,10 +117,10 @@ PYTHONDONTWRITEBYTECODE=1 uv run --no-sync python -B knowledge/general/visual-an
 
 Empirical timing constants and verification architectures draw from four primary sources alongside local probe validation:
 
-1. Human dual-channel multimedia experiments by Mayer [1] (Signaling, Temporal Contiguity, Modality, and Redundancy effect sizes across STEM animations) paired with reactive ocular saccade latency measurements ($150\text{ to }200\text{ ms}$) in human visuo-motor psychophysics [2].
-2. Programmatic voiceover alignment implementations in manim-voiceover (character-offset `TimeInterpolator` over 100-nanosecond word boundaries [3]), Motion Canvas `waitUntil` audio time events [4], and Remotion caption timing schemas [4].
-3. Empirical frame-by-frame motion-check postmortems on 44-to-47-shot Remotion explainer videos in `anything2explainer` (320-by-180 stage-only grayscale diff threshold, 3.0-second maximum freeze cap, and 30-frame post-settle hold rule [5]), alongside long-form theorem video evaluation in `TheoremExplainAgent` (240 STEM theorems [6]), Paper2Video [7], and MoVer [8].
-4. Local companion falsification probe executed on Python 3.13 (CPU-only, sub-second wall time across macOS arm64 and x86_64 Linux) testing multilingual `[cue]` interpolation, provider fallback accuracy, pacing violations, and synthetic 8-bit raster freeze detection.
+1. Mayer's multimedia learning experiments [1] (Signaling, Temporal Contiguity, Modality, and Redundancy principles) paired with human reactive saccade latency ($150\text{ to }200\text{ ms}$) [2].
+2. Voiceover alignment in `manim-voiceover` (`TimeInterpolator` [3]), Motion Canvas `waitUntil` events [4], and Remotion caption schemas [4].
+3. Motion-check postmortems on 44-to-47-shot Remotion explainers in `anything2explainer` (320x180 stage-only diff, 3.0 s freeze cap, 30-frame settle hold [5]), alongside `TheoremExplainAgent` (240 STEM theorems [6]), Paper2Video [7], and MoVer [8].
+4. Local Python 3.13 CPU probe (sub-second on macOS arm64 and x86_64 Linux) testing multilingual `[cue]` interpolation, fallback alignment, pacing violations, and synthetic 8-bit raster freeze detection.
 
 ## Results and Boundaries
 

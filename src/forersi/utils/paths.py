@@ -18,14 +18,15 @@ from tempfile import NamedTemporaryFile
 from typing import Any, BinaryIO
 
 __all__ = [
+    "AGENT_ACCESSIBLE_DIR_MODE",
     "append_unique_lines",
     "exclusive_file_lock",
-    "expand_user_path",
     "is_foreign_os_path",
     "is_link_or_junction",
     "link_directory",
     "link_or_copy_shared_file",
     "merge_and_link_shared_subdir",
+    "open_lock_file_handle",
     "prune_covered_directories",
     "read_json_object",
     "read_jsonl_objects",
@@ -46,19 +47,25 @@ __all__ = [
 WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 
+#: Directory creation mode for agent-accessible session trees (workspaces, explorations, watchdog,
+#: knowledge drafts, skills, reports). On Windows Python 3.13+ (CVE-2024-4030 / gh-118486),
+#: ``os.mkdir(path, 0o700)`` attaches a protected DACL (``D:P(A;OICI;FA;;;OW)``) that blocks NTFS
+#: inheritance and denies restricted sandbox tokens (such as Codex ``unelevated`` workspace-write)
+#: even when the enclosing session root grants access. Using ``0o755`` on Windows preserves normal
+#: parent ACL inheritance while POSIX keeps owner-only ``0o700`` privacy.
+AGENT_ACCESSIBLE_DIR_MODE: int = 0o755 if os.name == "nt" else 0o700
+
 
 def safe_expanduser(path: Path | str) -> Path:
-    """Expand only `~`, `~/...`, or `~\\...` without querying passwd for free text like `~50%` (#68)."""
+    """Expand only `~` and `~/...` (plus `~\\...` on Windows) without querying passwd for free text like `~50%` (#68)."""
     raw = os.fspath(path)
-    if raw == "~" or raw.startswith(("~/", "~\\")):
+    prefixes: tuple[str, ...] = ("~/", "~\\") if os.name == "nt" else ("~/",)
+    if raw == "~" or raw.startswith(prefixes):
         try:
             return Path(raw).expanduser()
         except RuntimeError:
             return path if isinstance(path, Path) else Path(raw)
     return path if isinstance(path, Path) else Path(raw)
-
-
-expand_user_path = safe_expanduser
 
 
 def resolve_project_path(path: Path) -> Path:
@@ -193,10 +200,19 @@ def read_text_optional(path: Path) -> str | None:
 
 def read_json_object(path: Path) -> dict[str, Any] | None:
     """Read a top-level JSON dictionary from UTF-8 `path`, returning `None` if absent or malformed."""
-    try:
-        raw_text = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, IsADirectoryError, UnicodeError):
-        return None
+    # Windows text opens can report a sharing violation as EACCES without a winerror.
+    delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
+    while True:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            break
+        except (FileNotFoundError, IsADirectoryError, UnicodeError):
+            return None
+        except PermissionError:
+            delay = next(delays, None)
+            if os.name != "nt" or delay is None:
+                raise
+            time.sleep(delay)
     try:
         parsed = json.loads(raw_text)
     except ValueError:
@@ -348,15 +364,51 @@ def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
     write_private_bytes(link_path, source_bytes)
 
 
+def _copy_replace_file(source: Path, destination: Path) -> None:
+    """Atomically copy `source` into a sibling temp file of `destination` and replace `destination`."""
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with (
+            source.open("rb") as src_handle,
+            NamedTemporaryFile(mode="wb", dir=destination.parent, delete=False) as tmp_handle,
+        ):
+            temporary_path = Path(tmp_handle.name)
+            shutil.copyfileobj(src_handle, tmp_handle, length=65536)
+        with suppress(OSError):
+            shutil.copystat(source, temporary_path)
+        replace_path(temporary_path, destination)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            with suppress(OSError):
+                temporary_path.unlink(missing_ok=True)
+
+
 def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
     """Non-destructively merge entries from `source_dir` into `target_dir` before linking."""
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     for child in list(source_dir.iterdir()):
         dest = target_dir / child.name
         if is_link_or_junction(child):
-            if not dest.exists() and not is_link_or_junction(dest):
-                with suppress(OSError):
+            if dest.exists() or is_link_or_junction(dest):
+                unlink_link_or_junction(child)
+                continue
+            if child.is_symlink():
+                if child.is_dir():
                     link_directory(dest, child.resolve())
+                elif child.is_file():
+                    link_or_copy_shared_file(dest, child.resolve())
+                else:
+                    raw_target = child.readlink()
+                    resolved_target = (
+                        raw_target
+                        if raw_target.is_absolute()
+                        else (child.parent / raw_target).resolve(strict=False)
+                    )
+                    dest.symlink_to(resolved_target)
+            else:
+                link_directory(dest, child.resolve())
             unlink_link_or_junction(child)
         elif child.is_dir():
             if not dest.exists() and not is_link_or_junction(dest):
@@ -369,10 +421,20 @@ def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
             if not dest.exists() and not is_link_or_junction(dest):
                 shutil.move(str(child), str(dest))
             else:
-                with suppress(OSError):
-                    if dest.is_file() and child.stat().st_size > dest.stat().st_size:
+                try:
+                    replace_dest = dest.is_file() and child.stat().st_size > dest.stat().st_size
+                except OSError:
+                    replace_dest = False
+                if replace_dest:
+                    try:
                         replace_path(child, dest)
-                    else:
+                    except OSError as error:
+                        if error.errno != errno.EXDEV:
+                            raise
+                        _copy_replace_file(child, dest)
+                        child.unlink(missing_ok=True)
+                else:
+                    with suppress(OSError):
                         child.unlink(missing_ok=True)
 
 
@@ -392,6 +454,19 @@ def merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> N
     link_directory(profile_subdir, resolved_canonical, replace_stale=True)
 
 
+def _sync_staged_file(source_file: Path, destination_file: Path) -> None:
+    """Atomically mirror raw bytes from `source_file` to `destination_file` and sync POSIX `+x`."""
+    payload = source_file.read_bytes()
+    if not destination_file.is_file() or destination_file.read_bytes() != payload:
+        write_private_bytes(destination_file, payload)
+    if os.name != "nt":
+        source_executable = bool(stat.S_IMODE(source_file.stat().st_mode) & 0o111)
+        dest_mode = stat.S_IMODE(destination_file.stat().st_mode)
+        desired_mode = (dest_mode | stat.S_IXUSR) if source_executable else (dest_mode & ~0o111)
+        if desired_mode != dest_mode:
+            destination_file.chmod(desired_mode)
+
+
 def stage_runtime_asset(source: Path, namespace: str) -> Path:
     """Mirror helper script or plugin `source` under `user_state_dir()/runtime-assets/<namespace>/`.
 
@@ -407,31 +482,31 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
 
         target = user_state_dir() / "runtime-assets" / namespace / source.name
         if source.is_dir():
-            expected_files: set[Path] = set()
-            for child in source.rglob("*"):
-                if "__pycache__" in child.parts or not child.is_file():
-                    continue
-                dest = target / child.relative_to(source)
-                expected_files.add(dest.resolve())
-                content = child.read_text(encoding="utf-8")
-                encoded = content.encode("utf-8")
-                if not dest.is_file() or dest.read_bytes() != encoded:
-                    write_private_text(dest, content)
-            if target.is_dir():
-                for existing in sorted(target.rglob("*"), reverse=True):
-                    if existing.is_file() and existing.resolve() not in expected_files:
-                        existing.unlink(missing_ok=True)
-                    elif existing.is_dir():
-                        with suppress(OSError):
-                            existing.rmdir()
+            lock_path = target.parent / f".{target.name}.lock"
+            with exclusive_file_lock(lock_path):
+                expected_files: set[Path] = set()
+                for child in source.rglob("*"):
+                    if (
+                        "__pycache__" in child.parts
+                        or child.name.endswith((".pyc", ".pyo"))
+                        or not child.is_file()
+                    ):
+                        continue
+                    dest = target / child.relative_to(source)
+                    expected_files.add(dest.resolve())
+                    _sync_staged_file(child, dest)
+                if target.is_dir():
+                    for existing in sorted(target.rglob("*"), reverse=True):
+                        if existing.is_file() and existing.resolve() not in expected_files:
+                            existing.unlink(missing_ok=True)
+                        elif existing.is_dir():
+                            with suppress(OSError):
+                                existing.rmdir()
             return target.resolve()
 
-        content = source.read_text(encoding="utf-8")
-        encoded = content.encode("utf-8")
-        if not target.is_file() or target.read_bytes() != encoded:
-            write_private_text(target, content)
+        _sync_staged_file(source, target)
         return target.resolve()
-    except (ImportError, OSError, UnicodeError):
+    except (ImportError, OSError):
         if target is not None and target.exists():
             return target.resolve()
         try:
@@ -451,36 +526,100 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
 
     Called by `WorkflowRunner.delete_workflow_session`, `reclaim_retired_workspaces`, and
     `workspace_provisioning` so read-only Git packfiles on Windows never trigger `PermissionError`
-    or survive best-effort `rmtree` passes. Missing `path` is treated as a no-op.
+    or survive best-effort `rmtree` passes. Missing `path` is treated as a no-op; top-level
+    symlinks or Windows junctions are unlinked cleanly without descending into or chmodding targets.
     """
+    if is_link_or_junction(path):
+
+        def _unlink_top_link() -> None:
+            if os.name == "nt" and not path.is_symlink():
+                os.rmdir(path)
+            else:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    if os.name != "nt":
+                        raise
+                    os.rmdir(path)
+
+        try:
+            _unlink_top_link()
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            with suppress(OSError):
+                os.chmod(path.parent, stat.S_IRWXU)
+            try:
+                _unlink_top_link()
+            except FileNotFoundError:
+                return
+            except OSError:
+                if not ignore_errors:
+                    raise
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+
+    sharing_delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
 
     def handle_remove_error(
         func: Callable[[str], object],
         failed_path: str,
         exc: BaseException,
     ) -> None:
-        if isinstance(exc, FileNotFoundError):
-            return
-        if isinstance(exc, PermissionError):
-            parent = os.path.dirname(failed_path)
-            if parent:
-                with suppress(OSError):
-                    os.chmod(parent, stat.S_IRWXU)
-            with suppress(OSError):
-                mode = stat.S_IRWXU if os.path.isdir(failed_path) else stat.S_IWRITE | stat.S_IREAD
-                os.chmod(failed_path, mode)
-            try:
-                func(failed_path)
+        current: BaseException = exc
+        cleared_readonly = False
+        while True:
+            if isinstance(current, FileNotFoundError):
                 return
-            except FileNotFoundError:
-                return
-            except OSError:
-                if ignore_errors:
+            if isinstance(current, PermissionError):
+                winerror = getattr(current, "winerror", None)
+                is_transient_nt_lock = (
+                    os.name == "nt"
+                    and func in (os.unlink, os.rmdir, os.scandir)
+                    and winerror in WINDOWS_TRANSIENT_REPLACE_WINERRORS
+                )
+                if winerror == 32 and is_transient_nt_lock:
+                    delay = next(sharing_delays, None)
+                    if delay is None:
+                        break
+                    time.sleep(delay)
+                elif not cleared_readonly:
+                    parent = os.path.dirname(failed_path)
+                    if parent:
+                        with suppress(OSError):
+                            os.chmod(parent, stat.S_IRWXU)
+                    if not os.path.islink(failed_path) and not is_link_or_junction(
+                        Path(failed_path)
+                    ):
+                        with suppress(OSError):
+                            mode = (
+                                stat.S_IRWXU
+                                if os.path.isdir(failed_path)
+                                else stat.S_IWRITE | stat.S_IREAD
+                            )
+                            os.chmod(failed_path, mode)
+                    cleared_readonly = True
+                elif is_transient_nt_lock:
+                    delay = next(sharing_delays, None)
+                    if delay is None:
+                        break
+                    time.sleep(delay)
+                else:
+                    break
+                try:
+                    func(failed_path)
                     return
-                raise
+                except FileNotFoundError:
+                    return
+                except OSError as retry_exc:
+                    current = retry_exc
+                    continue
+            break
         if ignore_errors:
             return
-        raise exc
+        raise current
 
     try:
         shutil.rmtree(path, onexc=handle_remove_error)
@@ -495,17 +634,13 @@ _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_FILE_LOCKS: dict[Path, tuple[threading.RLock, list[int], list[BinaryIO | None]]] = {}
 
 
-def _open_lock_file_handle(canonical: Path) -> BinaryIO:
+def open_lock_file_handle(canonical: Path) -> BinaryIO:
     """Open `canonical` read-write without append-mode offset drift on Windows `msvcrt.locking`."""
     flags = os.O_RDWR | os.O_CREAT
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
     fd = os.open(str(canonical), flags, 0o600)
     try:
-        if os.name == "nt" and os.fstat(fd).st_size == 0:
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, b"\0")
-            os.lseek(fd, 0, os.SEEK_SET)
         return os.fdopen(fd, "r+b", buffering=0)
     except BaseException:
         with suppress(OSError):
@@ -533,19 +668,21 @@ def exclusive_file_lock(
             entry = (threading.RLock(), [0], [None])
             _PROCESS_FILE_LOCKS[canonical] = entry
     rlock, depth_cell, handle_cell = entry
-    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
     remaining = max(0.05, deadline - time.monotonic())
     if not rlock.acquire(timeout=remaining):
         raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
     try:
         if depth_cell[0] == 0:
-            handle = _open_lock_file_handle(canonical)
+            handle = open_lock_file_handle(canonical)
             locked = False
             try:
+                backoff = 0.02
                 while not (locked := try_lock_file_nonblocking(handle)):
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"Timed out waiting for file lock on {canonical}")
-                    time.sleep(0.02)
+                    time.sleep(backoff)
+                    backoff = min(0.25, backoff * 1.5)
             except BaseException:
                 if locked:
                     unlock_file(handle)

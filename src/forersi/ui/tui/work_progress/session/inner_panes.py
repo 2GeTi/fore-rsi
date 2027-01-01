@@ -33,7 +33,7 @@ from forersi.ui.tui.work_progress.session.subworkflows import (
 from forersi.utils import terminal as _term
 from forersi.workflow_runtimes.handoffs import roster as _roster
 
-__all__ = ["InnerSessionPaneRegistry", "MountedInnerSessionPanes"]
+__all__ = ["InnerSessionPaneRegistry"]
 
 _PANE_ERRS = (OSError, subprocess.CalledProcessError)
 _LISTEN_ERRS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError)

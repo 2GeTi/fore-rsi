@@ -15,7 +15,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 - Task layer (`workflows/task/`: `task-default`, `task-inference`, `--workflow <dir>`): solves engineering, algorithm, or research goals and delivers a verified codebase, `report.md`, and `<session>/knowledge/`.
 - Workflow layer (`workflows/rsi/`: `rsi-default`): evolves `workflow.py`, `prompts/*.j2`, and `README.md` against inner task runs via immutable workflow directories switched cleanly at step boundaries (with automatic rollback to previous/`v0`) and plain Markdown `upstream_issues.md` at the session root.
 - Infrastructure layer (`workflows/maintain/`: `forersi-maintain` / skill): evolves runtimes, CLI, TUI, Rust terminal, workflows, and docs in Git worktrees verified by `scripts/verify_local.py` and Pass-0-to-4 review.
-- Sidecars (`workflows/sidecar/`: `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-{live,distill,survey}`): attachable under `<session>/subworkflows/`, callable via `BaseWorkflow.run_subworkflow(...)`, or standalone (`--reference <session>`). `Watchdog` acts as a Level-0 circuit breaker without editing `.py`/`.j2` or ghostwriting `knowledge/`; `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge and curates 9-section Markdown trees (`<category>/<slug>/` probes, write-time revision, non-blocking scouting in `live`) verified by `sidecar-checker`.
+- Sidecars (`workflows/sidecar/`: `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-{live,distill,survey}`): attachable under `<session>/subworkflows/`, callable via `BaseWorkflow.run_subworkflow(...)`, or standalone (`--reference <session>`). `Watchdog` acts as a Level-0 circuit breaker without editing `.py`/`.j2` or ghostwriting `knowledge/`; `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge and publishes 9-section Markdown trees atomically from an isolated private draft (`<category>/<slug>/` probes, write-time revision, non-blocking scouting in `live`), spot-checked asynchronously by `Watchdog`.
 
 ## Core Principles and Conflict Priority
 
@@ -30,7 +30,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 2. Derive from first principles, trace `git log -S/-L` upfront, and subtract inherited debt:
    - Inspect `git log -S/-L`, Issues/PRs, complete modules, and `rg` consumers upfront to preserve physical safeguards while deleting debt in one cut.
-   - Write zero code when absent or upstream. Compare Route A (upstream state simplification under one owner), Route B (primary context and causal judgment), and Route C (deterministic code strictly for irreversible external actions, locks, transactions, billing/quotas, auth, read-only isolation, and exact syntax).
+   - Write zero code when the issue is absent or upstream. Solve real problems at the single upstream owner through clean full-chain simplification rather than stacking defensive patches or partial-edit shims.
    - Lead prompts and handoffs with positive expectations over ban walls. Reject monolith patches, parallel mutable dicts, wrappers, and isolated unit tests at Pass 0.
 
 3. Follow official framework tutorials, PEP 8 `_name` privacy, and single-owner deep modules:
@@ -47,7 +47,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Conflict tie-breakers:
 - Truthfulness and correctness outrank brevity and single-turn speed.
 - Fast screening stops early only on physical disproof of a key premise; never declare an approach infeasible without disproof.
-- Preserved `reference` stepping-stone nodes (with workspaces and `git_lineage` intact) cover orthogonal sub-module/sub-metric wins verified on older parents in raw `artifacts/` after a parallel trunk promoted, verified correctness or eval-fidelity `fix bug` repairs (flagging bug-inflated ancestors for `Watchdog` recalibration), reusable infra/verifiers/profilers, clean external-floor reproductions, behavior-preserving decoupling, first-generation higher-ceiling paradigm foundations, or high-value profiling/disproof findings, never half-trained runs, failed tweaks, or messy patches.
+- Preserved `reference` stepping-stone nodes (with workspaces and `git_lineage` intact) cover orthogonal sub-module/sub-metric wins verified on older parents in raw `artifacts/` after a parallel trunk promoted, verified correctness or eval-fidelity `fix bug` repairs (flagging bug-inflated ancestors for `Watchdog` recalibration), reusable infra/verifiers/profilers/diagnostic tooling, clean external-floor reproductions, behavior-preserving decoupling, or first-generation higher-ceiling paradigm foundations; pure negative-result disproof runs with no reusable code or tooling settle as `retire` (recording the disproof in `reason`), alongside half-trained runs, failed tweaks, or messy patches.
 
 ## Standalone Topic Standards
 

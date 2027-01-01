@@ -46,24 +46,26 @@ __all__ = [
 # Built-in and custom workflows register the initial unedited configuration as exploration `#0`.
 BASELINE_ID = "0"
 
-LINE_BREAK_WHITESPACE_RE = re.compile(r"\s*[\r\n\t\u2028\u2029]+\s*")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+LINE_BREAK_WHITESPACE_RE = re.compile(r"\s*[\r\n\t\x0b\x0c\x85\u2028\u2029]+\s*")
 
 
 def normalize_single_line_text(value: object) -> object:
-    """Collapse embedded line breaks, tabs, and Unicode line separators into single spaces."""
+    """Strip ANSI escapes and collapse embedded line breaks, tabs, and control whitespace into single spaces."""
     if isinstance(value, str):
-        return LINE_BREAK_WHITESPACE_RE.sub(" ", value).strip()
+        cleaned = _ANSI_ESCAPE_RE.sub("", value)
+        return LINE_BREAK_WHITESPACE_RE.sub(" ", cleaned).strip()
     return value
 
 
 # Non-empty string stripped of leading and trailing whitespace.
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
-# Single-line `RequiredText` normalizing line breaks/tabs and rejecting remaining control bytes.
+# Single-line `RequiredText` normalizing line breaks/tabs/ANSI and rejecting remaining control bytes.
 SingleLineText = Annotated[
     RequiredText,
     BeforeValidator(normalize_single_line_text),
-    StringConstraints(pattern=r"^[^\x00-\x1f\x7f-\x9f  ]+$"),
+    StringConstraints(pattern=r"^[^\x00-\x1f\x7f-\x9f" "\u2028\u2029" r"]+$"),
 ]
 
 

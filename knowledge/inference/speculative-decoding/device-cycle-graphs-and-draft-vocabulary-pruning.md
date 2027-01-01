@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Launching $K$ separate Python host steps, projecting hidden states across a 152,000-token vocabulary on every draft step, or triggering mid-traffic lazy graph captures and full-ring output reductions makes multi-step speculative drafting nearly as slow as target decoding. Unrolling $K$-step device-resident draft graphs with read-only sparse-attention seed protection, pruning or lockstep-gathering distributed LM-head projections with associative 64-bit argmax keys, and precapturing metadata glue graphs before releasing unreserved allocator cache cut speculative overhead by 2x to 4x while preserving bit-exact greedy and stochastic target distributions.
 
-## Motivation
+## Background and Motivation
 
 Lightweight single-layer speculative drafters such as EAGLE-3 [2] and DeepSeek Multi-Token Prediction / NextN [4] shrink the draft backbone from over 40 to 60 layers down to 1 decoder layer. Once the draft layer itself takes only 0.15 to 0.35 ms, four structural sinks and correctness hazards dominate multi-step ($K = 4$ or $K = 5$) speculative serving [1, 5]:
 

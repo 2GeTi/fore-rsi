@@ -52,7 +52,7 @@ repos:
           [(_ for _ in ()).throw(SystemExit(rc)) for plat in ("darwin", "linux", "win32")
           if (rc := subprocess.call(["uvx", "ty", "check", "--platform", plat, "--python", ".venv"]))]'
         language: system
-        files: ^((src/forersi|tests)/.*\.(py|pyi)|pyproject\.toml|\.pre-commit-config\.yaml)$
+        files: ^((src/forersi|tests)/.*\.(py|pyi)|scripts/verify_local\.py|pyproject\.toml|\.pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: forersi-repo-hygiene
@@ -63,7 +63,7 @@ repos:
           and subprocess.check_call(["uv", "sync", "--frozen", "--no-install-project", "--quiet"]);
           raise SystemExit(subprocess.call([sys.executable, "scripts/verify_local.py", "--hygiene-only"]))'
         language: system
-        files: ^(src/forersi/|scripts/|tests/|docs/|tasks/|skills/|knowledge/|terminal/src/client/shell/sidebar_fore_rsi/|terminal/src/app/workflow_panes\.rs$|AGENTS\.md$|\.pre-commit-config\.yaml$)
+        files: ^(src/forersi/|scripts/|tests/|docs/|tasks/|skills/|knowledge/|terminal/src/client/shell/render/sidebar_fore_rsi/|terminal/src/app/agents/workflow_panes\.rs$|AGENTS\.md$|\.pre-commit-config\.yaml$)
         pass_filenames: false
 
       - id: forersi-terminal-format
@@ -88,5 +88,5 @@ repos:
           missing and subprocess.check_call(["rustup", "target", "add", *missing], cwd="terminal");
           [(_ for _ in ()).throw(SystemExit(code)) for t in cross if (code := subprocess.call(["cargo", "clippy", "--bin", "forersi-terminal", "--tests", "--locked", "--config", ".cargo/config.toml", "--target", t, "--", "-D", "warnings"], cwd="terminal"))]'
         language: system
-        files: ^(terminal/|docs/assets/|\.pre-commit-config\.yaml$)
+        files: ^(terminal/|docs/assets/|setup\.py$|pyproject\.toml$|MANIFEST\.in$|uv\.lock$|\.pre-commit-config\.yaml$|\.github/workflows/(ci|release)\.yaml$)
         pass_filenames: false

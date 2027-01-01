@@ -31,6 +31,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -163,6 +164,15 @@ _PARENT_CONTROLLED_SIDECAR_STOP_REASONS = (
 )
 
 
+def _reap_detached_child(process: subprocess.Popen[bytes]) -> None:
+    """Reap a detached child process in the background so long-lived hosts never retain zombies."""
+    threading.Thread(
+        target=process.wait,
+        name=f"forersi-reap-{process.pid}",
+        daemon=True,
+    ).start()
+
+
 def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Path) -> bool:
     """Spawn a zero-token timer process to auto-resume an unattached quota-paused session.
 
@@ -172,7 +182,7 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
           --> deduplicate against `.quota-auto-resume.json` matching `workflow.json` signature
           --> spawn detached `python -m forersi.workflow_runtimes.handoffs.quota_recovery` & write lock file
     """
-    if os.environ.get("FORERSI_SANDBOX_ID") and os.environ.get("FORERSI_TEST_QUOTA_WATCHER") != "1":
+    if os.environ.get("FORERSI_TEST_SANDBOX_ID"):
         return False
     # Internal `<parent>/subworkflows/<name>` sidecars are owned in-process by their parent session,
     # and local `--ssh` mirror directories delegate quota recovery to the remote host.
@@ -217,6 +227,7 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
             start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+        _reap_detached_child(process)
         write_private_text(
             lock_path,
             json.dumps(build_helper_lock_payload(process.pid, wf_sig=list(workflow_signature)))
@@ -236,7 +247,7 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
           --> deduplicate against `.host-guardian.json` matching `(pid, process_created_at)`
           --> spawn detached `python -m forersi.workflow_runtimes.handoffs.quota_recovery --guard-host ...`
     """
-    if os.environ.get("FORERSI_SANDBOX_ID") and os.environ.get("FORERSI_TEST_HOST_GUARDIAN") != "1":
+    if os.environ.get("FORERSI_TEST_SANDBOX_ID"):
         return False
     resolved_directory = session_directory.resolve()
     if resolved_directory.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
@@ -295,6 +306,7 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
             start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+        _reap_detached_child(process)
         write_private_text(
             lock_path,
             json.dumps(build_helper_lock_payload(process.pid, host_identity=host_identity)) + "\n",
@@ -310,7 +322,7 @@ def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
     if resolved_output.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         return False
     try:
-        subprocess.Popen(
+        process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -330,6 +342,7 @@ def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
             start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+        _reap_detached_child(process)
         return True
     except OSError:
         return False

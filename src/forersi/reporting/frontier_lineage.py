@@ -112,18 +112,35 @@ def rank_mature_frontier_nodes(
         if eid not in local_fp:
             local_fp[eid] = summarize_item_code_footprint(it)
 
+    def _non_scalar_maturity_rank(it: ExplorationItem) -> tuple[int, int, int]:
+        """Rank non-scalar `mature` milestones by clean verified check coverage then newer settled ID."""
+        latest_checks: dict[tuple[str, str], bool] = {}
+        for rec in it.experiment_results:
+            if rec.early_stopped:
+                continue
+            lbl = rec.label.strip().lower()
+            for check_name, passed in rec.checks.items():
+                latest_checks[(lbl, check_name.strip().lower())] = bool(passed)
+        has_failure = any(not ok for ok in latest_checks.values())
+        passing_count = sum(1 for ok in latest_checks.values() if ok)
+        eid = it.exploration_id or ""
+        eid_num = int(eid) if eid.isdecimal() else -1
+        return (0 if has_failure else 1, passing_count, eid_num)
+
     def _raw_priority(
         it: ExplorationItem,
-    ) -> tuple[int, int, int, int, float, float, float, float]:
+    ) -> tuple[int, int, int, int, float, float, float, float, int, int, int]:
         tier, gains, oriented = node_equivalence_tier(it, resolved_metrics)
         fb = 0.0 if tier[1] else float("-inf")
         ov = list(oriented.values())
+        non_scalar_tail = (0, 0, 0) if (oriented or gains) else _non_scalar_maturity_rank(it)
         return (
             *tier,
             sum(gains) / len(gains) if gains else fb,
             min(gains) if gains else fb,
             max(gains) if gains else fb,
             sum(ov) / len(ov) if ov else fb,
+            *non_scalar_tail,
         )
 
     ordered = sorted(mature_non_base, key=_raw_priority, reverse=True)
@@ -180,8 +197,11 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
         best_candidates = [
             o
             for o in valid_obs
-            if (it := items_by_id.get(o.exploration_id)) is None
-            or it.status not in ("retired", "rejected")
+            if (it := items_by_id.get(o.exploration_id)) is not None
+            and (
+                it.status in ("mature", "reference")
+                or (o.exploration_id == BASELINE_ID and it.status not in ("retired", "rejected"))
+            )
         ]
         best_obs = (
             max(
@@ -190,9 +210,7 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
                     float(o.measurement.value or 0.0)
                     if direction == "higher"
                     else -float(o.measurement.value or 0.0),
-                    1
-                    if (it := items_by_id.get(o.exploration_id)) and it.status == "mature"
-                    else 0,
+                    1 if (it := items_by_id.get(o.exploration_id)) and it.status == "mature" else 0,
                 ),
             )
             if best_candidates
@@ -337,7 +355,6 @@ def render_frontier_lineage_graph(
     if not ordered:
         return []
     by_id = {it.exploration_id: it for it in ordered if it.exploration_id is not None}
-    special_retired = set(leader_ids) | set(reference_leader_ids) | set(imported_snapshot_ids)
     seeds = {
         it.exploration_id
         for it in ordered
@@ -345,7 +362,7 @@ def render_frontier_lineage_graph(
         and (
             it.status in ("mature", "reference")
             or it.status in ACTIVE_EXPLORATION_STATUSES
-            or (it.status == "retired" and it.exploration_id in special_retired)
+            or (it.status == "retired" and it.exploration_id in imported_snapshot_ids)
         )
     }
     if BASELINE_ID in by_id:
@@ -372,9 +389,7 @@ def render_frontier_lineage_graph(
             if it.exploration_id and it.status in ACTIVE_EXPLORATION_STATUSES
         ][-MAX_FRONTIER_ACTIVE_ITEMS:]
         reference_recent = [
-            it.exploration_id
-            for it in ordered
-            if it.exploration_id and it.status == "reference"
+            it.exploration_id for it in ordered if it.exploration_id and it.status == "reference"
         ][-MAX_FRONTIER_ACTIVE_ITEMS:]
         kept: set[str] = set()
         for sid in core:
@@ -464,11 +479,7 @@ def render_frontier_lineage_graph(
             if owner := (node.explorer_name or node.workgroup_name):
                 tags.append(owner)
         elif node.status == "retired" and nid != BASELINE_ID:
-            if nid in leader_ids:
-                tags.append("retired, 单项最强" if is_zh else "retired, metric leader")
-            elif nid in reference_leader_ids:
-                tags.append("retired, 快筛领先待转正" if is_zh else "retired, reference leader")
-            elif nid in imported_snapshot_ids:
+            if nid in imported_snapshot_ids:
                 tags.append("retired, 导入只读快照" if is_zh else "retired, imported snapshot")
             else:
                 tags.append("retired 桥接" if is_zh else "retired bridge")
@@ -694,7 +705,7 @@ def are_nodes_within_metric_equivalence(
             and abs(min(a_gains) - min(c_gains)) <= tol
             and abs(max(a_gains) - max(c_gains)) <= tol
         )
-    return True
+    return False
 
 
 def format_folded_leaf_counts(

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Spawning detached background tasks without a lexical scope owner or overwriting state files in place leaves lingering subprocesses, double-billed retries, and half-written JSON files whenever a timeout, cancellation, or power loss interrupts execution. Binding concurrent child tasks to a single lexical `TaskGroup` scope with monotonic deadlines while committing disk mutations through immediate write-ahead SQLite transactions, `os.replace` atomic renames, and idempotency keys guarantees clean teardown and intact state across crashes.
 
-## Motivation
+## Background and Motivation
 
 Systems that appear stable on happy-path tests fail dramatically under cancellation and partial crashes for three mechanical reasons:
 

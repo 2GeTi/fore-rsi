@@ -31,14 +31,20 @@ pub fn app_dir_name() -> &'static str {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+    if let Some(dir) = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(dir).join(app_dir_name());
     }
     platform_config_dir()
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
+    if let Some(dir) = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(dir).join(app_dir_name());
     }
     platform_state_dir()
@@ -46,16 +52,16 @@ pub fn state_dir() -> PathBuf {
 
 #[cfg(windows)]
 fn platform_config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("APPDATA") {
+    if let Some(dir) = std::env::var("APPDATA").ok().filter(|v| !v.is_empty()) {
         return PathBuf::from(dir).join(app_dir_name());
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
+    if let Some(profile) = std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()) {
         return PathBuf::from(profile)
             .join("AppData")
             .join("Roaming")
             .join(app_dir_name());
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = std::env::var("HOME").ok().filter(|v| !v.is_empty()) {
         return PathBuf::from(home).join(format!(".config/{}", app_dir_name()));
     }
     std::env::temp_dir().join(app_dir_name())
@@ -63,7 +69,7 @@ fn platform_config_dir() -> PathBuf {
 
 #[cfg(not(windows))]
 fn platform_config_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = std::env::var("HOME").ok().filter(|v| !v.is_empty()) {
         PathBuf::from(home).join(format!(".config/{}", app_dir_name()))
     } else {
         std::env::temp_dir().join(app_dir_name())
@@ -72,16 +78,16 @@ fn platform_config_dir() -> PathBuf {
 
 #[cfg(windows)]
 fn platform_state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("LOCALAPPDATA") {
+    if let Some(dir) = std::env::var("LOCALAPPDATA").ok().filter(|v| !v.is_empty()) {
         return PathBuf::from(dir).join(app_dir_name());
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
+    if let Some(profile) = std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()) {
         return PathBuf::from(profile)
             .join("AppData")
             .join("Local")
             .join(app_dir_name());
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = std::env::var("HOME").ok().filter(|v| !v.is_empty()) {
         return PathBuf::from(home).join(format!(".local/state/{}", app_dir_name()));
     }
     std::env::temp_dir().join(format!("{}-state", app_dir_name()))
@@ -89,7 +95,7 @@ fn platform_state_dir() -> PathBuf {
 
 #[cfg(not(windows))]
 fn platform_state_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = std::env::var("HOME").ok().filter(|v| !v.is_empty()) {
         PathBuf::from(home).join(format!(".local/state/{}", app_dir_name()))
     } else {
         std::env::temp_dir().join(format!("{}-state", app_dir_name()))

@@ -9,7 +9,7 @@ import builtins
 import json
 from pathlib import Path
 
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 
 __all__ = [
     "WatchdogReports",
@@ -61,7 +61,7 @@ class WatchdogReports:
             raise FileExistsError(
                 f"Watchdog review #{number} for {member_name} has already been published: {report_path}"
             )
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         return report_path
 
     def publish(

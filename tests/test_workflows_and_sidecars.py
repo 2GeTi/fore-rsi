@@ -23,7 +23,6 @@ from forersi.reporting.activity_lanes import extract_session_activity_timeline
 from forersi.reporting.exploration_map import write_exploration_map
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.ui.tui.work_progress.panels.node_tabs import clean_inline_record_markdown
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
@@ -47,7 +46,6 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
     collect_session_telemetry_metrics,
 )
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
-from forersi.workflows.rsi.default.supervision_loop import compute_remaining_sleep_seconds
 from forersi.workflows.rsi.default.tools import (
     SupervisorAgent,
     validate_candidate_workflow_directory,
@@ -68,9 +66,11 @@ VALID_KNOWLEDGE_NOTE_BODY = (
     "Fusing producer-consumer tiles into shared memory eliminates redundant global HBM round-trips "
     "on c16 workloads, reaching 168.0 tok/s (+68% over the 100.0 tok/s baseline) while preserving "
     "fp16 numerical parity.\n\n"
-    "## Motivation\n"
-    "On batch-16 fp16 workloads, unfused elementwise bias and activation epilogues write full "
-    "intermediate tensors back to global HBM before re-reading them in a second kernel launch.\n\n"
+    "## Background and Motivation\n"
+    "This GPU kernel optimization task maximizes c16 fp16 decode throughput (tok/s, higher is better) "
+    "under strict fp16 numerical parity. On batch-16 fp16 workloads, unfused elementwise bias and "
+    "activation epilogues write full intermediate tensors back to global HBM before re-reading them "
+    "in a second kernel launch.\n\n"
     "## Applicability\n"
     "Applies to bandwidth-bound producer-consumer epilogues at concurrency c16 where tile working "
     "sets fit within 48 KB of CTA shared memory.\n\n"
@@ -123,25 +123,17 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "if (flag('--output-format') or 'stream-json') == 'json':\n"
         "    print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n"
         "    raise SystemExit(0)\n\n"
-        "prompt = sys.stdin.read()\n"
+        "assert flag('--input-format') == 'stream-json', args\n"
         "cfg_dir = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or (pathlib.Path.home() / '.claude'))\n"
         "tx = cfg_dir / 'projects' / 'e2e' / f'{cid}.jsonl'\n"
-        "tx.parent.mkdir(parents=True, exist_ok=True)\n"
-        "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6'}), flush=True)\n"
-        "with tx.open('a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps({\n"
-        "        'type': 'assistant', 'uuid': f'u-{time.time_ns()}', 'sessionId': cid,\n"
-        "        'message': {'id': f'm-{time.time_ns()}', 'role': 'assistant', 'model': 'claude-sonnet-4-6',\n"
-        "                    'content': [{'type': 'text', 'text': 'turn ok'}],\n"
-        "                    'usage': {'input_tokens': 400, 'output_tokens': 80}},\n"
-        "    }) + '\\n')\n\n"
+        "tx.parent.mkdir(parents=True, exist_ok=True)\n\n"
         "addr_raw = os.environ.get('FORERSI_MCP_ADDRESS_FILE', '').strip()\n"
         "if not addr_raw and (mcp_raw := flag('--mcp-config')):\n"
         "    mcp_obj = json.loads(pathlib.Path(mcp_raw).read_text(encoding='utf-8') if pathlib.Path(mcp_raw).is_file() else mcp_raw)\n"
         "    addr_raw = mcp_obj['mcpServers']['forersi']['env']['FORERSI_MCP_ADDRESS_FILE']\n\n"
         "def tool_err(res) -> bool:\n"
         "    return bool(getattr(res, 'is_error', getattr(res, 'isError', False)))\n\n"
-        "async def drive_turn(url: str) -> None:\n"
+        "async def drive_turn(url: str, prompt: str, turn_index: int) -> None:\n"
         "    async with streamable_http_client(url) as (r, w, *_), ClientSession(r, w) as client:\n"
         "        await client.initialize()\n"
         "        tools = {t.name for t in (await client.list_tools()).tools}\n"
@@ -190,7 +182,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            return\n\n"
         "        if 'submit_watchdog_audit' in tools:\n"
         "            assert 'Session `' in prompt\n"
-        "            if flag('--resume'):\n"
+        "            if flag('--resume') or turn_index > 1:\n"
         "                assert 'Task Requirements (`operator_intent.md`)' not in prompt\n"
         "            else:\n"
         "                assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
@@ -210,7 +202,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
         "            target = next(it for it in pool.list() if it.status in ('experimenting', 'queued_for_experiment'))\n"
         "            eid = str(target.exploration_id)\n"
-        "            item_dir = pool.item_directory(eid, target.name)\n"
+        "            item_dir = pool.item_directory(eid)\n"
         "            art_dir = item_dir / 'artifacts'\n"
         "            art_dir.mkdir(parents=True, exist_ok=True)\n"
         "            val = 100.0 if eid == '0' else 168.0\n"
@@ -248,7 +240,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
         "            items = pool.list()\n"
         "            target_item = next((it for it in reversed(items) if it.status == 'mature' and it.exploration_id != '0'), pool.get('0'))\n"
-        "            eval_json = pool.item_directory(str(target_item.exploration_id), target_item.name) / 'artifacts' / 'eval.json'\n"
+        "            eval_json = pool.item_directory(str(target_item.exploration_id)) / 'artifacts' / 'eval.json'\n"
         "            res = await client.call_tool('submit_knowledge_turn', {\n"
         "                'summary': 'Distilled verified c16 shared-memory tiled epilogue card.',\n"
         "                'inspected_primary_paths': [str(eval_json)],\n"
@@ -402,7 +394,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    'description': 'Shared-memory tiled fusion eliminating global HBM epilogue round-trips on c16.',\n"
         "                    'expected_outcome': 'Reach ~165 tok/s (+65% vs #0) on c16 within 5s eval.',\n"
         "                    'parent_exploration_ids': ['0', '1'],\n"
-        "                    'mechanism_family': 'tiled-fusion',\n"
         "                    'experiment_spec': 'python eval_kernel.py --condition c16',\n"
         "                    'external_refs': ['https://arxiv.org/abs/2502.00001'],\n"
         "                })\n"
@@ -429,9 +420,15 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        assert not tool_err(res), res\n"
         "                    return\n"
         "                if 'Work on node `#2`' in prompt:\n"
-        "                    # Parents must be frozen after submit_exploration_item!\n"
-        "                    frozen_res = await client.call_tool('set_parents', {'parent_exploration_ids': ['0', '1']})\n"
-        "                    assert tool_err(frozen_res) is True\n"
+        "                    # Active exploring nodes can rebase parent anchors anytime before settlement.\n"
+        "                    rebased_res = await client.call_tool('set_parents', {'parent_exploration_ids': ['0', '1']})\n"
+        "                    assert not tool_err(rebased_res), rebased_res\n"
+        "                    assert pool.get('2').parent_exploration_ids == ['0', '1']\n"
+        "                    self_res = await client.call_tool('set_parents', {'parent_exploration_ids': ['2']})\n"
+        "                    assert tool_err(self_res) is True\n"
+        "                    restore_res = await client.call_tool('set_parents', {'parent_exploration_ids': ['0']})\n"
+        "                    assert not tool_err(restore_res), restore_res\n"
+        "                    assert pool.get('2').parent_exploration_ids == ['0']\n"
         "                    res = await client.call_tool('submit_for_check', {\n"
         "                        'exploration_id': '2',\n"
         "                        'summary': '0-diff disproof: register spill confirmed.',\n"
@@ -469,10 +466,43 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                return\n\n"
-        "if addr_raw:\n"
-        "    addr = pathlib.Path(addr_raw).read_text(encoding='utf-8').strip()\n"
-        "    asyncio.run(drive_turn(addr))\n"
-        "print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n",
+        "turn_index = 0\n"
+        "for raw_line in sys.stdin:\n"
+        "    stripped = raw_line.strip()\n"
+        "    if not stripped:\n"
+        "        continue\n"
+        "    try:\n"
+        "        frame = json.loads(stripped)\n"
+        "    except ValueError:\n"
+        "        continue\n"
+        "    if not isinstance(frame, dict):\n"
+        "        continue\n"
+        "    ftype = frame.get('type')\n"
+        "    if ftype == 'control_request':\n"
+        "        req_id = str(frame.get('request_id') or '')\n"
+        "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': req_id, 'response': {'still_queued': []}}}), flush=True)\n"
+        "        continue\n"
+        "    if ftype != 'user':\n"
+        "        continue\n"
+        "    msg = frame.get('message') or {}\n"
+        "    content = msg.get('content', '')\n"
+        "    prompt = content if isinstance(content, str) else ''.join(b.get('text', '') for b in content if isinstance(b, dict))\n"
+        "    turn_index += 1\n"
+        "    if turn_index == 1:\n"
+        "        print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6'}), flush=True)\n"
+        "    assistant_msg = {\n"
+        "        'id': f'm-{time.time_ns()}', 'role': 'assistant', 'model': 'claude-sonnet-4-6',\n"
+        "        'content': [{'type': 'text', 'text': 'turn ok'}],\n"
+        "        'usage': {'input_tokens': 400, 'output_tokens': 80},\n"
+        "    }\n"
+        "    with tx.open('a', encoding='utf-8') as f:\n"
+        "        f.write(json.dumps({'type': 'assistant', 'uuid': f'u-{time.time_ns()}', 'sessionId': cid, 'message': assistant_msg}) + '\\n')\n"
+        "        f.flush()\n"
+        "    print(json.dumps({'type': 'assistant', 'message': assistant_msg}), flush=True)\n"
+        "    if addr_raw:\n"
+        "        addr = pathlib.Path(addr_raw).read_text(encoding='utf-8').strip()\n"
+        "        asyncio.run(drive_turn(addr, prompt, turn_index))\n"
+        "    print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n",
     )
     return write_cli_launcher(bin_dir / "claude", driver_script)
 
@@ -587,17 +617,13 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert win_item.status == "mature"
         assert win_item.direction_committed is True
         assert win_item.code_workspace_path and Path(win_item.code_workspace_path).name == "3"
-        assert win_item.mechanism_family == "tiled-fusion"
         assert win_item.measurements[0].value == 168.0
         assert "c1 edge-batch fp16 regression check" in win_item.probe_summary
         assert "knowledge/inference/naive-unroll.md" in win_item.causal_notes
         assert not (sess_dir / "runtime" / "workflow" / "drafts").exists()
-        for checked_eid, checked_item in (("0", base_item), ("1", ref_item), ("3", win_item)):
-            rec_path = pool.item_file(
-                checked_eid,
-                "record.md",
-                name=checked_item.name,
-            )
+        for checked_eid in ("0", "1", "3"):
+            rec_path = pool.item_file(checked_eid, "record.md")
+            assert rec_path.parent.name == checked_eid
             assert rec_path.is_file()
             rec_bytes = rec_path.read_bytes()
             assert 0 < len(rec_bytes) < 8192
@@ -606,9 +632,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             assert "## Plan & Expectations" in rec_text
             assert "## Progress & Experiment Log" in rec_text
             assert "## Checker Official Conclusion & Expectation Reconciliation" in rec_text
-        win_record_text = pool.item_file("3", "record.md", name=win_item.name).read_text(
-            encoding="utf-8"
-        )
+        win_record_text = pool.item_file("3", "record.md").read_text(encoding="utf-8")
         assert "Candidate #3 verified cleanly as mature." in win_record_text
         assert "knowledge/inference/naive-unroll.md" in win_record_text
         assert {
@@ -790,7 +814,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             parent_exploration_ids=["0"],
             code_workspace_path=str(ws1),
             status="queued_for_experiment",
-            mechanism_family="fast-dispatch",
             external_refs=[f"https://arxiv.org/abs/2502.0000{i}" for i in range(1, 6)],
             probe_command="python eval_probe.py --quick",
             probe_summary="Verified fastpath cuts dispatch overhead by 31% in <2s. " * 6,
@@ -855,12 +878,12 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
 
     archive_retired_workspace(
         ws2,
-        pool.item_file(reclaimed_retired_id, "workspace.patch", name="ReclaimedRetired"),
+        pool.item_file(reclaimed_retired_id, "workspace.patch"),
     )
     shutil.rmtree(ws2)
     archive_retired_workspace(
         ws3,
-        pool.item_file(reclaimed_mature_id, "workspace.patch", name="ReclaimedMature"),
+        pool.item_file(reclaimed_mature_id, "workspace.patch"),
     )
     shutil.rmtree(ws3)
     prior_wf.shared_cache.prune_worktrees()
@@ -912,9 +935,7 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         ),
         reusable_contributions=["eval_probe.py: fast dispatch probe"],
     )
-    relocated_rec1_text = relocated_pool.item_file(
-        leaf_id, "record.md", name="FrontierWin"
-    ).read_text(encoding="utf-8")
+    relocated_rec1_text = relocated_pool.item_file(leaf_id, "record.md").read_text(encoding="utf-8")
     assert "- Status: `mature`" in relocated_rec1_text
     assert str((prior_dir / "workspaces" / "1-frontier").resolve()) in relocated_rec1_text
     assert "orig_host_outputs" not in relocated_rec1_text
@@ -953,12 +974,6 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         assert any(
             ref.directory.resolve() == ro_ref_dir.resolve() for ref in next_wf.reference_sessions
         )
-        inline_supplement = clean_inline_record_markdown(
-            relocated_rec1_text, item=relocated_pool.get(leaf_id)
-        )
-        assert "# #1: FrontierWin" not in inline_supplement
-        assert "- Status:" not in inline_supplement
-        assert "### Follow-up context" in inline_supplement
     finally:
         for locked_p in reversed(locked_ro_dirs):
             locked_p.chmod(0o755)
@@ -1228,163 +1243,6 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             assert issues_file == (rsi_dir / "upstream_issues.md").resolve()
             assert issues_file.is_file()
             assert not (rsi_dir / "shared").exists()
-
-            rsi_wf.checkpoint.next_check_after_seconds = 600
-            rsi_wf.checkpoint.sleep_started_elapsed_seconds = 100.0
-            rsi_wf.task.base_elapsed_seconds = 350.0
-            rsi_wf.task.active_since = None
-            assert compute_remaining_sleep_seconds(rsi_wf) == pytest.approx(350.0)
-
-            # Verify decoupled Layer-1 / Layer-2 adoption (`--attach-inner`) & single-owner re-parenting:
-            # adopting a mid-run Layer-1 session transfers ownership cleanly from a stopped prior outer
-            # session to a fresh outer `rsi-default`, re-anchors `--pause-after-cost` above pre-existing
-            # inner spend, stops any running standalone inner Watchdog, and blocks hijacking while live.
-            import psutil
-
-            from forersi.ui.tui.work_progress.session.subworkflows import summarize_inner_sessions
-            from forersi.utils.process import process_create_time
-            from forersi.workflow_runtimes.monitoring.budget_pacing import (
-                arm_operator_pause_after_cost,
-                ensure_inner_session_attachable,
-                find_managed_inner_directories,
-                read_operator_pause_state,
-                read_parent_outer_session_dir,
-            )
-            from forersi.workflows.rsi.default.supervision_loop import _bootstrap_inner_zero_token
-
-            self_proc_created_at = process_create_time(psutil.Process(os.getpid()))
-
-            midrun_inner_dir = isolated_forersi_sandbox.output_dir / "midrun-inner"
-            midrun_inner_wf = forersi.TaskDefaultWorkflow(
-                WorkflowConfig(workflow_name="task-default"),
-                midrun_inner_dir,
-                cache_directory=isolated_forersi_sandbox.cache_dir,
-            )
-            midrun_inner_wf.task.publish_task(build_sample_submission("Mid-run Layer-1 task."))
-            midrun_inner_wf.exploration_pool.add(
-                ExplorationItem(
-                    name="Baseline #0",
-                    description="Existing mid-run baseline",
-                    status="mature",
-                    experiment_result="succeeded",
-                ),
-                task_revision_number=1,
-            )
-            write_private_text(
-                midrun_inner_dir / "runtime" / "workflow.json",
-                json.dumps(
-                    {
-                        "session_name": "midrun-inner",
-                        "workflow_name": "task-default",
-                        "workflow_spec": "task-default",
-                        "state": "running",
-                        "pid": os.getpid(),
-                        "process_created_at": self_proc_created_at,
-                    }
-                )
-                + "\n",
-            )
-            write_private_text(
-                midrun_inner_dir / "runtime" / "usage.json",
-                json.dumps(
-                    {
-                        "total": {
-                            "input_tokens": 1000,
-                            "output_tokens": 500,
-                            "total_tokens": 1500,
-                            "cost_usd": 12.5,
-                        },
-                        "by_role": {},
-                        "by_harness": {},
-                    }
-                )
-                + "\n",
-            )
-            inner_wd = forersi.SidecarWatchdogWorkflow(
-                WorkflowConfig(workflow_name="sidecar-watchdog"),
-                midrun_inner_dir / "subworkflows" / "sidecar-watchdog",
-                cache_directory=isolated_forersi_sandbox.cache_dir,
-            )
-            inner_wd.attached_parent = midrun_inner_wf
-
-            # Old stopped outer session previously owned `midrun-inner`.
-            rsi_wf.register_managed_inner_session("midrun-inner", make_active=True)
-            rsi_wf.save_checkpoint()
-            write_private_text(
-                rsi_dir / "runtime" / "workflow.json",
-                json.dumps(
-                    {
-                        "session_name": rsi_dir.name,
-                        "workflow_name": "rsi-default",
-                        "workflow_spec": "rsi-default",
-                        "state": "stopped",
-                    }
-                )
-                + "\n",
-            )
-            assert midrun_inner_dir.resolve() in find_managed_inner_directories(rsi_dir)
-
-            fresh_outer_dir = isolated_forersi_sandbox.output_dir / "fresh-rsi-outer"
-            fresh_outer_wf = forersi.RsiDefaultWorkflow(
-                WorkflowConfig(
-                    workflow_name="rsi-default",
-                    attach_inner=str(midrun_inner_dir.resolve()),
-                ),
-                fresh_outer_dir,
-                cache_directory=isolated_forersi_sandbox.cache_dir,
-            )
-            try:
-                fresh_outer_wf.task.publish_task(
-                    build_sample_submission("Fresh Layer-2 supervising mid-run Layer-1.")
-                )
-                arm_operator_pause_after_cost(fresh_outer_dir, 25.0, current_cost_usd=0.0)
-                mode = await _bootstrap_inner_zero_token(fresh_outer_wf)
-                assert mode == "supervise"
-                assert "attached_existing_inner_session" in fresh_outer_wf.checkpoint.pending_wake_reasons
-                assert fresh_outer_wf.checkpoint.active_inner_session == "midrun-inner"
-                assert read_parent_outer_session_dir(midrun_inner_dir) == fresh_outer_dir.resolve()
-                assert not (isolated_forersi_sandbox.output_dir / "fresh-rsi-outer-inner").exists()
-
-                # Live standalone inner Watchdog yields automatically on next parent sync once outer adopts it.
-                await inner_wd.sync_from_attached_parent()
-                assert inner_wd.attached_close_event.is_set()
-
-                reanchored = read_operator_pause_state(fresh_outer_dir)
-                assert reanchored is not None
-                assert reanchored.baseline_cost_usd == pytest.approx(12.5)
-                assert reanchored.target_cost_usd == pytest.approx(37.5)
-
-                # Prior stopped outer session no longer owns `midrun-inner` across budget, cleanup, or UI.
-                assert midrun_inner_dir.resolve() not in find_managed_inner_directories(rsi_dir)
-                assert midrun_inner_dir.resolve() not in rsi_wf.list_existing_managed_inner_directories()
-                old_ckpt = json.loads(
-                    (rsi_dir / "runtime" / "workflow" / "checkpoint.json").read_text(encoding="utf-8")
-                )
-                old_ui_names = {s.name for s in summarize_inner_sessions(rsi_dir, [], old_ckpt, {})}
-                assert "midrun-inner" not in old_ui_names
-
-                # Live new outer session blocks a third outer session from hijacking `midrun-inner`.
-                write_private_text(
-                    fresh_outer_dir / "runtime" / "workflow.json",
-                    json.dumps(
-                        {
-                            "session_name": fresh_outer_dir.name,
-                            "workflow_name": "rsi-default",
-                            "workflow_spec": "rsi-default",
-                            "state": "running",
-                            "pid": os.getpid(),
-                            "process_created_at": self_proc_created_at,
-                        }
-                    )
-                    + "\n",
-                )
-                third_outer_dir = isolated_forersi_sandbox.output_dir / "third-rsi-outer"
-                with pytest.raises(ValueError, match="currently managed by running outer"):
-                    ensure_inner_session_attachable(midrun_inner_dir, third_outer_dir)
-            finally:
-                await inner_wd.close_workflow()
-                await fresh_outer_wf.close_workflow()
-                await midrun_inner_wf.close_workflow()
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()

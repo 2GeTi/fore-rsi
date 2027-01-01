@@ -24,6 +24,7 @@ from pydantic import (
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
+from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -624,6 +625,11 @@ class WatchdogAgent(BaseAgent):
             )
             resolved_invalidations: list[NodeInvalidation] = []
             for entry in decision.invalidate_nodes:
+                if entry.node_id == BASELINE_ID:
+                    raise ToolError(
+                        f"Cannot invalidate baseline node `#{BASELINE_ID}` via `invalidate_nodes`; "
+                        "message `Explorer`/`Experimenter` (or `Coordinator`) to recalibrate `#0` instead."
+                    )
                 layer: _WatchdogTargetLayer = entry.layer or "outer"
                 if inner_dir is not None and entry.layer is None:
                     in_outer, in_inner = entry.node_id in outer_ids, entry.node_id in inner_ids

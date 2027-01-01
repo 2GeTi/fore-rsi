@@ -101,7 +101,10 @@ def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]
                     break
         if "transcript_link" in binding:
             old_link = Path(str(binding["transcript_link"]))
-            rel = old_link.parent.resolve().relative_to((old_profile / "projects").resolve()) / old_link.name
+            rel = (
+                old_link.parent.resolve().relative_to((old_profile / "projects").resolve())
+                / old_link.name
+            )
             new_native = resolved_profile / "projects" / rel
             raw_prev = binding.get("previous_transcript_links")
             prev_links = [
@@ -151,7 +154,8 @@ def bind_session_transcript(member: Path, native: Path) -> None:
     if (
         native.name != owned.name
         or not native.is_absolute()
-        or native.parent.resolve().parent != (Path(binding["native_profile"]) / "projects").resolve()
+        or native.parent.resolve().parent
+        != (Path(binding["native_profile"]) / "projects").resolve()
     ):
         raise ValueError(f"Unexpected Claude transcript location for session {conversation}.")
     if "transcript_link" not in binding:
@@ -192,7 +196,9 @@ def is_bound_claude_transcript(link_path: Path, owned_path: Path) -> bool:
     try:
         if link_path.is_symlink():
             return link_path.resolve() == owned_path.resolve()
-        return link_path.is_file() and owned_path.is_file() and os.path.samefile(link_path, owned_path)
+        return (
+            link_path.is_file() and owned_path.is_file() and os.path.samefile(link_path, owned_path)
+        )
     except OSError:
         return False
 
@@ -227,7 +233,12 @@ def heal_dangling_claude_tool_uses(transcript_path: Path) -> int:
             had_truncated_tail = True
             continue
         valid_lines.append(stripped)
-        if not isinstance(row, dict) or row.get("isSidechain") or row.get("parent_tool_use_id") or row.get("parentToolUseID"):
+        if (
+            not isinstance(row, dict)
+            or row.get("isSidechain")
+            or row.get("parent_tool_use_id")
+            or row.get("parentToolUseID")
+        ):
             continue
         if isinstance(row_uuid := row.get("uuid"), str) and row_uuid.strip():
             last_uuid = row_uuid.strip()
@@ -344,7 +355,9 @@ def snapshot_claude_member_transcript(
         if not conversation_id:
             return
         binding = {"id": conversation_id}
-    default_profile = profile.expanduser() if profile is not None else resolve_profile_config_dir("claude")
+    default_profile = (
+        profile.expanduser() if profile is not None else resolve_profile_config_dir("claude")
+    )
     mirror_claude_binding(
         claude_directory,
         resolved_workflow,
@@ -399,7 +412,9 @@ def reconcile_claude_relocated_storage(workflow_directory: Path, claude_director
                 hist_id = str(entry.get("id") or "").strip()
                 keep = False
                 if raw_link and (cand := Path(raw_link)).is_absolute():
-                    owned = claude_directory / "projects" / "agents" / member_stem / f"{hist_id}.jsonl"
+                    owned = (
+                        claude_directory / "projects" / "agents" / member_stem / f"{hist_id}.jsonl"
+                    )
                     with suppress(OSError):
                         keep = (
                             cand.resolve().is_relative_to(resolved_workflow)
@@ -468,7 +483,11 @@ def mirror_claude_binding(
         return
     owned_dir = claude_directory / "projects" / "agents" / member_stem
     owned_transcript = owned_dir / f"{conversation_id}.jsonl"
-    if raw_link and owned_transcript.is_file() and not is_bound_claude_transcript(Path(raw_link), owned_transcript):
+    if (
+        raw_link
+        and owned_transcript.is_file()
+        and not is_bound_claude_transcript(Path(raw_link), owned_transcript)
+    ):
         return
     raw_profile = str(binding.get("native_profile") or "").strip()
     profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
@@ -516,7 +535,11 @@ def mirror_claude_binding(
         if foreign:
             continue
         with suppress(OSError):
-            if native_tp.is_file() and not native_tp.is_symlink() and not is_bound_claude_transcript(native_tp, owned_transcript):
+            if (
+                native_tp.is_file()
+                and not native_tp.is_symlink()
+                and not is_bound_claude_transcript(native_tp, owned_transcript)
+            ):
                 owned_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 mirror_transcript_file(native_tp, owned_transcript)
         native_subs = native_tp.parent / conversation_id / "subagents"
@@ -529,7 +552,8 @@ def mirror_claude_binding(
                     continue
                 target_sub = owned_subs / sub_file.name
                 if target_sub.is_file() and (
-                    target_sub.resolve() == sub_file.resolve() or os.path.samefile(target_sub, sub_file)
+                    target_sub.resolve() == sub_file.resolve()
+                    or os.path.samefile(target_sub, sub_file)
                 ):
                     continue
                 owned_subs.mkdir(mode=0o700, parents=True, exist_ok=True)

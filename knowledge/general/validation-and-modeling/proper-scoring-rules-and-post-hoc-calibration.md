@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Thresholded accuracy and ROC-AUC ignore probability magnitude distortions, allowing overconfident neural networks or boosted trees to score high on ranking while bankrupting downstream expected-value routing, abstention, and speculative acceptance thresholds. Optimizing strictly proper scoring rules (Negative Log-Likelihood and Brier Score) and fitting post-hoc single-parameter Temperature Scaling on a held-out calibration split restores probability fidelity without altering argmax accuracy or overfitting small calibration sets.
 
-## Motivation
+## Background and Motivation
 
 Whenever a model's output probability $\hat{p}(y = 1 \mid x)$ feeds a downstream decision rule (such as rejecting speculative draft tokens via $u < p_{\text{target}}(x) / p_{\text{draft}}(x)$, routing uncertain queries to a larger verifier when $\max_c \hat{p}_c < \tau$, or pricing expected risk $c_{\text{loss}} \cdot \hat{p}$), ranking order alone is insufficient. If a classifier predicts $\hat{p} = 0.98$ on events that actually occur $72\%$ of the time, thresholded accuracy and AUROC remain unchanged under any strictly monotone distortion of $\hat{p}$, yet downstream expected utility degrades sharply [1].
 

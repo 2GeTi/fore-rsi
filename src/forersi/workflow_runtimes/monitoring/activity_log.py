@@ -24,9 +24,12 @@ from typing import cast
 from loguru import logger
 
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import write_private_bytes
 from forersi.workflow_runtimes.types import VALID_ROLE_ACTIVITY_KINDS, RoleActivityKind
 
 ACTIVITY_LOG_FILENAME = "activity.jsonl"
+_MAX_ACTIVITY_LOG_BYTES = 16 * 1024 * 1024
+_COMPACTED_ACTIVITY_LOG_BYTES = 8 * 1024 * 1024
 _ACTIVITY_APPEND_LOCK = threading.Lock()
 
 __all__ = [
@@ -63,6 +66,22 @@ def normalize_role_activity_kind(
     return default
 
 
+def _compact_activity_log(target: Path, file_size: int) -> None:
+    """Keep the newest newline-aligned tail when `activity.jsonl` exceeds `_MAX_ACTIVITY_LOG_BYTES`."""
+    keep_bytes = min(file_size, _COMPACTED_ACTIVITY_LOG_BYTES)
+    offset = max(0, file_size - keep_bytes)
+    with target.open("rb") as stream:
+        stream.seek(offset)
+        tail = stream.read()
+    if offset > 0:
+        nl_idx = tail.find(b"\n")
+        if nl_idx == -1:
+            return
+        tail = tail[nl_idx + 1 :]
+    if tail:
+        write_private_bytes(target, tail)
+
+
 def append_activity_record(runtime_directory: Path, record: ActivityRecord) -> None:
     """Append one structured `ActivityRecord` line to `<runtime_directory>/activity.jsonl`."""
     pre_clock = (
@@ -94,12 +113,22 @@ def append_activity_record(runtime_directory: Path, record: ActivityRecord) -> N
     with _ACTIVITY_APPEND_LOCK:
         try:
             runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
             fd = os.open(target, flags, 0o600)
+            file_size = 0
             try:
-                os.write(fd, encoded)
+                view = memoryview(encoded)
+                written = 0
+                while written < len(view):
+                    chunk_written = os.write(fd, view[written:])
+                    if chunk_written <= 0:
+                        raise OSError("Short write (0 bytes) while appending activity record")
+                    written += chunk_written
+                file_size = os.fstat(fd).st_size
             finally:
                 os.close(fd)
+            if file_size > _MAX_ACTIVITY_LOG_BYTES:
+                _compact_activity_log(target, file_size)
         except OSError as error:
             logger.warning("Failed to append activity record to {}: {}", target, error)
 

@@ -4,8 +4,6 @@
 """Objective experiment result records, report validation, and metric comparisons."""
 
 from forersi.workflow_runtimes.evaluation.report import (
-    EXPERIMENT_REPORT_FILENAME,
-    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     PRIVILEGED_RESULT_ROLES,
     ExperimentResultRecord,
     ResultVisibilityRole,
@@ -13,8 +11,6 @@ from forersi.workflow_runtimes.evaluation.report import (
 )
 
 __all__ = [
-    "EXPERIMENT_REPORT_FILENAME",
-    "EXPERIMENT_REPORT_MARKDOWN_FILENAME",
     "PRIVILEGED_RESULT_ROLES",
     "ExperimentResultRecord",
     "ResultVisibilityRole",

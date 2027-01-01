@@ -27,14 +27,13 @@ from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
     SessionApiKeyEntry,
     SessionAuthMode,
-    active_account_profile_id,
     active_account_profile_stamp,
     bind_member_session_oauth_lease,
     classify_profile_quota_or_auth_fault,
     clear_profile_quota_exhaustion,
     describe_session_auth,
     extract_quota_reset_timestamp,
-    harness_launch_environment_overrides,
+    has_explicit_env_credentials,
     infer_enclosing_session_dir,
     is_burst_rate_limit_fault,
     list_session_enabled_profiles,
@@ -42,7 +41,6 @@ from forersi.agent_runtimes.account_profiles import (
     probe_session_api_key_pool,
     record_profile_quota_exhausted,
     resolve_member_session_oauth_profile_id,
-    resolve_profile_config_dir,
     resolve_quota_exhaustion_key,
     select_ephemeral_session_api_key,
     select_ephemeral_session_oauth_profile,
@@ -75,8 +73,13 @@ from forersi.sessions.location import (
     CONTEXT_SCOPE_ROOT_ENV,
     ensure_isolated_session_cwd,
     is_isolated_session_cwd,
+    member_mcp_address_path,
 )
-from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.utils.paths import (
+    prune_covered_directories,
+    stage_runtime_asset,
+    write_private_text,
+)
 from forersi.utils.terminal import (
     PaneLocation,
     call_terminal_rpc,
@@ -85,7 +88,6 @@ from forersi.utils.terminal import (
     report_terminal_metadata,
     run_terminal,
     send_terminal_agent_keys,
-    terminal_executable,
     wait_terminal_agent,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -99,10 +101,11 @@ _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
 _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
 _MAX_EPHEMERAL_FAILOVER_ATTEMPTS = 12
 _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS = 1.0
-_LINGERING_TURN_POLL_SECONDS = 0.2
-_LINGERING_POST_REPLY_QUIESCENT_SECONDS = 1.0
-_LINGERING_NO_REPLY_WEDGED_SECONDS = 5.0
-_LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 1.0
+_LINGERING_TURN_POLL_SECONDS = 0.5
+_LINGERING_POST_REPLY_QUIESCENT_SECONDS = 1.5
+_LINGERING_NO_REPLY_WEDGED_SECONDS = 15.0
+_LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 0.8
+_MAX_LINGERING_INTERRUPT_ATTEMPTS = 5
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
 PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
@@ -151,13 +154,10 @@ def resolve_inactive_member_state(
 __all__ = [
     "AGENT_STATE_METADATA_KEY",
     "COMPLETED_WORKFLOW_TOKENS",
-    "HIBERNATABLE_PANE_STATES",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
     "PAUSED_PANE_STATES",
     "PRESERVED_PAUSE_MEMBER_STATES",
-    "QUIESCENT_PANE_STATES",
     "RESUMABLE_PAUSED_WORKFLOW_TOKENS",
-    "STANDBY_ENTRY_PANE_STATES",
     "TERMINAL_PANE_STATES",
     "AgentRuntime",
     "InboxMessage",
@@ -227,6 +227,7 @@ class AgentRuntime(ABC):
     """
 
     harness_name: ClassVar[str]
+    has_native_web_fetch: ClassVar[bool] = False
     supports_ephemeral_subagent: ClassVar[bool] = False
     supports_ephemeral_budget: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
@@ -273,6 +274,7 @@ class AgentRuntime(ABC):
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
         )
         self.skill_directories: tuple[Path, ...] = ()
+        self.extra_env_overrides: dict[str, str | None] = {}
         self.terminal_id: str | None = None
         self.agent_config = agent_config
         self.live_model_selection: tuple[str, str | None] | None = None
@@ -281,6 +283,7 @@ class AgentRuntime(ABC):
         self.on_entry_pane_activated: Callable[[], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
+        self.playwright_mcp_url: str | None = None
         self.tools = tuple(tools)
         self.tool_mcp = create_tool_mcp(self.tools)
         self.harness_directory = self.harness_dir(workflow_directory)
@@ -329,8 +332,22 @@ class AgentRuntime(ABC):
         self._headless_keepalive_task: asyncio.Task[None] | None = None
 
     def read_persisted_system_prompt_prefix(self) -> str | None:
-        """Return the frozen on-disk role/instructions prefix for this member if already persisted."""
+        """Return existing `.instructions.md` contents when present on disk."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if not instructions.is_file():
+            return None
+        with suppress(OSError, UnicodeDecodeError):
+            return instructions.read_text(encoding="utf-8", errors="replace").strip()
         return None
+
+    def _write_instructions_unless_frozen(self, system_prompt: str | None) -> Path:
+        """Write `.instructions.md` unless a saved conversation already froze its prefix on disk."""
+        instructions = self.get_agent_file_path(".instructions.md")
+        if system_prompt is not None and not (
+            instructions.is_file() and self.has_saved_conversation()
+        ):
+            write_private_text(instructions, system_prompt)
+        return instructions
 
     def consume_missing_session_briefing_reason(self) -> str | None:
         """Pop and return any proactive missing-conversation rotation reason queued for Turn 1."""
@@ -459,7 +476,7 @@ class AgentRuntime(ABC):
                 await self._prepare_member_oauth_lease_and_quotas()
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
-                    address_file=self.get_agent_file_path(".mcp-url"),
+                    address_file=self.mcp_address_file(),
                 )
                 await asyncio.to_thread(
                     self.prepare_dormant_identity,
@@ -495,8 +512,9 @@ class AgentRuntime(ABC):
             await self._prepare_member_oauth_lease_and_quotas()
             await self.tool_mcp_host.publish(
                 self.tool_mcp,
-                address_file=self.get_agent_file_path(".mcp-url"),
+                address_file=self.mcp_address_file(),
             )
+            await self.ensure_playwright_mcp_url()
 
             # Step 3: Initialize or resume the member's native conversation.
             await self.open_conversation()
@@ -623,6 +641,7 @@ class AgentRuntime(ABC):
                 await asyncio.to_thread(self._ensure_agent_working_directory_exists)
                 if not self.dormant:
                     if self.headless_active:
+                        self.sync_profile_reload_if_needed()
                         if (
                             self.config_restart_pending
                             or self.profile_reload_pending
@@ -643,6 +662,7 @@ class AgentRuntime(ABC):
                 if not self.is_entry_pane:
                     await manager.acquire_headless_turn_permit(self)
                     try:
+                        await self.ensure_playwright_mcp_url()
                         if await self.open_headless_turn():
                             self.dormant = False
                             self.headless_active = True
@@ -689,6 +709,7 @@ class AgentRuntime(ABC):
         try:
             await asyncio.to_thread(self._ensure_agent_working_directory_exists)
             await self._prepare_member_oauth_lease_and_quotas()
+            await self.ensure_playwright_mcp_url()
             await self.open_conversation()
             command = self.build_launch_command(
                 executable, system_prompt=self.effective_system_prompt()
@@ -845,9 +866,20 @@ class AgentRuntime(ABC):
                     return
             await self.suspend_to_dormant_pane()
 
+    async def _cancel_headless_preview_task(self) -> None:
+        """Cancel and await any background headless transcript preview refresh task."""
+        self.headless_preview_dirty = False
+        task, self.headless_preview_task = self.headless_preview_task, None
+        if task is not None and task is not asyncio.current_task():
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
     async def suspend_to_dormant_pane(self) -> None:
         """Suspend this member in place to zero-PTY dormant mode while holding `lifecycle`."""
         self._cancel_headless_keepalive_timer()
+        await self._cancel_headless_preview_task()
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             if self.workspace_id:
@@ -997,6 +1029,7 @@ class AgentRuntime(ABC):
     async def finalize_kicked_pane_and_permits(self) -> None:
         """Release turn permits, clear buffered prompts/steers, and refresh the dormant pane view."""
         self._cancel_headless_keepalive_timer()
+        await self._cancel_headless_preview_task()
         manager = get_pane_activation_manager(self.terminal_session_name)
         try:
             self.queue.clear()
@@ -1242,12 +1275,19 @@ class AgentRuntime(ABC):
         started_wall = time.time()
         started_mono = time.monotonic()
         await self.step_completed_event.wait()
+        interrupt_attempts = 0
+        tracked_completed_at: float | None = None
         while not self.closed:
             await asyncio.sleep(_LINGERING_TURN_POLL_SECONDS)
             completed_at = self.step_completed_at
             if not self.step_completed or completed_at is None:
+                interrupt_attempts = 0
+                tracked_completed_at = None
                 await self.step_completed_event.wait()
                 continue
+            if tracked_completed_at != completed_at:
+                tracked_completed_at = completed_at
+                interrupt_attempts = 0
             await self.refresh_foreground_work_state()
             if self.has_active_foreground_work():
                 continue
@@ -1269,9 +1309,20 @@ class AgentRuntime(ABC):
                 now - max(completed_at, latest_any)
             ) >= _LINGERING_NO_REPLY_WEDGED_SECONDS
             if post_reply_quiescent or no_reply_wedged:
+                if interrupt_attempts >= _MAX_LINGERING_INTERRUPT_ATTEMPTS:
+                    logger.warning(
+                        "{} lingering native turn did not settle after {} interrupt attempts; "
+                        "stopping in-place interrupt retries",
+                        self.session_display_name,
+                        interrupt_attempts,
+                    )
+                    return
+                interrupt_attempts += 1
                 logger.info(
-                    "{} settling lingering native turn in place after completed step",
+                    "{} settling lingering native turn in place after completed step (attempt {}/{})",
                     self.session_display_name,
+                    interrupt_attempts,
+                    _MAX_LINGERING_INTERRUPT_ATTEMPTS,
                 )
                 with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
                     await self.interrupt_completed_turn()
@@ -1292,6 +1343,7 @@ class AgentRuntime(ABC):
         """
         async with self.lifecycle, self.message_lock:
             self.closed = True
+            await self._cancel_headless_preview_task()
             await self.release_runtime(
                 fast=fast,
                 preserve_retired_pane=preserve_retired_pane,
@@ -1359,13 +1411,16 @@ class AgentRuntime(ABC):
         ).mode
 
     def member_session_key_overrides(self) -> dict[str, str | None]:
-        """Return environment and slot-home overrides enforcing this member's session auth mode."""
-        return session_key_launch_overrides(
+        """Return environment and slot-home overrides enforcing this member's session auth and policy."""
+        overrides = session_key_launch_overrides(
             self.harness_name,
             self.workflow_directory,
             entry=self.resolve_member_api_key_entry(),
             auth_mode=self.session_auth_mode(),
         )
+        if self.extra_env_overrides:
+            return {**overrides, **self.extra_env_overrides}
+        return overrides
 
     async def _prepare_member_oauth_lease_and_quotas(self) -> None:
         """Schedule non-blocking quota probes and bind this member seat's OAuth lease off-loop.
@@ -1373,14 +1428,13 @@ class AgentRuntime(ABC):
         Called by `open_runtime`, `ensure_turn_ready`, and `attach_live_pane_runtime` while holding
         `self.lifecycle`. Triggers a background single-flight quota probe (`schedule_session_pool_quota_probe`) so CLI usage
         subprocesses never block turn startup, and persists the seat's `SeatProfileLease` via
-        `asyncio.to_thread(bind_member_session_oauth_lease, ...)` with
-        `allow_idle_ignition = not self.has_saved_conversation()`.
+        `asyncio.to_thread(bind_member_session_oauth_lease, ...)`.
 
         Preparation flow:
             verify isolated-profile harness & non-`api_key` session auth
               --> read `enabled` profiles off-loop (`list_session_enabled_profiles`)
               --> [if `len(enabled) >= 2`] fire `schedule_session_pool_quota_probe` (non-blocking)
-              --> `asyncio.to_thread(bind_member_session_oauth_lease, ..., allow_idle_ignition=not has_saved_conversation())`
+              --> `asyncio.to_thread(bind_member_session_oauth_lease, ...)`
         """
         normalized = normalize_budget_harness_key(self.harness_name)
         if normalized not in ISOLATED_PROFILE_HARNESSES or self.session_auth_mode() == "api_key":
@@ -1397,7 +1451,6 @@ class AgentRuntime(ABC):
                 enabled,
                 model=self.agent_config.model,
             )
-        allow_ignition = not self.has_saved_conversation()
         await asyncio.to_thread(
             bind_member_session_oauth_lease,
             normalized,
@@ -1405,22 +1458,24 @@ class AgentRuntime(ABC):
             self.workgroup_name,
             self.agent_name,
             default_model=self.agent_config.model,
-            allow_idle_ignition=allow_ignition,
         )
 
-    def resolve_member_oauth_profile_id(self) -> str:
+    def resolve_member_oauth_profile_id(self, *, allow_edf_preempt: bool = True) -> str:
         """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
+        if self.session_auth_mode() == "api_key" and self.resolve_member_api_key_entry() is None:
+            return SIGNED_OUT_PROFILE_ID
         return resolve_member_session_oauth_profile_id(
             self.harness_name,
             self.workflow_directory,
             self.workgroup_name,
             self.agent_name,
             default_model=self.agent_config.model,
+            allow_edf_preempt=allow_edf_preempt,
         )
 
     def current_credential_stamp(self) -> tuple[str, int, int, str]:
         """Return `(profile_id, generation, mtime_ns, session_cred_tag)` in `<0.1ms`."""
-        member_profile_id = self.resolve_member_oauth_profile_id()
+        member_profile_id = self.resolve_member_oauth_profile_id(allow_edf_preempt=False)
         profile_id, generation, stamp_ns = active_account_profile_stamp(
             self.harness_name,
             profile_id=member_profile_id,
@@ -1434,6 +1489,22 @@ class AgentRuntime(ABC):
         )
         return (profile_id, generation, stamp_ns, cred_tag)
 
+    @staticmethod
+    def _credential_stamp_requires_reload(
+        launched: tuple[str, int, int, str],
+        current: tuple[str, int, int, str],
+    ) -> bool:
+        """Ignore routine sibling OAuth token-refresh `mtime_ns` jitter on an unchanged isolated profile."""
+        if current == launched:
+            return False
+        return not (
+            current[0] == launched[0]
+            and current[0] not in ("default", SIGNED_OUT_PROFILE_ID)
+            and launched[1] > 0
+            and current[1] == launched[1]
+            and current[3] == launched[3]
+        )
+
     def on_session_credentials_updated(self) -> None:
         """Hook called when dormant member credentials change before the next turn wakes."""
 
@@ -1443,7 +1514,10 @@ class AgentRuntime(ABC):
             return True
         if self.launched_profile_stamp is None:
             return False
-        return self.current_credential_stamp() != self.launched_profile_stamp
+        return self._credential_stamp_requires_reload(
+            self.launched_profile_stamp,
+            self.current_credential_stamp(),
+        )
 
     def sync_profile_reload_if_needed(self) -> bool:
         """Flag `profile_reload_pending` in `<0.1ms` when active profile or session key changed."""
@@ -1452,7 +1526,7 @@ class AgentRuntime(ABC):
             self.launched_profile_stamp = current_stamp
             self._launched_session_key_entry = self.resolve_member_api_key_entry()
             return self.profile_reload_pending
-        if current_stamp != self.launched_profile_stamp:
+        if self._credential_stamp_requires_reload(self.launched_profile_stamp, current_stamp):
             if self.dormant:
                 self.launched_profile_stamp = current_stamp
                 self._launched_session_key_entry = self.resolve_member_api_key_entry()
@@ -1576,7 +1650,7 @@ class AgentRuntime(ABC):
                 self.current_pane_state = initial_state
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
-                    address_file=self.get_agent_file_path(".mcp-url"),
+                    address_file=self.mcp_address_file(),
                 )
                 async with self.message_lock:
                     await self.suspend_to_dormant_pane()
@@ -1791,45 +1865,11 @@ class AgentRuntime(ABC):
             else None
         ) or self.agent_config.model
 
-    def _effective_profile_config_dir(self) -> Path | None:
-        """Return the active isolated profile or Codex home directory for this runtime slot."""
-        codex_server = getattr(self, "app_server", None)
-        codex_home = getattr(codex_server, "codex_home", None) or getattr(
-            self, "last_codex_home", None
-        )
-        if isinstance(codex_home, Path):
-            return codex_home
-        with suppress(OSError, ValueError):
-            norm_key = normalize_budget_harness_key(self.harness_name)
-            return resolve_profile_config_dir(norm_key, self.resolve_member_oauth_profile_id())
-        return None
-
     def vendor_cache_profile(self) -> VendorCacheProfile:
-        """Resolve the polymorphic KV/prefix-cache retention profile for this runtime's backend."""
-        norm_key = normalize_budget_harness_key(self.harness_name)
-        member_profile_id = self.resolve_member_oauth_profile_id()
-        merged_env: dict[str, str] = dict(os.environ)
-        for source_map in (
-            harness_launch_environment_overrides(norm_key, profile_id=member_profile_id),
-            self.member_session_key_overrides(),
-        ):
-            for k, v in source_map.items():
-                if isinstance(k, str):
-                    if isinstance(v, str):
-                        merged_env[k] = v
-                    elif v is None:
-                        merged_env.pop(k, None)
-        with suppress(RuntimeError, OSError):
-            for k, v in self.launch_environment().items():
-                if isinstance(k, str) and isinstance(v, str):
-                    merged_env[k] = v
+        """Resolve the nominal KV/prefix-cache retention profile for this runtime's backend."""
         return resolve_vendor_cache_profile(
             self.harness_name,
             self.active_model_identifier(),
-            session_directory=self.workflow_directory,
-            profile_dir=self._effective_profile_config_dir(),
-            member_key_entry=self.resolve_member_api_key_entry(),
-            env=merged_env,
         )
 
     def _calibrated_cache_horizon_seconds(self) -> float:
@@ -1991,11 +2031,13 @@ class AgentRuntime(ABC):
         Called at the end of `open_runtime()` after `wait_for_terminal_ready()` confirms the TUI is live.
         """
 
+    STOP_EXIT_KEYS: ClassVar[tuple[str, ...]] = ("ctrl+c", "ctrl+c")
+
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
         """Exit the live CLI in this member's pane without submitting any buffered operator draft.
 
         Called by `release_runtime()` and `rollback_failed_start()`. During shutdown (`fast=True`),
-        bounds the graceful `Ctrl+C` wait to 1.5 seconds and removes the pane immediately if a running
+        bounds the graceful exit-key wait to 1.5 seconds and removes the pane immediately if a running
         tool call prevents the CLI from exiting promptly. Backends that own a protocol process or
         private endpoint outside the pane extend this hook to release it.
         """
@@ -2005,7 +2047,7 @@ class AgentRuntime(ABC):
         await send_terminal_agent_keys(
             self.terminal_session_name,
             target=str(agent["terminal_id"]),
-            keys=("ctrl+c", "ctrl+c"),
+            keys=self.STOP_EXIT_KEYS,
         )
         timeout_ms = 1_500 if fast else 30_000
         try:
@@ -2029,17 +2071,42 @@ class AgentRuntime(ABC):
     # Shared MCP stdio bridge, member file paths, pane management, and rollback
     # -------------------------------------------------------------------------
 
+    async def ensure_playwright_mcp_url(self) -> str | None:
+        """Lazily attach the session's shared Playwright MCP endpoint for non-native harnesses."""
+        if self.has_native_web_fetch:
+            self.playwright_mcp_url = None
+            return None
+        from forersi.agent_runtimes.tools.playwright_mcp import resolve_playwright_mcp_server
+
+        server = resolve_playwright_mcp_server(self.tool_mcp_host)
+        if server is None:
+            return self.playwright_mcp_url
+        self.playwright_mcp_url = await server.start()
+        return self.playwright_mcp_url
+
     def tool_stdio_server(self) -> dict[str, object]:
         """Return the `{command, args}` descriptor for the isolated `tool_stdio.py` MCP bridge.
 
         Consumed by backends (Codex, Claude Code, Antigravity) whose native CLIs speak MCP over
         stdio. Runs Python with `-I -S` and resolves the live HTTP port from `.mcp-url` per request.
         """
-        bridge = terminal_executable().with_name("tool_stdio.py")
+        bridge = stage_runtime_asset(
+            Path(__file__).resolve().parent / "tools" / "tool_stdio.py",
+            "tools",
+        )
         return {
             "command": sys.executable,
-            "args": ["-I", "-S", str(bridge), str(self.get_agent_file_path(".mcp-url"))],
+            "args": ["-I", "-S", str(bridge), str(self.mcp_address_file())],
         }
+
+    def mcp_address_file(self) -> Path:
+        """Return this member's private host-local `.mcp-url` path under `user_state_dir()/mcp/`."""
+        return member_mcp_address_path(
+            self.workflow_directory,
+            self.harness_name,
+            self.workgroup_name,
+            self.agent_name,
+        )
 
     @classmethod
     def harness_dir(cls, workflow_directory: Path) -> Path:
@@ -2390,6 +2457,7 @@ class AgentRuntime(ABC):
     ) -> None:
         """Stop the native CLI, remove or convert its pane to dormant `retired`, and unpublish MCP."""
         self._cancel_headless_keepalive_timer()
+        await self._cancel_headless_preview_task()
         get_pane_activation_manager(self.terminal_session_name).unregister(self)
         target = self.terminal_id
         try:
@@ -2424,17 +2492,26 @@ class AgentRuntime(ABC):
     async def rollback_failed_start(self) -> None:
         """Tear down partial runtime state, failed panes, and MCP routes after `open_runtime` fails.
 
-        Executes cleanup in reverse acquisition order: stops any partially opened agent runtime or
-        protocol connection, removes any newly created pane, unpublishes the MCP route, and clears
-        `pane_id` / `terminal_id`. The caller re-raises the original startup error; a secondary
-        cleanup failure is logged rather than replacing it.
+        Executes cleanup in reverse acquisition order under a cancellation shield so external
+        cancellation cannot strand half-open processes, panes, or MCP routes. The caller re-raises
+        the original startup error; a secondary cleanup failure is logged rather than replacing it.
         """
-        try:
+
+        async def _cleanup() -> None:
             async with AsyncExitStack() as rollback:
                 rollback.push_async_callback(self.tool_mcp_host.unpublish, self.tool_mcp)
                 rollback.push_async_callback(self.remove_failed_pane)
                 # A backend protocol connection can already exist even when pane creation fails.
-                await self.stop_agent_runtime()
+                await self.stop_agent_runtime(fast=True)
+
+        cleanup_task = asyncio.create_task(_cleanup())
+        cancelled = False
+        try:
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                cancelled = True
+                await cleanup_task
         except Exception as cleanup_error:
             logger.opt(exception=cleanup_error).warning(
                 "Could not fully roll back {} after a failed start: {}",
@@ -2444,6 +2521,8 @@ class AgentRuntime(ABC):
         finally:
             get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             self.pane_id = self.terminal_id = None
+        if cancelled:
+            raise asyncio.CancelledError
 
     @classmethod
     async def ensure_ephemeral_standby(
@@ -2557,28 +2636,42 @@ class AgentRuntime(ABC):
                 )
 
         total_attempts = 0
+        pending_next_profile: str | None = None
         while True:
             total_attempts += 1
             if total_attempts > _MAX_EPHEMERAL_FAILOVER_ATTEMPTS:
-                raise RuntimeError(
+                msg = (
                     f"Ephemeral {harness_name} subagent exceeded maximum failover attempts "
                     f"({_MAX_EPHEMERAL_FAILOVER_ATTEMPTS})."
                 )
-            if supports_profiles and (
-                describe_session_auth(harness_key, inferred_session, default_model=model).mode
-                != "api_key"
-            ):
-                current_profile = select_ephemeral_session_oauth_profile(
-                    harness_key,
-                    (context_scope_root, cwd, *extra_directories),
-                    shard_seed=shard_seed,
-                    default_model=model,
-                    exclude_profile_ids=tried_profiles,
-                )[0]
+                if prior_usage is not None and _ephemeral_result_has_usage(prior_usage):
+                    raise EphemeralSubagentError(msg, partial_result=prior_usage)
+                raise RuntimeError(msg)
+            auth_mode = describe_session_auth(
+                harness_key, inferred_session, default_model=model
+            ).mode
+            if supports_profiles and auth_mode != "api_key":
+                if (
+                    pending_next_profile is not None
+                    and pending_next_profile != SIGNED_OUT_PROFILE_ID
+                    and pending_next_profile not in tried_profiles
+                ):
+                    current_profile = pending_next_profile
+                else:
+                    current_profile = select_ephemeral_session_oauth_profile(
+                        harness_key,
+                        (context_scope_root, cwd, *extra_directories),
+                        shard_seed=shard_seed,
+                        default_model=model,
+                        exclude_profile_ids=tried_profiles,
+                    )[0]
+                pending_next_profile = None
+            elif auth_mode == "api_key":
+                pending_next_profile = None
+                current_profile = SIGNED_OUT_PROFILE_ID
             else:
-                current_profile = (
-                    active_account_profile_id(harness_key) if supports_profiles else "default"
-                )
+                pending_next_profile = None
+                current_profile = "default"
             tried_profiles.add(current_profile)
             if timeout_seconds is not None:
                 remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
@@ -2641,8 +2734,14 @@ class AgentRuntime(ABC):
                 )
                 remaining_budget = max_cost_usd - spent_so_far
                 if remaining_budget <= 0.0:
-                    assert prior_usage is not None
-                    return replace(prior_usage, output="", budget_exceeded=True)
+                    if prior_usage is not None:
+                        return replace(prior_usage, output="", budget_exceeded=True)
+                    return EphemeralSubagentResult(
+                        harness=harness_name,
+                        model=resolved_model or model,
+                        output="",
+                        budget_exceeded=True,
+                    )
                 if timeout_seconds is not None:
                     remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
                     if remaining_timeout <= 0.0:
@@ -2750,9 +2849,14 @@ class AgentRuntime(ABC):
                     )
                     if (
                         session_snap.mode == "api_key"
+                        and session_snap.source == "file"
+                        and inferred_session is not None
                         and len(session_snap.all_keys) > 1
                         and key_failover_retries < len(session_snap.all_keys) - 1
                     ):
+                        prior_healthy_fps = {
+                            entry.fingerprint for entry in session_snap.healthy_keys
+                        }
                         report = await probe_session_api_key_pool(
                             harness_key,
                             inferred_session,
@@ -2760,7 +2864,8 @@ class AgentRuntime(ABC):
                             use_cache=False,
                             persist_quarantine=True,
                         )
-                        if report.healthy_entries:
+                        next_healthy_fps = {entry.fingerprint for entry in report.healthy_entries}
+                        if next_healthy_fps and next_healthy_fps != prior_healthy_fps:
                             key_failover_retries += 1
                             tried_profiles.discard(current_profile)
                             if key_failover_retries > 1:
@@ -2769,6 +2874,10 @@ class AgentRuntime(ABC):
                     if (
                         supports_profiles
                         and session_snap.mode != "api_key"
+                        and not (
+                            session_snap.mode == "default"
+                            and has_explicit_env_credentials(harness_key)
+                        )
                         and current_profile != SIGNED_OUT_PROFILE_ID
                     ):
                         now = time.time()
@@ -2821,6 +2930,7 @@ class AgentRuntime(ABC):
                             and next_profile != SIGNED_OUT_PROFILE_ID
                             and next_profile not in tried_profiles
                         ):
+                            pending_next_profile = next_profile
                             if len(tried_profiles) > 1:
                                 await asyncio.sleep(0.5)
                             continue
@@ -2833,6 +2943,11 @@ class AgentRuntime(ABC):
                                 max_exhausted_at=recorded_now,
                                 now=recorded_now,
                             )
+                if prior_usage is not None and _ephemeral_result_has_usage(prior_usage):
+                    raise EphemeralSubagentError(
+                        str(error),
+                        partial_result=prior_usage,
+                    ) from error
                 raise
 
 
@@ -2849,6 +2964,21 @@ def parse_member_pane_key(pane_key: str) -> tuple[str, str] | None:
     if not sep or not raw_group or not raw_agent or "/" in raw_agent:
         return None
     return (unquote(raw_group), unquote(raw_agent))
+
+
+def _ephemeral_result_has_usage(result: EphemeralSubagentResult) -> bool:
+    """Return whether `result` recorded any non-zero token counts or USD cost."""
+    return (
+        (
+            max(0, result.input_tokens)
+            + max(0, result.cache_read_tokens)
+            + max(0, result.cache_write_tokens)
+            + max(0, result.output_tokens)
+        )
+        > 0
+        or (result.provider_cost_usd is not None and result.provider_cost_usd > 0.0)
+        or (result.accumulated_cost_usd is not None and result.accumulated_cost_usd > 0.0)
+    )
 
 
 def resolve_ephemeral_subagent_auth(
@@ -2870,18 +3000,23 @@ def resolve_ephemeral_subagent_auth(
         shard_seed=shard_seed,
         default_model=model,
     )
+    if auth_mode == "api_key" and key_entry is None:
+        raise ToolError(
+            f"Session API key pool for {harness_key!r} has no healthy API keys remaining; "
+            "refusing to fall back to host OAuth credentials."
+        )
     effective_profile = (
-        profile_id
-        if profile_id is not None
+        None
+        if key_entry is not None
         else (
-            select_ephemeral_session_oauth_profile(
+            profile_id
+            if profile_id is not None
+            else select_ephemeral_session_oauth_profile(
                 harness_key,
                 scope_paths,
                 shard_seed=shard_seed,
                 default_model=model,
             )[0]
-            if key_entry is None
-            else None
         )
     )
     key_overrides = session_key_launch_overrides(

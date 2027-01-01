@@ -310,6 +310,8 @@ output = 2.19
 | `pi` | 将会话模型窗口设为 `min(物理容量, 目标阈值 + reserveTokens)`，使 Pi 原生 `contextWindow - reserveTokens` 在任务目标 Token 数处触发压缩（小窗口模型在接近自身物理上限处压缩） | 在 `$PI_CODING_AGENT_DIR/models.json` 中配置 `modelOverrides.<id>.contextWindow` 或在 `settings.json` 中调整 `compaction.reserveTokens` 可自定义阈值 |
 | `agy` | 成员运行时配置写入会话 `runtime/harnesses/agy/`，将自动压缩阈值设为任务目标 Token 数（小窗口模型按物理容量封顶） | 导出 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 可显式覆盖自动压缩 Token 阈值 |
 
+对于缺少内置网页抓取能力的 `agy` 与 `pi`，只要本机装有 Node.js，ForeRSI 就会按会话拉起一个共享的无头 `@playwright/mcp` 服务。首次使用时会自动将其安装到 ForeRSI 本地状态缓存，并自动识别已缓存的 Playwright Chromium 或系统 Chrome、Chromium、Edge 和 Brave（无浏览器的无头服务器会自动下载一次 Playwright Chromium）。离线或 HPC 环境可提前运行 `npm install -g @playwright/mcp` 实现秒级启动，或通过 `PLAYWRIGHT_BROWSERS_PATH` 复用已有浏览器缓存。
+
 </details>
 
 ## 监控额度、暂停恢复与跨机迁移
@@ -333,7 +335,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 
 ### 多订阅账号按席位并发分流
 
-当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 会将并发席位分配到不同账号，并把租约记录在 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`。同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间固定在同一健康账号上，保护本地连续性与云端提示词缓存。
+当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 会将并发席位分配到不同账号，并把租约记录在 `<session>/runtime/harnesses/<harness>/account_profiles.json`。同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间固定在同一健康账号上，保护本地连续性与云端提示词缓存。
 
 单个账号触发 `429` 限流时，系统只冷却对应模型家族配额桶（如 Antigravity 的 Gemini Pro、Gemini Flash 与 Claude 独立冷却），并将受影响席位原地切到池内健康账号，保持原席位名与会话 ID 不变。若整个账号的 OAuth 凭证过期，该账号下跨模型家族的全部席位会一并切到健康备用账号，重新登录后恢复。
 
@@ -391,7 +393,7 @@ forersi --session nightly-run
 | `[○ 自动续跑]` | 开启后在服务商返回的确定性额度重置时刻到期后自动恢复，与命令行 `--auto-resume-on-quota-reset` 对应 |
 | `[详情]`（或点击顶部告警文字） | 按需展开未截断的完整暂停或异常原因、日志尾部摘录、报错成员定位与一键复制面板 |
 
-点击 `[|| 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `cleanup_command` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
+点击 `[|| 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `runtime/eval/workers/<seat>/cleanup.sh` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
 
 会话触达活跃时长、美元（默认 `$80`）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout` 或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
 
@@ -435,64 +437,23 @@ forersi resume --session /data/runs/sglang-round1
 
 ### 异常巡检与知识子工作流
 
-已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，并将核验通过的九小节知识卡片写入 `<session>/knowledge/`：
+已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将九小节知识卡片原子发布到 `<session>/knowledge/`：
 
 - Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时纠偏或重开。
 - Watchdog 周期反思：每满 `watchdog_reflection_interval` 周期（默认 5 轮，0 为关闭，可动态调整并同步至 `rsi-default` 内层会话），对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
-- 实时知识整理：`sidecar-knowledge-live` 默认按任务时长与槽位数缩放结算批次（`2..max(6, explorer_slots)`）写入 `<session>/knowledge/`。提交前先过九小节结构、引用范围与 15 秒探针快检，再由 `sidecar-checker` 运行探针并独立审查差异，立即刷新 `explorations/exploration_map.md`。
+- 自适应 `WORK` 单次中性自检：每段连续 Explorer `WORK` 到达 `work_checkin_interval_seconds` 时仅发一次不中断进程的双向中性自检提醒（默认初始先验 `1800` 秒，随已结算节点数增加平滑过渡到当前会话自身的截尾均值，设为 `0` 可关闭），既保护稳步推进的模型训练或深度开发，也提示盲搜空转及时止损。
+- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 结算后运行首轮整理，随后按新进展定时唤醒或响应队友消息。`knowledge-1` 在隔离的私有草稿目录（`runtime/workflow/draft/`）内修订卡片，校验路径与相对链接并重建各级 `index.md`，再原子发布到 `<session>/knowledge/`，由 `Watchdog` 异步对照原始证据抽查已发布卡片。
 - 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒（自包含或极短任务保持休眠），并在前沿停滞、探针连续证伪或收到 Coordinator / Watchdog 请求时再次拓荒（`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`，未全量评测先验在第 5、6 节注明）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 
 <details>
-<summary>手动执行外部集群实验与解除资源清理受阻状态</summary>
+<summary>在暂停 Experimenter 时手动执行外部集群实验</summary>
 
-如果评测必须在隔离集群上由人工手动运行，可在当前在跑实验结束后让 Coordinator 将 Experimenter 配额设为 0。候选节点进入排队中状态后，打开 `<output-dir>/<session>/explorations/<id>-<name>/record.md` 查看其代码目录与评测要求。
+默认情况下，`Experimenter` 在各自的 `runtime/eval/workers/<seat>/` 目录运行评测，并通过 `submit_result` 写入不含晋升裁定的 `ExperimentResultRecord`，落库后立即唤醒对应的 `Explorer`。
 
-跑完评测并确认测试进程退出后，在同目录写入结构化数据 `experiment_report.json`（可选补充不超过 1 MiB 的 `experiment_report.md`），随后在聊天窗通知 Coordinator 录入结果。
+如果评测必须在外部隔离集群上由人工手动运行，可在在跑实验结束后把 Experimenter 并发数设为 0（按 `b` 调整或通知 Coordinator）。候选节点进入实验队列后，打开 `<output-dir>/<session>/explorations/<id>/record.md` 查看其工作区路径（`workspaces/<id>/`）与评测要求。
 
-`experiment_report.json` 中每条测量记录的 `status` 取值含义如下：
-
-| `status` 取值 | 适用场景 |
-| --- | --- |
-| `"valid"` | 与 `#0` 基线同等工作量且零报错完成的正式评测 |
-| `"reference"` | 缩小样本或单算子级别的快速筛查数据 |
-| `"failed"` | 评测崩溃、超时或请求被截断（此时 `value` 填 `null`） |
-| 空数组 `[]` | 仅做定性编译或功能核验、无数值指标时将 `measurements` 设为空数组 |
-
-若某次实验中断时上报了 `resources_released: false`，系统会保留硬件占用标记并将节点标为待确认资源清理，防止后续实验撞上残留进程。登录机器确认进程、显卡与端口均已释放后，在聊天窗告知 Coordinator 已清理完毕即可放行排队实验，已有合格数据无需重跑。
-
-包含启动复用模式、加载与有效压测耗时、磁盘剖析文件路径及实际执行命令的 `experiment_report.json` 示例：
-
-```json
-{
-  "exploration_id": "1",
-  "experiment_summary": "C16 吞吐较 #0 提升 +14.2%",
-  "resources_released": true,
-  "execution_mode": "hot_reload",
-  "startup_load_seconds": 3.2,
-  "active_eval_seconds": 28.5,
-  "profile_paths": ["artifacts/iter-1/trace_summary.json"],
-  "experiment_commands": ["python runtime/eval/workers/experimenter-1/run_bench.py --concurrency 16"],
-  "measurements": [
-    {
-      "condition": "random, concurrency 16",
-      "metric": "output throughput",
-      "unit": "tok/s",
-      "direction": "higher",
-      "status": "valid",
-      "value": 1485.4,
-      "evidence": "artifacts/iter-1/summary.json#output_throughput",
-      "parents": [
-        {
-          "exploration_id": "0",
-          "value": 1300.6,
-          "evidence": "../0-baseline/artifacts/summary.json#output_throughput"
-        }
-      ]
-    }
-  ]
-}
-```
+在外部集群跑完评测后，将原始日志与产物放进该节点的 `artifacts/` 目录，并在聊天窗把节点编号、运行标签（如 `"fast"` 或 `"full"`）、核心数值指标、通过检查项、产物路径与耗时发给 Coordinator。Coordinator 会按与 `submit_result` 相同的结构调用 `relay_experiment_result` 落库，并立即唤醒对应的 `Explorer`。
 
 </details>
 

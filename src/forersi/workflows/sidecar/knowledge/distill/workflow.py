@@ -7,11 +7,11 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import Field
 
-from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes.types import WorkflowState
 
 from ..agents import (
     KnowledgeAgent,
@@ -40,22 +40,29 @@ class SidecarKnowledgeDistillWorkflow(
     checkpoint_cls = SidecarKnowledgeDistillCheckpoint
     session_concluded_reason = "Reference knowledge distillation completed."
 
-    def __init__(
-        self,
-        config: WorkflowConfig,
-        session_directory: Path,
-        *,
-        cache_directory: Path | None = None,
-    ) -> None:
-        if not config.references:
+    def _validate_reference_sessions(self) -> tuple[Path, ...]:
+        """Return validated external `--reference` / parent session directories (post `bind_reference_sessions`)."""
+        own_dir = self.session_directory.resolve()
+        ref_dirs = tuple(
+            ref_dir
+            for ref_dir in self.resolve_all_reference_session_dirs()
+            if ref_dir.resolve() != own_dir
+        )
+        if not ref_dirs:
             raise ValueError(
                 "`sidecar-knowledge-distill` requires at least one `--reference <session>` to distill."
             )
-        super().__init__(config, session_directory, cache_directory=cache_directory)
+        return ref_dirs
+
+    async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
+        """Validate bound `--reference` sessions after `bind_reference_sessions` before running."""
+        if not self.standby:
+            self._validate_reference_sessions()
+        return await super().run_workflow(workspace_id)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Distill `--reference` sessions once via private draft into `target_knowledge_dir` and exit."""
-        ref_dirs = self.resolve_all_reference_session_dirs()
+        ref_dirs = self._validate_reference_sessions()
         ref_kb_dirs = [
             (rdir / "knowledge").resolve() for rdir in ref_dirs if (rdir / "knowledge").is_dir()
         ]

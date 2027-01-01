@@ -11,7 +11,7 @@ Managed inner session:
 
 {{ watchdog_self_telemetry }}
 
-Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory %} (inner `{{ inner_session_directory }}`){% endif %}; trigger: {{ wake_reasons | join(", ") }}. Task charter: `{% if operator_intent_exists %}{{ operator_intent_path }}{% else %}{{ raw_task_declaration_path }}{% endif %}`; principles: {{ principle_paths | join(", ") }}.
+Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_session_directory %} (inner `{{ inner_session_directory }}`){% endif %}; trigger: {{ wake_reasons | join(", ") }}. Task charter: `{% if operator_intent_exists %}{{ operator_intent_path }}{% else %}{{ raw_task_declaration_path }}{% endif %}`{% if target_profile_path is defined and target_profile_path %}; target profile: `{{ target_profile_path }}`{% endif %}; principles: {{ principle_paths | join(", ") }}.
 {%- if eval_workers_dir %} Eval workers dir: `{{ eval_workers_dir }}`.{% endif %}{% if private_eval_dir %} Private holdout dir: `{{ private_eval_dir }}`.{% endif %}{% if checker_review_history_dir %} Checker verdict history: `{{ checker_review_history_dir }}`.{% endif %}{% if session_knowledge_dir %} Session knowledge dir: `{{ session_knowledge_dir }}`.{% endif %}{% if reversible_invalidations %} Active reversible invalidations: {{ reversible_invalidations | join(", ") }}.{% endif %}
 {%- if intervention_followups %}
 
@@ -25,17 +25,20 @@ Follow-through on prior interventions:
 {% if is_opening_check -%}
 ### Opening Reality Check (`#0` First Result)
 
-`#0` just produced its first result before full exploration fans out. Before reading files, state what a healthy `#0` baseline and evaluation setup should look like, then inspect directly on disk:
-1. Baseline `#0` authenticity: open raw `artifacts/` and code to confirm outputs and metrics are real (not all-zero, placeholder, or broken).
-2. Evaluation speed and hygiene: inspect `runtime/eval/workers/` scripts and logs (if present) for reasonable turnaround and clean worker isolation.
-3. Private holdout isolation: if `private_eval_dir` (`.private_eval/<session>/`) exists, confirm hidden items, answers, and per-item logs stay isolated from Explorer workspaces while aggregate metrics remain visible.
+`#0` just produced its first result before full exploration fans out. State your healthy expectation first, then verify directly on disk:
+1. Baseline `#0` authenticity: raw `artifacts/` and code show real, non-degenerate outputs and metrics.
+2. Evaluation speed and hygiene: `runtime/eval/workers/` scripts and logs show sensible turnaround and clean isolation.
+3. Private holdout isolation: if `private_eval_dir` exists, hidden items and per-item logs stay physically outside Explorer workspaces while aggregate metrics remain visible.
 {% elif is_reflection -%}
 {% include "watchdog/owner_reflection.j2" %}
 {%- else -%}
 1. State your healthy expectation for this moment BEFORE opening files.
-2. Inspect firsthand primary files directly (never only tail lines or final summaries): for active seats' transcripts, use `read_file` selectively across the full arc of the filtered `text=` view in as many passes as needed (never read only the tail) and jump to specific `[Lstart-Lend]` ranges in the complete `full=` transcript for tool calls, outputs, or state you care about; also check recent code diffs, raw `artifacts/` logs and per-slice outputs, `runtime/eval/workers/`, `private_eval_dir` (`.private_eval/<session>/`, if present), and spot-check recently accepted or retired `Checker` nodes (`review_history/`) plus `<session>/knowledge/` cards.
-3. Compare reality against your expectation across both incremental parent delta and cumulative `#0 -> #N` trajectory. Verify whether prior interventions landed on disk, whether any active multi-host evaluation is running hopeless or past its expected runtime without early-stopping, whether any Explorer is looping `schedule` timers inside `REFLECT` / `STUDY` / `SELECT_DIRECTION` to idle-wait on peers (Priority-0 empty-burn defect: interrupt immediately with `urgent=true`), whether multiple Explorers are actively duplicating an already-disproved probe or piling into `STUDY` while Experimenters sit idle, and whether repeated retirements share a common cross-branch root cause worth synthesizing early for Explorers and `knowledge-1`. If the team is spinning in place or duplicating dead probes mid-turn, call out the exact firsthand facts directly to wake everyone up (`urgent=true` for active mid-turn duplication or waste so notices do not sit unread in step-boundary inboxes, or pausing for human review on sustained empty burn) without shrinking concurrency to micromanage frontline formations.
+2. Inspect primary originals per your system prompt: selective transcript reads, recent diffs, raw `artifacts/`, `runtime/eval/workers/`, `private_eval_dir` (if present), recent `Checker` `review_history/`, and `<session>/knowledge/` cards as a zero-context peer.
+3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory:
+   - Execution and evaluation health: confirm prior interventions landed on disk; verify heavy suites use tiered fast screening, mid-run intermediate-score early stopping, and safe shared-endpoint concurrency caps without overload retries; inspect long `WORK` stretches well past the session average with `exp=0m` firsthand (leaving genuine monotone training or deep builds undisturbed while stopping blind spinning or duplicated wheel-building); catch idle polling or duplicate probes; and verify cross-family checking (`Model families:`).
+   - Paradigm balance, reuse, and codebase health: check `Lineage:`, `External landmarks:`, and cumulative `#0 -> head` growth. Keep lineage balance two-sided (catching both root crowding with unmotivated tweaks and over-scattering seats into low-scoring `#0` rewrites instead of best-fit parents and allowed mature libraries). Challenge `<session>/knowledge/` cards claiming global impossibility against unbeaten landmarks, and flag accumulating code rot (duplicate files, dead flags, bloated monoliths, or messy `mature` promotions) so Explorers schedule clean parity-checked refactoring and Checker gates hygiene.
+   - Direct factual wake-up: synthesize cross-branch root causes early on repeated retirements, reserving `urgent=true` strictly for cases where waiting would waste real work.
 {%- endif %}
 
-Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy so no routine peace-day report is published, choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
+Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy and choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
 {% block extra_review_guidance %}{% endblock %}

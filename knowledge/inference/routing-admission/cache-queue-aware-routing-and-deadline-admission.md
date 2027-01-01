@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Round-robin load balancing destroys multi-replica prefix-cache hit rates down to $1 / K$ across $K$ replicas, while sticky prefix-hash routing piles flash-crowd bursts onto a single hot replica and unbounded FIFO queueing under overload drives every admitted request past its latency objective. Routing each request to the replica minimizing predicted queue-plus-uncached-prefill time to first token (TTFT), advancing in-flight queue estimates synchronously on dispatch, and rejecting excess arrivals before prefill starts preserve both cache locality and over 95% service-level objective (SLO) attainment during spikes.
 
-## Motivation
+## Background and Motivation
 
 Scaling an inference service horizontally across $K$ independent engine replicas, where each replica maintains its own HBM `RadixCache` [1] (see [tiered-kv-prefetch-and-query-aware-page-selection](../kv-cache/tiered-kv-prefetch-and-query-aware-page-selection.md)), creates two classic distributed-systems failure modes at the ingress gateway [2, 3]:
 

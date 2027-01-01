@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Colocating compute-bound long-prompt prefills and bandwidth-bound autoregressive decodes on the same GPU replica forces a single parallelism layout to compromise both phases while coupling tail decode jitter to prompt bursts. Separating prefill and decode onto phase-specialized GPU pools sized by fluid capacity balance, coalescing contiguous page transfers over PCIe-affine striped RDMA, and gating decode admission on full-shard completion maximize cluster goodput under simultaneous TTFT and TPOT SLOs.
 
-## Motivation
+## Background and Motivation
 
 Even with dynamic chunked prefill ([chunked-prefill-budgets-and-kv-watermark-admission](../engine-scheduling/chunked-prefill-budgets-and-kv-watermark-admission.md)), colocated serving hits three structural walls on frontier models (60B to 671B dense, hybrid, and MoE) once prompt lengths reach 3K to 64K tokens [1, 2]:
 

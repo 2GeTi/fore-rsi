@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import errno
 import hashlib
 import json
 import math
 import os
 import queue
+import re
 import shlex
 import shutil
 import sqlite3
@@ -25,9 +27,11 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zlib
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import closing, suppress
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +43,7 @@ __all__ = [
     "REMOTE_HOST_RESOURCES_RELATIVE_PATH",
     "REMOTE_OPERATOR_PAUSE_RELATIVE_PATH",
     "REMOTE_PROTOCOL_PREFIX",
+    "extract_operator_intent_update",
     "resolve_workflow_record_python",
     "run_remote_stdio_responder",
     "sample_host_resources",
@@ -71,11 +76,26 @@ MAX_SYNCED_FILE_BYTES = 2_097_152
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
+EXTERNAL_HARNESS_SCAN_INTERVAL_SECONDS = 3.0
+_CODEX_INDEX_CACHE: (
+    tuple[
+        Path,
+        tuple[int, ...] | None,
+        tuple[
+            dict[tuple[str, str], Path],
+            dict[str, set[str]],
+            dict[tuple[str, str], list[str]],
+            dict[tuple[str, str], list[str]],
+        ],
+    ]
+    | None
+) = None
 _WINDOWS_REPLACE_WINERRORS = frozenset({5, 32})
 _WINDOWS_REPLACE_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _CACHED_FORERSI_PYTHON: str | None = None
 _ACCOUNT_SNAPSHOT_LOCK = threading.Lock()
+_EMIT_FRAME_LOCK = threading.Lock()
 _STATE_CODES: dict[str, int] = {
     "running": 1,
     "stopped": 2,
@@ -100,6 +120,7 @@ _EXCLUDED_DIRS = frozenset(
         "ephemeral_subagents",
         "tool_outputs",
         "homes",
+        "key-slots",
         "__pycache__",
         ".git",
         ".pytest_cache",
@@ -107,9 +128,11 @@ _EXCLUDED_DIRS = frozenset(
         ".mypy_cache",
     }
 )
+_EXCLUDED_RUNTIME_DIRS = frozenset({"research"})
 _EXCLUDED_FILES = frozenset(
     {
         ".account-control.jsonl",
+        ".client-cell-size",
         ".client-kitty",
         ".client-light",
         ".client-ssh",
@@ -118,13 +141,20 @@ _EXCLUDED_FILES = frozenset(
         ".operator-pause.json",
         ".resume-request",
         ".stop-request",
+        ".view-request",
         ".workflow-switch",
+        "account_profiles.json",
+        "api_key",
+        "api_keys.json",
+        "auth.json",
+        "coordinator_rotate.request",
         "remote_host_resources.json",
         "transcript_full.jsonl",
     }
 )
 _EXCLUDED_SUFFIXES = (
     ".lock",
+    ".mcp-url",
     ".sock",
     ".pid",
     ".pyc",
@@ -184,24 +214,35 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
 
     if mode in ("stop", "resume_detach"):
         subcmd = ("stop",) if mode == "stop" else ("resume", "--detach")
-        done = subprocess.run(
-            _build_cli_cmd(*subcmd, session_name=session_name, session_directory=session_dir),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            creationflags=_SUBPROCESS_FLAGS,
-        )
-        _emit_frame(
-            {
-                "type": "control_result",
-                "returncode": done.returncode,
-                "stdout": done.stdout,
-                "stderr": done.stderr,
-            }
-        )
+        try:
+            done = subprocess.run(
+                _build_cli_cmd(*subcmd, session_name=session_name, session_directory=session_dir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120.0,
+                check=False,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            _emit_frame(
+                {
+                    "type": "control_result",
+                    "returncode": done.returncode,
+                    "stdout": done.stdout,
+                    "stderr": done.stderr,
+                }
+            )
+        except subprocess.TimeoutExpired as error:
+            _emit_frame(
+                {
+                    "type": "control_result",
+                    "returncode": 124,
+                    "stdout": error.stdout if isinstance(error.stdout, str) else "",
+                    "stderr": f"Remote {mode} timed out after 120s.",
+                }
+            )
         return
 
     record_file = session_dir / "runtime" / "workflow.json"
@@ -217,18 +258,31 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     if mode == "resume_and_stream":
         _, eff_state, _ = _reconcile_record(_read_json(record_file), session_directory=session_dir)
         if eff_state != "running":
-            done = subprocess.run(
-                _build_cli_cmd(
-                    "resume", "--detach", session_name=session_name, session_directory=session_dir
-                ),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                creationflags=_SUBPROCESS_FLAGS,
-            )
+            try:
+                done = subprocess.run(
+                    _build_cli_cmd(
+                        "resume",
+                        "--detach",
+                        session_name=session_name,
+                        session_directory=session_dir,
+                    ),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120.0,
+                    check=False,
+                    creationflags=_SUBPROCESS_FLAGS,
+                )
+            except subprocess.TimeoutExpired:
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "message": "Remote resume timed out after 120s.",
+                    }
+                )
+                return
             if done.returncode != 0:
                 _emit_frame(
                     {
@@ -251,12 +305,18 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     known_sigs: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
     codex_cache: dict[str, tuple[Path | None, float]] = {}
+    external_scan_cache: dict[str, Any] = {}
     _refresh_account_pools_snapshot(session_dir, background=False)
     last_acct_at = time.monotonic()
     host_res_bytes = _serialize_host_resources(session_dir)
     last_host_at = time.monotonic()
     u0, a0, r0 = _collect_session_delta(
-        session_dir, known_sigs, streamed_offsets, codex_cache, host_res_bytes
+        session_dir,
+        known_sigs,
+        streamed_offsets,
+        codex_cache,
+        host_res_bytes,
+        external_scan_cache=external_scan_cache,
     )
     _emit_delta_frames(u0, a0, r0, initial=True)
     last_hb_at = time.monotonic()
@@ -295,7 +355,12 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
             _refresh_account_pools_snapshot(session_dir, background=True)
             last_acct_at = now
         updates, appends, removed = _collect_session_delta(
-            session_dir, known_sigs, streamed_offsets, codex_cache, host_res_bytes
+            session_dir,
+            known_sigs,
+            streamed_offsets,
+            codex_cache,
+            host_res_bytes,
+            external_scan_cache=external_scan_cache,
         )
         if updates or appends or removed:
             _emit_delta_frames(updates, appends, removed, initial=False)
@@ -343,18 +408,67 @@ def resolve_workflow_record_python(record: Mapping[str, object], *, session_dire
 # ------------------------------------------------------------------
 
 
-def _spawn_reaped_background(argv: Sequence[str], *, start_new_session: bool = False) -> None:
-    """Spawn a background child and immediately attach a daemon reaper thread (zero zombies #51)."""
-    with suppress(OSError, subprocess.SubprocessError):
-        proc = subprocess.Popen(
-            list(argv),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=(start_new_session and os.name != "nt"),
-            creationflags=_SUBPROCESS_FLAGS,
-        )
-        threading.Thread(target=proc.wait, daemon=True).start()
+def _spawn_checked_background(
+    argv: Sequence[str],
+    *,
+    cmd_name: str,
+    start_new_session: bool = False,
+    timeout_seconds: float = 120.0,
+) -> None:
+    """Spawn a detached command, reap it on a daemon thread, and emit an `error` frame on failure."""
+    proc = subprocess.Popen(
+        list(argv),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=(start_new_session and os.name != "nt"),
+        creationflags=_SUBPROCESS_FLAGS,
+    )
+
+    def _reap_and_report() -> None:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(OSError, subprocess.SubprocessError):
+                proc.communicate(timeout=5.0)
+            with suppress(OSError, ValueError):
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "cmd": cmd_name,
+                        "message": f"Remote {cmd_name} timed out after {timeout_seconds:.0f}s.",
+                    }
+                )
+            return
+        except (OSError, subprocess.SubprocessError) as error:
+            with suppress(OSError, ValueError):
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "cmd": cmd_name,
+                        "message": str(error) or f"Remote {cmd_name} failed.",
+                    }
+                )
+            return
+        if proc.returncode != 0:
+            detail = (stderr or stdout or "").strip()
+            with suppress(OSError, ValueError):
+                _emit_frame(
+                    {
+                        "type": "error",
+                        "cmd": cmd_name,
+                        "message": (
+                            detail or f"Remote {cmd_name} failed (exit status {proc.returncode})."
+                        ),
+                    }
+                )
+
+    threading.Thread(target=_reap_and_report, daemon=True).start()
 
 
 def _refresh_account_pools_snapshot(session_directory: Path, *, background: bool) -> None:
@@ -429,24 +543,26 @@ def _handle_control_command(
                 finalized_ok = res.returncode == 0
             if not finalized_ok:
                 _write_atomic_bytes(target_dir / "runtime" / ".stop-request", b"finish\n")
-                _spawn_reaped_background(
+                _spawn_checked_background(
                     _build_cli_cmd(
                         "stop",
                         session_name=target_name,
                         session_directory=target_dir,
                         record=raw_rec,
                     ),
+                    cmd_name="stop_request",
                     start_new_session=True,
+                    timeout_seconds=120.0,
                 )
         else:
             _write_atomic_bytes(target_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode())
     elif kind == "resume_request":
         raw_rec = _read_json(rec_file)
-        _, _, standby_live = _reconcile_record(raw_rec, session_directory=target_dir)
-        if standby_live:
+        _, eff_state, standby_live = _reconcile_record(raw_rec, session_directory=target_dir)
+        if standby_live or eff_state == "running":
             _write_atomic_bytes(target_dir / "runtime" / ".resume-request", b"resume\n")
         else:
-            _spawn_reaped_background(
+            _spawn_checked_background(
                 _build_cli_cmd(
                     "resume",
                     "--detach",
@@ -454,19 +570,54 @@ def _handle_control_command(
                     session_directory=target_dir,
                     record=raw_rec,
                 ),
+                cmd_name="resume_request",
                 start_new_session=True,
+                timeout_seconds=120.0,
             )
+    elif kind == "rotate_coordinator":
+        raw_agent = msg.get("agent")
+        agent_name = (
+            raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else "coordinator"
+        )
+        _write_atomic_bytes(
+            target_dir / "runtime" / "workflow" / "coordinator_rotate.request",
+            f"{agent_name}\n".encode(),
+        )
     elif kind == "push_task_revision":
         fname = str(msg.get("filename") or "")
+        stem = fname.removeprefix("revision_").removesuffix(".json")
         if (
             fname.startswith("revision_")
             and fname.endswith(".json")
             and "/" not in fname
             and "\\" not in fname
+            and stem.isdigit()
+            and int(stem) >= 1
         ):
-            dest = target_dir / "runtime" / "task" / fname
-            if not dest.exists():
-                _write_atomic_bytes(dest, base64.b64decode(str(msg.get("content_b64") or "")))
+            rev_num = int(stem)
+            incoming = base64.b64decode(str(msg.get("content_b64") or ""))
+            task_dir = target_dir / "runtime" / "task"
+            dest = task_dir / fname
+            if dest.exists():
+                with suppress(OSError):
+                    if dest.read_bytes() == incoming:
+                        return
+                raise RuntimeError(
+                    f"Task revision conflict: {fname} already exists on remote; "
+                    "reload the latest task revision and retry."
+                )
+            if task_dir.is_dir():
+                existing_nums = [
+                    int(num_str)
+                    for path in task_dir.glob("revision_*.json")
+                    if (num_str := path.stem.removeprefix("revision_")).isdigit()
+                ]
+                if existing_nums and max(existing_nums) > rev_num:
+                    raise RuntimeError(
+                        f"Task revision conflict: remote already has revision_{max(existing_nums)}.json "
+                        f"(newer than {fname}); reload the latest task revision and retry."
+                    )
+            _write_atomic_bytes_exclusive(dest, incoming)
     elif kind == "clear_task_stop":
         stop_file = target_dir / "runtime" / "task" / "stop.json"
         exp_cause, exp_rev = msg.get("cause"), msg.get("revision_number")
@@ -493,23 +644,41 @@ def _handle_control_command(
         else:
             with suppress(OSError):
                 op_path.unlink(missing_ok=True)
+    elif kind == "set_operator_intent":
+        raw_b64 = msg.get("content_b64")
+        if isinstance(raw_b64, str) and raw_b64:
+            with suppress(OSError, ValueError):
+                incoming = base64.b64decode(raw_b64)
+                _apply_remote_operator_intent(
+                    target_dir,
+                    incoming,
+                    source=str(msg.get("source") or "").strip(),
+                    summary=str(msg.get("summary") or "").strip(),
+                )
     elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
         py = resolve_workflow_record_python(_read_json(rec_file), session_directory=target_dir)
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                [
-                    py,
-                    "-m",
-                    "forersi.agent_runtimes.account_profiles.pool_bridge",
-                    "--apply-account-control",
-                    str(target_dir),
-                    payload_b64,
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=30.0,
-                check=False,
-                creationflags=_SUBPROCESS_FLAGS,
+        res = subprocess.run(
+            [
+                py,
+                "-m",
+                "forersi.agent_runtimes.account_profiles.pool_bridge",
+                "--apply-account-control",
+                str(target_dir),
+                payload_b64,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+            check=False,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(
+                detail or f"Remote account_control failed (exit status {res.returncode})."
             )
 
 
@@ -570,22 +739,30 @@ def _apply_workflow_preferences(
         )
     ):
         py = resolve_workflow_record_python(parsed, session_directory=session_dir)
-        with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                [
-                    py,
-                    "-m",
-                    "forersi.workflow_runtimes.handoffs.quota_recovery",
-                    "--set-auto-resume",
-                    session_name,
-                    str(session_dir),
-                    "1" if auto_res else "0",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15.0,
-                check=False,
-                creationflags=_SUBPROCESS_FLAGS,
+        res = subprocess.run(
+            [
+                py,
+                "-m",
+                "forersi.workflow_runtimes.handoffs.quota_recovery",
+                "--set-auto-resume",
+                session_name,
+                str(session_dir),
+                "1" if auto_res else "0",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            check=False,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(
+                detail
+                or f"Remote update_workflow_preferences failed (exit status {res.returncode})."
             )
 
 
@@ -600,6 +777,8 @@ def _collect_session_delta(
     streamed_offsets: dict[str, tuple[int, int, int, int, int]],
     codex_cache: dict[str, tuple[Path | None, float]],
     host_res_bytes: bytes | None,
+    *,
+    external_scan_cache: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
     updates: dict[str, str] = {}
     appends: list[tuple[str, str]] = []
@@ -608,8 +787,26 @@ def _collect_session_delta(
         (session_dir, ""),
         *((d, f"{INNER_MIRROR_PREFIX}{n}/") for n, d in _discover_managed_inners(session_dir)),
     ]
-    rollouts, history_blobs = _collect_codex_virtual_entries(scan_targets, codex_cache)
-    rollouts.update(_collect_external_agy_and_claude_entries(scan_targets))
+    now = time.monotonic()
+    target_key = tuple((str(d), p) for d, p in scan_targets)
+    idx_sig = _codex_index_sig(_user_state_dir() / "sessions.sqlite3")
+    if (
+        external_scan_cache is not None
+        and external_scan_cache.get("targets") == target_key
+        and external_scan_cache.get("idx_sig") == idx_sig
+        and now - float(external_scan_cache.get("at", 0.0)) < EXTERNAL_HARNESS_SCAN_INTERVAL_SECONDS
+    ):
+        rollouts = dict(external_scan_cache["rollouts"])
+        history_blobs = dict(external_scan_cache["history_blobs"])
+    else:
+        rollouts, history_blobs = _collect_codex_virtual_entries(scan_targets, codex_cache)
+        rollouts.update(_collect_external_agy_and_claude_entries(scan_targets))
+        if external_scan_cache is not None:
+            external_scan_cache["at"] = now
+            external_scan_cache["targets"] = target_key
+            external_scan_cache["idx_sig"] = idx_sig
+            external_scan_cache["rollouts"] = dict(rollouts)
+            external_scan_cache["history_blobs"] = dict(history_blobs)
 
     for root_dir, vprefix in scan_targets:
         for walk_root, dir_names, file_names in os.walk(root_dir):
@@ -623,7 +820,9 @@ def _collect_session_delta(
             elif wpath.name == ".system_generated":
                 dir_names[:] = ["logs"] if "logs" in dir_names else []
             else:
-                dir_names[:] = [d for d in sorted(dir_names) if _is_syncable_dir(d)]
+                dir_names[:] = [
+                    d for d in sorted(dir_names) if _is_syncable_dir(d, parent_name=wpath.name)
+                ]
             for fname in sorted(file_names):
                 rel_path = (rel_root / fname) if rel_root.parts else Path(fname)
                 if not _should_sync_path(rel_path.parts):
@@ -716,13 +915,20 @@ def _collect_session_delta(
     for k in removed:
         known_sigs.pop(k, None)
         streamed_offsets.pop(k, None)
+    if codex_cache:
+        stale_codex_keys = [
+            ckey
+            for ckey, (cpath, _) in codex_cache.items()
+            if cpath is not None
+            and f"{ckey.rsplit(':', 1)[0]}/sessions/{cpath.name}" not in known_sigs
+        ]
+        for ckey in stale_codex_keys:
+            codex_cache.pop(ckey, None)
     return updates, appends, removed
 
 
 def _operator_pause_state_path(target_dir: Path) -> Path:
-    digest = hashlib.sha256(str(target_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[
-        :24
-    ]
+    digest = hashlib.sha256(str(target_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[:24]
     return _user_state_dir() / "operator_pause" / f"{digest}.json"
 
 
@@ -750,6 +956,7 @@ def _collect_codex_virtual_entries(
     now = time.monotonic()
     rollouts: dict[str, Path] = {}
     histories: dict[str, bytes] = {}
+    seen_ckeys: set[str] = set()
 
     for wf_root, prefix in _iter_workflow_roots(scan_targets):
         codex_dir = wf_root / "runtime" / "harnesses" / "codex"
@@ -823,6 +1030,7 @@ def _collect_codex_virtual_entries(
                 and (owned_home is not None or tid in owned_idx or tid in active_ids)
             )
             ckey = f"{rel_codex}:{tid}"
+            seen_ckeys.add(ckey)
             rfile: Path | None = None
             if (cached := codex_cache.get(ckey)) is not None:
                 cpath, checked_at = cached
@@ -856,6 +1064,8 @@ def _collect_codex_virtual_entries(
                 codex_cache[ckey] = (rfile, now)
             if rfile is not None:
                 rollouts[f"{rel_codex}/sessions/{rfile.name}"] = rfile
+    for stale_key in [k for k in codex_cache if k not in seen_ckeys]:
+        codex_cache.pop(stale_key, None)
     return rollouts, histories
 
 
@@ -1046,8 +1256,9 @@ def _emit_frame(payload: Mapping[str, object]) -> None:
     line = (
         REMOTE_PROTOCOL_PREFIX + json.dumps(dict(payload), separators=(",", ":")) + "\n"
     ).encode("utf-8")
-    sys.stdout.buffer.write(line)
-    sys.stdout.buffer.flush()
+    with _EMIT_FRAME_LOCK:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
 
 
 def _emit_delta_frames(
@@ -1249,15 +1460,21 @@ def _resolve_target_workflow_dir(session_dir: Path, raw_sub: object) -> Path | N
     return cand if cand.parent == (base / "subworkflows").resolve() and cand.is_dir() else None
 
 
-def _is_syncable_dir(name: str) -> bool:
+def _is_syncable_dir(name: str, *, parent_name: str = "") -> bool:
+    if parent_name == "runtime" and name in _EXCLUDED_RUNTIME_DIRS:
+        return False
     return name not in _EXCLUDED_DIRS and not (
         name.startswith(".") and name not in _ALLOWED_DOT_DIRS
     )
 
 
 def _should_sync_path(parts: Sequence[str]) -> bool:
-    if not parts or any(not _is_syncable_dir(p) for p in parts[:-1]):
+    if not parts:
         return False
+    for idx, part in enumerate(parts[:-1]):
+        parent = parts[idx - 1] if idx > 0 else ""
+        if not _is_syncable_dir(part, parent_name=parent):
+            return False
     fname = parts[-1]
     if "workflow_archive" in parts[:-1]:
         return parts[-2] == "workflow_archive" and fname == "history.jsonl"
@@ -1338,15 +1555,37 @@ def _read_syncable_bytes(full: Path, parts: Sequence[str], size: int) -> bytes |
         return None
 
 
+def _codex_index_sig(idx_file: Path) -> tuple[int, ...] | None:
+    try:
+        st = idx_file.stat()
+    except OSError:
+        return None
+    sig = [st.st_mtime_ns, st.st_size]
+    for suf in ("-wal", "-shm"):
+        with suppress(OSError):
+            ws = Path(f"{idx_file}{suf}").stat()
+            sig.extend([ws.st_mtime_ns, ws.st_size])
+    return tuple(sig)
+
+
 def _read_codex_index() -> tuple[
     dict[tuple[str, str], Path],
     dict[str, set[str]],
     dict[tuple[str, str], list[str]],
     dict[tuple[str, str], list[str]],
 ]:
+    global _CODEX_INDEX_CACHE
     idx_file = _user_state_dir() / "sessions.sqlite3"
-    if not idx_file.is_file():
+    sig = _codex_index_sig(idx_file)
+    if sig is None:
+        _CODEX_INDEX_CACHE = None
         return {}, {}, {}, {}
+    if (
+        _CODEX_INDEX_CACHE is not None
+        and _CODEX_INDEX_CACHE[0] == idx_file
+        and _CODEX_INDEX_CACHE[1] == sig
+    ):
+        return _CODEX_INDEX_CACHE[2]
     owned: dict[tuple[str, str], Path] = {}
     owners: dict[str, set[str]] = {}
     members: dict[tuple[str, str], list[str]] = {}
@@ -1385,7 +1624,9 @@ def _read_codex_index() -> tuple[
                             b = target.setdefault((wk, str(mem)), [])
                             if cid not in b:
                                 b.append(cid)
-    return owned, owners, members, subs
+    result = (owned, owners, members, subs)
+    _CODEX_INDEX_CACHE = (idx_file, sig, result)
+    return result
 
 
 def _locate_codex_rollout(thread_id: str, homes: Sequence[Path]) -> Path | None:
@@ -1455,12 +1696,54 @@ def _is_relocated_remote_dir(session_dir: Path, raw_record: Mapping[str, object]
     return False
 
 
+def _live_foreign_host_heartbeat(session_dir: Path, *, ttl_seconds: float = 35.0) -> bool:
+    resolved = session_dir.resolve()
+    is_sub = resolved.parent.name == "subworkflows"
+    roots = (resolved, resolved.parent.parent) if is_sub else (resolved,)
+    local_host = os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
+    now = time.time()
+    for root in roots:
+        hb_path = root / "runtime" / ".host-heartbeat.json"
+        parsed = _read_json(hb_path)
+        remote_host = parsed.get("host")
+        remote_path = parsed.get("path")
+        if (
+            not isinstance(remote_host, str)
+            or not remote_host
+            or remote_host == local_host
+            or not isinstance(remote_path, str)
+            or remote_path != str(root)
+        ):
+            continue
+        hb_at = parsed.get("heartbeat_at")
+        if (
+            isinstance(hb_at, (int, float))
+            and not isinstance(hb_at, bool)
+            and math.isfinite(float(hb_at))
+        ):
+            if abs(now - float(hb_at)) <= ttl_seconds:
+                return True
+            continue
+        try:
+            if abs(now - hb_path.stat().st_mtime) <= ttl_seconds:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _reconcile_record(
     raw: Mapping[str, object], *, session_directory: Path | None
 ) -> tuple[dict[str, object], str, bool]:
     rec = dict(raw)
     raw_state = str(rec.get("state") or "")
-    if session_directory is not None and _is_relocated_remote_dir(session_directory, rec):
+    if (
+        session_directory is not None
+        and raw_state == "running"
+        and _live_foreign_host_heartbeat(session_directory)
+    ):
+        eff_state, standby = "running", False
+    elif session_directory is not None and _is_relocated_remote_dir(session_directory, rec):
         if session_directory.parent.name != "subworkflows":
             rec["session_name"] = session_directory.name
         eff_state, standby = ("stopped" if raw_state == "running" else raw_state), False
@@ -1531,6 +1814,35 @@ def _is_process_alive(pid: object, created_at: object = None) -> bool:
                     clk = int(os.sysconf("SC_CLK_TCK"))
                     if clk > 0 and abs((btime + int(fields[19]) / float(clk)) - exp_ct) > 5.0:
                         return False
+    elif sys.platform == "darwin":
+        with suppress(OSError, subprocess.SubprocessError, ValueError):
+            proc_info = subprocess.run(
+                ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+                timeout=2.0,
+                check=False,
+            )
+            if proc_info.returncode != 0:
+                return False
+            line = proc_info.stdout.strip()
+            if not line:
+                return False
+            parts = line.split(None, 1)
+            if parts and "Z" in parts[0]:
+                return False
+            if exp_ct is not None and len(parts) == 2:
+                parsed_ct = (
+                    datetime.strptime(parts[1].strip(), "%a %b %d %H:%M:%S %Y")
+                    .replace(tzinfo=timezone.utc)  # noqa: UP017  # remote hosts may run Python 3.8-3.10
+                    .timestamp()
+                )
+                if abs(parsed_ct - exp_ct) > 5.0:
+                    return False
     return True
 
 
@@ -1578,20 +1890,17 @@ def _list_remote_sessions_table(explicit_out: str | None) -> list[list[str]]:
 
 
 def _resolve_remote_session_directory(session_name: str, explicit_out: str | None) -> Path:
+    if explicit_out:
+        return (_expand_user_path(explicit_out) / session_name).resolve()
     bindings = _read_session_bindings()
     cands = [
-        *([_expand_user_path(explicit_out)] if explicit_out else []),
         *([bindings[session_name]] if session_name in bindings else []),
         Path("./outputs"),
     ]
     for base in cands:
         if ((d := base / session_name) / "runtime" / "workflow.json").is_file():
             return d.resolve()
-    fb = (
-        _expand_user_path(explicit_out)
-        if explicit_out
-        else bindings.get(session_name, Path("./outputs"))
-    )
+    fb = bindings.get(session_name, Path("./outputs"))
     return (fb / session_name).resolve()
 
 
@@ -1788,6 +2097,207 @@ def _read_json(path: Path) -> dict[str, object]:
         json.JSONDecodeError,
     ):
         return {}
+
+
+def _write_atomic_bytes_exclusive(dest: Path, data: bytes) -> None:
+    """Atomically write `data` to `dest` without overwriting a concurrently created file."""
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent), delete=False
+        ) as fh:
+            tmp = Path(fh.name)
+            fh.write(data)
+        try:
+            os.link(tmp, dest)
+            return
+        except FileExistsError:
+            with suppress(OSError):
+                if dest.read_bytes() == data:
+                    return
+            raise RuntimeError(
+                f"Task revision conflict: {dest.name} already exists on remote; "
+                "reload the latest task revision and retry."
+            ) from None
+        except OSError as link_err:
+            if link_err.errno not in {
+                errno.EPERM,
+                errno.EACCES,
+                errno.EXDEV,
+                getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+                getattr(errno, "EOPNOTSUPP", errno.EPERM),
+            }:
+                raise
+            if dest.exists():
+                with suppress(OSError):
+                    if dest.read_bytes() == data:
+                        return
+                raise RuntimeError(
+                    f"Task revision conflict: {dest.name} already exists on remote; "
+                    "reload the latest task revision and retry."
+                ) from None
+            _write_atomic_bytes(dest, data)
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+
+
+_OPERATOR_INTENT_BLOCK_SPLIT_RE = re.compile(
+    r"(?m)(?=^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S)"
+)
+_OPERATOR_INTENT_HEADING_RE = re.compile(
+    r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\]\s+(.+?)\s*$"
+)
+_OPERATOR_INTENT_NEXT_SUBHEADING_RE = re.compile(r"(?m)^###\s+")
+
+
+def extract_operator_intent_update(
+    previous_bytes: bytes | None,
+    current_bytes: bytes,
+) -> tuple[str, str]:
+    """Derive `(source, summary)` for the newly added section in an updated `operator_intent.md`."""
+    cur_text = current_bytes.decode("utf-8", errors="replace")
+    prev_text = previous_bytes.decode("utf-8", errors="replace") if previous_bytes else ""
+
+    def _split_blocks(text: str) -> list[tuple[str, str]]:
+        blocks: list[tuple[str, str]] = []
+        for chunk in _OPERATOR_INTENT_BLOCK_SPLIT_RE.split(text):
+            stripped = chunk.strip()
+            if not stripped:
+                continue
+            head, _, body = stripped.partition("\n")
+            match = _OPERATOR_INTENT_HEADING_RE.match(head.strip())
+            if match is not None:
+                blocks.append((match.group(1).strip(), body.strip()))
+        return blocks
+
+    prev_blocks = _split_blocks(prev_text)
+    cur_blocks = _split_blocks(cur_text)
+    prev_bodies = {" ".join(body.split()) for _, body in prev_blocks}
+    new_blocks = [
+        (src, body) for src, body in cur_blocks if " ".join(body.split()) not in prev_bodies
+    ]
+    if new_blocks:
+        src, body = new_blocks[-1]
+        marker = "### User request"
+        if marker in body:
+            after = body.split(marker, 1)[1]
+            next_sub = _OPERATOR_INTENT_NEXT_SUBHEADING_RE.search(after)
+            summary = (after[: next_sub.start()] if next_sub is not None else after).strip()
+        else:
+            summary = body.strip()
+        if summary:
+            return src or "Operator intent update (TUI)", summary
+
+    prev_lines = {ln.strip() for ln in prev_text.splitlines() if ln.strip()}
+    added_lines = [
+        ln.strip() for ln in cur_text.splitlines() if ln.strip() and ln.strip() not in prev_lines
+    ]
+    if added_lines:
+        return "Operator intent update (TUI)", "\n".join(added_lines[:8])
+    return "Operator intent update (TUI)", ""
+
+
+@contextmanager
+def _exclusive_file_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Generator[None]:
+    """Acquire a best-effort cross-process file lock using only Python stdlib primitives."""
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(lock_path), flags, 0o600)
+    handle = os.fdopen(fd, "r+b", buffering=0)
+    locked = False
+    deadline = time.monotonic() + max(0.05, timeout_seconds)
+    backoff = 0.02
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(backoff)
+                backoff = min(0.25, backoff * 1.5)
+        yield
+    finally:
+        if locked:
+            with suppress(OSError):
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        with suppress(OSError):
+            handle.close()
+
+
+def _apply_remote_operator_intent(
+    target_dir: Path,
+    incoming: bytes,
+    *,
+    source: str = "",
+    summary: str = "",
+) -> None:
+    """Persist `operator_intent.md`, bump revision state, and enqueue a remote `intent_notice`."""
+    intent_path = target_dir / "operator_intent.md"
+    prev_bytes: bytes | None = None
+    if intent_path.is_file():
+        with suppress(OSError):
+            prev_bytes = intent_path.read_bytes()
+    if prev_bytes == incoming:
+        return
+    _write_atomic_bytes(intent_path, incoming)
+
+    rev_path = target_dir / "runtime" / ".operator-intent-revision.json"
+    raw_rev = _read_json(rev_path).get("revision")
+    cur_rev = (
+        raw_rev
+        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0
+        else 0
+    )
+    _write_atomic_bytes(rev_path, (json.dumps({"revision": cur_rev + 1}) + "\n").encode("utf-8"))
+
+    derived_source, derived_summary = extract_operator_intent_update(prev_bytes, incoming)
+    eff_source = source or derived_source or "Operator intent update (TUI)"
+    eff_summary = summary or derived_summary or "Operator updated operator_intent.md remotely."
+
+    queue_path = target_dir / "runtime" / "workflow" / "coordinator_events.jsonl"
+    event_row = {
+        "event_id": uuid.uuid4().hex[:12],
+        "kind": "intent_notice",
+        "source": eff_source,
+        "summary": eff_summary,
+        "candidate_id": None,
+        "coalesce_key": "",
+        "relay_to_team": True,
+        "metadata": {},
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),  # noqa: UP017
+    }
+    serialized_line = json.dumps(event_row, ensure_ascii=False) + "\n"
+    with _exclusive_file_lock(queue_path.with_suffix(".lock")):
+        prior = ""
+        if queue_path.is_file():
+            with suppress(OSError):
+                prior = queue_path.read_text(encoding="utf-8")
+        merged = f"{prior.rstrip()}\n{serialized_line}" if prior.strip() else serialized_line
+        _write_atomic_bytes(queue_path, merged.encode("utf-8"))
 
 
 def _write_atomic_bytes(dest: Path, data: bytes) -> None:

@@ -20,8 +20,6 @@ import re
 import sqlite3
 import subprocess
 import tempfile
-import threading
-import time
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -34,16 +32,19 @@ from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
+    exclusive_file_lock,
     remove_directory_tree,
     replace_path,
     write_private_bytes,
     write_private_text,
 )
+from forersi.workflow_runtimes.exploration_pool.models import SETTLED_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspaces.provisioning import (
     acquire_git_worktree_lock,
     clean_git_subprocess_env,
     compute_workspace_fingerprint,
+    ensure_workspace_git_metadata,
     has_nested_git_marker,
     init_standalone_git_from_fetch,
     inside_directory,
@@ -83,8 +84,11 @@ __all__ = [
     "node_snapshot_ref_name",
     "provision_workspace_from_git_ref",
     "read_session_snapshot_namespace",
+    "read_snapshot_base_head",
+    "repair_settled_workspaces_git_metadata",
     "resolve_git_ref_commit",
     "resolve_node_snapshot_ref",
+    "resolve_parent_snapshot_for_item",
     "restore_snapshot_base_head",
     "rotate_isolated_session_lineage_namespace",
     "save_snapshot_cache",
@@ -108,10 +112,6 @@ MAX_SNAPSHOT_UNTRACKED_FILE_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES = 512 * 1024 * 1024
 LINEAGE_LOCK_TIMEOUT_SECONDS = 180.0
 SNAPSHOT_CACHE_VERSION = 1
-
-SESSION_LINEAGE_LOCK_GUARD = threading.Lock()
-SESSION_LINEAGE_THREAD_LOCKS: dict[str, threading.RLock] = {}
-HELD_SESSION_LINEAGE_LOCKS = threading.local()
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +190,24 @@ def commit_workspace_snapshot_ref(
         logger.warning("Skipping Git snapshot for {}: {}", resolved, inspection.rejection_reason)
         return None
 
+    # Build the snapshot tree OUTSIDE `acquire_git_worktree_lock(common_dir)` using a private
+    # temporary `GIT_INDEX_FILE` so concurrent Explorers never block each other on NFS scans.
+    try:
+        pre_tree_sha: str | None = None
+        if head_rev is not None and not is_git_working_tree_dirty(resolved):
+            pre_tree_sha = git_commit_tree_sha(common_dir, head_rev, base_env=base_env)
+        if pre_tree_sha is None:
+            pre_tree_sha = write_temp_index_tree(
+                resolved,
+                head_rev=head_rev,
+                extra_paths=inspection.extra_paths,
+                base_env=base_env,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not pre_tree_sha:
+        return None
+
     with acquire_git_worktree_lock(common_dir):
         resolved_parent = resolve_git_ref_commit(common_dir, parent_ref) if parent_ref else None
         if resolved_parent is None and head_rev is not None:
@@ -207,20 +225,7 @@ def commit_workspace_snapshot_ref(
             commit_parents.append(head_rev)
 
         try:
-            tree_sha = (
-                git_commit_tree_sha(common_dir, head_rev, base_env=base_env)
-                if head_rev is not None and not is_git_working_tree_dirty(resolved)
-                else None
-            )
-            if tree_sha is None:
-                tree_sha = write_temp_index_tree(
-                    resolved,
-                    head_rev=head_rev,
-                    extra_paths=inspection.extra_paths,
-                    base_env=base_env,
-                )
-            if not tree_sha:
-                return None
+            tree_sha = pre_tree_sha
 
             existing_sha = resolve_git_ref_commit(common_dir, cleaned_ref)
             if (
@@ -419,7 +424,7 @@ def resolve_node_snapshot_ref(
         item = pool.get(clean_id)
     except (FileNotFoundError, KeyError):
         return None
-    patch_file = pool.item_directory(clean_id, item.name) / "workspace.patch"
+    patch_file = pool.item_directory(clean_id) / "workspace.patch"
     has_patch = patch_file.is_file() and not patch_file.is_symlink()
     if not item.code_workspace_path and not has_patch:
         return None
@@ -518,32 +523,44 @@ def snapshot_git_lineage_nodes(
             session_namespace=session_namespace,
         )
         existing_ref_sha = refs_map.get(item_id)
-        current_fp = compute_workspace_fingerprint(checkout)
         cached_entry = cached_nodes.get(item_id)
-        if (
-            current_fp is not None
-            and isinstance(cached_entry, dict)
-            and existing_ref_sha is not None
-            and cached_entry.get("fingerprint") == current_fp
-            and cached_entry.get("common_dir") == str(common_dir)
-            and cached_entry.get("parent_sha") == parent_sha
-            and cached_entry.get("commit_sha") == existing_ref_sha
-            and cached_entry.get("ref_name") == ref_name
-        ):
-            committed[item_id] = (
-                common_dir,
-                ref_name,
-                existing_ref_sha,
-                parent_ref_name,
-                parent_id_used,
-            )
-            continue
+        # Preserve already-committed immutable `node-<id>` refs intact: once a settled node has a
+        # verified snapshot ref, never overwrite it with a drifted or partially deleted checkout.
+        if existing_ref_sha is not None:
+            if (
+                isinstance(cached_entry, dict)
+                and cached_entry.get("common_dir") == str(common_dir)
+                and cached_entry.get("commit_sha") == existing_ref_sha
+                and cached_entry.get("ref_name") == ref_name
+            ):
+                committed[item_id] = (
+                    common_dir,
+                    ref_name,
+                    existing_ref_sha,
+                    parent_ref_name,
+                    parent_id_used,
+                )
+                continue
+            verified_sha = resolve_git_ref_commit(common_dir, ref_name)
+            if verified_sha is not None:
+                refs_map[item_id] = verified_sha
+                committed[item_id] = (
+                    common_dir,
+                    ref_name,
+                    verified_sha,
+                    parent_ref_name,
+                    parent_id_used,
+                )
+                if item_id in skipped_nodes:
+                    skipped_nodes.pop(item_id, None)
+                    cache_dirty = True
+                continue
 
+        current_fp = compute_workspace_fingerprint(checkout)
         nested_git = has_nested_git_marker(checkout)
         skipped_entry = skipped_nodes.get(item_id)
         if (
-            existing_ref_sha is None
-            and current_fp is not None
+            current_fp is not None
             and isinstance(skipped_entry, dict)
             and skipped_entry.get("fingerprint") == current_fp
             and skipped_entry.get("common_dir") == str(common_dir)
@@ -704,16 +721,48 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
             return True
         try:
             existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
-            if not any(item_id != BASELINE_ID for item_id in git_common_by_id):
+            session_ns_read = read_session_snapshot_namespace(pool)
+            existing_refs_by_common: dict[Path, dict[str, str]] = {}
+            already_snapshotted_ids: set[str] = set()
+            if session_ns_read is not None:
+                for common_dir in dict.fromkeys(git_common_by_id.values()):
+                    refs_map = list_git_node_snapshot_refs(common_dir, namespace=session_ns_read)
+                    existing_refs_by_common[common_dir] = refs_map
+                    already_snapshotted_ids.update(refs_map)
+
+            # Never re-attach `.git` metadata to a settled checkout that already has an immutable
+            # `node-<id>` snapshot ref: a missing `.git` on an already-snapshotted checkout indicates
+            # a partially deleted tree that must never be re-snapshotted over its immutable ref.
+            if repair_settled_workspaces_git_metadata(items, skip_ids=already_snapshotted_ids) > 0:
+                existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
+                if session_ns_read is not None:
+                    for common_dir in dict.fromkeys(git_common_by_id.values()):
+                        if common_dir not in existing_refs_by_common:
+                            refs_map = list_git_node_snapshot_refs(
+                                common_dir, namespace=session_ns_read
+                            )
+                            existing_refs_by_common[common_dir] = refs_map
+                            already_snapshotted_ids.update(refs_map)
+
+            if not any(item_id != BASELINE_ID for item_id in git_common_by_id) and not any(
+                item_id != BASELINE_ID for item_id in already_snapshotted_ids
+            ):
                 return True
             items_by_id = {
                 item.exploration_id: item for item in items if item.exploration_id is not None
             }
             session_ns = ensure_session_snapshot_namespace(pool)
-            existing_refs_by_common = {
-                common_dir: list_git_node_snapshot_refs(common_dir, namespace=session_ns)
-                for common_dir in dict.fromkeys(git_common_by_id.values())
-            }
+            if session_ns != session_ns_read:
+                existing_refs_by_common = {
+                    common_dir: list_git_node_snapshot_refs(common_dir, namespace=session_ns)
+                    for common_dir in dict.fromkeys(git_common_by_id.values())
+                }
+            else:
+                for common_dir in dict.fromkeys(git_common_by_id.values()):
+                    if common_dir not in existing_refs_by_common:
+                        existing_refs_by_common[common_dir] = list_git_node_snapshot_refs(
+                            common_dir, namespace=session_ns
+                        )
             cache = load_snapshot_cache(resolved_session)
             _, snap_dirty = snapshot_git_lineage_nodes(
                 resolved_session,
@@ -754,7 +803,7 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
                 else True
             )
             return cache_ok and not failed_bundles
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             logger.warning(
                 "Portable Git lineage snapshot failed for {}: {}", resolved_session, error
             )
@@ -875,6 +924,12 @@ def cleanup_deleted_session_git_refs(
                     if not repo_dir.is_dir() or repo_dir.is_symlink():
                         continue
                     common = resolve_git_common_dir(repo_dir)
+                    if (
+                        common is None
+                        and (repo_dir / "HEAD").is_file()
+                        and (repo_dir / "objects").is_dir()
+                    ):
+                        common = repo_dir.resolve()
                     if common is not None and common.is_dir():
                         candidate_commons.add(common.resolve())
 
@@ -948,76 +1003,15 @@ def iter_session_lineage_bundles(session_root: Path) -> list[Path]:
 def acquire_session_lineage_lock(session_root: Path) -> Generator[None]:
     """Serialize Git lineage metadata, bundle export, and reclamation across threads and processes."""
     resolved_session = session_root.resolve()
-    key = str(resolved_session)
-    held: set[str] | None = getattr(HELD_SESSION_LINEAGE_LOCKS, "keys", None)
-    if held is None:
-        held = set()
-        HELD_SESSION_LINEAGE_LOCKS.keys = held
-    if key in held:
-        yield
-        return
-
-    with SESSION_LINEAGE_LOCK_GUARD:
-        thread_lock = SESSION_LINEAGE_THREAD_LOCKS.get(key)
-        if thread_lock is None:
-            thread_lock = threading.RLock()
-            SESSION_LINEAGE_THREAD_LOCKS[key] = thread_lock
-
-    with thread_lock:
-        lineage_dir = session_lineage_directory(resolved_session)
-        fd: int | None = None
-        locked_os = False
-        if resolved_session.is_dir():
-            lock_file = lineage_dir / LINEAGE_LOCK_FILENAME
-            with suppress(OSError):
-                lineage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-            if fd is not None:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        deadline = time.monotonic() + LINEAGE_LOCK_TIMEOUT_SECONDS
-                        while True:
-                            try:
-                                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-                                locked_os = True
-                                break
-                            except OSError:
-                                if time.monotonic() >= deadline:
-                                    raise TimeoutError(
-                                        f"Timed out waiting for Git lineage lock: {lock_file}"
-                                    ) from None
-                                time.sleep(0.02)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_EX)
-                        locked_os = True
-                except BaseException:
-                    with suppress(OSError):
-                        os.close(fd)
-                    raise
-        held.add(key)
-        try:
+    if resolved_session.is_dir():
+        lock_file = session_lineage_directory(resolved_session) / LINEAGE_LOCK_FILENAME
+        with exclusive_file_lock(
+            lock_file,
+            timeout_seconds=LINEAGE_LOCK_TIMEOUT_SECONDS,
+        ):
             yield
-        finally:
-            held.discard(key)
-            if fd is not None:
-                if locked_os:
-                    with suppress(OSError):
-                        if os.name == "nt":
-                            import msvcrt
-
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-                        else:
-                            import fcntl
-
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                with suppress(OSError):
-                    os.close(fd)
+    else:
+        yield
 
 
 def read_session_snapshot_namespace_from_dir(session_root: Path) -> str | None:
@@ -1048,9 +1042,8 @@ def read_session_snapshot_namespace(
 
     if fallback_item_id is not None:
         with suppress(FileNotFoundError, KeyError, OSError):
-            item = pool.get(fallback_item_id)
             patch_ref = read_patch_snapshot_ref(
-                pool.item_directory(fallback_item_id, item.name) / "workspace.patch"
+                pool.item_directory(fallback_item_id) / "workspace.patch"
             )
             if (ns := extract_namespace_from_snapshot_ref(patch_ref)) is not None:
                 return ns
@@ -1059,7 +1052,7 @@ def read_session_snapshot_namespace(
         if item.exploration_id is None:
             continue
         patch_ref = read_patch_snapshot_ref(
-            pool.item_directory(item.exploration_id, item.name) / "workspace.patch"
+            pool.item_directory(item.exploration_id) / "workspace.patch"
         )
         if (ns := extract_namespace_from_snapshot_ref(patch_ref)) is not None:
             return ns
@@ -1159,6 +1152,66 @@ def save_snapshot_cache(session_root: Path, cache: Mapping[str, Any]) -> bool:
 # ------------------------------------------------------------------
 # Shared lineage topology, checkout discovery, and ancestor BFS helpers
 # ------------------------------------------------------------------
+
+
+def repair_settled_workspaces_git_metadata(
+    items: Sequence[ExplorationItem],
+    *,
+    skip_ids: Collection[str] = (),
+) -> int:
+    """Repair missing `.git` pointers on settled populated workspaces when the pool is Git-backed."""
+    skipped = set(skip_ids)
+    git_checkout_by_id: dict[str, Path] = {}
+    missing_git_items: list[tuple[ExplorationItem, Path]] = []
+    for item in items:
+        if item.exploration_id is None or not item.code_workspace_path:
+            continue
+        raw_path = Path(item.code_workspace_path)
+        if not is_populated_checkout_directory(raw_path):
+            continue
+        resolved = raw_path.resolve()
+        if (resolved / ".git").exists():
+            git_checkout_by_id[item.exploration_id] = resolved
+        elif (
+            item.status in SETTLED_EXPLORATION_STATUSES
+            and not item.cleanup_pending
+            and item.exploration_id not in skipped
+        ):
+            missing_git_items.append((item, resolved))
+    if not git_checkout_by_id or not missing_git_items:
+        return 0
+
+    fallback_repo = git_checkout_by_id.get(BASELINE_ID) or next(iter(git_checkout_by_id.values()))
+    items_by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
+
+    def item_parents(node: ExplorationItem) -> list[str]:
+        return [
+            *([node.provisioned_from_parent_id] if node.provisioned_from_parent_id else []),
+            *node.parent_exploration_ids,
+        ]
+
+    repaired = 0
+    for item, resolved_ws in missing_git_items:
+        parent_ws: Path | None = None
+        for ancestor_id in iter_lineage_ancestor_ids(
+            item.exploration_id,
+            item_parents(item),
+            lambda aid: item_parents(anc) if (anc := items_by_id.get(aid)) is not None else (),
+        ):
+            if (cand := git_checkout_by_id.get(ancestor_id)) is not None and not same_directory(
+                cand, resolved_ws
+            ):
+                parent_ws = cand
+                break
+        if ensure_workspace_git_metadata(
+            resolved_ws,
+            parent_workspace=parent_ws,
+            repo_checkout=fallback_repo,
+        ):
+            if item.exploration_id is not None:
+                git_checkout_by_id[item.exploration_id] = resolved_ws
+            repaired += 1
+    return repaired
 
 
 def collect_existing_checkouts(
@@ -1380,7 +1433,7 @@ def delete_session_snapshot_refs(common_dir: Path, *, namespace: str) -> int:
         return 0
     resolved_common = common_dir.resolve()
     query_root = f"{SESSION_SNAPSHOT_REF_PREFIX}{cleaned_ns}"
-    with acquire_git_worktree_lock(resolved_common), suppress(OSError, subprocess.SubprocessError):
+    with suppress(OSError, subprocess.SubprocessError), acquire_git_worktree_lock(resolved_common):
         listed = run_git(
             resolved_common, ["for-each-ref", "--format=%(refname)", query_root], timeout=15
         )
@@ -1516,7 +1569,8 @@ def export_git_snapshot_bundle(
                 temp_path = Path(tmp.name)
             proc = run_git(
                 resolved_common,
-                ["bundle", "create", "--quiet", str(temp_path), *ref_names],
+                ["bundle", "create", "--quiet", str(temp_path), "--stdin"],
+                input_text="".join(f"{ref_name}\n" for ref_name in ref_names),
                 timeout=120,
             )
             if proc.returncode != 0 or not temp_path.is_file() or temp_path.stat().st_size == 0:
@@ -1595,7 +1649,7 @@ def fetch_git_snapshot_bundle_refs(
         return False
     resolved_common = common_dir.resolve()
     resolved_bundle = bundle_path.resolve()
-    with acquire_git_worktree_lock(resolved_common), suppress(OSError, subprocess.SubprocessError):
+    with suppress(OSError, subprocess.SubprocessError), acquire_git_worktree_lock(resolved_common):
         bundle_refs = list_git_bundle_node_refs(resolved_bundle, namespace=cleaned_ns)
         if not bundle_refs:
             return False
@@ -1632,7 +1686,7 @@ def remap_repo_snapshot_namespace(
         new_ref = node_snapshot_ref_name(node_id, namespace=new_namespace)
         commands.append(f"update {new_ref} {sha}")
         commands.append(f"delete {old_ref}")
-    with acquire_git_worktree_lock(common_dir), suppress(OSError, subprocess.SubprocessError):
+    with suppress(OSError, subprocess.SubprocessError), acquire_git_worktree_lock(common_dir):
         return len(old_refs) if update_snapshot_refs(common_dir, commands) else 0
     return 0
 
@@ -1762,7 +1816,14 @@ def write_temp_index_tree(
         index_env = {**base_env, "GIT_INDEX_FILE": str(Path(temp_dir) / "index")}
         if head_rev is not None:
             run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
-            run_git(resolved, ["add", "-u"], env=index_env, timeout=60, check=True)
+            run_git(
+                resolved,
+                ["add", "-u"],
+                git_flags=("-c", "core.autocrlf=false"),
+                env=index_env,
+                timeout=60,
+                check=True,
+            )
         else:
             run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
         if extra_paths:
@@ -1772,7 +1833,7 @@ def write_temp_index_tree(
             run_git(
                 resolved,
                 ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                git_flags=("--literal-pathspecs",),
+                git_flags=("-c", "core.autocrlf=false", "--literal-pathspecs"),
                 input_bytes=encoded_paths,
                 env=index_env,
                 timeout=60,

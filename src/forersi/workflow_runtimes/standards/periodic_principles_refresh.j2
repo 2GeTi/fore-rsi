@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -#}
 {%- if compaction_reanchor_due | default(false) -%}
-Your conversation just compacted (active task requirements from `operator_intent.md` are inline above). Re-ground on our five core principles below, inspect session briefs (`target_profile.md`, `reference_landmarks.json`), `<session>/knowledge/`, mounted `runtime/knowledge/`, and `cache/{repos,literature}/` directly as needed, and explain your causal reasoning plainly before editing and on settlement:
+Your conversation just compacted (active task requirements from `operator_intent.md` are inline above). Re-ground on our five core principles below, inspect the active session briefs and primary files for your role directly as needed{% if target_profile_path is defined and target_profile_path %} (`target_profile.md`{% if reference_landmarks_path is defined and reference_landmarks_path %}, `reference_landmarks.json`{% endif %}){% endif %}, and explain your causal reasoning plainly before editing and on settlement:
 
 {% include "principles/core_principles.j2" %}
 {%- if principle_reanchor_paths is defined and principle_reanchor_paths %}

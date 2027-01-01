@@ -17,6 +17,8 @@ from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionEr
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from ..agents import (
+    DRAFT_KNOWLEDGE_SUBDIR,
+    DRAFT_OVERLAY_SUBDIR,
     KnowledgeCheckpointBase,
     KnowledgeCoordinatorAgent,
     KnowledgeWorkflowBase,
@@ -58,7 +60,7 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             template="knowledge/survey_and_screen.j2",
             purpose=(
                 "Pull full papers, official docs, cloned open-source repositories, and failure-boundary "
-                "Issues/PRs into `cache/{literature,repos}/` and audit credibility."
+                "Issues/PRs into `<session>/runtime/research/{literature,repos}/` and audit credibility."
             ),
             exit_tools=frozenset({"complete_survey_screening"}),
             allowed_next=frozenset({SurveyStep.AUTHOR_KNOWLEDGE}),
@@ -112,8 +114,8 @@ class SidecarKnowledgeSurveyWorkflow(
                 "cached_repos": list(self.checkpoint.cached_repos),
                 "cached_literature": list(self.checkpoint.cached_literature),
                 "credibility_plan": self.checkpoint.credibility_plan,
-                "literature_cache_dir": self.shared_cache.literature_dir.resolve(),
-                "repos_cache_dir": self.shared_cache.repos_dir.resolve(),
+                "literature_cache_dir": self.research_literature_dir.resolve(),
+                "repos_cache_dir": self.research_repos_dir.resolve(),
             },
             register_lines=(
                 f"- Screened topics (`{len(self.checkpoint.screened_topics)}`): "
@@ -128,10 +130,17 @@ class SidecarKnowledgeSurveyWorkflow(
         agent: SurveyKnowledgeAgent,
         target_kb_dir: Path,
     ) -> None:
-        """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into `SharedCache`."""
+        """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into session research."""
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
-        lit_dir = self.shared_cache.literature_dir.resolve()
-        repos_dir = self.shared_cache.repos_dir.resolve()
+        draft_root = self.draft_root_directory()
+        draft_kb_dir = (draft_root / DRAFT_KNOWLEDGE_SUBDIR).resolve()
+        draft_overlay_dir = (
+            (draft_root / DRAFT_OVERLAY_SUBDIR).resolve()
+            if paired_overlay_dir is not None
+            else None
+        )
+        lit_dir = self.research_literature_dir.resolve()
+        repos_dir = self.research_repos_dir.resolve()
         screening_lines = [f"- Target knowledge directory: `{target_kb_dir}`"]
         if paired_overlay_dir is not None:
             screening_lines.append(
@@ -146,8 +155,8 @@ class SidecarKnowledgeSurveyWorkflow(
             tool_name="complete_survey_screening",
             active_step=SurveyStep.SURVEY_AND_SCREEN.value,
             target_dir=target_kb_dir,
-            draft_dir=target_kb_dir,
-            draft_overlay_dir=paired_overlay_dir,
+            draft_dir=draft_kb_dir,
+            draft_overlay_dir=draft_overlay_dir,
             paired_overlay_dir=paired_overlay_dir,
             prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
             section_title="Multi-Source Survey & Credibility Screening",

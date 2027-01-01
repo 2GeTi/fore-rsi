@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 
 if TYPE_CHECKING:
@@ -35,14 +35,13 @@ REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
 DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
 DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS = 2
-DEFAULT_IMPASSE_RESTUDY_STREAK = 3
 DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 6
 DEFAULT_WATCHDOG_REFLECTION_INTERVAL = 5
+DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS = 1800
 CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
     "max_inflight_syntheses",
     "min_non_merge_nodes_between_syntheses",
     "max_concurrent_direction_selections",
-    "impasse_restudy_streak",
     "knowledge_curation_interval",
     "watchdog_reflection_interval",
 )
@@ -50,7 +49,6 @@ CADENCE_DEFAULT_VALUES: Mapping[str, int] = {
     "max_inflight_syntheses": DEFAULT_MAX_INFLIGHT_SYNTHESES,
     "min_non_merge_nodes_between_syntheses": DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     "max_concurrent_direction_selections": DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
-    "impasse_restudy_streak": DEFAULT_IMPASSE_RESTUDY_STREAK,
     "knowledge_curation_interval": DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     "watchdog_reflection_interval": DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
 }
@@ -79,11 +77,11 @@ LEGACY_RANK_OR_MEDAL_RE = re.compile(
 __all__ = [
     "CADENCE_CONSTRAINT_FIELDS",
     "CADENCE_DEFAULT_VALUES",
-    "DEFAULT_IMPASSE_RESTUDY_STREAK",
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
     "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
+    "DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS",
     "REFERENCE_LANDMARKS_FILENAME",
     "TASK_CADENCE_REVISIONS_FILENAME",
     "TASK_DIR_NAME",
@@ -101,6 +99,7 @@ __all__ = [
     "compute_cost_budget_remaining",
     "is_cadence_override_superseded",
     "knowledge_curation_requests_path",
+    "mark_landmarks_falsified_by_checker",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
     "parse_task_budgets",
@@ -194,18 +193,17 @@ class TaskBudgets:
 
 @dataclass(frozen=True, slots=True)
 class ExplorationCadencePolicy:
-    """Resolved search-tree synthesis concurrency, merge spacing, direction-selection concurrency, restudy, knowledge, and Watchdog reflection cadence."""
+    """Resolved search-tree synthesis concurrency, merge spacing, direction-selection concurrency, knowledge, and Watchdog reflection cadence."""
 
     max_inflight_syntheses: int = DEFAULT_MAX_INFLIGHT_SYNTHESES
     min_non_merge_nodes_between_syntheses: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
     max_concurrent_direction_selections: int = DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS
-    impasse_restudy_streak: int = DEFAULT_IMPASSE_RESTUDY_STREAK
     knowledge_curation_interval: int = DEFAULT_KNOWLEDGE_CURATION_INTERVAL
     watchdog_reflection_interval: int = DEFAULT_WATCHDOG_REFLECTION_INTERVAL
     has_overrides: bool = False
 
     def format_summary(self, *, is_zh: bool = False) -> str:
-        """Format active exploration cadence, restudy, knowledge, and Watchdog reflection thresholds."""
+        """Format active exploration cadence, knowledge, and Watchdog reflection thresholds."""
         if is_zh:
             merge_cap = (
                 "暂停多父合流"
@@ -226,7 +224,6 @@ class ExplorationCadencePolicy:
             return (
                 f"{merge_cap}，合流最小非合并间隔 "
                 f"{self.min_non_merge_nodes_between_syntheses}，"
-                f"卡点重学阈值 {self.impasse_restudy_streak}，"
                 f"{kb_cap}，{wd_cap}{source}"
             )
         merge_cap = (
@@ -248,7 +245,6 @@ class ExplorationCadencePolicy:
         return (
             f"{merge_cap}, min non-merge spacing "
             f"{self.min_non_merge_nodes_between_syntheses}, "
-            f"impasse restudy streak {self.impasse_restudy_streak}, "
             f"{kb_cap}, {wd_cap}{source}"
         )
 
@@ -298,71 +294,132 @@ def write_discovered_landmarks(
     landmarks_path = resolve_session_brief_path(
         resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
     )
-    existing_landmarks, existing_superseded, existing_no_benchmarks = (
-        read_discovered_landmarks_state(existing_path)
-    )
+    lock_path = landmarks_path.with_suffix(".lock")
+    with exclusive_file_lock(lock_path, timeout_seconds=15.0):
+        existing_landmarks, existing_superseded, existing_no_benchmarks = (
+            read_discovered_landmarks_state(existing_path)
+        )
 
-    incoming_landmarks: list[ReferenceLandmark] = []
-    for raw_item in discovered:
-        converted = coerce_reference_landmark(raw_item)
-        if converted is not None:
-            incoming_landmarks.append(converted)
+        incoming_landmarks: list[ReferenceLandmark] = []
+        for raw_item in discovered:
+            converted = coerce_reference_landmark(raw_item)
+            if converted is not None:
+                incoming_landmarks.append(converted)
 
-    merged_superseded = set(existing_superseded)
-    for raw_label in superseded_labels:
-        if isinstance(raw_label, str) and (cleaned := raw_label.strip()):
-            merged_superseded.add(cleaned)
+        merged_superseded = set(existing_superseded)
+        for raw_label in superseded_labels:
+            if isinstance(raw_label, str) and (cleaned := raw_label.strip()):
+                merged_superseded.add(cleaned)
 
-    newly_declared_labels = {
-        key_variant
-        for lm in incoming_landmarks
-        for key_variant in (lm.label, f"{lm.condition}/{lm.label}")
-    }
-    merged_superseded.difference_update(newly_declared_labels)
+        newly_declared_labels = {
+            key_variant
+            for lm in incoming_landmarks
+            for key_variant in (lm.label, f"{lm.condition}/{lm.label}")
+        }
+        merged_superseded.difference_update(newly_declared_labels)
 
-    merged_by_key: dict[tuple[str, str, str], ReferenceLandmark] = {}
-    for prior in existing_landmarks:
-        if not is_landmark_superseded(prior, merged_superseded):
-            merged_by_key[(prior.condition, prior.metric, prior.label)] = prior
-    for current in incoming_landmarks:
-        key = (current.condition, current.metric, current.label)
-        prior_match = merged_by_key.get(key)
-        if (
-            prior_match is not None
-            and prior_match.falsified_by_checker
-            and not current.falsified_by_checker
-        ):
-            current = ReferenceLandmark(
-                condition=current.condition,
-                metric=current.metric,
-                label=current.label,
-                value=current.value,
-                unit=current.unit,
-                direction=current.direction,
-                kind=current.kind,
-                source_ref=current.source_ref,
-                reproducible_in_env=current.reproducible_in_env,
-                falsified_by_checker=True,
-                falsified_by_node_id=prior_match.falsified_by_node_id,
-            )
-        merged_by_key[key] = current
+        merged_by_key: dict[tuple[str, str, str], ReferenceLandmark] = {}
+        for prior in existing_landmarks:
+            if not is_landmark_superseded(prior, merged_superseded):
+                merged_by_key[(prior.condition, prior.metric, prior.label)] = prior
+        for current in incoming_landmarks:
+            key = (current.condition, current.metric, current.label)
+            prior_match = merged_by_key.get(key)
+            if (
+                prior_match is not None
+                and prior_match.falsified_by_checker
+                and not current.falsified_by_checker
+            ):
+                current = ReferenceLandmark(
+                    condition=current.condition,
+                    metric=current.metric,
+                    label=current.label,
+                    value=current.value,
+                    unit=current.unit,
+                    direction=current.direction,
+                    kind=current.kind,
+                    source_ref=current.source_ref,
+                    reproducible_in_env=current.reproducible_in_env,
+                    falsified_by_checker=True,
+                    falsified_by_node_id=prior_match.falsified_by_node_id,
+                )
+            merged_by_key[key] = current
 
-    effective_no_benchmarks = (
-        bool(no_external_benchmarks)
-        if no_external_benchmarks is not None
-        else existing_no_benchmarks
-    ) and not bool(merged_by_key)
+        effective_no_benchmarks = (
+            bool(no_external_benchmarks)
+            if no_external_benchmarks is not None
+            else existing_no_benchmarks
+        ) and not bool(merged_by_key)
 
-    payload: dict[str, object] = {
-        "landmarks": [lm.to_dict() for lm in merged_by_key.values()],
-        "superseded_labels": sorted(merged_superseded),
-        "no_external_benchmarks": effective_no_benchmarks,
-    }
-    write_private_text(
-        landmarks_path,
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-    )
+        payload: dict[str, object] = {
+            "landmarks": [lm.to_dict() for lm in merged_by_key.values()],
+            "superseded_labels": sorted(merged_superseded),
+            "no_external_benchmarks": effective_no_benchmarks,
+        }
+        write_private_text(
+            landmarks_path,
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        )
     return landmarks_path
+
+
+def mark_landmarks_falsified_by_checker(
+    session_directory: Path,
+    labels: Sequence[str],
+    *,
+    node_id: str,
+) -> int:
+    """Mark matching external landmarks in `reference_landmarks.json` as `falsified_by_checker=True`."""
+    cleaned_labels = {raw.strip().lower() for raw in labels if isinstance(raw, str) and raw.strip()}
+    if not cleaned_labels:
+        return 0
+    resolved_session = session_directory.expanduser().resolve()
+    existing_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
+    landmarks_path = resolve_session_brief_path(
+        resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
+    )
+    lock_path = landmarks_path.with_suffix(".lock")
+    marked = 0
+    with exclusive_file_lock(lock_path, timeout_seconds=15.0):
+        existing_landmarks, existing_superseded, existing_no_benchmarks = (
+            read_discovered_landmarks_state(existing_path)
+        )
+        if not existing_landmarks:
+            return 0
+        updated_landmarks: list[ReferenceLandmark] = []
+        clean_nid = node_id.strip().lstrip("#")
+        for lm in existing_landmarks:
+            lm_keys = {lm.label.strip().lower(), f"{lm.condition}/{lm.label}".strip().lower()}
+            if (lm_keys & cleaned_labels) and not lm.falsified_by_checker:
+                updated_landmarks.append(
+                    ReferenceLandmark(
+                        condition=lm.condition,
+                        metric=lm.metric,
+                        label=lm.label,
+                        value=lm.value,
+                        unit=lm.unit,
+                        direction=lm.direction,
+                        kind=lm.kind,
+                        source_ref=lm.source_ref,
+                        reproducible_in_env=lm.reproducible_in_env,
+                        falsified_by_checker=True,
+                        falsified_by_node_id=clean_nid,
+                    )
+                )
+                marked += 1
+            else:
+                updated_landmarks.append(lm)
+        if marked > 0:
+            payload: dict[str, object] = {
+                "landmarks": [lm.to_dict() for lm in updated_landmarks],
+                "superseded_labels": sorted(existing_superseded),
+                "no_external_benchmarks": existing_no_benchmarks,
+            }
+            write_private_text(
+                landmarks_path,
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            )
+    return marked
 
 
 def read_reference_landmarks(
@@ -887,11 +944,6 @@ def parse_task_exploration_policy(
             minimum=1,
             default=DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
         ),
-        impasse_restudy_streak=_coerce_non_negative_int(
-            constraints.get("impasse_restudy_streak"),
-            minimum=1,
-            default=DEFAULT_IMPASSE_RESTUDY_STREAK,
-        ),
         knowledge_curation_interval=resolved_kb,
         watchdog_reflection_interval=_coerce_non_negative_int(
             constraints.get("watchdog_reflection_interval"),
@@ -1050,7 +1102,6 @@ def resolve_exploration_cadence_policy(
     raw_ovr_max = ckpt.get("max_inflight_syntheses_override")
     raw_ovr_gap = ckpt.get("min_non_merge_nodes_between_syntheses_override")
     raw_ovr_dir = ckpt.get("max_concurrent_direction_selections_override")
-    raw_ovr_streak = ckpt.get("impasse_restudy_streak_override")
     raw_ovr_kb = ckpt.get("knowledge_curation_interval_override")
     raw_ovr_wd = ckpt.get("watchdog_reflection_interval_override")
     ovr_max = (
@@ -1068,13 +1119,6 @@ def resolve_exploration_cadence_policy(
         if isinstance(raw_ovr_dir, int) and not isinstance(raw_ovr_dir, bool) and raw_ovr_dir >= 1
         else None
     )
-    ovr_streak = (
-        int(raw_ovr_streak)
-        if isinstance(raw_ovr_streak, int)
-        and not isinstance(raw_ovr_streak, bool)
-        and raw_ovr_streak >= 1
-        else None
-    )
     ovr_kb = (
         int(raw_ovr_kb)
         if isinstance(raw_ovr_kb, int) and not isinstance(raw_ovr_kb, bool) and raw_ovr_kb >= 0
@@ -1089,7 +1133,6 @@ def resolve_exploration_cadence_policy(
         ovr_max is None
         and ovr_gap is None
         and ovr_dir is None
-        and ovr_streak is None
         and ovr_kb is None
         and ovr_wd is None
     ):
@@ -1149,19 +1192,6 @@ def resolve_exploration_cadence_policy(
         ):
             ovr_dir = None
         if is_cadence_override_superseded(
-            "impasse_restudy_streak",
-            policy_revision=policy_rev,
-            latest_revision=latest_num,
-            current_value=declared_now.impasse_restudy_streak,
-            recorded_value=(
-                declared_at_override.impasse_restudy_streak
-                if declared_at_override is not None
-                else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ovr_streak = None
-        if is_cadence_override_superseded(
             "knowledge_curation_interval",
             policy_revision=policy_rev,
             latest_revision=latest_num,
@@ -1188,14 +1218,12 @@ def resolve_exploration_cadence_policy(
     eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
     eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
     eff_dir = ovr_dir if ovr_dir is not None else declared_now.max_concurrent_direction_selections
-    eff_streak = ovr_streak if ovr_streak is not None else declared_now.impasse_restudy_streak
     eff_kb = ovr_kb if ovr_kb is not None else declared_now.knowledge_curation_interval
     eff_wd = ovr_wd if ovr_wd is not None else declared_now.watchdog_reflection_interval
     has_overrides = (
         (ovr_max is not None and ovr_max != declared_now.max_inflight_syntheses)
         or (ovr_gap is not None and ovr_gap != declared_now.min_non_merge_nodes_between_syntheses)
         or (ovr_dir is not None and ovr_dir != declared_now.max_concurrent_direction_selections)
-        or (ovr_streak is not None and ovr_streak != declared_now.impasse_restudy_streak)
         or (ovr_kb is not None and ovr_kb != declared_now.knowledge_curation_interval)
         or (ovr_wd is not None and ovr_wd != declared_now.watchdog_reflection_interval)
     )
@@ -1203,7 +1231,6 @@ def resolve_exploration_cadence_policy(
         max_inflight_syntheses=eff_max,
         min_non_merge_nodes_between_syntheses=eff_gap,
         max_concurrent_direction_selections=eff_dir,
-        impasse_restudy_streak=eff_streak,
         knowledge_curation_interval=eff_kb,
         watchdog_reflection_interval=eff_wd,
         has_overrides=has_overrides,
@@ -1293,7 +1320,10 @@ def pop_knowledge_curation_request(session_directory: Path) -> KnowledgeCuration
     queue_file = knowledge_curation_requests_path(session_directory)
     if not queue_file.is_file():
         return None
-    req = _read_knowledge_curation_request_file(queue_file)
-    with suppress(OSError):
-        queue_file.unlink(missing_ok=True)
+    with exclusive_file_lock(queue_file.with_suffix(".lock")):
+        if not queue_file.is_file():
+            return None
+        req = _read_knowledge_curation_request_file(queue_file)
+        with suppress(OSError):
+            queue_file.unlink(missing_ok=True)
     return req if req.has_work else None

@@ -82,7 +82,7 @@ def simulate_stepping_stone_compounding(
     orthogonal_branch_gains: tuple[float, ...],
     enable_stepping_stones: bool,
 ) -> float:
-    """Compare final compounded frontier with vs without `adopted_conditions=[]` banking."""
+    """Compare final compounded frontier with vs without `status="reference"` stepping-stone banking."""
     leader = base_score + parallel_trunk_gain
     banked: list[float] = []
     for gain in orthogonal_branch_gains:

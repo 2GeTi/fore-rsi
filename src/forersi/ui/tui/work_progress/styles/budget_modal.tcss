@@ -1,0 +1,677 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+ *
+ * Wheel-safe modal stylesheet using strictly Textual's 7 standard theme variables
+ * ($background, $foreground, $surface, $panel, $text, $text-muted, $text-disabled).
+ */
+
+BudgetHarnessModal {
+    align: center middle;
+    background: transparent;
+}
+
+BudgetHarnessModal #budget-dialog {
+    width: 130;
+    max-width: 98%;
+    height: 92%;
+    max-height: 46;
+    background: $background;
+    color: $foreground;
+    border: round #64748b;
+    padding: 1 2;
+}
+
+BudgetHarnessModal #budget-title-row {
+    height: 1;
+    margin-bottom: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal #budget-title {
+    width: 1fr;
+    min-width: 0;
+    overflow: hidden;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    text-style: bold;
+}
+
+BudgetHarnessModal #budget-title-actions,
+BudgetHarnessModal .account-actions-row,
+BudgetHarnessModal .preset-cluster,
+BudgetHarnessModal #budget-footer-secondary {
+    width: auto;
+    height: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal #budget-banner {
+    margin-bottom: 1;
+}
+
+BudgetHarnessModal #budget-scroll {
+    height: 1fr;
+}
+
+BudgetHarnessModal .section-header-row {
+    layout: horizontal;
+    height: 1;
+    margin-top: 1;
+    margin-bottom: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal .section-title {
+    width: 1fr;
+    min-width: 0;
+    overflow: hidden;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    text-style: bold;
+}
+
+BudgetHarnessModal .field-row,
+BudgetHarnessModal .account-row,
+BudgetHarnessModal .cap-row {
+    layout: horizontal;
+    height: 1;
+    margin-bottom: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal .account-identity-row,
+BudgetHarnessModal .field-control-row {
+    layout: horizontal;
+    width: 1fr;
+    min-width: 0;
+    height: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal .account-provider {
+    width: 25;
+    margin-right: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    height: 1;
+    text-style: bold;
+    content-align: left middle;
+}
+
+BudgetHarnessModal .account-status {
+    width: 1fr;
+    min-width: 0;
+    height: 1;
+    overflow: hidden;
+    content-align: left middle;
+}
+
+BudgetHarnessModal .field-label {
+    width: 30;
+    color: $text-muted;
+    content-align: left middle;
+    height: 1;
+}
+
+BudgetHarnessModal .section-hint {
+    width: 100%;
+    height: auto;
+    margin-top: 0;
+    margin-bottom: 1;
+    color: $text-muted;
+    text-wrap: wrap;
+}
+
+BudgetHarnessModal .cap-label {
+    width: 28;
+    margin-right: 2;
+    color: $text-muted;
+    height: 1;
+    content-align: left middle;
+}
+
+BudgetHarnessModal .account-quota {
+    display: none;
+    margin: 0 0 1 2;
+}
+
+BudgetHarnessModal #per-backend-caps-box {
+    height: auto;
+    margin-bottom: 1;
+}
+
+BudgetHarnessModal .harness-auth-row {
+    layout: horizontal;
+    height: auto;
+    margin-bottom: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal .harness-auth-row.-stacked {
+    layout: vertical;
+}
+
+BudgetHarnessModal .harness-auth-head {
+    width: auto;
+    height: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal .harness-auth-key-row {
+    width: 1fr;
+    height: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal .harness-auth-row.-stacked > .harness-auth-key-row {
+    width: 100%;
+    margin-top: 1;
+    padding-left: 2;
+}
+
+BudgetHarnessModal Input,
+BudgetHarnessModal Input:hover,
+BudgetHarnessModal Input:focus,
+BudgetHarnessModal Input.-invalid,
+BudgetHarnessModal Input.-invalid:focus {
+    height: 1;
+    min-height: 1;
+    scrollbar-size-horizontal: 0;
+    border: none !important;
+    padding: 0 1;
+    background: $surface !important;
+    color: $foreground !important;
+    text-style: none;
+}
+
+BudgetHarnessModal Input:focus,
+BudgetHarnessModal Input.-invalid:focus {
+    background: $panel !important;
+    color: $foreground !important;
+    text-style: bold;
+}
+
+BudgetHarnessModal Input > .input--placeholder {
+    color: $text-muted !important;
+}
+
+BudgetHarnessModal Input > .input--cursor {
+    background: #2563eb !important;
+    color: #ffffff !important;
+}
+
+BudgetHarnessModal Button {
+    width: auto;
+    min-width: 0;
+    padding: 0;
+}
+
+BudgetHarnessModal Button,
+BudgetHarnessModal Button:hover,
+BudgetHarnessModal Button:focus,
+BudgetHarnessModal Button.-active,
+BudgetHarnessModal Button.-default {
+    height: 1;
+    min-height: 1;
+    border: none !important;
+    tint: transparent;
+    text-style: bold !important;
+}
+
+BudgetHarnessModal *:disabled,
+BudgetHarnessModal *:disabled:can-focus {
+    opacity: 1 !important;
+    text-opacity: 1 !important;
+}
+
+BudgetHarnessModal #preset-bar {
+    layout: horizontal;
+    height: auto;
+    margin-bottom: 1;
+}
+
+BudgetHarnessModal #preset-bar.-stacked {
+    layout: vertical;
+}
+
+BudgetHarnessModal #preset-bar.-stacked > #preset-aux-row {
+    margin-top: 1;
+}
+
+BudgetHarnessModal .preset-btn,
+BudgetHarnessModal .quick-btn,
+BudgetHarnessModal .apikey-toggle-btn,
+BudgetHarnessModal .step-btn,
+BudgetHarnessModal .login-btn,
+BudgetHarnessModal .logout-slot,
+BudgetHarnessModal #btn-save-only,
+BudgetHarnessModal #btn-cancel {
+    background: $background !important;
+}
+
+BudgetHarnessModal .preset-btn,
+BudgetHarnessModal .quick-btn,
+BudgetHarnessModal .step-btn,
+BudgetHarnessModal #btn-save-only {
+    color: $foreground !important;
+}
+
+BudgetHarnessModal .preset-btn {
+    margin-right: 1;
+}
+
+BudgetHarnessModal .preset-btn:hover,
+BudgetHarnessModal .preset-btn:focus,
+BudgetHarnessModal .preset-btn.-active,
+BudgetHarnessModal .quick-btn:hover,
+BudgetHarnessModal .quick-btn:focus,
+BudgetHarnessModal .quick-btn.-active,
+BudgetHarnessModal .apikey-toggle-btn:hover,
+BudgetHarnessModal .apikey-toggle-btn:focus,
+BudgetHarnessModal .apikey-toggle-btn.-active,
+BudgetHarnessModal .step-btn:hover,
+BudgetHarnessModal .step-btn:focus,
+BudgetHarnessModal .step-btn.-active,
+BudgetHarnessModal #btn-save-only:hover,
+BudgetHarnessModal #btn-save-only:focus,
+BudgetHarnessModal #btn-save-only.-active {
+    background: $background !important;
+    color: #2f6fed !important;
+}
+
+BudgetHarnessModal .compact-input {
+    width: 18;
+}
+
+BudgetHarnessModal .harness-input {
+    width: 19;
+    margin-right: 1;
+}
+
+BudgetHarnessModal .role-input {
+    width: 1fr;
+}
+
+BudgetHarnessModal .role-count {
+    width: 4;
+    height: 1;
+    content-align: center middle;
+    color: #2f6fed;
+    text-style: bold;
+}
+
+BudgetHarnessModal .quick-btn {
+    margin-left: 1;
+}
+
+BudgetHarnessModal .apikey-toggle-btn {
+    width: 13;
+    min-width: 13;
+    margin-left: 1;
+    color: $text-muted !important;
+}
+
+BudgetHarnessModal .apikey-toggle-btn.-key-active {
+    color: #16a34a !important;
+}
+
+BudgetHarnessModal .step-btn {
+    width: 5;
+    min-width: 5;
+    margin-left: 1;
+}
+
+BudgetHarnessModal .login-btn {
+    width: 13;
+    min-width: 13;
+    margin-left: 1;
+    color: #2f6fed !important;
+}
+
+BudgetHarnessModal .login-btn:hover,
+BudgetHarnessModal .login-btn:focus,
+BudgetHarnessModal .login-btn.-active {
+    background: $background !important;
+    color: #60a5fa !important;
+}
+
+BudgetHarnessModal .logout-slot {
+    width: 12;
+    min-width: 12;
+    margin-left: 1;
+    color: $text-muted !important;
+}
+
+BudgetHarnessModal .logout-slot:hover,
+BudgetHarnessModal .logout-slot:focus,
+BudgetHarnessModal .logout-slot.-active {
+    background: #e11d48 !important;
+    color: #ffffff !important;
+}
+
+BudgetHarnessModal .logout-spacer {
+    width: 12;
+    min-width: 12;
+    height: 1;
+    margin-left: 1;
+}
+
+BudgetHarnessModal #budget-warning {
+    color: #d97706;
+    height: auto;
+}
+
+BudgetHarnessModal #budget-error {
+    color: #e11d48;
+    height: auto;
+}
+
+BudgetHarnessModal #budget-footer {
+    layout: horizontal;
+    height: 1;
+    margin-top: 1;
+    align-horizontal: right;
+}
+
+BudgetHarnessModal #budget-footer Button {
+    margin-left: 1;
+    height: 1;
+    padding: 0 1;
+    border: none !important;
+}
+
+BudgetHarnessModal #btn-save-resume,
+BudgetHarnessModal #btn-save-live {
+    background: #2563eb !important;
+    color: #ffffff !important;
+}
+
+BudgetHarnessModal #btn-save-resume:hover,
+BudgetHarnessModal #btn-save-resume:focus,
+BudgetHarnessModal #btn-save-resume.-active,
+BudgetHarnessModal #btn-save-live:hover,
+BudgetHarnessModal #btn-save-live:focus,
+BudgetHarnessModal #btn-save-live.-active {
+    background: #1d4ed8 !important;
+    color: #ffffff !important;
+}
+
+BudgetHarnessModal #btn-cancel {
+    color: $text-muted !important;
+}
+
+BudgetHarnessModal #btn-cancel:hover,
+BudgetHarnessModal #btn-cancel:focus,
+BudgetHarnessModal #btn-cancel.-active {
+    background: $background !important;
+    color: $foreground !important;
+}
+
+BudgetHarnessModal Button:disabled,
+BudgetHarnessModal Button:disabled:hover,
+BudgetHarnessModal Button:disabled:focus,
+BudgetHarnessModal Button:disabled.-active,
+BudgetHarnessModal #budget-footer Button:disabled,
+BudgetHarnessModal #budget-footer Button:disabled:hover,
+BudgetHarnessModal #budget-footer Button:disabled:focus {
+    height: 1;
+    min-height: 1;
+    border: none !important;
+    tint: transparent;
+    background: $background !important;
+    color: $text-disabled !important;
+    text-style: dim !important;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow {
+    width: 100%;
+    max-width: 100%;
+    padding: 0 1;
+    height: 98%;
+    max-height: 54;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #budget-scroll {
+    scrollbar-size-vertical: 1;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #budget-title-row,
+BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action,
+BudgetHarnessModal #budget-dialog.-narrow .account-row,
+BudgetHarnessModal #budget-dialog.-narrow .field-row,
+BudgetHarnessModal #budget-dialog.-narrow .cap-row,
+BudgetHarnessModal #budget-dialog.-narrow .account-identity-row {
+    layout: vertical;
+    height: auto;
+    align-vertical: top;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #budget-title {
+    width: 100%;
+    height: auto;
+    text-wrap: wrap;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #budget-title-actions,
+BudgetHarnessModal #budget-dialog.-narrow .account-actions-row {
+    width: 100%;
+    height: 1;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #budget-title-actions > Button:first-of-type,
+BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action > Button {
+    margin-left: 0;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action > .section-title,
+BudgetHarnessModal #budget-dialog.-narrow .account-provider,
+BudgetHarnessModal #budget-dialog.-narrow .field-label,
+BudgetHarnessModal #budget-dialog.-narrow .cap-label {
+    width: 100%;
+    margin-right: 0;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .field-row.-inline-narrow {
+    layout: horizontal;
+    height: 1;
+    align-vertical: middle;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .field-row.-inline-narrow > .field-label {
+    width: 22;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .account-status {
+    width: 100%;
+    height: auto;
+    text-wrap: wrap;
+    padding-left: 2;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .field-control-row {
+    width: 100%;
+    height: 1;
+    padding-left: 2;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #preset-primary-row {
+    layout: grid;
+    grid-size: 2;
+    grid-columns: auto auto;
+    grid-gutter: 0 1;
+    width: auto;
+    height: auto;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #preset-primary-row .preset-btn {
+    margin-right: 0;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .compact-input {
+    width: 1fr;
+    min-width: 12;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .harness-input {
+    width: 1fr;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .account-actions-row > Button,
+BudgetHarnessModal #budget-dialog.-narrow .apikey-toggle-btn,
+BudgetHarnessModal #budget-dialog.-narrow .login-btn,
+BudgetHarnessModal #budget-dialog.-narrow .logout-slot {
+    width: auto;
+    min-width: 0;
+    margin-left: 0;
+    margin-right: 1;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow .logout-spacer {
+    display: none;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #budget-footer {
+    layout: vertical;
+    height: auto;
+    align-horizontal: right;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #budget-footer-secondary {
+    width: 100%;
+    height: 1;
+    align-horizontal: right;
+}
+
+BudgetHarnessModal #budget-dialog.-narrow #btn-save-resume,
+BudgetHarnessModal #budget-dialog.-narrow #btn-save-live {
+    width: 100%;
+    margin-left: 0;
+    margin-top: 1;
+}
+
+SavedProfileRow {
+    layout: vertical;
+    height: auto;
+    margin-bottom: 1;
+}
+
+SavedProfileRow .backup-section-head,
+SavedProfileRow .seat-section-head {
+    layout: horizontal;
+    height: auto;
+    align-vertical: middle;
+}
+
+SavedProfileRow .seat-section-head {
+    margin-top: 1;
+}
+
+SavedProfileRow .backup-section-label,
+SavedProfileRow .seat-section-label {
+    width: 1fr;
+    height: auto;
+    text-wrap: wrap;
+    color: $text-muted;
+}
+
+SavedProfileRow .backup-profile-card {
+    layout: vertical;
+    height: auto;
+    padding-left: 2;
+}
+
+SavedProfileRow .backup-profile-head,
+SavedProfileRow .seat-assign-row {
+    layout: horizontal;
+    height: auto;
+    align-vertical: top;
+}
+
+SavedProfileRow .seat-assign-row {
+    padding-left: 2;
+}
+
+SavedProfileRow .backup-profile-identity,
+SavedProfileRow .seat-assign-target {
+    width: 1fr;
+    min-width: 0;
+    height: auto;
+    text-wrap: wrap;
+}
+
+SavedProfileRow .backup-profile-identity {
+    content-align: left top;
+}
+
+SavedProfileRow .seat-assign-name {
+    width: 38;
+    min-width: 0;
+    height: auto;
+    text-wrap: wrap;
+}
+
+SavedProfileRow .backup-profile-actions,
+SavedProfileRow .seat-assign-actions {
+    width: auto;
+    height: 1;
+    align-vertical: middle;
+}
+
+SavedProfileRow .backup-profile-quota {
+    height: auto;
+    padding-left: 2;
+    margin-bottom: 1;
+}
+
+SavedProfileRow.-narrow .backup-section-head,
+SavedProfileRow.-narrow .seat-section-head,
+SavedProfileRow.-narrow .backup-profile-head,
+SavedProfileRow.-narrow .seat-assign-row {
+    layout: vertical;
+    height: auto;
+    align-vertical: top;
+}
+
+SavedProfileRow.-narrow .backup-section-label,
+SavedProfileRow.-narrow .seat-section-label,
+SavedProfileRow.-narrow .backup-profile-identity,
+SavedProfileRow.-narrow .seat-assign-name,
+SavedProfileRow.-narrow .seat-assign-target {
+    width: 100%;
+    height: auto;
+    text-wrap: wrap;
+}
+
+SavedProfileRow.-narrow .seat-section-head > Button {
+    margin-left: 0;
+}
+
+SavedProfileRow.-narrow .backup-profile-card,
+SavedProfileRow.-narrow .backup-profile-quota {
+    padding-left: 1;
+}
+
+SavedProfileRow.-narrow .seat-assign-row {
+    padding-left: 1;
+    margin-bottom: 1;
+}
+
+SavedProfileRow.-narrow .seat-assign-target,
+SavedProfileRow.-narrow .seat-assign-actions {
+    padding-left: 1;
+}
+
+SavedProfileRow.-narrow .backup-profile-actions,
+SavedProfileRow.-narrow .seat-assign-actions {
+    width: 100%;
+    height: 1;
+}
+
+SavedProfileRow.-narrow .backup-profile-actions > Button,
+SavedProfileRow.-narrow .seat-assign-actions > Button {
+    margin-left: 0;
+    margin-right: 1;
+}

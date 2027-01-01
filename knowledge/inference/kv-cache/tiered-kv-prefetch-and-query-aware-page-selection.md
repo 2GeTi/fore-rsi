@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Recomputing shared multi-turn and agentic tool prefixes burns redundant prefill FLOPs, while streaming 64K-token HBM KV caches on every decode step bottlenecks memory bandwidth and static sink-plus-window eviction permanently drops mid-context needles. Combining ancestor-locked LRU `RadixCache` prefix trees, pinned dual-stream host-DRAM prefetching, and Quest channel-wise min/max bounding-box top-$k$ page selection cuts both TTFT and decode KV read volume without discarding retrievable facts.
 
-## Motivation
+## Background and Motivation
 
 Multi-turn chat, coding agents, and multi-document RAG workflows exert three simultaneous pressures on the Key-Value (KV) subsystem:
 

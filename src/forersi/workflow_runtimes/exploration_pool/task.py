@@ -39,12 +39,12 @@ from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
-    DEFAULT_IMPASSE_RESTUDY_STREAK,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
+    DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
     REFERENCE_LANDMARKS_FILENAME,
     TASK_CADENCE_REVISIONS_FILENAME,
     TASK_DIR_NAME,
@@ -74,9 +74,10 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
+MAX_ACTIVE_CLOCK_WINDOWS = 512
+_ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS = 1.0
 
 __all__ = [
-    "DEFAULT_IMPASSE_RESTUDY_STREAK",
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
@@ -201,7 +202,7 @@ class TaskConstraints(BaseModel):
     harness_budgets: dict[RequiredText, HarnessBudget] = Field(
         default_factory=dict,
         description=(
-            "Optional per-harness token/cost caps and total-cost inclusion flags keyed by harness name "
+            "Optional per-harness token/cost caps keyed by harness name "
             "('agy' / 'antigravity', 'codex', 'claude', 'pi')."
         ),
     )
@@ -240,17 +241,6 @@ class TaskConstraints(BaseModel):
             "raise to `3`-`6` when domains/sub-problems are cleanly orthogonal and fast fan-out helps)."
         ),
     )
-    impasse_restudy_streak: Annotated[int, Field(strict=True, ge=1)] = Field(
-        default=DEFAULT_IMPASSE_RESTUDY_STREAK,
-        description=(
-            "Consecutive substantive settled non-advancing candidates (hardware-evaluated or "
-            "local-probe-falsified, or closed-door zero-external-source streak) that route one "
-            "`Explorer` slot into single-writer `STUDY_PRIMARY` (`restudy_impasse`; defaults to `3`; "
-            "raise to `4`-`5` on fast seconds-scale single-evaluation sprints or once `SharedCache` "
-            "already holds comprehensive primary sources, or tighten to `2`-`3` when each full "
-            "evaluation consumes minutes+ of scarce multi-unit compute)."
-        ),
-    )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
         default=None,
         description=(
@@ -271,6 +261,16 @@ class TaskConstraints(BaseModel):
             "reflections (`review_number % watchdog_reflection_interval == 0`; defaults to `5`; "
             "set to `0` on short fast-iteration sprints to keep lean incremental circuit-breaker "
             "check-ins active without extra strategic reflection overhead)."
+        ),
+    )
+    work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
+        description=(
+            "Initial prior seconds before delivering one non-preemptive, neutral two-sided "
+            "self-check nudge during an Explorer `WORK` stretch (defaults to `1800` = 30m; set "
+            "to `0` to disable). Smoothly transitions from this initial prior to the session's "
+            "own trimmed mean `WORK` duration as settled nodes accumulate, firing at most once "
+            "per continuous `WORK` stretch."
         ),
     )
 
@@ -383,7 +383,7 @@ class ReferenceBenchmark(BaseModel):
     )
     source_ref: str = Field(
         default="",
-        description="Optional primary source path, cloned repo directory (e.g. 'cache/repos/...'), or citation.",
+        description="Optional primary source path, cloned repo directory (e.g. 'research/repos/...'), or citation.",
     )
     reproducible_in_env: bool | None = Field(
         default=None,
@@ -561,7 +561,6 @@ class Task:
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
         max_concurrent_direction_selections: int | None = None,
-        impasse_restudy_streak: int | None = None,
         knowledge_curation_interval: int | None = None,
         clear_knowledge_curation_interval: bool = False,
         watchdog_reflection_interval: int | None = None,
@@ -655,16 +654,6 @@ class Task:
                 ):
                     constraint_updates["max_concurrent_direction_selections"] = clean_dir
                     explicit_cadence.append("max_concurrent_direction_selections")
-            if impasse_restudy_streak is not None:
-                clean_streak = int(impasse_restudy_streak)
-                if clean_streak < 1:
-                    raise ValueError("`impasse_restudy_streak` must be >= 1.")
-                if (
-                    current_constraints.impasse_restudy_streak != clean_streak
-                    or active_policy.impasse_restudy_streak != clean_streak
-                ):
-                    constraint_updates["impasse_restudy_streak"] = clean_streak
-                    explicit_cadence.append("impasse_restudy_streak")
             if clear_knowledge_curation_interval and knowledge_curation_interval is not None:
                 raise ValueError(
                     "Cannot pass both `knowledge_curation_interval` and `clear_knowledge_curation_interval=True`."
@@ -966,13 +955,14 @@ class Task:
                 else max(0.0, now_wall - max(0.0, now_elapsed - win_start))
             )
             if now_elapsed > win_start:
-                self.active_windows.append(
+                self.active_windows = _append_active_clock_window(
+                    self.active_windows,
                     ActiveClockWindow(
                         start_elapsed=round(win_start, 3),
                         end_elapsed=round(now_elapsed, 3),
                         wall_start=round(wall_start, 3),
                         wall_end=round(max(wall_start, now_wall), 3),
-                    )
+                    ),
                 )
             self.base_elapsed_seconds = now_elapsed
             self.active_since = None
@@ -992,13 +982,14 @@ class Task:
             and self.active_window_wall_start is not None
         ):
             now_wall = round(max(self.active_window_wall_start, time()), 3)
-            windows_out.append(
+            windows_out = _append_active_clock_window(
+                windows_out,
                 ActiveClockWindow(
                     start_elapsed=round(self.active_window_start_elapsed, 3),
                     end_elapsed=max(round(self.active_window_start_elapsed, 3), now_elapsed),
                     wall_start=round(self.active_window_wall_start, 3),
                     wall_end=now_wall,
-                )
+                ),
             )
         payload: dict[str, object] = {"elapsed_seconds": now_elapsed}
         if windows_out:
@@ -1486,34 +1477,104 @@ def find_unpriced_budget_models(
 
 
 def load_persisted_task_submission(path: Path) -> TaskSubmission:
-    """Load `revision_<N>.json` from disk, migrating pre-`auto_compact_tokens` saved revisions."""
+    """Load `revision_<N>.json` from disk, migrating retired team and constraint fields."""
     raw_text = path.read_text(encoding="utf-8")
     raw = json.loads(raw_text)
-    if (
-        isinstance(raw, dict)
-        and isinstance(team := raw.get("agent_team"), dict)
-        and ("context_window_tokens" in team or "auto_compact_percent" in team)
-    ):
-        updated_team = dict(team)
-        legacy_window = updated_team.pop("context_window_tokens", None)
-        legacy_pct = updated_team.pop("auto_compact_percent", None)
-        if "auto_compact_tokens" not in updated_team and (
-            isinstance(legacy_window, int) and not isinstance(legacy_window, bool)
+    if isinstance(raw, dict):
+        mutated = False
+        updated_raw = dict(raw)
+        if isinstance(team := updated_raw.get("agent_team"), dict) and (
+            "context_window_tokens" in team or "auto_compact_percent" in team
         ):
-            pct = (
-                legacy_pct
-                if isinstance(legacy_pct, int)
-                and not isinstance(legacy_pct, bool)
-                and 10 <= legacy_pct <= 100
-                else 100
-            )
-            updated_team["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
-        raw_text = json.dumps({**raw, "agent_team": updated_team})
+            updated_team = dict(team)
+            legacy_window = updated_team.pop("context_window_tokens", None)
+            legacy_pct = updated_team.pop("auto_compact_percent", None)
+            if "auto_compact_tokens" not in updated_team and (
+                isinstance(legacy_window, int) and not isinstance(legacy_window, bool)
+            ):
+                pct = (
+                    legacy_pct
+                    if isinstance(legacy_pct, int)
+                    and not isinstance(legacy_pct, bool)
+                    and 10 <= legacy_pct <= 100
+                    else 100
+                )
+                updated_team["auto_compact_tokens"] = max(100_000, legacy_window * pct // 100)
+            updated_raw["agent_team"] = updated_team
+            mutated = True
+        if isinstance(constraints := updated_raw.get("constraints"), dict) and (
+            "impasse_restudy_streak" in constraints
+        ):
+            updated_constraints = dict(constraints)
+            updated_constraints.pop("impasse_restudy_streak", None)
+            updated_raw["constraints"] = updated_constraints
+            mutated = True
+        if mutated:
+            raw_text = json.dumps(updated_raw)
     return TaskSubmission.model_validate_json(raw_text)
 
 
+def _merge_adjacent_clock_windows(
+    left: ActiveClockWindow,
+    right: ActiveClockWindow,
+) -> ActiveClockWindow:
+    """Merge two consecutive `ActiveClockWindow` entries preserving outer elapsed and wall bounds."""
+    return ActiveClockWindow(
+        start_elapsed=min(left.start_elapsed, right.start_elapsed),
+        end_elapsed=max(left.end_elapsed, right.end_elapsed),
+        wall_start=min(left.wall_start, right.wall_start),
+        wall_end=max(left.wall_end, right.wall_end),
+    )
+
+
+def _window_wall_active_drift(window: ActiveClockWindow) -> float:
+    """Return total accumulated wall-vs-active pause gap inside `window`."""
+    return abs((window.wall_end - window.wall_start) - (window.end_elapsed - window.start_elapsed))
+
+
+def _compact_active_clock_windows(
+    windows: Sequence[ActiveClockWindow],
+    *,
+    max_windows: int = MAX_ACTIVE_CLOCK_WINDOWS,
+) -> list[ActiveClockWindow]:
+    """Coalesce contiguous zero/sub-second-gap windows and bound length while preserving major pause gaps."""
+    compacted: list[ActiveClockWindow] = []
+    for win in windows:
+        if compacted:
+            prev = compacted[-1]
+            if win.start_elapsed >= prev.end_elapsed - 0.002:
+                candidate = _merge_adjacent_clock_windows(prev, win)
+                if _window_wall_active_drift(candidate) <= _ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS:
+                    compacted[-1] = candidate
+                    continue
+        compacted.append(win)
+    while len(compacted) > max_windows:
+        best_idx = 0
+        best_drift = float("inf")
+        for idx in range(len(compacted) - 1):
+            merged = _merge_adjacent_clock_windows(compacted[idx], compacted[idx + 1])
+            drift = _window_wall_active_drift(merged)
+            if drift < best_drift:
+                best_drift = drift
+                best_idx = idx
+                if drift <= 0.001:
+                    break
+        compacted[best_idx : best_idx + 2] = [
+            _merge_adjacent_clock_windows(compacted[best_idx], compacted[best_idx + 1])
+        ]
+    return compacted
+
+
+def _append_active_clock_window(
+    windows: Sequence[ActiveClockWindow],
+    new_window: ActiveClockWindow,
+) -> list[ActiveClockWindow]:
+    """Append `new_window`, coalescing contiguous sub-second spans and enforcing `MAX_ACTIVE_CLOCK_WINDOWS`."""
+    return _compact_active_clock_windows([*windows, new_window])
+
+
 def parse_active_clock_windows(raw: object) -> list[ActiveClockWindow]:
-    """Parse persisted `active_windows` from `elapsed.json`, ignoring malformed rows."""
+    """Parse persisted `active_windows` from `elapsed.json`, coalescing contiguous runs and ignoring malformed rows."""
     if not isinstance(raw, list):
         return []
     windows: list[ActiveClockWindow] = []
@@ -1540,7 +1601,7 @@ def parse_active_clock_windows(raw: object) -> list[ActiveClockWindow]:
                     wall_end=float(we),
                 )
             )
-    return windows
+    return _compact_active_clock_windows(windows)
 
 
 def read_task_active_windows(

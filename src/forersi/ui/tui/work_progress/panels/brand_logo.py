@@ -11,7 +11,7 @@ from rich.style import Style
 from rich.text import Text
 from textual.widgets import Static
 
-__all__ = ["EmptyBrandState", "render_empty_brand_state"]
+__all__ = ["EmptyBrandState"]
 
 _MINI_HEX = ("..CCC..", ".CS.SC.", "CS.I.CN", ".NCCCN.", "..NNN..", ".......")
 _PAL_KEYS = "NDCBSIF123"

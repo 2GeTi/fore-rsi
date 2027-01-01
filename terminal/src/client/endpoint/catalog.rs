@@ -1,7 +1,5 @@
 //! Local-only endpoint catalog (remote SSH machine profiles are disabled in ForeRSI).
 
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 
 use super::ProfileId;
@@ -20,8 +18,8 @@ fn default_enabled() -> bool {
     true
 }
 
+#[cfg(test)]
 impl SavedSshEndpoint {
-    #[allow(dead_code)]
     pub(crate) fn new(
         label: impl Into<String>,
         target: impl Into<String>,
@@ -49,33 +47,13 @@ pub(crate) struct EndpointCatalog {
     pub(crate) selected_profile: Option<ProfileId>,
 }
 
-#[allow(dead_code)]
 impl EndpointCatalog {
     pub(crate) fn load() -> Result<Self, String> {
         Ok(Self::default())
     }
 
-    pub(crate) fn load_profiles() -> Result<Vec<SavedSshEndpoint>, String> {
-        Ok(Vec::new())
-    }
-
     pub(crate) fn store_selection(&self) -> Result<(), String> {
         Ok(())
-    }
-
-    pub(crate) fn add_ssh(&mut self, profile: SavedSshEndpoint) -> Result<(), String> {
-        self.ssh.push(profile);
-        Ok(())
-    }
-
-    pub(crate) fn rename_ssh(&mut self, _id: &ProfileId, _label: String) -> Result<bool, String> {
-        Ok(false)
-    }
-
-    pub(crate) fn remove_ssh(&mut self, id: &ProfileId) -> bool {
-        let before = self.ssh.len();
-        self.ssh.retain(|profile| &profile.id != id);
-        before != self.ssh.len()
     }
 
     pub(crate) fn select_local(&mut self) {
@@ -103,17 +81,5 @@ impl EndpointCatalog {
 
     pub(crate) fn has_enabled_ssh(&self) -> bool {
         self.ssh.iter().any(|profile| profile.enabled)
-    }
-
-    pub(crate) fn contains_enabled_target_session(&self, _target: &str, _session: &str) -> bool {
-        false
-    }
-
-    pub(crate) fn set_enabled(&mut self, _id: &ProfileId, _enabled: bool) -> bool {
-        false
-    }
-
-    pub(crate) fn catalog_path() -> PathBuf {
-        crate::config::config_path().with_file_name("endpoints.json")
     }
 }

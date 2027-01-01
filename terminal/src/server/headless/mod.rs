@@ -152,17 +152,12 @@ enum RenderImpact {
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Timeout for in-flight API requests during shutdown.
-#[allow(dead_code)]
-const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How often the idle headless loop wakes to poll the local listener for new
-/// client connections.
+/// How often the idle headless loop wakes on non-Unix platforms where the
+/// client listener is serviced outside `tokio::select!`.
 ///
-/// The listener is non-blocking and not integrated into `tokio::select!`, so
-/// a low-frequency wake is required to notice new thin-client attaches while
-/// otherwise idle. Keep this much slower than the old resize-poll cadence to
-/// avoid reintroducing the idle CPU spin.
+/// On Unix, `HeadlessServer` holds a persistent `AsyncFd` registered with
+/// Tokio's reactor so new client connections wake `tokio::select!` directly.
+#[cfg(not(unix))]
 const CLIENT_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 // Split shell redraws need several early updates; sustained output still coalesces.
@@ -193,6 +188,10 @@ pub struct HeadlessServer {
     // Kept on every platform so dropping HeadlessServer owns API server shutdown.
     #[cfg_attr(windows, allow(dead_code))]
     api_server: Option<api::ServerHandle>,
+    // Keep `client_listener_async_fd` before `client_listener` so Drop
+    // deregisters the fd from Tokio's reactor before `client_listener` closes it.
+    #[cfg(unix)]
+    client_listener_async_fd: Option<tokio::io::unix::AsyncFd<std::os::fd::RawFd>>,
     #[cfg(unix)]
     client_listener: LocalListener,
     client_socket_path: PathBuf,
@@ -321,19 +320,54 @@ impl HeadlessServer {
         let client_path = client_socket_path();
         prepare_socket_path(&client_path)?;
 
+        struct BoundSocketCleanup<'a> {
+            path: &'a Path,
+            identity: Option<SocketFileIdentity>,
+            armed: bool,
+        }
+
+        impl Drop for BoundSocketCleanup<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                match &self.identity {
+                    Some(identity) => {
+                        let _ = remove_socket_file_if_owned(self.path, identity);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(self.path);
+                    }
+                }
+            }
+        }
+
+        let mut socket_cleanup = BoundSocketCleanup {
+            path: &client_path,
+            identity: None,
+            armed: false,
+        };
         let listener = bind_local_listener(&client_path)?;
+        socket_cleanup.armed = true;
         restrict_socket_permissions(&client_path)?;
         let client_socket_identity = socket_file_identity(&client_path)?;
+        socket_cleanup.identity = Some(client_socket_identity.clone());
         info!(path = %client_path.display(), "client protocol socket listening");
 
-        // Set non-blocking on Unix so we can poll it from the event loop.
+        // Set non-blocking on Unix and register a persistent AsyncFd once so the
+        // event loop wakes immediately on new connections without per-tick churn.
         #[cfg(unix)]
         listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
+        #[cfg(unix)]
+        let client_listener_async_fd = create_client_listener_async_fd(&listener);
 
         // Channel for server events from client threads.
         let (server_event_tx, server_event_rx) = mpsc::channel(64);
         #[cfg(windows)]
         spawn_windows_client_accept_thread(listener, should_quit.clone(), server_event_tx.clone())?;
+
+        socket_cleanup.armed = false;
+        drop(socket_cleanup);
 
         let server_keybindings = app_keybindings(&app);
         let headless_size = app.state.headless_size;
@@ -342,6 +376,8 @@ impl HeadlessServer {
         Ok(Self {
             app,
             api_server,
+            #[cfg(unix)]
+            client_listener_async_fd,
             #[cfg(unix)]
             client_listener: listener,
             client_socket_path: client_path,
@@ -399,6 +435,11 @@ impl HeadlessServer {
     pub async fn run(&mut self) -> io::Result<()> {
         crate::logging::startup("server");
 
+        #[cfg(unix)]
+        if self.client_listener_async_fd.is_none() {
+            self.client_listener_async_fd = create_client_listener_async_fd(&self.client_listener);
+        }
+
         let server_stop = self.server_stop.clone();
         let quit_notify = self.server_event_tx.clone();
         crate::platform::spawn_server_signal_monitor(move |signal| {
@@ -433,7 +474,7 @@ impl HeadlessServer {
             // Preserve the session before applying shutdown-time process exits.
             // On Linux, logind's delay lock stays held until the final session save.
             if self.host_shutdown_requested() {
-                self.initiate_shutdown();
+                self.initiate_shutdown().await;
                 continue;
             }
 
@@ -446,7 +487,7 @@ impl HeadlessServer {
                 if !self.owns_public_sockets() {
                     self.app.policy.persist_session = false;
                     self.server_stop.request(ShutdownReason::SocketRemoved);
-                    self.initiate_shutdown();
+                    self.initiate_shutdown().await;
                     continue;
                 }
             }
@@ -456,7 +497,7 @@ impl HeadlessServer {
                 self.drain_internal_events_with_forwarding_up_to(
                     crate::app::APP_EVENT_CHANNEL_CAPACITY,
                 );
-                self.initiate_shutdown();
+                self.initiate_shutdown().await;
                 continue;
             }
 
@@ -609,13 +650,22 @@ impl HeadlessServer {
             }
 
             // 8. Wait for next event.
-            let next_deadline = self
-                .app
-                .next_headless_loop_deadline_with_git_refresh(
-                    now,
-                    needs_render,
-                    self.git_refresh_scheduled(),
-                )
+            let next_deadline = self.app.next_headless_loop_deadline_with_git_refresh(
+                now,
+                needs_render,
+                self.git_refresh_scheduled(),
+            );
+            let next_deadline = if self.handoff_in_progress {
+                next_deadline
+            } else {
+                let ownership_deadline =
+                    last_socket_ownership_check + SOCKET_OWNERSHIP_CHECK_INTERVAL;
+                Some(next_deadline.map_or(ownership_deadline, |current| {
+                    current.min(ownership_deadline)
+                }))
+            };
+            #[cfg(not(unix))]
+            let next_deadline = next_deadline
                 .map(|deadline| deadline.min(now + CLIENT_ACCEPT_POLL_INTERVAL))
                 .or(Some(now + CLIENT_ACCEPT_POLL_INTERVAL));
             let next_deadline = self
@@ -627,17 +677,9 @@ impl HeadlessServer {
                 });
             let event = {
                 #[cfg(unix)]
-                let listener_async_fd = {
-                    use std::os::fd::{AsFd as _, AsRawFd as _};
-                    let LocalListener::UdSocket(ref socket) = self.client_listener;
-                    tokio::io::unix::AsyncFd::with_interest(
-                        socket.as_fd().as_raw_fd(),
-                        tokio::io::Interest::READABLE,
-                    )
-                    .ok()
-                };
+                let listener_async_fd = self.client_listener_async_fd.as_ref();
                 #[cfg(not(unix))]
-                let listener_async_fd: Option<()> = None;
+                let listener_async_fd: Option<&()> = None;
 
                 tokio::select! {
                     maybe_api = self.app.api_rx.recv() => match maybe_api {
@@ -652,7 +694,7 @@ impl HeadlessServer {
                         Some(ev) => LoopEvent::ServerEvent(ev),
                         None => LoopEvent::Timer,
                     },
-                    _ = wait_client_listener_readable(listener_async_fd.as_ref()) => LoopEvent::Timer,
+                    _ = wait_client_listener_readable(listener_async_fd) => LoopEvent::Timer,
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
@@ -1040,6 +1082,10 @@ impl HeadlessServer {
     }
 
     fn remove_client_and_resize_if_needed(&mut self, client_id: u64) {
+        let was_geometry_controller = self
+            .tab_geometry_controllers
+            .values()
+            .any(|&controller_id| controller_id == client_id);
         let restore_shell_controller = self.clients.get(&client_id).and_then(|client| {
             let ClientConnectionMode::TerminalAttach { terminal_id } = &client.mode else {
                 return None;
@@ -1049,6 +1095,8 @@ impl HeadlessServer {
         self.remove_client(client_id);
         if let Some((controller_id, target)) = restore_shell_controller {
             self.restore_shell_tab_geometry(controller_id, target);
+        } else if was_geometry_controller {
+            self.reapply_controlled_shell_tab_geometry(true);
         } else {
             self.resize_tabs_for_only_shell_client(true);
         }
@@ -3192,6 +3240,13 @@ impl HeadlessServer {
             };
             self.handle_api_request_with_shutdown_check(msg);
         }
+        for msg in std::mem::take(&mut self.deferred_alt_screen_reads) {
+            Self::reject_api_request_for_shutdown(msg);
+        }
+        // Dropping in-flight alt-screen reads closes their response channels so
+        // waiting clients unblock immediately with `server_unavailable` instead
+        // of waiting through session persistence and PTY teardown.
+        self.pending_alt_screen_reads.clear();
     }
 
     fn reject_api_request_for_shutdown(msg: api::ApiRequestMessage) {
@@ -3701,6 +3756,23 @@ async fn sleep_until_or_pending(deadline: Option<Instant>) {
         Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
         None => std::future::pending().await,
     }
+}
+
+/// Register the non-blocking Unix client listener with Tokio's reactor once.
+#[cfg(unix)]
+fn create_client_listener_async_fd(
+    listener: &LocalListener,
+) -> Option<tokio::io::unix::AsyncFd<std::os::fd::RawFd>> {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    if tokio::runtime::Handle::try_current().is_err() {
+        return None;
+    }
+    let LocalListener::UdSocket(ref socket) = *listener;
+    tokio::io::unix::AsyncFd::with_interest(
+        socket.as_fd().as_raw_fd(),
+        tokio::io::Interest::READABLE,
+    )
+    .ok()
 }
 
 /// Wake immediately when the non-blocking Unix client listener becomes readable.

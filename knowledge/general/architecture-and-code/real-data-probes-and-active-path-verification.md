@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Isolated unit tests built on `unittest.mock.MagicMock`, synthetic 2-row toy fixtures, or `Path.read_text()` source-code regexes routinely pass 100% green while the real production binary fails on schema drift, SQLite lock contention, or CLI wiring errors. Verifying edits through ephemeral sub-3-second real-data probes during development, one bounded clean-room end-to-end main-path loop in CI, and full-module call-chain inspection catches cross-boundary defects without accumulating thousands of lines of brittle mock maintenance debt.
 
-## Motivation
+## Background and Motivation
 
 Many codebases accumulate `tests/` directories two to three times larger than `src/`, stuffed with mocked internal helper calls and grep-style tests asserting that a source file contains a literal string. Those suites suffer from two simultaneous failures:
 

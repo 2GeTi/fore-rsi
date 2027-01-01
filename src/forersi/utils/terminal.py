@@ -12,13 +12,15 @@ import os
 import re
 import subprocess
 import sys
+import sysconfig
 from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import suppress
 from functools import cache
-from importlib.metadata import distribution
+from importlib.metadata import PackageNotFoundError, distribution
 from itertools import count
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 
 from forersi.config import Config, read_ui_language, ui_language_path, user_state_dir
@@ -29,6 +31,7 @@ __all__ = [
     "MAX_RPC_REQUEST_BYTES",
     "PANE_FOCUS_EVENTS",
     "PANE_FOCUS_SUBSCRIPTIONS",
+    "OuterPaneView",
     "PaneLocation",
     "call_terminal_rpc",
     "call_terminal_rpc_or_stdin",
@@ -38,6 +41,7 @@ __all__ = [
     "is_forersi_socket_path",
     "json_wire_byte_len",
     "list_terminal_panes",
+    "query_outer_pane_views",
     "read_terminal_agent",
     "remove_terminal_pane",
     "report_terminal_metadata",
@@ -85,6 +89,15 @@ class PaneLocation(TypedDict):
     created: NotRequired[bool]
 
 
+class OuterPaneView(NamedTuple):
+    """Authoritative outer terminal pane state returned by `query_outer_pane_views`."""
+
+    pane_id: str
+    terminal_id: str
+    dormant: bool
+    dormant_text_loaded: bool
+
+
 def _format_rpc_error(err: object) -> str:
     """Format a JSON-RPC `error` payload preserving both error code and human message."""
     if isinstance(err, dict):
@@ -118,9 +131,9 @@ class _TerminalRpcConnection:
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        self.writer.write(payload.encode("utf-8") + b"\n")
+        self.writer.write(payload.encode("utf-8", errors="replace") + b"\n")
         await self.writer.drain()
-        raw_line = await read_stream_line(self.reader)
+        raw_line = await read_stream_line(self.reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
         if not raw_line:
             raise ConnectionResetError("Terminal control socket closed before replying.")
         parsed = json.loads(raw_line)
@@ -275,7 +288,7 @@ async def submit_terminal_agent_prompt(
             {"id": "r0", "method": "agent.prompt", "params": params},
             ensure_ascii=False,
             separators=(",", ":"),
-        ).encode("utf-8")
+        ).encode("utf-8", errors="replace")
     )
     if payload_bytes >= MAX_RPC_REQUEST_BYTES:
         raise ValueError(
@@ -396,7 +409,7 @@ async def subscribe_terminal_events(
             {"subscriptions": [dict(entry) for entry in subscriptions]},
         )
         while True:
-            raw_line = await read_stream_line(reader)
+            raw_line = await read_stream_line(reader, max_line_bytes=MAX_RPC_REQUEST_BYTES)
             if not raw_line:
                 break
             parsed = json.loads(raw_line)
@@ -447,6 +460,43 @@ async def terminal_attached_clients(session: str) -> int | None:
     return int(raw_count) if isinstance(raw_count, int) else 0
 
 
+async def query_outer_pane_views(
+    terminal_session: str,
+) -> tuple[frozenset[str], dict[str, OuterPaneView]]:
+    """Return `(active_viewed_pane_ids, panes_by_key)` for `terminal_session`."""
+    snapshot = await terminal_session_snapshot(terminal_session)
+    viewed_ids: set[str] = set()
+    raw_panes: list[object] | None = None
+    if isinstance(snapshot, Mapping):
+        rc = snapshot.get("attached_clients")
+        clients = (
+            int(rc)
+            if (isinstance(rc, (int, float, str)) and not isinstance(rc, bool) and rc != "")
+            else 0
+        )
+        rv = snapshot.get("viewed_pane_ids")
+        if clients > 0 and isinstance(rv, list):
+            viewed_ids = {str(x) for x in rv if x}
+        if isinstance(cp := snapshot.get("panes"), list):
+            raw_panes = cp
+    if raw_panes is None:
+        raw_panes = list(await list_terminal_panes(terminal_session) or ())
+    panes_by_key: dict[str, OuterPaneView] = {}
+    for entry in raw_panes:
+        if not isinstance(entry, Mapping):
+            continue
+        mk = str(entry.get("managed_key") or entry.get("key") or "").strip()
+        tid = str(entry.get("terminal_id") or "").strip()
+        if mk and tid:
+            panes_by_key[mk] = OuterPaneView(
+                pane_id=str(entry.get("pane_id") or "").strip(),
+                terminal_id=tid,
+                dormant=bool(entry.get("dormant")),
+                dormant_text_loaded=bool(entry.get("dormant_text_loaded")),
+            )
+    return frozenset(viewed_ids), panes_by_key
+
+
 async def run_terminal(
     arguments: list[str],
     session: str | None = None,
@@ -481,7 +531,7 @@ async def run_terminal(
         await _close_terminal_rpc_session(arguments[-1])
 
     command = terminal_command(arguments, session)
-    stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    stdin_bytes = stdin_text.encode("utf-8", errors="replace") if stdin_text is not None else None
     stdin_stream = (
         asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL
     )
@@ -500,12 +550,18 @@ async def run_terminal(
     except (Exception, asyncio.CancelledError):
         # Control subcommands never own interactive TTY state; kill and drain pipes before propagating.
         if process.returncode is None:
-            process.kill()
-        await process.communicate()
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
+        try:
+            await asyncio.wait_for(process.communicate(), timeout=2.5)
+        except (TimeoutError, OSError):
+            with suppress(TimeoutError, OSError):
+                await asyncio.wait_for(process.wait(), timeout=0.5)
         raise
     finally:
         if process.returncode is None:
-            process.kill()
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
 
     result = subprocess.CompletedProcess(
         command,
@@ -640,11 +696,28 @@ def terminal_executable() -> Path:
     Also used as the `libexec/forersi/` fallback root by `stage_runtime_asset()` and
     `AgentRuntime.tool_stdio_server()` for packaged companion scripts.
     """
-    package = distribution("forersi")
-    for record in package.files or ():
-        if record.parts[-3:] == ("libexec", "forersi", Config.TERMINAL_EXECUTABLE_NAME):
-            installed = Path(str(package.locate_file(record)))
-            return installed.parent.resolve() / installed.name
+    with suppress(PackageNotFoundError, OSError):
+        package = distribution("forersi")
+        for record in package.files or ():
+            if record.parts[-3:] == ("libexec", "forersi", Config.TERMINAL_EXECUTABLE_NAME):
+                located = Path(str(package.locate_file(record)))
+                installed = located.parent.resolve() / located.name
+                if installed.is_file():
+                    return installed
+
+    data_prefixes: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
+    if data_path := sysconfig.get_path("data"):
+        data_prefixes.append(Path(data_path))
+    seen_prefixes: set[Path] = set()
+    for prefix in data_prefixes:
+        resolved_prefix = prefix.resolve()
+        if resolved_prefix in seen_prefixes:
+            continue
+        seen_prefixes.add(resolved_prefix)
+        candidate = resolved_prefix / "libexec" / "forersi" / Config.TERMINAL_EXECUTABLE_NAME
+        if candidate.is_file():
+            return candidate.parent.resolve() / candidate.name
+
     raise FileNotFoundError(
         "The ForeRSI installation does not include its terminal executable. Reinstall ForeRSI."
     )

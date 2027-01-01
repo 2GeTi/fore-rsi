@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Multi-token speculative verification, block-pooled sparse attention indexers, and paged latent KV caches deliver compounding decode speedups on compressed-attention transformers, yet four subtle boundary violations silently corrupt logits or inject NaNs across batches. Enforcing mode-isolated `s_q` query grouping, in-CTA binary-search sentinel schedules over 2,051-wide pooled index rows, compute-unit-gated static tile splits, flattened 4D token strides, and dual-entry physical slot `0` write guards preserves exact attention fidelity at full speculative throughput.
 
-## Motivation
+## Background and Motivation
 
 Modern long-context MoE and dense serving engines combine Multi-Head Latent Attention (MLA) [1, 2], block-pooled top-$k$ sparse KV indexers (`KPool`), and multi-token speculative decoding (MTP / NextN or EAGLE [3]) with $s_q = 1 + K$ tokens verified per sequence. Four recurring systems defects appear whenever these components are composed under continuous batching and device graph capture:
 

@@ -121,10 +121,10 @@ def diagnose_session_pause(
     ssh_disconnect_error: str | None = None,
     operator_pause_state: _bp.OperatorPauseState | None = None,
 ) -> _i18n.PauseDiagnostic | None:
-    if not (ssh_disconnect_error and ssh_disconnect_error.strip()) and state_value in (
-        None,
-        "running",
-        "unknown",
+    if (
+        not (ssh_disconnect_error and ssh_disconnect_error.strip())
+        and task_stop is None
+        and state_value in (None, "running", "unknown")
     ):
         return None
     paused_at = _qr.read_saved_paused_at_epoch(session_directory) if session_directory else None
@@ -337,14 +337,15 @@ def _child_pause(
 ) -> tuple[Path, _i18n.PauseDiagnostic, bool] | None:
     sub_r = (root_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
     for ch in inners:
-        if (
-            not ch.actionable
-            or ch.live
-            or ch.state not in ("stopped", "paused", "failed", "interrupted")
-        ):
+        if not ch.actionable:
             continue
         cdir = ch.directory.resolve()
         if cdir.parent == sub_r:
+            continue
+        cstop = read_task_stop(cdir)
+        if cstop is None and (
+            ch.live or ch.state not in ("stopped", "paused", "failed", "interrupted")
+        ):
             continue
         cwf = WorkflowRunner.read_workflow_session(cdir) or {}
         cauto = _qr.effective_quota_auto_resume_enabled(
@@ -357,7 +358,7 @@ def _child_pause(
             cdir,
             state_value=str(cwf.get("state") or ch.state or "") or None,
             stop_reason=cast("str | None", cwf.get("stop_reason")),
-            task_stop=read_task_stop(cdir),
+            task_stop=cstop,
             workflow_signature=sig,
             language=lang,
             auto_resume_enabled=cauto,
@@ -412,11 +413,22 @@ async def toggle_pause_alert_autoresume(
     if tgt is None:
         return (tdir, enabled, resolution)
     upd = replace(tgt, auto_resume_enabled=enabled)
-    sw = lambda c: upd if (c is not None and c.session_directory.resolve() == tdir) else c  # noqa: E731
+
+    def _replace_if_matching(candidate: PauseAlertTarget | None) -> PauseAlertTarget | None:
+        return (
+            upd
+            if (candidate is not None and candidate.session_directory.resolve() == tdir)
+            else candidate
+        )
+
     return (
         tdir,
         enabled,
-        PauseAlertResolution(upd, sw(resolution.global_alert_target), sw(resolution.child_target)),
+        PauseAlertResolution(
+            upd,
+            _replace_if_matching(resolution.global_alert_target),
+            _replace_if_matching(resolution.child_target),
+        ),
     )
 
 
@@ -646,49 +658,31 @@ def copy_to_clipboard_nonblocking(app: Any, payload: str) -> None:
 
 
 def _format_copy_text(ctx: _PauseDetailContext, lang: UiLanguage) -> str:
-    d, tr = ctx.target.diagnostic, lambda k: _i18n.translate(k, lang)
+    d = ctx.target.diagnostic
+
+    def _tr(key: str) -> str:
+        return _i18n.translate(key, lang)
+
     lines = [d.title]
     if ctx.target.is_delegated:
-        lines.append(f"{tr('Inner session')}: {ctx.display_name} ({ctx.target.session_directory})")
+        lines.append(f"{_tr('Inner session')}: {ctx.display_name} ({ctx.target.session_directory})")
     if ctx.actor_member:
-        lines.append(f"{tr('Associated member')}: {ctx.actor_member}")
+        lines.append(f"{_tr('Associated member')}: {ctx.actor_member}")
     if ctx.log_path:
-        lines.append(f"{tr('Workflow log')}: {ctx.log_path}")
+        lines.append(f"{_tr('Workflow log')}: {ctx.log_path}")
     if body := (d.full_detail or d.detail).strip():
         lines.extend(("", body))
     if ctx.log_excerpt:
-        lines.extend(("", f"--- {tr('Recent workflow.log error excerpt')} ---", ctx.log_excerpt))
+        lines.extend(("", f"--- {_tr('Recent workflow.log error excerpt')} ---", ctx.log_excerpt))
     return "\n".join(lines).strip()
 
 
 class PauseDetailModal(ModalScreen[str | None]):
+    CSS_PATH = "../styles/pause_detail_modal.tcss"
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape,q,d", "close_modal", show=False),
         Binding("c", "copy_details", show=False),
     ]
-    CSS = """
-    PauseDetailModal {
-        align: center middle; background: $background 78%;
-        #pause-detail-dialog { width: 92; max-width: 96%; height: 78%; max-height: 26; background: $background; color: $text; border: round #64748b; padding: 1 2; }
-        #pause-detail-dialog.-narrow { max-width: 98%; padding: 0 1; }
-        #pause-detail-title { width: 1fr; height: auto; text-style: bold; margin-bottom: 1; }
-        #pause-detail-dialog.-narrow #pause-detail-title { margin-bottom: 0; }
-        #pause-detail-scroll { width: 1fr; height: 1fr; margin-bottom: 1; }
-        #pause-detail-actions { layout: horizontal; width: 1fr; height: 1; align-horizontal: right; }
-        #pause-detail-actions.-stacked { layout: vertical; height: auto; }
-        .pause-detail-action-row { width: auto; height: 1; align-horizontal: right; }
-        #pause-detail-actions.-stacked > .pause-detail-action-row { width: 1fr; }
-        #pause-detail-actions.-stacked > #pause-detail-actions-top { margin-bottom: 1; }
-        .pause-detail-action-row > Button { height: 1; min-height: 1; width: auto; min-width: 0; margin-left: 1; padding: 0; border: none !important; tint: transparent; text-style: bold !important; }
-        #pause-detail-recover { background: #2563eb !important; color: #ffffff !important; }
-        #pause-detail-recover:hover, #pause-detail-recover:focus { background: #1d4ed8 !important; color: #ffffff !important; }
-        .pause-detail-btn { background: $background !important; color: #2f6fed !important; }
-        #pause-detail-member, #pause-detail-inner { color: #0891b2 !important; }
-        #pause-detail-close { color: $text-muted !important; }
-        .pause-detail-btn:hover, .pause-detail-btn:focus { background: $background !important; color: #60a5fa !important; }
-        #pause-detail-close:hover, #pause-detail-close:focus { background: $background !important; color: $text !important; }
-    }
-    """
 
     def __init__(
         self, context: _PauseDetailContext, *, primary_label: str | None, language: UiLanguage

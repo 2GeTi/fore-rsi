@@ -20,7 +20,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 - 内置工作流内聚：`src/forersi/workflows/` 下每个内置工作流包各自声明 `workflow_name` 并维护同级 `README.md`，包内集中放置入口源码、状态驱动、工具定义与 `prompts/`，通过 `BaseWorkflow.knowledge` 挂载顶层只读知识包。
 - 回环 MCP 职责：本地回环 MCP 工具只用于事务性工作流状态流转、跨工作组唤醒和共享存储写入；角色原生 CLI 自带的命令执行与文件读写不再重复包装。
 
-重构或删除代码前先查 `git log -S/-L`、相关 GitHub Issue / PR 与内置 `knowledge/` 记录，守住跨平台进程树清理、四后端协议与压缩计费、配额切槽、CoW 隔离及 `< 1 ms` `.workflow-switch` 回滚等物理保护。
+重构或删除代码前先查 `git log -S/-L`、相关 GitHub Issue / PR 与内置 `knowledge/` 记录，守住跨平台进程树清理、四后端协议与压缩计费、配额切槽、CoW 隔离及 `< 1 ms` `runtime/active_workflow.json` 回滚等物理保护。
 
 代码改动与中英文文档在同一轮同步打磨，从新用户视角通读更新页面，保证十秒能读懂且命令可直接跑通。替换旧路径时配合全仓 `rg` 与 `ty check` 一次性做净减法，删净旧函数、兼容垫片、失效 `__all__` 导出与空 `__pycache__` 目录。
 
@@ -109,5 +109,5 @@ ForeRSI 坚持高信噪比验证，拒绝表面测试泡沫：
 
 - 不新增孤立单元测试：日常开发与重构不往 `tests/` 新增针对内部函数或单个类的单元测试，不手搓假 JSON 或假流数据，不打内部 `Mock`，也不写源码文本正则断言。
 - 开发期真数据一次性探针：调试日志解析、谱系存储、终端复用或提示词渲染时，直接对真实会话目录、`lineage.sqlite3` 副本或真实子进程跑 `< 2 s` 一次性探针，验证后立即删净。
-- 简单实用的端到端主链路：`uv run --no-sync python scripts/verify_local.py` 构建真实 wheel 并在仓库外沙盒跑通 CLI、回环 MCP、SQLite/Git 谱系、`.workflow-switch` 回滚、终端生命周期与报表渲染（零商业 API 消耗，所有等待带硬超时），随代码简化同步清理过时测试。
+- 简单实用的端到端主链路：`uv run --no-sync python scripts/verify_local.py` 构建真实 wheel 并在仓库外沙盒跑通 CLI、回环 MCP、SQLite/Git 谱系、`runtime/active_workflow.json` 回滚、终端生命周期与报表渲染（零商业 API 消耗，所有等待带硬超时），随代码简化同步清理过时测试。
 - 完整模块因果逻辑核查：通读磁盘上的修改模块与上下游调用链，推演四后端、三操作系统及各会话生命周期模式（`run`、连接、待命、恢复与 `--reference`）的完整状态流转。自查、`Checker` 与 PR 评审不要求补单测，发现多余单测须要求删净。

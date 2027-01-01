@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
+import time
 from collections.abc import Collection, Iterable
 from contextlib import suppress
 from pathlib import Path
@@ -25,12 +27,14 @@ from forersi.utils.paths import (
     link_directory,
     read_unique_lines,
     remove_directory_tree,
+    replace_path,
     unlink_link_or_junction,
     write_private_text,
 )
 
 __all__ = [
     "AGY_BRAIN_STORES",
+    "DEFAULT_MAX_AGY_STEP_OUTPUT_BYTES",
     "agy_member_conversations_dir",
     "bind_agy_member_conversations",
     "can_use_native_agy_brain",
@@ -39,6 +43,7 @@ __all__ = [
     "iter_agy_profile_store_roots",
     "iter_unlinked_agy_profile_brain_dirs",
     "link_directory",
+    "prune_oversized_agy_step_outputs",
     "purge_agy_unsettled_conversation",
     "read_agy_foreign_host_ids",
     "reconcile_agy_relocated_storage",
@@ -50,6 +55,9 @@ __all__ = [
 ]
 
 AGY_BRAIN_STORES: tuple[str, ...] = ("antigravity-cli", "antigravity")
+DEFAULT_MAX_AGY_STEP_OUTPUT_BYTES = 50 * 1024 * 1024
+_AGY_STEP_OUTPUT_EXCERPT_BYTES = 64 * 1024
+_AGY_ACTIVE_OUTPUT_GRACE_SECONDS = 60.0
 
 
 def _normalize_uuid(raw: str | None) -> str | None:
@@ -250,6 +258,129 @@ def bind_agy_member_conversations(
                         logger.warning(
                             "Failed to link agy brain {} -> {}: {}", store_native, owned, error
                         )
+            if not in_flight and not is_link_or_junction(owned):
+                prune_oversized_agy_step_outputs(
+                    owned,
+                    skip_recent_seconds=(
+                        _AGY_ACTIVE_OUTPUT_GRACE_SECONDS if cid in active_set else 0.0
+                    ),
+                )
+
+
+def prune_oversized_agy_step_outputs(
+    conv_dir: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_AGY_STEP_OUTPUT_BYTES,
+    excerpt_bytes: int = _AGY_STEP_OUTPUT_EXCERPT_BYTES,
+    skip_recent_seconds: float = _AGY_ACTIVE_OUTPUT_GRACE_SECONDS,
+) -> int:
+    """Truncate runaway `.system_generated/{steps/*/output.txt,tasks/*.log}` files in `conv_dir`.
+
+    Called by `bind_agy_member_conversations`, `snapshot_agy_member_conversations`, and
+    `AntigravityAgentRuntime.archive_active_id_file` once a turn settles or archives. Leaves
+    `transcript.jsonl`, `transcript_full.jsonl`, `.cost.json`, symlinks, and all artifacts outside
+    `.system_generated/{steps,tasks}` completely untouched.
+
+    Replaces any regular file strictly larger than `max_file_bytes` (and quiet for at least
+    `skip_recent_seconds`) atomically with its first and last `excerpt_bytes` plus a plain byte
+    count notice so disk space is reclaimed immediately while preserving start and failure context.
+    Returns total reclaimed bytes (`>= 0`).
+    """
+    if max_file_bytes <= 0 or is_link_or_junction(conv_dir) or not conv_dir.is_dir():
+        return 0
+    sys_gen = conv_dir / ".system_generated"
+    if is_link_or_junction(sys_gen) or not sys_gen.is_dir():
+        return 0
+
+    candidates: list[Path] = []
+    steps_dir = sys_gen / "steps"
+    if not is_link_or_junction(steps_dir) and steps_dir.is_dir():
+        with suppress(OSError), os.scandir(steps_dir) as step_entries:
+            for step_entry in step_entries:
+                if not step_entry.is_symlink() and step_entry.is_dir(follow_symlinks=False):
+                    candidates.append(Path(step_entry.path) / "output.txt")
+
+    tasks_dir = sys_gen / "tasks"
+    if not is_link_or_junction(tasks_dir) and tasks_dir.is_dir():
+        with suppress(OSError), os.scandir(tasks_dir) as task_entries:
+            for task_entry in task_entries:
+                if (
+                    task_entry.name.endswith(".log")
+                    and not task_entry.is_symlink()
+                    and task_entry.is_file(follow_symlinks=False)
+                ):
+                    candidates.append(Path(task_entry.path))
+
+    if not candidates:
+        return 0
+
+    now = time.time()
+    keep_each = max(0, min(excerpt_bytes, max_file_bytes // 4))
+    reclaimed_bytes = 0
+    for candidate in candidates:
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= max_file_bytes:
+            continue
+        if skip_recent_seconds > 0.0 and (now - st.st_mtime) < skip_recent_seconds:
+            continue
+        original_size = st.st_size
+        try:
+            with candidate.open("rb") as handle:
+                head = handle.read(keep_each) if keep_each > 0 else b""
+                if keep_each > 0 and original_size > keep_each:
+                    handle.seek(max(keep_each, original_size - keep_each))
+                    tail = handle.read(keep_each)
+                else:
+                    tail = b""
+            post_st = os.lstat(candidate)
+        except OSError:
+            continue
+        if (
+            not stat.S_ISREG(post_st.st_mode)
+            or post_st.st_size != original_size
+            or post_st.st_mtime_ns != st.st_mtime_ns
+        ):
+            continue
+        omitted_bytes = max(0, original_size - len(head) - len(tail))
+        notice = (
+            f"\n\n[ForeRSI truncated oversized Antigravity output: original_bytes={original_size}, "
+            f"omitted_bytes={omitted_bytes}, preserved_head_bytes={len(head)}, "
+            f"preserved_tail_bytes={len(tail)}]\n\n"
+        ).encode()
+        payload = head + notice + tail
+        if len(payload) >= original_size:
+            continue
+        tmp_path = candidate.with_name(
+            f".{candidate.name}.prune-{os.getpid()}-{time.time_ns()}.tmp"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(tmp_path, flags, 0o600)
+            try:
+                out_handle = os.fdopen(fd, "wb")
+            except BaseException:
+                with suppress(OSError):
+                    os.close(fd)
+                raise
+            with out_handle:
+                out_handle.write(payload)
+            replace_path(tmp_path, candidate)
+        except OSError:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            continue
+        freed = original_size - len(payload)
+        reclaimed_bytes += freed
+        logger.info(
+            "Pruned oversized agy output {} ({} -> {} bytes)",
+            candidate,
+            original_size,
+            len(payload),
+        )
+    return reclaimed_bytes
 
 
 def agy_member_conversations_dir(member_id_file: Path) -> Path:
@@ -279,13 +410,23 @@ def snapshot_agy_member_conversations(
     *conversation_ids: str | None,
 ) -> None:
     """Mirror unlinked native `brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
-    agy_dir, all_ids, _ = _collect_owned_agy_conversation_ids(
+    agy_dir, all_ids, active_set = _collect_owned_agy_conversation_ids(
         member_id_file,
         *conversation_ids,
         include_scopes=True,
     )
     if all_ids:
         mirror_agy_conversation_ids(member_id_file, agy_dir, all_ids)
+        member_conv_root = agy_member_conversations_dir(member_id_file)
+        for cid in all_ids:
+            owned = member_conv_root / cid
+            if owned.is_dir() and not is_link_or_junction(owned):
+                prune_oversized_agy_step_outputs(
+                    owned,
+                    skip_recent_seconds=(
+                        _AGY_ACTIVE_OUTPUT_GRACE_SECONDS if cid in active_set else 0.0
+                    ),
+                )
 
 
 def read_agy_foreign_host_ids(agy_directory: Path) -> set[str]:

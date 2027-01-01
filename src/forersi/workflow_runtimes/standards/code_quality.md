@@ -10,7 +10,7 @@ Wheel-packaged engineering standard for tasks, reference implementations, `knowl
 ## 1. Official Tutorials, Verified Premises, and Historical Invariants
 
 - Study the current major version's official tutorial and native idioms before writing, refactoring, or reviewing code (Python 3.13, Textual 8, Pydantic v2, Jinja2, SQLite, PyTorch/Triton, Matplotlib, Tokio, Serde, or the task stack). Prefer native declaratives over private dialects or monkey-patching private framework methods, and probe external models, CLIs, or APIs with minimal live requests instead of trusting stale comments.
-- Verify the premise upfront (`git log -S/-L`, recent Issues/PRs, complete modules, raw logs) and trace every caller, schema, CLI flag, UI reader, and recovery path via `rg`. Write zero new code when the issue is absent or upstream. Compare Route A (upstream state simplification), Route B (primary context and causal judgment), and Route C (deterministic code strictly for physical contracts).
+- Verify the premise upfront (`git log -S/-L`, recent Issues/PRs, complete modules, raw logs) and trace every caller, schema, CLI flag, UI reader, and recovery path via `rg`. Write zero new code when the issue is absent or upstream, and solve real bugs at the single upstream owner with full-chain consistency instead of stacking partial patches.
 - Preserve hard-won physical invariants inside cleaner designs: transaction boundaries, releasing DB connections before long streams or external calls, CLI protocol and compaction-billing details, process-tree and socket cleanup, CoW link isolation, Windows handle/encoding safety, `< 1 ms` fault rollback, and symmetric session modes (`run`, attach/standby/resume, `--reference`).
 
 ## 2. Deep Modules, Top-Down Layout, Typing, and Concurrency

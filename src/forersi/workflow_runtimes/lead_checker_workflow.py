@@ -14,8 +14,8 @@ class so concrete workflows only implement their domain tools, prompts, and subf
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
+import time
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
@@ -25,7 +25,7 @@ from typing import Any, ClassVar, Literal, cast
 from jinja2 import TemplateError
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
 from forersi.agent_runtimes.authentication import (
@@ -41,9 +41,8 @@ from forersi.agent_runtimes.usage.store import (
     resolve_canonical_member_target,
 )
 from forersi.config import WorkflowConfig
-from forersi.sessions.location import rebase_session_internal_path
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
+from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes._run_settlement import (
     drain_tasks_uncancelled,
     run_teardown_sequence,
@@ -58,6 +57,7 @@ from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
+    build_default_healthy_role_skeleton,
     commit_coordinator_task_submission,
     format_operator_steering_directive,
     record_operator_intent,
@@ -93,11 +93,12 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    clear_triggered_operator_pause_state,
+)
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.session_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.state_graph import StepModelValidator
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint, Workgroup
@@ -105,13 +106,16 @@ from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_wor
 
 CHECKERS_WORKGROUP_NAME = "checkers"
 CHECKPOINT_FILENAME = "checkpoint.json"
+_MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS = 16
+_ROLE_MEMBER_ACQUIRE_TIMEOUT_SECONDS = 300.0
+_MAX_CHECKER_TURN_ATTEMPTS = 24
+_MAX_CHECKER_TURN_RECOVERY_SECONDS = 7200.0
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
     "LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow",
-    "ResumableCycleSession",
     "load_pool_checkpoint",
     "pool_checkpoint_path",
     "save_pool_checkpoint",
@@ -123,7 +127,7 @@ __all__ = [
 class LeadCheckerCheckpoint(BaseModel):
     """Base durable runtime checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
     coordinator_name: str | None = None
@@ -139,6 +143,7 @@ class LeadCheckerCheckpoint(BaseModel):
     pending_closeout_stop_condition: str | None = None
     pending_closeout_evidence: str | None = None
     pending_closeout_due: bool = False
+    coordinator_settled_event_ids: list[str] = Field(default_factory=list)
     coordinator_decision_log: list[str] = Field(default_factory=list)
     coordinator_open_watchpoints: list[str] = Field(default_factory=list)
     prenode_settled_at_elapsed: float = 0.0
@@ -189,6 +194,10 @@ class LeadCheckerPoolWorkflow[
         self.closeout_verdict_event = asyncio.Event()
         self._last_closeout_verdict: tuple[bool, str] | None = None
         self._preferred_role_settings: dict[str, tuple[ModelSettings, AllocationProfileTuple]] = {}
+
+    def _attached_parent(self) -> TaskPoolWorkflow | None:
+        """Expose the bound enclosing parent workflow to `BaseWorkflow` hooks."""
+        return self.attached_parent
 
     def release_unowned_empty_exploration_pool(self) -> None:
         """Avoid leaving an empty local `lineage.sqlite3` inside sidecars that do not own a pool."""
@@ -252,6 +261,8 @@ class LeadCheckerPoolWorkflow[
 
     def after_checkpoint_restored(self) -> None:
         """Run optional workflow-specific state sync after `restore_saved_checkpoint` completes."""
+        self.coordinator_settled_event_ids = []
+        self.record_settled_coordinator_events(self.checkpoint.coordinator_settled_event_ids)
         self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
         self.coordinator_open_watchpoints = list(self.checkpoint.coordinator_open_watchpoints)
 
@@ -307,10 +318,24 @@ class LeadCheckerPoolWorkflow[
         """Settle `VERIFY_CLOSEOUT` and wake the in-loop `await_coordinator_closeout_verdict` caller."""
         stop_cond = self.checkpoint.pending_closeout_stop_condition
         prior_evidence = (self.checkpoint.pending_closeout_evidence or "").strip()
-        self.checkpoint.pending_closeout_due = False
-        self.checkpoint.pending_closeout_candidate_id = None
-        self.checkpoint.pending_closeout_stop_condition = None
-        self.checkpoint.pending_closeout_evidence = None
+        verified_cid = (
+            getattr(self.coordinator, "active_closeout_candidate_id", None)
+            if self.coordinator is not None
+            else None
+        )
+        preserve_newer_pending = (
+            not approved
+            and verified_cid is not None
+            and self.checkpoint.pending_closeout_candidate_id is not None
+            and self.checkpoint.pending_closeout_candidate_id != verified_cid
+        )
+        if not preserve_newer_pending:
+            self.checkpoint.pending_closeout_due = False
+            self.checkpoint.pending_closeout_candidate_id = None
+            self.checkpoint.pending_closeout_stop_condition = None
+            self.checkpoint.pending_closeout_evidence = None
+        self._record_active_coordinator_event_ids()
+        self.checkpoint.coordinator_settled_event_ids = list(self.coordinator_settled_event_ids)
         self.checkpoint.coordinator_decision_log = list(self.coordinator_decision_log)
         self.checkpoint.coordinator_open_watchpoints = list(self.coordinator_open_watchpoints)
 
@@ -451,7 +476,7 @@ class LeadCheckerPoolWorkflow[
 
     def effective_team_roles(
         self,
-        roles: Mapping[str, list[AgentAllocation]],
+        roles: Mapping[str, Sequence[AgentAllocation]],
     ) -> dict[str, list[AgentAllocation]]:
         """Normalize allocations so both `lead_role_cls` and `checker_role_cls` hold active quota."""
         lead_role = self.lead_role_cls.role_name
@@ -665,6 +690,7 @@ class LeadCheckerPoolWorkflow[
                 or (self.task.current_task is None and self.config.task is None)
             )
         )
+        self.awaiting_operator_update = needs_operator_update
         self.can_clear_task_stop = bool(self.resume or self.standby)
 
         has_interactive_subworkflow_coordinator = bool(
@@ -692,10 +718,12 @@ class LeadCheckerPoolWorkflow[
         if not self.standby and not needs_operator_update:
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
+                clear_triggered_operator_pause_state(self.session_directory)
                 self.was_activated = True
                 self.active_event.set()
                 self.request_workspace_reclamation()
             elif self.config.task is not None:
+                clear_triggered_operator_pause_state(self.session_directory)
                 self.was_activated = True
                 self.active_event.set()
                 self.request_workspace_reclamation()
@@ -704,13 +732,14 @@ class LeadCheckerPoolWorkflow[
         self.subflow_tasks.create_task(self.watch_resume_requests())
         if self.has_owned_exploration_pool():
             self.subflow_tasks.create_task(self.publish_task_reports())
+        needs_reparse = bool(self.subworkflow_reparse_task)
         if coordinator is not None and self.is_resident_coordinator_enabled():
             receive_task_worker = (
                 self.subflow_tasks.create_task(coordinator.receive_task())
-                if self.subworkflow_reparse_task
+                if needs_reparse
                 else None
             )
-            if not self.subworkflow_reparse_task:
+            if not needs_reparse:
                 self.subflow_tasks.create_task(run_resident_coordinator_loop(self, coordinator))
         else:
             receive_task_worker = (
@@ -723,11 +752,18 @@ class LeadCheckerPoolWorkflow[
 
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
+            if (
+                self.was_activated
+                and not self.standby
+                and self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+            ):
+                return await self._finalize_pre_lead_terminal_stop()
             if not self.was_activated and self.prior_state is not None:
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
 
-        if self.subworkflow_reparse_task and receive_task_worker is not None:
+        if needs_reparse and receive_task_worker is not None:
             stop_waiter = asyncio.create_task(self.wait_for_terminal_stop())
             try:
                 done, _ = await asyncio.wait(
@@ -749,17 +785,32 @@ class LeadCheckerPoolWorkflow[
                 with suppress(asyncio.CancelledError):
                     await stop_waiter
         if self.subworkflow_reparse_task:
+            if (
+                self.was_activated
+                and not self.standby
+                and self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+            ):
+                return await self._finalize_pre_lead_terminal_stop()
             return WorkflowState.STOPPED
 
         revision = self.task.current_task
         if revision is None:
             revision = await self.task.wait_for_revision()
         if revision is None or self.shutting_down or self.stop_requested.is_set():
+            if (
+                self.was_activated
+                and not self.standby
+                and self.task.recorded_stop is not None
+                and not self.task.recorded_stop.is_budget_limit
+            ):
+                return await self._finalize_pre_lead_terminal_stop()
             if not self.was_activated and self.prior_state is not None:
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
             return WorkflowState.STOPPED
 
         self.was_activated = True
+        self.awaiting_operator_update = False
         self.can_clear_task_stop = False
         self.task.start_clock()
         for wg_name, role_cls in dict.fromkeys(
@@ -812,12 +863,12 @@ class LeadCheckerPoolWorkflow[
                     concluded_reason = (
                         task_stop.reason if task_stop is not None else self.session_concluded_reason
                     )
-                    self.retire_active_candidates(concluded_reason)
+                    await self.retire_active_candidates(concluded_reason)
                     self.workgroups.clear_pending_inboxes()
                     self.save_checkpoint()
                 elif self._run_settlement.kind == "paused" and primary_exc is None:
                     if task_stop is not None and not task_stop.is_budget_limit:
-                        self.retire_active_candidates(task_stop.reason)
+                        await self.retire_active_candidates(task_stop.reason)
                         self.workgroups.clear_pending_inboxes()
                     self.save_checkpoint()
                 elif (
@@ -835,7 +886,7 @@ class LeadCheckerPoolWorkflow[
                         )
                     )
                     if task_stop is not None and not task_stop.is_budget_limit:
-                        self.retire_active_candidates(task_stop.reason)
+                        await self.retire_active_candidates(task_stop.reason)
                         self.workgroups.clear_pending_inboxes()
                     self.save_checkpoint()
 
@@ -845,6 +896,31 @@ class LeadCheckerPoolWorkflow[
                 _finalize_lead_pool_state,
             )
 
+        return None if self._run_settlement.is_completed else WorkflowState.STOPPED
+
+    async def _finalize_pre_lead_terminal_stop(self) -> Literal[WorkflowState.STOPPED] | None:
+        """Run full terminal cleanup when a non-budget `TaskStop` halts before `run_lead_subflow`."""
+        task_stop = self.task.recorded_stop
+        if task_stop is None or task_stop.is_budget_limit or self.storage_abandoned:
+            return WorkflowState.STOPPED
+        self._latch_lead_primary_exit(None)
+
+        async def _cleanup_pre_lead_state() -> None:
+            if self.storage_abandoned:
+                return
+            await self.retire_active_candidates(task_stop.reason)
+            self.workgroups.clear_pending_inboxes()
+            self.save_checkpoint()
+            await self.cleanup_stopped_session_resources(
+                self.session_directory,
+                reason=f"Workflow finalized ({task_stop.cause}): {task_stop.reason}",
+                retire=False,
+            )
+
+        await run_teardown_sequence(
+            self.after_lead_subflow,
+            _cleanup_pre_lead_state,
+        )
         return None if self._run_settlement.is_completed else WorkflowState.STOPPED
 
     async def close_workflow(self) -> None:
@@ -1010,7 +1086,17 @@ class LeadCheckerPoolWorkflow[
                         saved_cfg.skills,
                         saved_cfg.knowledge,
                     )
-        while True:
+        deadline = time.monotonic() + _ROLE_MEMBER_ACQUIRE_TIMEOUT_SECONDS
+        for attempt in range(_MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS):
+            if (
+                self.shutting_down
+                or self.stop_requested.is_set()
+                or self.task.should_stop
+                or self.is_operator_host_stopping()
+            ):
+                raise asyncio.CancelledError(
+                    f"Interrupted while acquiring {role_cls.role_name} member because session is stopping."
+                )
             try:
                 return await self.agent_scheduler.create_agent(
                     agent_class=role_cls,
@@ -1024,6 +1110,8 @@ class LeadCheckerPoolWorkflow[
                     preferred_exclude_family=peer_family,
                 )
             except AgentQuotaExhaustedError as quota_error:
+                if attempt + 1 >= _MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS or time.monotonic() >= deadline:
+                    raise
                 if await self.failover_exhausted_agent(
                     quota_error,
                     required_roles=(role_cls,),
@@ -1034,6 +1122,9 @@ class LeadCheckerPoolWorkflow[
                     )
                     continue
                 raise
+        raise RuntimeError(
+            f"Exhausted {_MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS} attempts acquiring {role_cls.role_name} member."
+        )
 
     async def ensure_lead_member(self, workspace_id: str) -> LeadT:
         """Ensure one live quota-eligible `lead_role_cls` member in `lead_workgroup_name`."""
@@ -1100,7 +1191,7 @@ class LeadCheckerPoolWorkflow[
         zero_or_exhausted = 0
         if slot is not None:
             role_cls, settings = slot
-            limit = self.agent_scheduler.quotas.get(role_cls, {}).get(settings, 0)
+            limit = self.agent_scheduler.slot_quota(role_cls, settings)
             if limit == 0 or self.agent_scheduler.is_pair_exhausted(settings[0], settings[1]):
                 zero_or_exhausted = -1
         _, seat_num, _ = parse_member_seat_and_generation(member.agent_name)
@@ -1372,6 +1463,8 @@ class LeadCheckerPoolWorkflow[
         transient_failures = 0
         local_respawns = 0
         lead_label = self.lead_role_cls.role_name
+        max_total_attempts = max(_MAX_CHECKER_TURN_ATTEMPTS, self.config.max_attempts * 4)
+        recovery_deadline = time.monotonic() + _MAX_CHECKER_TURN_RECOVERY_SECONDS
 
         def _workflow_stopping() -> bool:
             return (
@@ -1388,8 +1481,13 @@ class LeadCheckerPoolWorkflow[
             else:
                 await self._retire_faulted_checker_member(target, reason=reason)
 
-        while True:
+        for total_attempt in range(max_total_attempts):
+            if total_attempt > 0 and _workflow_stopping():
+                raise asyncio.CancelledError(
+                    "Checker turn interrupted because session is stopping."
+                )
             active_checker: CheckerT | None = None
+            backoff_sleep_seconds: float | None = None
             try:
                 active_checker = (
                     explicit_checker
@@ -1405,7 +1503,7 @@ class LeadCheckerPoolWorkflow[
                 verdict = await invoke(active_checker)
                 return active_checker, verdict
             except AgentTransientTurnError as transient_error:
-                if (is_stopping is not None and is_stopping()) or self.is_operator_host_stopping():
+                if _workflow_stopping():
                     raise asyncio.CancelledError(
                         "Checker turn interrupted because session is stopping."
                     ) from None
@@ -1420,6 +1518,8 @@ class LeadCheckerPoolWorkflow[
                         active_checker,
                         f"Closed/terminal Checker runtime on {active_checker.get_full_name()}: {transient_error}",
                     )
+                if total_attempt + 1 >= max_total_attempts or time.monotonic() >= recovery_deadline:
+                    raise
                 if transient_failures >= self.config.max_attempts:
                     verified = (
                         active_checker.ensure_model_verified_from_history()
@@ -1453,25 +1553,31 @@ class LeadCheckerPoolWorkflow[
                     lead_label,
                     transient_error,
                 )
-                await asyncio.sleep(retry_delay_seconds)
+                remaining_budget = max(0.0, recovery_deadline - time.monotonic())
+                backoff_sleep_seconds = min(retry_delay_seconds, remaining_budget)
             except AgentQuotaExhaustedError as quota_error:
-                if explicit_checker is not None or not await self.failover_exhausted_agent(
-                    quota_error,
-                    required_roles=(self.checker_role_cls,),
-                    fallback_agent=active_checker,
-                    sync_target_scheduler=sync_target_scheduler,
+                if (
+                    total_attempt + 1 >= max_total_attempts
+                    or time.monotonic() >= recovery_deadline
+                    or explicit_checker is not None
+                    or not await self.failover_exhausted_agent(
+                        quota_error,
+                        required_roles=(self.checker_role_cls,),
+                        fallback_agent=active_checker,
+                        sync_target_scheduler=sync_target_scheduler,
+                    )
                 ):
                     raise
                 if after_quota_failover is not None:
                     await after_quota_failover()
             except (AgentTurnError, RuntimeError) as turn_error:
-                if isinstance(turn_error, RuntimeError) and (
-                    (is_stopping is not None and is_stopping()) or self.is_operator_host_stopping()
-                ):
+                if isinstance(turn_error, RuntimeError) and _workflow_stopping():
                     raise asyncio.CancelledError(
                         "Checker turn interrupted because session is stopping."
                     ) from None
                 stopping = _workflow_stopping()
+                if total_attempt + 1 >= max_total_attempts or time.monotonic() >= recovery_deadline:
+                    raise
                 if (
                     isinstance(turn_error, RuntimeError)
                     and explicit_checker is None
@@ -1521,6 +1627,11 @@ class LeadCheckerPoolWorkflow[
                     and active_checker is not None
                 ):
                     await release_checker(active_checker)
+            if backoff_sleep_seconds is not None and backoff_sleep_seconds > 0.0:
+                await asyncio.sleep(backoff_sleep_seconds)
+        raise RuntimeError(
+            f"Exhausted {max_total_attempts} resilient Checker turn attempts without a verdict."
+        )
 
     async def _retire_faulted_checker_member(
         self,
@@ -1579,12 +1690,16 @@ class LeadCheckerPoolWorkflow[
     def _configured_role_quota_cap(self, role_cls: type[BaseAgent]) -> int | None:
         """Return configured concurrent seat cap (`None` for unlimited, `0` when disabled) for `role_cls`."""
         if self.task.current_task is not None:
-            raw_role = self.task.current_task.task_submission.agent_team.roles.get(
-                role_cls.role_name
-            )
-            if raw_role and not any(alloc.quota != 0 for alloc in raw_role):
+            current_rev = self.task.current_task
+            effective = self.effective_revision_team_roles(current_rev)
+            override_roles = self.active_watchdog_quota_overrides(current_rev)
+            raw_role = current_rev.task_submission.agent_team.roles.get(role_cls.role_name)
+            if (
+                role_cls.role_name not in override_roles
+                and raw_role
+                and not any(alloc.quota != 0 for alloc in raw_role)
+            ):
                 return 0
-            effective = self.effective_revision_team_roles(self.task.current_task)
             active_allocs = [
                 alloc for alloc in effective.get(role_cls.role_name, ()) if alloc.quota != 0
             ]
@@ -1731,7 +1846,8 @@ class LeadCheckerPoolWorkflow[
         states: dict[tuple[str, str], str] = {}
         if self.checkpoint.coordinator_name:
             states[self.config.GLOBAL_WORKGROUP_NAME, self.checkpoint.coordinator_name] = "ready"
-        lead_idle = self.lead_saved_idle_state()
+        worker_paused = self.workers_paused_awaiting_resume
+        lead_idle = "paused" if worker_paused else self.lead_saved_idle_state()
         for lead_name in self._effective_active_role_member_names(
             self.lead_workgroup_name,
             self.lead_role_cls,
@@ -1742,11 +1858,12 @@ class LeadCheckerPoolWorkflow[
             self.lead_workgroup_name,
             self.lead_role_cls,
         ):
+            checker_idle = "paused" if worker_paused else "sleeping"
             for checker_name in self._effective_active_role_member_names(
                 self.checker_workgroup_name,
                 self.checker_role_cls,
             ):
-                states.setdefault((self.checker_workgroup_name, checker_name), "sleeping")
+                states.setdefault((self.checker_workgroup_name, checker_name), checker_idle)
         return states
 
     def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
@@ -1990,7 +2107,6 @@ class LeadCheckerPoolWorkflow[
                 workgroup.workgroup_name,
                 successor_name,
                 default_model=cfg.model,
-                allow_idle_ignition=True,
             )
         self.save_checkpoint()
         self.publish_agent_states()
@@ -2033,6 +2149,9 @@ class LeadCheckerPoolWorkflow[
                 completed=False,
                 report_outcome=outcome_text,
             )
+            if task_stop is not None and task_stop.is_budget_limit:
+                self.mark_session_stopping_mode("pause")
+                self.publish_agent_states(paused_all=True)
             return
         outcome_text = (
             (
@@ -2098,9 +2217,15 @@ class LeadCheckerPoolWorkflow[
         urgent: bool,
         target: str | None = None,
     ) -> None:
-        """Persist `"team_message_received"` and wake the lead loop when unread mail is queued."""
-        _ = target
-        if not (direct or urgent) or self.lead_role_cls.role_name == "Checker":
+        """Wake resident `Coordinator` on global direct mail, or persist lead wakeup on unread mail."""
+        if not (direct or urgent):
+            return
+        wg_part, sep, _ = (target or "").partition("/")
+        clean_wg = wg_part.strip() if sep else ""
+        if direct and clean_wg == self.config.GLOBAL_WORKGROUP_NAME:
+            super().notify_team_message_received(direct=direct, urgent=urgent, target=target)
+            return
+        if self.lead_role_cls.role_name == "Checker":
             return
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []
@@ -2148,102 +2273,6 @@ class LeadCheckerPoolWorkflow[
             self.checkpoint.pending_wake_reasons.append(wake_reason)
         self.save_checkpoint()
         self.notify_operator_interrupt()
-
-    def persist_cycle_step(
-        self,
-        saved_cycle: Mapping[str, object],
-        *,
-        expected_steering_revision: int,
-    ) -> None:
-        """Persist `saved_cycle` into `pending_cycle_state` unless live mid-turn steering invalidated it."""
-        if self.checkpoint.steering_revision == expected_steering_revision:
-            self.checkpoint.pending_cycle_state = dict(saved_cycle)
-        self.save_checkpoint()
-
-    def start_resumable_cycle(
-        self,
-        agent: BaseAgent,
-        *,
-        revision_number: int,
-        cycle_signature: list[object],
-        next_review_number: int,
-        path_key: str = "review_path",
-    ) -> ResumableCycleSession:
-        """Hydrate or initialize `pending_cycle_state` and `WatchdogReports` draft for one lead cycle."""
-        started_steering_revision = int(self.checkpoint.steering_revision)
-        saved_cycle: dict[str, object] = dict(self.checkpoint.pending_cycle_state)
-        if saved_cycle.get("context_signature") != cycle_signature:
-            saved_cycle = {
-                "revision_number": int(revision_number),
-                "context_signature": cycle_signature,
-            }
-            self.checkpoint.pending_cycle_state = dict(saved_cycle)
-
-        saved_path = saved_cycle.get(path_key)
-        saved_number = saved_cycle.get("review_number")
-        if (
-            isinstance(saved_path, str)
-            and saved_path
-            and isinstance(saved_number, int)
-            and saved_number > 0
-        ):
-            review_number = saved_number
-            reports_store = WatchdogReports(self.session_directory)
-            rebased_candidate = Path(
-                rebase_session_internal_path(
-                    saved_path,
-                    self.session_directory,
-                    include_watchdog_reports=True,
-                )
-            )
-            try:
-                is_local_report = rebased_candidate.resolve().is_relative_to(
-                    reports_store.directory.resolve()
-                )
-            except OSError:
-                is_local_report = False
-            if is_local_report and rebased_candidate.name not in set(
-                reports_store.published_names()
-            ):
-                rebased_candidate.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                review_path = rebased_candidate
-            else:
-                review_number = reports_store.next_available_review_number(
-                    agent.agent_name,
-                    review_number,
-                )
-                saved_cycle["review_number"] = review_number
-                review_path = reports_store.start_review(agent.agent_name, review_number)
-            if str(review_path) != saved_path or saved_cycle.get("review_number") != saved_number:
-                saved_cycle[path_key] = str(review_path)
-                self.persist_cycle_step(
-                    saved_cycle,
-                    expected_steering_revision=started_steering_revision,
-                )
-        else:
-            reports_store = WatchdogReports(self.session_directory)
-            review_number = reports_store.next_available_review_number(
-                agent.agent_name,
-                next_review_number,
-            )
-            review_path = reports_store.start_review(
-                agent.agent_name,
-                review_number,
-            )
-            saved_cycle["review_number"] = review_number
-            saved_cycle[path_key] = str(review_path)
-            self.persist_cycle_step(
-                saved_cycle,
-                expected_steering_revision=started_steering_revision,
-            )
-        return ResumableCycleSession(
-            self,
-            agent,
-            saved_cycle=saved_cycle,
-            started_steering_revision=started_steering_revision,
-            review_number=review_number,
-            review_path=review_path,
-        )
 
     async def relay_operator_intent_update(
         self,
@@ -2412,11 +2441,15 @@ class LeadCheckerPoolWorkflow[
         ):
             eff_docs = shared_docs if shared_docs is not None else self.shared_docs
             eff_kb = knowledge_store if knowledge_store is not None else self.knowledge_store
+            eff_research_owner = parent if parent is not None else self
             merged: dict[str, Any] = {
                 "session_directory": self.session_directory,
                 "workspaces_directory": self.workspaces_directory,
                 "shared_docs": eff_docs,
                 "shared_cache": self.shared_cache,
+                "research_dir": eff_research_owner.research_directory,
+                "research_repos_dir": eff_research_owner.research_repos_dir,
+                "research_literature_dir": eff_research_owner.research_literature_dir,
                 "knowledge_store": eff_kb,
                 "exploration_map_path": self.exploration_map_path,
                 "reference_sessions": self.reference_sessions,
@@ -2584,9 +2617,7 @@ class LeadCheckerPoolWorkflow[
 
     async def on_standby_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` quota changes and trim unspawned seats in `standby`."""
-        prior_revision = (
-            self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
-        )
+        prior_revision = self._prior_applied_task_revision(revision)
         self.sync_knowledge_policy_on_revision(prior_revision, revision)
         await self.apply_saved_task_quotas(revision)
         for wg_name, role_cls in dict.fromkeys(
@@ -2605,13 +2636,11 @@ class LeadCheckerPoolWorkflow[
 
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
-        prior_revision = (
-            self.task.task_revisions[-2] if len(self.task.task_revisions) >= 2 else None
-        )
+        prior_revision = self._prior_applied_task_revision(revision)
         await self.notify_task_revision_updated(revision, previous=prior_revision)
         self.request_report_refresh()
 
-    def retire_active_candidates(self, reason: str) -> None:
+    async def retire_active_candidates(self, reason: str) -> None:
         """Archive, retire, and reclaim unfinished candidate checkouts when the session concludes."""
         worker_reason = redact_worker_budget_figures(reason)
         if not self.exploration_pool.read_only:
@@ -2624,7 +2653,8 @@ class LeadCheckerPoolWorkflow[
                     )
         self.extra_retire_cleanup()
         if not self.exploration_pool.read_only:
-            reclaim_retired_workspaces(
+            await asyncio.to_thread(
+                reclaim_retired_workspaces,
                 self.exploration_pool,
                 self.workspaces_directory,
                 shared_cache=self.shared_cache,
@@ -2750,6 +2780,7 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint = cast(
             "CheckpointT", load_pool_checkpoint(self.session_directory, self.checkpoint_cls)
         )
+        self._ensure_watchdog_quota_overrides_loaded()
         if not self.exploration_pool.read_only:
             for item in self.exploration_pool.list():
                 if item.exploration_id and item.status == "pending_confirmation":
@@ -2822,13 +2853,17 @@ class LeadCheckerPoolWorkflow[
                 self.checkpoint.coordinator_name,
             ),
             self.lead_checkpoint_field: next_lead_name,
-            "checker_name": next_checker_name,
             "workgroup_members": workgroup_members,
             "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
             "retired_records": retired_records,
+            "coordinator_settled_event_ids": list(self.coordinator_settled_event_ids),
             "coordinator_decision_log": list(self.coordinator_decision_log),
             "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
         }
+        if self.has_distinct_checker_role:
+            checkpoint_updates["checker_name"] = next_checker_name
+        elif self.lead_checkpoint_field != "checker_name":
+            checkpoint_updates["checker_name"] = None
         self.checkpoint = self.checkpoint.model_copy(update=checkpoint_updates)
         return self.checkpoint
 
@@ -2850,108 +2885,6 @@ class LeadCheckerPoolWorkflow[
         snapshot = self.snapshot_checkpoint_for_save()
         if snapshot is not None:
             self.flush_checkpoint_snapshot(snapshot)
-
-
-class ResumableCycleSession:
-    """Crash-safe, steering-invalidated multi-step prompt runner for `LeadCheckerPoolWorkflow` roles.
-
-    Flow:
-        `workflow.start_resumable_cycle(...)`
-          --> match or reset `checkpoint.pending_cycle_state` against `cycle_signature`
-          --> restore or allocate `WatchdogReports.start_review(agent_name, review_number)`
-          --> `run_step(...)`:
-                +-- cached dict in `saved_cycle` --> `model_cls.model_validate` (zero LLM spend)
-                +-- otherwise --> prepend `common/user.j2` once -> `agent.ask(...)` -> `persist_cycle_step`
-    """
-
-    def __init__(
-        self,
-        workflow: LeadCheckerPoolWorkflow[Any],
-        agent: BaseAgent,
-        *,
-        saved_cycle: dict[str, object],
-        started_steering_revision: int,
-        review_number: int,
-        review_path: Path,
-    ) -> None:
-        """Bind active `workflow`, lead `agent`, hydrated `saved_cycle`, and `review_path`."""
-        self.workflow = workflow
-        self.agent = agent
-        self.saved_cycle = saved_cycle
-        self.started_steering_revision = started_steering_revision
-        self.review_number = review_number
-        self.review_path = review_path
-        self.header_emitted = False
-
-    async def run_step[ModelT: BaseModel](
-        self,
-        cache_key: str | None,
-        model_cls: type[ModelT],
-        *,
-        template: str,
-        context: Mapping[str, object],
-        step: str,
-        retry_prompt: str,
-        validate: StepModelValidator[ModelT] | None = None,
-        on_restored: Callable[[ModelT], ModelT | None] | None = None,
-        prompt_tail_builder: Callable[[str], str | Awaitable[str]] | None = None,
-    ) -> ModelT:
-        """Restore `cache_key` from `saved_cycle` if valid, or execute `agent.ask` and checkpoint it."""
-        if cache_key is not None:
-            raw_cached = self.saved_cycle.get(cache_key)
-            if isinstance(raw_cached, dict):
-                try:
-                    restored = model_cls.model_validate(raw_cached)
-                    if on_restored is not None:
-                        replaced = on_restored(restored)
-                        if replaced is not None:
-                            restored = replaced
-                    return restored
-                except (ValidationError, ToolError) as error:
-                    logger.warning(
-                        "Evicting stale cached cycle step {} on {}: {}",
-                        cache_key,
-                        self.agent.get_full_name(),
-                        error,
-                    )
-                    self.saved_cycle.pop(cache_key, None)
-                    self.workflow.persist_cycle_step(
-                        self.saved_cycle,
-                        expected_steering_revision=self.started_steering_revision,
-                    )
-        rendered_step = self.workflow.render_role_prompt(template, dict(context))
-        prompt = self.prefix_user_header_once(rendered_step)
-        if prompt_tail_builder is not None:
-            tail_result = prompt_tail_builder(prompt)
-            prompt = await tail_result if inspect.isawaitable(tail_result) else tail_result
-        result = await self.agent.ask(
-            prompt,
-            model_cls,
-            step=step,
-            validate=validate,
-            retry_prompt=retry_prompt,
-        )
-        if cache_key is not None:
-            self.saved_cycle[cache_key] = result.model_dump(mode="json")
-            self.workflow.persist_cycle_step(
-                self.saved_cycle,
-                expected_steering_revision=self.started_steering_revision,
-            )
-        return result
-
-    def prefix_user_header_once(self, rendered_step: str) -> str:
-        """Prepend `common/user.j2` to the first uncached LLM step executed during this wakeup."""
-        if self.header_emitted:
-            return rendered_step
-        self.header_emitted = True
-        user_header = self.workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": self.agent.workgroup.workgroup_name,
-                "viewer_member": self.agent.get_full_name(),
-            },
-        )
-        return merge_prompts([user_header, rendered_step])
 
 
 def pool_checkpoint_path(session_directory: Path) -> Path:
@@ -2999,7 +2932,7 @@ async def submit_lead_checker_task(
         submission_file,
         session_directory=workflow.session_directory,
     )
-    roles = resolved_submission.agent_team.roles
+    roles = dict(resolved_submission.agent_team.roles)
     coordinator_role = workflow.coordinator_role_cls.role_name
     lead_role = workflow.lead_role_cls.role_name
     checker_role = workflow.checker_role_cls.role_name
@@ -3019,6 +2952,46 @@ async def submit_lead_checker_task(
                 f"Task declaration was not accepted: Unknown agent role {role_name!r}. "
                 f"Available roles in `{workflow.workflow_name}`: {available} {role_guidance}"
             )
+
+    prior_task = workflow.task.current_task
+    prior_roles = prior_task.task_submission.agent_team.roles if prior_task is not None else {}
+    if not roles or (
+        set(roles) <= workflow.companion_role_names
+        and lead_role not in roles
+        and checker_role not in roles
+    ):
+        if prior_roles:
+            inherited_roles = {
+                role_name: [alloc.model_copy() for alloc in role_allocs]
+                for role_name, role_allocs in prior_roles.items()
+            }
+        else:
+            default_quotas: list[tuple[str, int]] = [(lead_role, 1)]
+            if checker_role != lead_role:
+                default_quotas.append((checker_role, 1))
+            if "Watchdog" in workflow.companion_role_names:
+                default_quotas.append(("Watchdog", 1))
+            inherited_roles = build_default_healthy_role_skeleton(
+                workflow,
+                role_quotas=default_quotas,
+            )
+        roles = {**inherited_roles, **roles}
+        resolved_submission = resolved_submission.model_copy(
+            update={
+                "agent_team": resolved_submission.agent_team.model_copy(update={"roles": roles})
+            }
+        )
+    elif (
+        checker_role != lead_role
+        and checker_role not in roles
+        and (prior_checker := prior_roles.get(checker_role))
+    ):
+        roles[checker_role] = [alloc.model_copy() for alloc in prior_checker]
+        resolved_submission = resolved_submission.model_copy(
+            update={
+                "agent_team": resolved_submission.agent_team.model_copy(update={"roles": roles})
+            }
+        )
 
     has_any_lead = any(
         any(item.quota != 0 for item in roles.get(role_name, ()))

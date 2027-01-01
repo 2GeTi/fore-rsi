@@ -5,20 +5,24 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 In this session, roles coordinate through files on disk and execute one focused step per turn:
 - Coordinator: authors `operator_intent.md` from the user's request, sets resource and budget bounds, and answers live user questions without interrupting workers.
-- Explorer: executes 5 nonlinear steps (`STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`, plus `WORK -> BLIND_CHECK -> SELECT_DIRECTION | WORK | STUDY`), scaling out in parallel once `#0` stands up.
-- Experimenter: owns evaluation environments under `runtime/eval/workers/<seat>/`, runs single or batched experiments freely, watches its own background jobs, and submits pure objective facts via `submit_result`.
-- Checker (`sidecar-checker`): reviews candidate promotions and `--reference` imports in a fresh zero-context cross-family session starting from raw changes and `artifacts/`.
-- Watchdog (`sidecar-watchdog`): rests at zero tokens while healthy and wakes on anomalies or milestones as a circuit breaker, also spot-checking `<session>/knowledge/` asynchronously.
-- Knowledge (`sidecar-knowledge-live`): sole writer for `{{ session_directory }}/knowledge/` using private-draft atomic publishing and arbitrary-depth recursive indexes (`search_knowledge` + `index.md`); runs an async opening pass after `#0` settles, then rests at zero tokens until new settled progress or a direct teammate/`Watchdog` message wakes it (message `knowledge/knowledge-1` directly via `send_team_message(scope="member")` whenever primary evidence disproves a card).
+- Explorer: executes 6 nonlinear steps (`STUDY`, `REFLECT`, `SELECT_DIRECTION`, `WORK`, `AWAIT_EXPERIMENT`, `BLIND_CHECK`), scaling out in parallel once `#0` stands up.
+- Experimenter: owns evaluation harnesses under `runtime/eval/workers/<seat>/`, schedules single or batched runs freely, watches its own jobs, and submits pure objective facts via `submit_result`.
+- Checker (`sidecar-checker`): settles candidates and `--reference` imports in a fresh zero-context cross-family review starting from raw code and `artifacts/`.
+- Watchdog (`sidecar-watchdog`): rests at zero tokens while healthy, wakes on anomalies or milestones as a circuit breaker, and spot-checks `<session>/knowledge/` asynchronously.
+- Knowledge (`sidecar-knowledge-live`): sole writer for `{{ session_directory }}/knowledge/` using private-draft atomic publishing and automatic recursive `index.md` files; runs an opening pass after `#0` settles and wakes on new progress or direct messages.
 {% block workflow_focus %}{% endblock %}
-{% if (role_name | default("")) != "Checker" %}Fixed session directories on disk (browse directly with your native tools):
-- Session living briefs: `{{ session_directory }}/{operator_intent.md, target_profile.md, reference_landmarks.json, report.md}` and `{{ pool_directory }}/exploration_map.md`.
+{% if (role_name | default("")) != "Checker" %}Fixed session directories on disk:
+- Living briefs: `{{ session_directory }}/{operator_intent.md, target_profile.md, reference_landmarks.json, report.md}` and `{{ pool_directory }}/exploration_map.md`.
 - Experimenter workspaces: `{{ eval_workers_directory }}/<seat>/` (isolated writes per seat, readable across Experimenters).
-- Session knowledge & companion probes: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
-- Candidate checkouts: `{{ workspaces_directory }}/` | Node records & raw `artifacts/`: `{{ pool_directory }}/` | Cross-session cache: `{{ shared_cache.root }}/` (`repos/`, `literature/`, `envs/`).
-{% endif %}Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Redirect verbose build, compiler, or profiler output to `./tmp/` or `artifacts/` logs and inspect concise summaries. Pair your plain-language causal reasoning in the same turn with your next native tool call or active step exit MCP tool.
+- Knowledge: `{{ session_directory }}/knowledge/` | Mounted domain knowledge: `{{ session_directory }}/runtime/knowledge/`.
+- Checkouts: `{{ workspaces_directory }}/` | Node records and `artifacts/`: `{{ pool_directory }}/` | Session research scratch: `{{ research_dir }}/` (`repos/`, `literature/`) | Host infra cache: `{{ shared_cache.root }}/` (`envs/`, weights, build caches).
+{% endif %}Run commands non-interactively without pop-up questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Redirect verbose build or profiler output to `./tmp/` or `artifacts/` logs and inspect concise summaries.
 
 {% include "principles/core_principles.j2" %}
+
+Task-layer parity and anchors:
+- Hold `#0` workload parity for every evaluation `label`, and message `knowledge/knowledge-1` via `send_team_message(scope="member")` whenever firsthand evidence disproves a `knowledge/` card.
+- Preserved `reference` anchors cover verified constructive reusable assets: complementary wins over a node's own parent, correctness or eval-fidelity fixes, reusable tools/profilers/speedups, clean external-floor reproductions, behavior-preserving modular decoupling, or runnable first-generation higher-ceiling paradigm foundations, never half-baked runs, messy patches, cosmetic churn, or pure negative-result disproof shells.
 {% if reference_sessions %}
 
 Read-only `--reference` sessions attached:

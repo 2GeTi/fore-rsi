@@ -36,10 +36,12 @@ __all__ = [
 GIT_READ_CMD = ("git", "--no-optional-locks", "-c", "core.quotepath=false")
 FLOW_AST_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try)
 AST_BRANCH_TYPES = (*FLOW_AST_NODES, ast.TryStar, ast.Match, ast.IfExp)
-JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
+JINJA_COMMENT_RE = re.compile(r"\{#(?:[^#{]++|\{(?!#)|#(?!\}))*+#\}")
 JINJA_EXTENDS_RE = re.compile(r"\{%-?\s*extends\s+[\"']([^\"']+)[\"']\s*-?%\}")
 JINJA_NAMED_BLOCK_RE = re.compile(
-    r"(\{%-?\s*block\s+(\w+)(?:\s+scoped)?\s*-?%\})(.*?)(\{%-?\s*endblock(?:\s+\2)?\s*-?%\})",
+    r"(\{%-?\s*+block\s++(\w++)(?:\s++scoped)?\s*+-?%\})"
+    r"((?:[^{]++|\{(?!%-?\s*+(?:block\b|endblock\b)))*+)"
+    r"(\{%-?\s*+endblock(?:\s++\2)?\s*+-?%\})",
     re.DOTALL,
 )
 JINJA_SUPER_CALL_RE = re.compile(r"\{\{-?\s*super\(\)\s*-?\}\}")
@@ -187,6 +189,10 @@ def collect_inherited_overlay_entries(
         if ("prompts/", resolved_prompt_dir) not in scanned_dirs:
             scanned_dirs.add(("prompts/", resolved_prompt_dir))
             scan_tree(resolved_prompt_dir, "prompts/")
+    shared_runtime_prompts = (Path(__file__).resolve().parent.parent / "prompts").resolve()
+    if ("prompts/", shared_runtime_prompts) not in scanned_dirs:
+        scanned_dirs.add(("prompts/", shared_runtime_prompts))
+        scan_tree(shared_runtime_prompts, "prompts/")
     inherited_kb_dirs: list[Path] = [
         Path(raw_dir).resolve() for raw_dir in getattr(loaded_class, "knowledge_dirs", ())
     ]
@@ -284,7 +290,9 @@ def collect_changed_git_snapshots(
 
 
 def compute_directory_overlay_ledger(
-    candidate_directory: Path, base_directory: Path | None, effective_j2_delta_bytes: int | None
+    candidate_directory: Path,
+    base_directory: Path | None,
+    effective_j2_delta_bytes: int | None = None,
 ) -> WorkspaceChangeLedger:
     """Compute symmetric `WorkspaceChangeLedger` between delta-only workflow overlays and inherited bases."""
     candidate_files = collect_workflow_files(candidate_directory)

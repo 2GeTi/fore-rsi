@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -27,7 +29,7 @@ from jinja2.loaders import split_template_path
 from loguru import logger
 from pydantic import BaseModel
 
-from forersi.utils.paths import expand_user_path
+from forersi.utils.paths import safe_expanduser
 from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     scan_workflow_file_name,
@@ -54,6 +56,8 @@ __all__ = [
 ]
 
 _MAX_SNAPSHOT_TEMPLATE_BYTES = 2 * 1024 * 1024
+_MAX_SNAPSHOT_STORE_ENTRIES = 128
+_FORERSI_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 _SNAPSHOT_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
     {"__pycache__", ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 )
@@ -75,47 +79,63 @@ class _TemplateSnapshotStore:
     First-access snapshotting captures the entire template tree under each mounted directory root
     so late-rendered templates (including transitive `{% include %}` and `{% extends %}` targets)
     stay consistent with the in-memory Python classes even if `git pull` or branch switches mutate
-    the source checkout mid-run. Only explicit `.workflow-switch` or dynamic reload calls invoke
+    the source checkout mid-run. Only explicit `runtime/active_workflow.json` switch or dynamic reload calls invoke
     `invalidate(...)` for the reloaded package paths.
     """
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._generation = 0
-        self._snapshots: dict[Path, _DirectoryTemplateSnapshot] = {}
+        self._snapshots: OrderedDict[Path, _DirectoryTemplateSnapshot] = OrderedDict()
 
     def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
         """Return the cached snapshot for `directory`, capturing it from disk on first access."""
-        resolved = expand_user_path(directory).resolve()
+        resolved = safe_expanduser(directory).resolve()
         with self._lock:
             cached = self._snapshots.get(resolved)
             if cached is not None:
+                self._snapshots.move_to_end(resolved)
                 return cached
 
         templates: dict[str, str] = {}
         if resolved.is_dir():
-            for file_path in sorted(resolved.rglob("*")):
-                if file_path.is_symlink() or not file_path.is_file():
-                    continue
-                rel_parts = file_path.relative_to(resolved).parts
-                if any(
-                    part.startswith(".") or part in _SNAPSHOT_SKIPPED_DIR_NAMES
-                    for part in rel_parts
-                ):
-                    continue
-                try:
-                    if file_path.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES:
+            for walk_root, dirnames, filenames in os.walk(resolved, followlinks=False):
+                root_path = Path(walk_root)
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if not d.startswith(".")
+                    and d not in _SNAPSHOT_SKIPPED_DIR_NAMES
+                    and not (root_path / d).is_symlink()
+                )
+                for filename in sorted(filenames):
+                    if filename.startswith("."):
                         continue
-                    source = file_path.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError) as error:
-                    logger.debug("Skipping unreadable prompt asset {}: {}", file_path, error)
-                    continue
-                templates["/".join(rel_parts)] = source
+                    file_path = root_path / filename
+                    try:
+                        if file_path.is_symlink():
+                            target = file_path.resolve(strict=True)
+                            if not target.is_relative_to(resolved) or not target.is_file():
+                                continue
+                            read_target = target
+                        else:
+                            if not file_path.is_file():
+                                continue
+                            read_target = file_path
+                        if read_target.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES:
+                            continue
+                        source = read_target.read_text(encoding="utf-8-sig")
+                    except (OSError, RuntimeError, UnicodeDecodeError) as error:
+                        logger.debug("Skipping unreadable prompt asset {}: {}", file_path, error)
+                        continue
+                    rel_parts = file_path.relative_to(resolved).parts
+                    templates["/".join(rel_parts)] = source
         declared_name = scan_workflow_file_name(resolved.parent / "workflow.py")
 
         with self._lock:
             existing = self._snapshots.get(resolved)
             if existing is not None:
+                self._snapshots.move_to_end(resolved)
                 return existing
             self._generation += 1
             snapshot = _DirectoryTemplateSnapshot(
@@ -125,11 +145,14 @@ class _TemplateSnapshotStore:
                 declared_workflow_name=declared_name,
             )
             self._snapshots[resolved] = snapshot
+            self._snapshots.move_to_end(resolved)
+            while len(self._snapshots) > _MAX_SNAPSHOT_STORE_ENTRIES:
+                self._snapshots.popitem(last=False)
             return snapshot
 
     def has_snapshot(self, directory: Path) -> bool:
         """Return `True` when `directory` already has an active in-memory template snapshot."""
-        resolved = expand_user_path(directory).resolve()
+        resolved = safe_expanduser(directory).resolve()
         with self._lock:
             return resolved in self._snapshots
 
@@ -148,7 +171,7 @@ class _TemplateSnapshotStore:
                 if evicted > 0:
                     self._generation += 1
                 return evicted
-            targets = [expand_user_path(p).resolve() for p in paths]
+            targets = [safe_expanduser(p).resolve() for p in paths]
             if not targets:
                 return 0
             to_drop = [
@@ -188,6 +211,18 @@ WAKE_REASON_LABELS: Mapping[str, str] = {
 PARENTHETICAL_WAKE_RE = re.compile(r"^([a-z0-9_]+)\((.*)\)$", re.IGNORECASE)
 
 
+def _is_snapshotted_template_dir(directory: Path) -> bool:
+    """Return `True` when `directory` belongs to a workflow/package template tree worth snapshotting."""
+    resolved = safe_expanduser(directory).resolve()
+    if _TEMPLATE_SNAPSHOT_STORE.has_snapshot(resolved):
+        return True
+    if resolved.is_relative_to(_FORERSI_PACKAGE_ROOT):
+        return True
+    return (resolved.parent / "workflow.py").is_file() or (
+        resolved.parent.parent / "workflow.py"
+    ).is_file()
+
+
 def render_prompt(
     template_path: str | Path,
     context: Mapping[str, object] | None = None,
@@ -199,8 +234,36 @@ def render_prompt(
     HTML autoescaping for Markdown/code prompts, and raises `jinja2.UndefinedError` immediately if
     any template variable is missing.
     """
-    path = Path(template_path)
-    return render_prompt_from_dirs(path.name, (path.parent,), context)
+    raw_path = safe_expanduser(template_path)
+    if not raw_path.is_symlink() and _is_snapshotted_template_dir(raw_path.parent):
+        return render_prompt_from_dirs(raw_path.name, (raw_path.parent,), context)
+    try:
+        resolved_file = raw_path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise TemplateNotFound(raw_path.name) from error
+    if not resolved_file.is_file():
+        raise TemplateNotFound(raw_path.name)
+    try:
+        entry_source = resolved_file.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as error:
+        raise TemplateNotFound(raw_path.name) from error
+    search_roots = [resolved_file.parent]
+    raw_parent = raw_path.parent.resolve()
+    if raw_parent != resolved_file.parent and raw_parent.is_dir():
+        search_roots.append(raw_parent)
+    environment = _build_environment_with_loaders(
+        primary_loaders=(
+            _SingleTemplateLoader(
+                raw_path.name,
+                entry_source,
+                str(resolved_file),
+                tuple(search_roots),
+            ),
+        ),
+        prefixed={},
+        fallback_paths=[],
+    )
+    return environment.get_template(raw_path.name).render(context or {})
 
 
 def render_prompt_from_dirs(
@@ -220,11 +283,49 @@ def render_prompt_from_dirs(
     return environment.get_template(template_name).render(context or {})
 
 
+class _SingleTemplateLoader(BaseLoader):
+    """On-demand loader for standalone `render_prompt(path)` without snapshotting unbounded parent dirs."""
+
+    def __init__(
+        self,
+        entry_name: str,
+        entry_source: str,
+        entry_filename: str,
+        search_roots: tuple[Path, ...],
+    ) -> None:
+        self._entry_name = entry_name
+        self._entry_source = entry_source
+        self._entry_filename = entry_filename
+        self._search_roots = search_roots
+
+    def get_source(self, environment: Environment, template: str):
+        _ = environment
+        pieces = split_template_path(template)
+        rel_posix = "/".join(pieces)
+        if rel_posix == self._entry_name:
+            return (self._entry_source, self._entry_filename, lambda: True)
+        for root in self._search_roots:
+            candidate = root.joinpath(*pieces)
+            try:
+                target = candidate.resolve(strict=True)
+                if (
+                    not target.is_relative_to(root)
+                    or not target.is_file()
+                    or target.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES
+                ):
+                    continue
+                source = target.read_text(encoding="utf-8-sig")
+            except (OSError, RuntimeError, UnicodeDecodeError):
+                continue
+            return (source, str(target), lambda: True)
+        raise TemplateNotFound(template)
+
+
 class _SnapshotFileSystemLoader(BaseLoader):
     """Jinja2 loader serving all templates exclusively from `_TEMPLATE_SNAPSHOT_STORE`."""
 
     def __init__(self, search_paths: Sequence[Path]) -> None:
-        self.searchpath = tuple(expand_user_path(path).resolve() for path in search_paths)
+        self.searchpath = tuple(safe_expanduser(path).resolve() for path in search_paths)
 
     def get_source(self, environment: Environment, template: str):
         _ = environment
@@ -250,13 +351,54 @@ class _SnapshotFileSystemLoader(BaseLoader):
         return sorted(found)
 
 
+def _build_environment_with_loaders(
+    *,
+    primary_loaders: Sequence[BaseLoader],
+    prefixed: dict[str, BaseLoader],
+    fallback_paths: list[Path],
+) -> Environment:
+    """Attach built-in workflow prefixes, principles, shared prompts, and human filters."""
+    for declaration in discover_builtin_workflows().values():
+        builtin_prompts = declaration.package_dir / "prompts"
+        if builtin_prompts.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(builtin_prompts):
+            _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(builtin_prompts)
+            prefixed[declaration.workflow_name] = _SnapshotFileSystemLoader((builtin_prompts,))
+    runtimes_dir = _FORERSI_PACKAGE_ROOT / "workflow_runtimes"
+    principles_dir = runtimes_dir / "standards"
+    if principles_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(principles_dir):
+        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(principles_dir)
+        prefixed["principles"] = _SnapshotFileSystemLoader((principles_dir,))
+    shared_prompts_dir = (runtimes_dir / "prompts").resolve()
+    if (
+        shared_prompts_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(shared_prompts_dir)
+    ) and shared_prompts_dir not in fallback_paths:
+        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(shared_prompts_dir)
+        fallback_paths.append(shared_prompts_dir)
+    loaders: list[BaseLoader] = [*primary_loaders]
+    if fallback_paths:
+        loaders.append(_SnapshotFileSystemLoader(fallback_paths))
+    loaders.append(PrefixLoader(prefixed))
+    environment = Environment(
+        loader=ChoiceLoader(loaders),
+        undefined=StrictUndefined,
+        autoescape=False,
+        keep_trailing_newline=True,
+    )
+    environment.policies["json.dumps_kwargs"] = {
+        "default": prompt_json_default,
+        "ensure_ascii": False,
+    }
+    register_human_prompt_filters(environment)
+    return environment
+
+
 def build_prompt_environment(search_dirs: Sequence[str | Path]) -> Environment:
     """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
     paths = [
-        expand_user_path(directory).resolve()
+        safe_expanduser(directory).resolve()
         for directory in search_dirs
-        if expand_user_path(directory).is_dir()
-        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(expand_user_path(directory))
+        if safe_expanduser(directory).is_dir()
+        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(safe_expanduser(directory))
     ]
     prefixed: dict[str, BaseLoader] = {}
     for path in paths:
@@ -268,35 +410,11 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]) -> Environment:
         if snapshot.declared_workflow_name:
             prefixed[snapshot.declared_workflow_name] = loader
 
-    for declaration in discover_builtin_workflows().values():
-        builtin_prompts = declaration.package_dir / "prompts"
-        if builtin_prompts.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(builtin_prompts):
-            _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(builtin_prompts)
-            prefixed[declaration.workflow_name] = _SnapshotFileSystemLoader((builtin_prompts,))
-    runtimes_dir = Path(__file__).resolve().parent.parent / "workflow_runtimes"
-    principles_dir = runtimes_dir / "standards"
-    fallback_paths = list(paths)
-    if principles_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(principles_dir):
-        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(principles_dir)
-        prefixed["principles"] = _SnapshotFileSystemLoader((principles_dir,))
-    shared_prompts_dir = (runtimes_dir / "prompts").resolve()
-    if (
-        shared_prompts_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(shared_prompts_dir)
-    ) and shared_prompts_dir not in fallback_paths:
-        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(shared_prompts_dir)
-        fallback_paths.append(shared_prompts_dir)
-    environment = Environment(
-        loader=ChoiceLoader([_SnapshotFileSystemLoader(fallback_paths), PrefixLoader(prefixed)]),
-        undefined=StrictUndefined,
-        autoescape=False,
-        keep_trailing_newline=True,
+    return _build_environment_with_loaders(
+        primary_loaders=(),
+        prefixed=prefixed,
+        fallback_paths=list(paths),
     )
-    environment.policies["json.dumps_kwargs"] = {
-        "default": prompt_json_default,
-        "ensure_ascii": False,
-    }
-    register_human_prompt_filters(environment)
-    return environment
 
 
 def register_human_prompt_filters(environment: Any) -> None:
@@ -669,6 +787,29 @@ def format_human_catalog_summary(value: object) -> str:
             ).strip()
             summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
             continue
+        if isinstance(
+            raw_unmatched := entry.get("unmatched_external_landmarks"), Sequence
+        ) and not isinstance(raw_unmatched, str | bytes):
+            lm_parts: list[str] = []
+            for lm in raw_unmatched:
+                if not isinstance(lm, Mapping):
+                    continue
+                lbl = str(lm.get("label") or "external").strip()
+                cond = str(lm.get("condition") or "default").strip() or "default"
+                met = str(lm.get("metric") or "metric").strip() or "metric"
+                val_v = lm.get("value")
+                u = str(lm.get("unit") or "").strip()
+                u_s = f" {u}" if u else ""
+                direction = str(lm.get("direction") or "").strip()
+                dir_s = f", {direction} is better" if direction else ""
+                kind = str(lm.get("kind") or "").strip()
+                kind_s = f", {kind}" if kind else ""
+                lm_parts.append(f"{lbl} (`{cond} / {met}`={val_v}{u_s}{dir_s}{kind_s})")
+            if lm_parts:
+                summaries.append(
+                    f"External landmarks (unmatched condition/metric): {'; '.join(lm_parts)}"
+                )
+            continue
         cond = entry.get("condition", "default")
         metric = entry.get("metric", "metric")
         unit = str(entry.get("unit") or "").strip()
@@ -676,27 +817,42 @@ def format_human_catalog_summary(value: object) -> str:
         direction = entry.get("direction", "higher")
         base_v = entry.get("baseline_value")
         best_v = entry.get("best_value")
-        best_id = entry.get("best_item_id", "?")
+        raw_best_source = entry.get("best_source") or entry.get("best_item_id")
+        if raw_best_source:
+            src_s = str(raw_best_source).strip()
+            best_source_label = src_s if src_s.startswith("#") else f"#{src_s}"
+        else:
+            best_source_label = "#?"
         if base_v is not None:
             base_clause = f"#0 baseline {base_v}{unit_s}"
         elif entry.get("baseline_settled"):
             base_clause = "not measured on #0"
         else:
             base_clause = "pending #0"
-        best_clause = f"current best {best_v}{unit_s} on #{best_id}"
+        best_clause = f"current best {best_v}{unit_s} on {best_source_label}"
         extras: list[str] = []
         floor = entry.get("strongest_floor")
         if isinstance(floor, Mapping):
             fl_label = floor.get("label", "external floor")
             fl_val = floor.get("value")
-            fl_gap = entry.get("best_vs_floor_pct")
+            fl_cmp = entry.get("best_vs_floor")
+            fl_gap = (
+                fl_cmp.get("relative_vs_anchor_pct")
+                if isinstance(fl_cmp, Mapping)
+                else entry.get("best_vs_floor_pct")
+            )
             gap_s = f" ({fl_gap:+.1f}% vs floor)" if isinstance(fl_gap, (int, float)) else ""
             extras.append(f"external floor {fl_label}={fl_val}{unit_s}{gap_s}")
         target = entry.get("strongest_target")
         if isinstance(target, Mapping):
             tg_label = target.get("label", "target")
             tg_val = target.get("value")
-            tg_gap = entry.get("best_vs_target_pct")
+            tg_cmp = entry.get("best_vs_target")
+            tg_gap = (
+                tg_cmp.get("relative_vs_anchor_pct")
+                if isinstance(tg_cmp, Mapping)
+                else entry.get("best_vs_target_pct")
+            )
             gap_s = f" ({tg_gap:+.1f}% vs target)" if isinstance(tg_gap, (int, float)) else ""
             extras.append(f"target {tg_label}={tg_val}{unit_s}{gap_s}")
         tail = f"; {', '.join(extras)}" if extras else ""

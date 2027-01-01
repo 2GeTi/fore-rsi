@@ -6,7 +6,7 @@
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
@@ -20,6 +20,53 @@ __all__ = [
 
 SessionActionLiteral = Literal["run", "resume", "check", "list", "stop", "delete"]
 SESSION_ACTIONS: frozenset[str] = frozenset({"run", "resume", "check", "list", "stop", "delete"})
+_NO_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--version",
+        "--detach",
+        "--static-only",
+        "--allow-risk",
+        "--elastic-slots",
+        "--no-elastic-slots",
+        "--auto-resume-on-quota-reset",
+        "--no-auto-resume-on-quota-reset",
+    }
+)
+
+
+def _forersi_version() -> str:
+    """Return the installed `forersi` package version, or `'unknown'` when metadata is absent."""
+    try:
+        return version("forersi")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def _prepare_tyro_arguments(arguments: list[str]) -> list[str]:
+    """Hoist a trailing session subcommand ahead of option flags so Tyro binds `Positional`."""
+    passthrough_cutoff = arguments.index("--") if "--" in arguments else len(arguments)
+    if any(token in ("-h", "--help") for token in arguments[:passthrough_cutoff]):
+        return arguments
+    filtered: list[str] = []
+    hoisted_action: str | None = None
+    for idx, token in enumerate(arguments):
+        if idx >= passthrough_cutoff:
+            filtered.append(token)
+            continue
+        if hoisted_action is None and not token.startswith("-") and token in SESSION_ACTIONS:
+            prev = arguments[idx - 1] if idx > 0 else ""
+            if (
+                idx == 0
+                or not prev.startswith("-")
+                or "=" in prev
+                or prev.replace("_", "-") in _NO_VALUE_FLAGS
+            ):
+                hoisted_action = token
+                continue
+        filtered.append(token)
+    if hoisted_action is not None:
+        filtered.insert(0, hoisted_action)
+    return filtered
 
 
 def parse_args(args: Sequence[str] | None = None) -> Config:
@@ -36,16 +83,19 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     arguments = coalesce_repeated_option(arguments, "--knowledge")
     arguments = coalesce_repeated_option(arguments, "--account-profile", join_separator=";")
     if arguments == ["--version"]:
-        print(f"forersi {version('forersi')}")
+        print(f"forersi {_forersi_version()}")
         raise SystemExit(0)
     if (fast_options := try_fast_parse_args(arguments)) is not None:
         validate_config(fast_options, arguments)
         return fast_options
 
+    tyro_arguments = _prepare_tyro_arguments(arguments)
+
     import tyro
 
     import forersi.config as config_module
 
+    config_module.FlagCreatePairsOff = tyro.conf.FlagCreatePairsOff  # type: ignore[attr-defined]
     config_module.Positional = tyro.conf.Positional  # type: ignore[attr-defined]
     config_module.arg = tyro.conf.arg  # type: ignore[attr-defined]
 
@@ -54,18 +104,20 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
         """Top-level Tyro CLI schema wrapping `--version` alongside `Config`."""
 
         # Show the installed ForeRSI version and exit.
-        version: Annotated[bool, tyro.conf.arg(help_behavior_hint="")] = False
+        version: Annotated[
+            bool, tyro.conf.FlagCreatePairsOff, tyro.conf.arg(help_behavior_hint="")
+        ] = False
         options: Annotated[Config, tyro.conf.arg(name="")] = field(default_factory=Config)
 
     command_line = tyro.cli(
         CommandLineOptions,
         prog="forersi",
         description="Run agent teams with feedback-driven workflows.",
-        args=arguments,
-        config=(tyro.conf.DisallowNone, tyro.conf.FlagCreatePairsOff),
+        args=tyro_arguments,
+        config=(tyro.conf.DisallowNone,),
     )
     if command_line.version:
-        print(f"forersi {version('forersi')}")
+        print(f"forersi {_forersi_version()}")
         raise SystemExit(0)
 
     validate_config(command_line.options, arguments)
@@ -171,6 +223,8 @@ def coalesce_repeated_option(
         return arguments
     normalized_target = option_name.replace("_", "-")
     groups: list[tuple[int, int, list[str]]] = []
+    needs_rewrite = False
+    action_seen = False
     index = 0
     limit = len(arguments)
     while index < limit:
@@ -181,11 +235,23 @@ def coalesce_repeated_option(
         start = index
         index += 1
         if option.replace("_", "-") != normalized_target:
+            if not token.startswith("-") and token in SESSION_ACTIONS:
+                prev = arguments[start - 1] if start > 0 else ""
+                if (
+                    start == 0
+                    or not prev.startswith("-")
+                    or "=" in prev
+                    or prev.replace("_", "-") in _NO_VALUE_FLAGS
+                ):
+                    action_seen = True
             continue
         if separator:
             values = [inline_value]
         else:
             while index < limit and not arguments[index].startswith("-"):
+                if index > start + 1 and not action_seen and arguments[index] in SESSION_ACTIONS:
+                    needs_rewrite = True
+                    break
                 index += 1
             values = arguments[start + 1 : index]
         if not any(part.strip() for value in values for part in value.split(",")):
@@ -194,7 +260,7 @@ def coalesce_repeated_option(
             raise SystemExit(2)
         groups.append((start, index, values))
 
-    if len(groups) <= 1:
+    if len(groups) <= 1 and not needs_rewrite:
         return arguments
 
     merged_values = [value for _, _, values in groups for value in values]

@@ -227,7 +227,9 @@ impl TileLayout {
         }
         let target = self.focus;
         let ids = self.pane_ids();
-        let pos = ids.iter().position(|id| *id == target).unwrap();
+        let Some(pos) = ids.iter().position(|id| *id == target) else {
+            return false;
+        };
         let ordered = if pos + 1 < ids.len() {
             ids[pos + 1]
         } else {
@@ -1344,5 +1346,15 @@ mod tests {
         assert_eq!(layout.focused(), pane(4));
         assert!(layout.close_focused());
         assert_eq!(layout.focused(), pane(2));
+    }
+
+    #[test]
+    fn close_focused_returns_false_when_focus_is_missing_from_tree() {
+        let mut layout = TileLayout::from_saved(
+            split_node(pane(1), Direction::Horizontal, pane(2), 0.5),
+            pane(99),
+        );
+        assert!(!layout.close_focused());
+        assert_eq!(layout.pane_ids(), vec![pane(1), pane(2)]);
     }
 }

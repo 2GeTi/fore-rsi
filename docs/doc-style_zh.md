@@ -27,7 +27,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | 文件 | 读者目的 | 应该写什么 | 不该写什么 |
 | --- | --- | --- | --- |
-| `README*.md` | 首次上手 | 一句话定位，从安装到启动、看进展与停机的一条主路径，配一处精炼架构总览 | `.workflow-switch`、`.j2` 等内部文件名、私有类名与异常分支表 |
+| `README*.md` | 首次上手 | 一句话定位，从安装到启动、看进展与停机的一条主路径，配一处精炼架构总览 | `runtime/active_workflow.json`、`.j2` 等内部文件名、私有类名与异常分支表 |
 | `docs/guide*.md` | 操作指南 | 按用户目标组织步骤：写任务文件、登录后端、运行中调控团队、查看 `Work progress` 与 `report.md` | 完整参数速查表，以及不影响用户操作的源码跳过分支 |
 | `docs/cli*.md` | 查阅字典 | 与命令行结构一致的准确语法、参数表、默认值、退出码与会话目录结构 | 在参数表格单元格里塞入长篇操作教程或历史背景 |
 | `docs/workflows*.md` | 自定义工作流 | 工作流运行心智模型、内置工作流目录导航、一个完整可运行教程，以及展示公开钩子的短代码块 | 内置工作流的内部角色表、私有步骤类名，以及在正文里连串罗列钩子名 |
@@ -110,7 +110,7 @@ SIGKILL / OOM 执行自动拉起）在额度重置后自动恢复。
 从 `forersi` 导入 `TaskDefaultWorkflow`，按需定制 `agent_roles`、
 `effective_team_roles`、`extra_role_tools`、`prompts_dirs`、
 `knowledge`、`knowledge_dirs`、`extra_prompt_context()` 或各阶段提交校验钩子
-（`validate_direction_submission`、`validate_experiment_report` 等）。
+（`validate_direction_submission`、`validate_exploration_submission` 等）。
 
 正例：
 如果任务适合“多路探索 + 实验评测 + 独立审查”模式，直接继承 `TaskDefaultWorkflow`

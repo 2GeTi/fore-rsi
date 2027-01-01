@@ -18,10 +18,16 @@ impl ClientShellState {
             if let Some(session_dir) = self
                 .snapshot
                 .as_deref()
-                .and_then(crate::client::shell::render::sidebar_fore_rsi::resumable_session_dir)
+                .and_then(|snapshot| {
+                    crate::client::shell::render::sidebar_fore_rsi::resumable_session_dir(
+                        &mut self.fore_rsi_sidebar,
+                        snapshot,
+                    )
+                })
                 .map(std::borrow::Cow::into_owned)
             {
                 if crate::client::shell::render::sidebar_fore_rsi::request_workflow_resume(
+                    &mut self.fore_rsi_sidebar,
                     &session_dir,
                 )
                 .is_err()
@@ -46,11 +52,17 @@ impl ClientShellState {
             if let Some(ctrl) = self
                 .snapshot
                 .as_deref()
-                .and_then(crate::client::shell::render::sidebar_fore_rsi::session_controls)
+                .and_then(|snapshot| {
+                    crate::client::shell::render::sidebar_fore_rsi::session_controls(
+                        &mut self.fore_rsi_sidebar,
+                        snapshot,
+                    )
+                })
                 .filter(|ctrl| ctrl.can_pause)
             {
                 let session_dir = ctrl.session_dir.into_owned();
                 if crate::client::shell::render::sidebar_fore_rsi::request_workflow_stop(
+                    &mut self.fore_rsi_sidebar,
                     &session_dir,
                     false,
                 )
@@ -76,13 +88,20 @@ impl ClientShellState {
             if let Some(ctrl) = self
                 .snapshot
                 .as_deref()
-                .and_then(crate::client::shell::render::sidebar_fore_rsi::session_controls)
+                .and_then(|snapshot| {
+                    crate::client::shell::render::sidebar_fore_rsi::session_controls(
+                        &mut self.fore_rsi_sidebar,
+                        snapshot,
+                    )
+                })
                 .filter(|ctrl| ctrl.can_finish)
             {
                 let session_dir = ctrl.session_dir.into_owned();
                 if crate::client::shell::render::sidebar_fore_rsi::arm_or_confirm_workflow_finish(
+                    &mut self.fore_rsi_sidebar,
                     &session_dir,
                 ) && crate::client::shell::render::sidebar_fore_rsi::request_workflow_stop(
+                    &mut self.fore_rsi_sidebar,
                     &session_dir,
                     true,
                 )
@@ -120,10 +139,16 @@ impl ClientShellState {
                 if let Some((_, root_dir)) = self
                     .snapshot
                     .as_deref()
-                    .and_then(crate::client::shell::render::sidebar_fore_rsi::budget_button_target)
+                    .and_then(|snapshot| {
+                        crate::client::shell::render::sidebar_fore_rsi::budget_button_target(
+                            &mut self.fore_rsi_sidebar,
+                            snapshot,
+                        )
+                    })
                     .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
                 {
                     if crate::client::shell::render::sidebar_fore_rsi::request_fore_rsi_resume_alert(
+                        &mut self.fore_rsi_sidebar,
                         &root_dir,
                         &alert_kind,
                     )
@@ -141,10 +166,16 @@ impl ClientShellState {
             } else if let Some(session_dir) = self
                 .snapshot
                 .as_deref()
-                .and_then(crate::client::shell::render::sidebar_fore_rsi::resumable_session_dir)
+                .and_then(|snapshot| {
+                    crate::client::shell::render::sidebar_fore_rsi::resumable_session_dir(
+                        &mut self.fore_rsi_sidebar,
+                        snapshot,
+                    )
+                })
                 .map(std::borrow::Cow::into_owned)
             {
                 if crate::client::shell::render::sidebar_fore_rsi::request_workflow_resume(
+                    &mut self.fore_rsi_sidebar,
                     &session_dir,
                 )
                 .is_err()
@@ -169,7 +200,12 @@ impl ClientShellState {
             if let Some((pane_id, root_dir)) = self
                 .snapshot
                 .as_deref()
-                .and_then(crate::client::shell::render::sidebar_fore_rsi::budget_button_target)
+                .and_then(|snapshot| {
+                    crate::client::shell::render::sidebar_fore_rsi::budget_button_target(
+                        &mut self.fore_rsi_sidebar,
+                        snapshot,
+                    )
+                })
                 .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
             {
                 if crate::client::shell::render::sidebar_fore_rsi::request_fore_rsi_open_alert_detail(&root_dir)
@@ -203,7 +239,12 @@ impl ClientShellState {
             if let Some((pane_id, root_dir)) = self
                 .snapshot
                 .as_deref()
-                .and_then(crate::client::shell::render::sidebar_fore_rsi::budget_button_target)
+                .and_then(|snapshot| {
+                    crate::client::shell::render::sidebar_fore_rsi::budget_button_target(
+                        &mut self.fore_rsi_sidebar,
+                        snapshot,
+                    )
+                })
                 .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
             {
                 if crate::client::shell::render::sidebar_fore_rsi::request_fore_rsi_open_budget(
@@ -2284,6 +2325,7 @@ impl ClientShellState {
                         );
                     }
                     let _ = crate::client::shell::render::sidebar_fore_rsi::request_fore_rsi_view_switch(
+                        &mut self.fore_rsi_sidebar,
                         &sw.root_session_dir,
                         sw.inner_session.as_deref(),
                     );

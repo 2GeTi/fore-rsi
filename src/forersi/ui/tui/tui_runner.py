@@ -8,12 +8,13 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import stat
 import subprocess
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 
-from forersi.config import user_config_dir, user_state_dir
+from forersi.config import Config, user_config_dir, user_state_dir
 from forersi.ui.tui.work_progress.runner import ensure_work_progress_pane
 from forersi.ui.tui.work_progress.runtime import prepare_progress_runtime
 from forersi.utils.terminal import (
@@ -27,8 +28,6 @@ from forersi.utils.terminal import (
 )
 
 __all__ = [
-    "OUTER_AGENT_HOST_ENV_PREFIX",
-    "OUTER_MULTIPLEXER_ENV_VARS",
     "TuiRunner",
     "active_terminal_session_name",
     "inside_forersi_pane",
@@ -173,8 +172,14 @@ def sanitized_terminal_env(
 
 
 async def _should_bounce_idle_stale_server(session_name: str, socket_path: Path) -> bool:
+    if os.name == "nt":
+        return False
     try:
-        if terminal_executable().stat().st_mtime_ns <= socket_path.stat().st_mtime_ns:
+        sock_stat = socket_path.stat()
+        if not stat.S_ISSOCK(sock_stat.st_mode):
+            return False
+        exe_stat = terminal_executable().stat()
+        if max(exe_stat.st_mtime_ns, exe_stat.st_ctime_ns) <= sock_stat.st_mtime_ns:
             return False
     except OSError:
         return False
@@ -188,7 +193,7 @@ async def _should_bounce_idle_stale_server(session_name: str, socket_path: Path)
     if not isinstance(panes, list):
         return False
     return all(
-        str(e.get("managed_key") or e.get("key") or "").strip() == "forersi.progress"
+        str(e.get("managed_key") or e.get("key") or "").strip() == Config.WORK_PROGRESS_PANE_KEY
         for e in panes
         if isinstance(e, Mapping) and not bool(e.get("dormant"))
     )

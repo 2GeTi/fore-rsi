@@ -101,8 +101,10 @@ def pi_balance_keys(
 
 async def query_pi_balances(keys: dict[str, str]) -> list[Balance]:
     """Fetch each public balance independently, retaining the provider and currency."""
+    if not keys:
+        return []
 
-    async def balances(provider: str, key: str) -> list[Balance]:
+    async def balances(provider: str, key: str) -> tuple[list[Balance], bool]:
         """Keep a single provider failure from hiding the other balances."""
         try:
             async with (
@@ -118,12 +120,14 @@ async def query_pi_balances(keys: dict[str, str]) -> list[Balance]:
                     and payload["data"].get("limit_remaining") is None
                 ):
                     payload = await fetch_json(client, "https://openrouter.ai/api/v1/credits")
-                return parse_balances(provider, payload)
-        except (httpx2.HTTPError, ValueError, OSError, RecursionError):
-            return []
+                return parse_balances(provider, payload), False
+        except (httpx2.HTTPError, ValueError, OSError, RecursionError, TimeoutError):
+            return [], True
 
     results = await asyncio.gather(*(balances(provider, key) for provider, key in keys.items()))
-    return [row for group in results for row in group]
+    if all(failed for _, failed in results):
+        raise RuntimeError("All Pi balance queries failed.")
+    return [row for group, _ in results for row in group]
 
 
 def parse_balances(provider: str, payload: dict[str, Any]) -> list[Balance]:
@@ -162,14 +166,16 @@ def parse_balances(provider: str, payload: dict[str, Any]) -> list[Balance]:
 
 
 async def fetch_json(client: httpx2.AsyncClient, url: str) -> dict[str, Any]:
-    """Read a bounded response and ignore redirects, sign-in pages and API errors."""
+    """Read a bounded JSON object response, raising `ValueError` on non-200 or malformed replies."""
     async with client.stream("GET", url) as response:
         if response.status_code != 200:
-            return {}
+            raise ValueError(f"Pi balance endpoint returned HTTP {response.status_code}")
         data = bytearray()
         async for chunk in response.aiter_bytes():
             data.extend(chunk)
             if len(data) > 1_048_576:
-                return {}
+                raise ValueError("Pi balance response exceeded 1 MiB")
         payload = json.loads(data)
-        return payload if isinstance(payload, dict) else {}
+        if not isinstance(payload, dict):
+            raise ValueError("Pi balance response was not a JSON object")
+        return payload

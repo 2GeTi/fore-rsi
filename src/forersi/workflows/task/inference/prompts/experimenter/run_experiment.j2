@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {% extends "task-default/experimenter/run_experiment.j2" %}
-{% block extra_run_context %}- Inference cache: `{{ inference_cache_dir }}`{% if session_skills_directory %} | Inference skills: `{{ session_skills_directory }}`{% endif %} | Inference KB: `{{ inference_kb_dir }}`
+{% block extra_run_context %}- Inference cache: `{{ inference_cache_dir }}`{% if inference_captures_dir is defined and inference_captures_dir %} | Sublayer captures: `{{ inference_captures_dir }}`{% endif %}{% if session_skills_directory is defined and session_skills_directory %} | Inference skills: `{{ session_skills_directory }}`{% endif %}{% if inference_kb_dir is defined and inference_kb_dir %} | Inference KB: `{{ inference_kb_dir }}`{% endif %}
 {% endblock %}
 {% block domain_execution_rules %}Inference execution notes:
 - Check live accelerators (`nvidia-smi`/`rocm-smi`/`mx-smi`/`npu-smi`), `MemAvailable`, and peer Experimenter messages before placing runs.
 - Distinguish active kernel compilation (`compile_worker`, `ptxas`, `nvcc`, `mxcc`, `tilelang`) from true deadlocks when inspecting background runs.
-- Reuse warm servers or hot-reload compatible edits when practical (flushing KV/prefix state between candidates), override slow Explorer-suggested launch commands whenever a faster fair harness exists (distinguishing changed slices by `label` and re-running `#0` as needed), and verify non-truncated request and output-token parity against `#0` on full runs.{% endblock %}
+- Reuse warm servers or hot-reload compatible edits per your system prompt, overriding slow Explorer launch hints whenever a faster fair harness exists (anchoring `#0` on any new `label`).{% endblock %}

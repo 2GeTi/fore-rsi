@@ -61,6 +61,7 @@ __all__ = [
     "SeatHeritageBundle",
     "build_compaction_heritage_lines",
     "build_seat_heritage_handoff_lines",
+    "collect_agent_active_workspace_paths",
     "live_heritage_path",
     "persist_rotation_seat_heritage",
     "session_transcript_text_views_directory",
@@ -215,7 +216,7 @@ def _resolve_session_map_path(session_directory: Path) -> Path | None:
     return None
 
 
-def _collect_agent_active_workspace_paths(agent: BaseAgent) -> tuple[Path, ...]:
+def collect_agent_active_workspace_paths(agent: BaseAgent) -> tuple[Path, ...]:
     """Return active candidate worktree paths and logical-seat worker dirs owned by `agent`."""
     found: list[Path] = []
     pool = getattr(agent.base_workflow, "exploration_pool", None)
@@ -271,7 +272,7 @@ def _render_raw_shift_directory_index(
             _format_transcript_pair_ref(
                 path,
                 text_views_dir=text_views_dir,
-                stem_hint=f"{label}_s{shift_num:02d}",
+                stem_hint=qualified_seat,
             )
             for path in paths
         ]
@@ -390,14 +391,22 @@ def build_seat_heritage_handoff_lines(
                 else recent_files[0].parent
             )
         )
-        stem_base = agent.get_full_name() if agent is not None else "shift"
+        stem_base = (
+            agent.logical_seat_full_name
+            if agent is not None
+            else (
+                bundle.lineage_file.stem.removesuffix("_index")
+                if bundle.lineage_file is not None
+                else ""
+            )
+        )
         refs = "; ".join(
             _format_transcript_pair_ref(
                 p,
                 text_views_dir=text_views_dir,
-                stem_hint=f"{stem_base}_{idx}",
+                stem_hint=stem_base,
             )
-            for idx, p in enumerate(recent_files, start=1)
+            for p in recent_files
         )
         file_note = f", {len(recent_files)} file(s)" if len(recent_files) != shown_shifts else ""
         rows.append(
@@ -439,7 +448,7 @@ def build_seat_heritage_handoff_lines(
         )
         if map_file is not None:
             rows.append(f"- Exploration map: `{map_file}`")
-        active_workspaces = _collect_agent_active_workspace_paths(agent)
+        active_workspaces = collect_agent_active_workspace_paths(agent)
         if active_workspaces:
             rows.append(
                 "- Active worktree / seat workspace directory on disk (preserved under logical "
@@ -463,7 +472,12 @@ def build_seat_heritage_handoff_lines(
     return tuple(rows)
 
 
-def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
+def build_compaction_heritage_lines(
+    agent: BaseAgent,
+    *,
+    omit_inlined_intent: bool = False,
+    omit_inlined_register: bool = False,
+) -> tuple[str, ...]:
     """Emit complete raw transcript slices and core on-disk paths after same-window `512K` compaction."""
     if agent.role_name == "Checker":
         return ()
@@ -482,9 +496,9 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
             _format_transcript_pair_ref(
                 p,
                 text_views_dir=text_views_dir,
-                stem_hint=f"{agent.get_full_name()}_active_{idx}",
+                stem_hint=agent.logical_seat_full_name,
             )
-            for idx, p in enumerate(active_raw[-2:], start=1)
+            for p in active_raw[-2:]
         )
         rows.append(
             "- Transcript of this shift (use `read_file` selectively across the full arc of the "
@@ -492,26 +506,28 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
             "`read_file` specific `[Lstart-Lend]` ranges in the complete `full=` file only for "
             f"tool calls, outputs, or state you care about): {refs}"
         )
-    from forersi.workflow_runtimes.knowledge.shared_docs import (
-        OPERATOR_INTENT_FILENAME,
-        resolve_session_brief_path,
-    )
+    if not omit_inlined_intent:
+        from forersi.workflow_runtimes.knowledge.shared_docs import (
+            OPERATOR_INTENT_FILENAME,
+            resolve_session_brief_path,
+        )
 
-    intent_file = resolve_session_brief_path(intent_dir, OPERATOR_INTENT_FILENAME)
-    if intent_file.is_file():
-        rows.append(f"- Operator intent: `{intent_file}`")
+        intent_file = resolve_session_brief_path(intent_dir, OPERATOR_INTENT_FILENAME)
+        if intent_file.is_file():
+            rows.append(f"- Operator intent: `{intent_file}`")
     map_file = _resolve_session_map_path(intent_dir) or _resolve_session_map_path(session_dir)
     if map_file is not None:
         rows.append(f"- Exploration map: `{map_file}`")
-    active_workspaces = _collect_agent_active_workspace_paths(agent)
+    active_workspaces = collect_agent_active_workspace_paths(agent)
     if active_workspaces:
         rows.append(
             "- Active worktree / seat workspace directory on disk: "
             + ", ".join(f"`{ws}`" for ws in active_workspaces)
         )
-    reg_file = agent.persistent_register_path()
-    if reg_file is not None and reg_file.is_file():
-        rows.append(f"- Seat working register: `{reg_file}`")
+    if not omit_inlined_register:
+        reg_file = agent.persistent_register_path()
+        if reg_file is not None and reg_file.is_file():
+            rows.append(f"- Seat working register: `{reg_file}`")
     index_file = lineage_heritage_path(session_dir, wg_name, agent.agent_name)
     if index_file.is_file():
         rows.append(f"- Earlier shifts raw directory index: `{index_file}`")

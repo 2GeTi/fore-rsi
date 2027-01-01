@@ -1,23 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-agnostic Agent Team topology canvas on `WireGrid` and Coordinator refresh modal."""
+"""Workflow-agnostic Agent Team topology canvas on `WireGrid`."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual import events, on
-from textual.app import ComposeResult
-from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, Vertical
+from textual import events
 from textual.geometry import Offset, Region
-from textual.screen import ModalScreen
-from textual.widgets import Button, Static
 
 from forersi.agent_runtimes.base_runtime import PAUSED_PANE_STATES, TERMINAL_PANE_STATES
 from forersi.agent_runtimes.usage.store import infer_role_name, parse_member_seat_and_generation
@@ -60,7 +55,7 @@ from forersi.ui.tui.work_progress.session.team_snapshot import (
 if TYPE_CHECKING:
     from forersi.ui.tui.work_progress.graphs.sidecar_graphs import TeamContextCard
 
-__all__ = ["AgentTeamGraph", "CoordinatorRefreshModal"]
+__all__ = ["AgentTeamGraph"]
 
 _PAD_X, _PAD_Y, _CARD_H, _PENDING_H, _ROW_GAP, _NARROW_W = 2, 0, 4, 3, 1, 86
 _POOL_TITLES = {
@@ -1534,54 +1529,6 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                 cx, cy, base_style=COLOR_SKY, arrow_style=f"bold {COLOR_SKY}"
             ),
         )
-
-
-class CoordinatorRefreshModal(ModalScreen[bool]):
-    """Lightweight user-confirmation dialog for in-place lossless `Coordinator` session refresh."""
-
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "cancel", show=False),
-        Binding("enter,r", "confirm", show=False),
-    ]
-    CSS = """
-    CoordinatorRefreshModal {
-        align: center middle; background: $background 78%;
-        #coord-refresh-dialog { width: 72; max-width: 94%; height: auto; background: $background; color: $text; border: round #c27803; padding: 1 2; }
-        #coord-refresh-title { text-style: bold; margin-bottom: 1; }
-        #coord-refresh-body { margin-bottom: 1; }
-        #coord-refresh-actions { height: 1; align-horizontal: right; }
-        #coord-refresh-actions > Button { height: 1; min-height: 1; width: auto; min-width: 0; margin-left: 1; padding: 0; border: none !important; tint: transparent; text-style: bold; }
-        #coord-refresh-confirm { padding: 0 1; background: #2563eb !important; color: #ffffff !important; }
-        #coord-refresh-confirm:hover, #coord-refresh-confirm:focus { background: #1d4ed8 !important; color: #ffffff !important; }
-        #coord-refresh-cancel { background: $background !important; color: $text-muted !important; }
-        #coord-refresh-cancel:hover, #coord-refresh-cancel:focus { background: $background !important; color: $text !important; }
-    }
-    """
-
-    def __init__(
-        self, *, title_text: str, body_text: str, confirm_label: str, cancel_label: str
-    ) -> None:
-        super().__init__()
-        self.title_text, self.body_text = title_text, body_text
-        self.confirm_label, self.cancel_label = confirm_label, cancel_label
-
-    def compose(self) -> ComposeResult:
-        c = self.cancel_label.strip()
-        cancel = c if (c.startswith("[") and c.endswith("]")) else f"[{c}]"
-        with Vertical(id="coord-refresh-dialog"):
-            yield Static(self.title_text, id="coord-refresh-title")
-            yield Static(self.body_text, id="coord-refresh-body")
-            with Horizontal(id="coord-refresh-actions"):
-                yield Button(Text(cancel), id="coord-refresh-cancel")
-                yield Button(Text(self.confirm_label.strip()), id="coord-refresh-confirm")
-
-    @on(Button.Pressed, "#coord-refresh-confirm")
-    def action_confirm(self) -> None:
-        self.dismiss(True)
-
-    @on(Button.Pressed, "#coord-refresh-cancel")
-    def action_cancel(self) -> None:
-        self.dismiss(False)
 
 
 def _format_team_member_steps_badge(

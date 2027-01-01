@@ -79,15 +79,6 @@ __all__ = [
 ]
 
 
-def _reject_code_fence(value: str, *, field_label: str) -> str:
-    cleaned = value.strip()
-    if FENCED_CODE_BLOCK_RE.search(cleaned):
-        raise ValueError(
-            f"`{field_label}` must state causal principles or objective facts without fenced code patches."
-        )
-    return cleaned
-
-
 class VerifiedFact(BaseModel):
     """One verified primary code-map entry, interface signature, or environment fact."""
 
@@ -286,20 +277,52 @@ def render_turn1_briefing_markdown(
     return combined
 
 
-def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = None) -> str:
+def build_agent_compaction_note(
+    agent: BaseAgent,
+    *,
+    max_bytes: int | None = None,
+    omit_inlined_intent: bool = False,
+    omit_inlined_register: bool = False,
+) -> str:
     """Build a natural-language tail reminder to selectively re-ground via filtered text + raw transcript."""
     if agent.role_name == "Checker":
         return ""
     from forersi.workflow_runtimes.handoffs.history import build_compaction_heritage_lines
 
+    compact_tokens: int | None = None
+    rt = getattr(agent, "agent_runtime", None)
+    eff_fn = getattr(rt, "effective_auto_compact_tokens", None)
+    if callable(eff_fn):
+        with suppress(Exception):
+            raw_tokens = eff_fn()
+            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens > 0:
+                compact_tokens = raw_tokens
+    if compact_tokens is None:
+        cfg = getattr(rt, "agent_config", None) or getattr(agent, "agent_config", None)
+        raw_cfg_tokens = getattr(cfg, "auto_compact_tokens", None)
+        if (
+            isinstance(raw_cfg_tokens, int)
+            and not isinstance(raw_cfg_tokens, bool)
+            and raw_cfg_tokens > 0
+        ):
+            compact_tokens = raw_cfg_tokens
+    limit_label = (
+        f"the {compact_tokens // 1000}K limit"
+        if compact_tokens is not None and compact_tokens >= 1000
+        else "the auto-compact limit"
+    )
     msg = (
-        "Your conversation just compacted at the 512K limit, so earlier messages were condensed "
+        f"Your conversation just compacted at {limit_label}, so earlier messages were condensed "
         "into a lossy summary. Anchor first on the live on-disk files below, then use `read_file` "
         "selectively across the full arc of the filtered text transcript in as many passes as "
         "needed (never read only the tail), and open specific `[Lstart-Lend]` ranges in the "
         "complete raw transcript only for tool calls, outputs, or state you care about:"
     )
-    rows = build_compaction_heritage_lines(agent)
+    rows = build_compaction_heritage_lines(
+        agent,
+        omit_inlined_intent=omit_inlined_intent,
+        omit_inlined_register=omit_inlined_register,
+    )
     blocks = [_format_focus_headline(agent, msg)]
     if rows:
         blocks.append("\n".join(rows))
@@ -361,7 +384,10 @@ def observe_agent_prompt_tokens(
             )
         else:
             # Transition state right after explicit compaction marker before next LLM call:
-            # never overwrite watermarks with 0 or log a misleading `-> 0 tokens` drop.
+            # clear stale pre-compaction watermarks so compaction #2 never triggers immediate
+            # premature rotation before post-compaction context actually regrows past 55%.
+            agent.last_observed_prompt_tokens = 0
+            agent.peak_prompt_tokens = 0
             logger.info(
                 "Detected compaction on {} (events={}, awaiting post-compaction prompt size).",
                 name,
@@ -408,7 +434,7 @@ async def retire_agent_onto_successor_seat(
     from forersi.agent_runtimes.account_profiles import release_member_session_oauth_lease
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import (
-        _collect_agent_active_workspace_paths,
+        collect_agent_active_workspace_paths,
         persist_rotation_seat_heritage,
     )
 
@@ -418,7 +444,7 @@ async def retire_agent_onto_successor_seat(
     prior_full = agent.get_full_name()
     logical_seat_full = agent.logical_seat_full_name
     active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
-    active_workspaces = tuple(str(p) for p in _collect_agent_active_workspace_paths(agent))
+    active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
     worker_dir = (
         str(agent.seat_eval_worker_directory()) if agent.role_name == "Experimenter" else None
     )
@@ -1125,3 +1151,12 @@ def _format_focus_headline(agent: BaseAgent, headline: str) -> str:
     if nodes := tuple(nid for nid in agent.active_usage_node_ids() if nid):
         bits.append("active node(s) " + ", ".join(f"#{nid}" for nid in nodes[:4]))
     return f"{headline.strip()}\nCurrent focus: {'; '.join(bits)}." if bits else headline.strip()
+
+
+def _reject_code_fence(value: str, *, field_label: str) -> str:
+    cleaned = value.strip()
+    if FENCED_CODE_BLOCK_RE.search(cleaned):
+        raise ValueError(
+            f"`{field_label}` must state causal principles or objective facts without fenced code patches."
+        )
+    return cleaned

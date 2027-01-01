@@ -8,12 +8,9 @@ aliases = ["herdr:pi"]
 id = "working_literal"
 state = "working"
 priority = 100
-region = "whole_recent"
+region = "bottom_non_empty_lines(12)"
 visible_working = true
-any = [
-  { contains = ["Working..."] },
-  { line_regex = ['^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Working$'] },
-]
+line_regex = ['^\s*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+)?Working\.\.\.(?:\s+\([^)]*\))?\s*$']
 
 [[rules]]
 id = "working_border"

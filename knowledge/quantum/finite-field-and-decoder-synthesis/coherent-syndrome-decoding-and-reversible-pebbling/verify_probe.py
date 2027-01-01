@@ -38,6 +38,11 @@ def run_falsification_probe() -> None:
 
     n_syn = 16
     ell = 8
+    alpha_pows = [_alpha_pow(e) for e in range(255)]
+    x_inv_powers = [
+        [alpha_pows[((255 - pos) * degree) % 255] for degree in range(ell + 1)]
+        for pos in range(255)
+    ]
     # 1. Test across ALL error weights w in 0..8 (including w=0, 1, 2 under-full rank cases!).
     for idx in range(200):
         weight = idx % (ell + 1)
@@ -47,7 +52,7 @@ def run_falsification_probe() -> None:
         for s_i in range(n_syn):
             acc = 0
             for pos, val in zip(positions, values, strict=True):
-                acc ^= gf256_mul(val, _alpha_pow((s_i + 1) * pos))
+                acc ^= gf256_mul(val, alpha_pows[((s_i + 1) * pos) % 255])
             syndromes.append(acc)
 
         sigma = branchless_berlekamp_massey(syndromes)
@@ -55,12 +60,9 @@ def run_falsification_probe() -> None:
         # Verify roots of sigma match exact error locations!
         found_positions = []
         for pos in range(255):
-            x_inv = _alpha_pow(255 - pos)
             val_poly = 0
-            x_pw = 1
-            for coef in sigma:
+            for coef, x_pw in zip(sigma, x_inv_powers[pos], strict=True):
                 val_poly ^= gf256_mul(coef, x_pw)
-                x_pw = gf256_mul(x_pw, x_inv)
             if val_poly == 0:
                 found_positions.append(pos)
         assert sorted(found_positions) == sorted(positions)

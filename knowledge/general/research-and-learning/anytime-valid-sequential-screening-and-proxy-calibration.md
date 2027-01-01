@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Peeking repeatedly at fixed-horizon $p$-values or stopping an evaluation early as soon as a noisy running mean crosses zero inflates false-positive rates from 5% past 25% to 40%, while an uncalibrated fast proxy can anti-correlate with full-scale production metrics. Pairing anytime-valid empirical-Bernstein confidence sequences with periodic Kendall-$\tau$ proxy rank calibration rejects losing candidates in a fraction of full-sweep cost while bounding family-wise Type-I error across arbitrary data-dependent stopping rules.
 
-## Motivation
+## Background and Motivation
 
 Iterative engineering and scientific campaigns face a sharp throughput-versus-rigor tension. Evaluating every candidate across 100% of a multi-hour benchmark wastes 80% of compute on broken or inferior ideas whose regression is obvious after the first 10% of paired tasks. Conversely, two ad-hoc shortcuts regularly corrupt leaderboards:
 

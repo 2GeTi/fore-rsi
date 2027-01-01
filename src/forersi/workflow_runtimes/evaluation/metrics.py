@@ -49,6 +49,7 @@ __all__ = [
     "comparison_key",
     "compute_ancestors_map",
     "evaluate_landmark_gaps",
+    "find_unmatched_active_landmarks",
     "format_improvement_percent",
     "format_landmark_number",
     "group_measurements",
@@ -371,18 +372,27 @@ def comparison_baseline(
     if baseline_index is None:
         return None
     for status in ("valid", "reference"):
-        for row in observations:
-            if (
-                row.index == baseline_index
-                and row.measurement.status == status
-                and row.measurement.value is not None
-            ):
-                return MeasuredBaseline(row.measurement.value, row)
-        for row in observations:
-            if row.measurement.status == status and BASELINE_ID in row.ancestor_ids:
-                for control in row.measurement.parents:
-                    if control.exploration_id == BASELINE_ID:
-                        return MeasuredBaseline(control.value, row)
+        for current_only in (True, False):
+            candidates = observations if current_only else reversed(observations)
+            for row in candidates:
+                if (
+                    row.index == baseline_index
+                    and (row.stage is None if current_only else row.stage is not None)
+                    and row.measurement.status == status
+                    and row.measurement.value is not None
+                    and math.isfinite(row.measurement.value)
+                ):
+                    return MeasuredBaseline(row.measurement.value, row)
+        for current_only in (True, False):
+            for row in observations:
+                if (
+                    (row.stage is None if current_only else row.stage is not None)
+                    and row.measurement.status == status
+                    and BASELINE_ID in row.ancestor_ids
+                ):
+                    for control in row.measurement.parents:
+                        if control.exploration_id == BASELINE_ID and math.isfinite(control.value):
+                            return MeasuredBaseline(control.value, row)
     return None
 
 
@@ -398,6 +408,8 @@ def relative_improvement_percent(
         result.status not in allowed
         or result.value is None
         or reference_value is None
+        or not math.isfinite(result.value)
+        or not math.isfinite(reference_value)
         or reference_value == 0
     ):
         return None
@@ -406,7 +418,10 @@ def relative_improvement_percent(
         if result.direction == "higher"
         else reference_value - result.value
     )
-    return change / abs(reference_value) * 100.0
+    pct = change / abs(reference_value) * 100.0
+    if not math.isfinite(pct):
+        return None
+    return pct
 
 
 def improvement_percent(
@@ -424,9 +439,13 @@ def improvement_percent(
 
 
 def format_improvement_percent(gain: float) -> str:
-    """Format a percentage gain cleanly (`+1120%`, `+61.2%`, `0%`) without scientific notation."""
+    """Format a percentage gain cleanly (`+1120%`, `+61.2%`, `0%`) without overflow."""
+    if not math.isfinite(gain):
+        return "n/a"
     if abs(gain) < 0.005:
         return "0%"
+    if abs(gain) >= 1e9:
+        return f"{gain:+.2e}%"
     if abs(gain) >= 100:
         return f"{gain:+.0f}%"
     return f"{gain:+.3g}%"
@@ -535,6 +554,29 @@ def match_active_landmarks_for_key(
     )
 
 
+def find_unmatched_active_landmarks(
+    keys: Sequence[ComparisonKey],
+    landmarks: Sequence[ReferenceLandmark],
+) -> tuple[ReferenceLandmark, ...]:
+    """Return active external landmarks not matched by any comparison series in `keys`."""
+    if not landmarks:
+        return ()
+    matched_ids: set[int] = set()
+    for key in keys:
+        for landmark in match_active_landmarks_for_key(key, landmarks):
+            matched_ids.add(id(landmark))
+    return tuple(
+        landmark
+        for landmark in landmarks
+        if id(landmark) not in matched_ids
+        and not landmark.falsified_by_checker
+        and (
+            landmark.kind not in ("oss_floor", "official_reference")
+            or landmark.reproducible_in_env is not False
+        )
+    )
+
+
 def evaluate_landmark_gaps(
     key: ComparisonKey,
     candidate_value: float | None,
@@ -614,14 +656,18 @@ def evaluate_landmark_gaps(
 
 
 def _anchor_rounding_tolerance(value: float) -> float:
-    """Return half-ULP decimal rounding tolerance (`0.5 * 10^-d`) for decimal landmark values."""
+    """Return half-ULP decimal rounding tolerance capped at 0.005% relative so coarse decimals never swallow real gaps."""
     if not math.isfinite(value):
         return 1e-12
     abs_val = abs(value)
     base_tol = max(1e-12, abs_val * 1e-9)
     exponent = Decimal(str(abs_val)).normalize().as_tuple().exponent
     decimals = -exponent if isinstance(exponent, int) and exponent < 0 else 0
-    return max(base_tol, 0.5 * (10.0**-decimals) + base_tol) if decimals > 0 else base_tol
+    if decimals <= 0 or decimals > 300:
+        return base_tol
+    half_ulp = 0.5 * (10.0**-decimals) + base_tol
+    rel_cap = abs_val * 5e-5
+    return max(base_tol, min(half_ulp, rel_cap))
 
 
 def _compute_single_anchor_delta(
@@ -636,7 +682,8 @@ def _compute_single_anchor_delta(
     signed_delta = candidate_value - anchor.value
     oriented_gain = signed_delta if direction == "higher" else -signed_delta
     denom = abs(anchor.value)
-    relative_pct = (oriented_gain / denom * 100.0) if denom > 0.0 else None
+    raw_pct = (oriented_gain / denom * 100.0) if denom > 0.0 else None
+    relative_pct = raw_pct if (raw_pct is not None and math.isfinite(raw_pct)) else None
     tol = _anchor_rounding_tolerance(anchor.value)
     if abs(oriented_gain) <= tol:
         verdict: AnchorVerdict = "MATCHED"

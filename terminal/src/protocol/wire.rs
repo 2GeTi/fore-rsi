@@ -1673,8 +1673,11 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
     let mut payload = vec![0u8; claimed_len];
     read_exact_or_eof(reader, &mut payload)?;
 
-    let (msg, consumed) = bincode::serde::decode_from_slice(&payload, bincode::config::standard())
-        .map_err(|e| FramingError::Bincode(e.to_string()))?;
+    let (msg, consumed) = bincode::serde::decode_from_slice(
+        &payload,
+        bincode::config::standard().with_limit::<{ MAX_GRAPHICS_FRAME_SIZE * 2 }>(),
+    )
+    .map_err(|e| FramingError::Bincode(e.to_string()))?;
 
     // Enforce that the decoder consumed the full payload.
     // Trailing bytes after the decoded message indicate a protocol violation
@@ -3606,6 +3609,29 @@ mod tests {
             let decoded: ClientMessage = read_message(&mut b, MAX_FRAME_SIZE).unwrap();
             assert_eq!(*expected, decoded);
         }
+    }
+
+    #[test]
+    fn read_message_rejects_crafted_huge_bincode_allocation() {
+        // Craft a valid length-prefixed frame whose payload encodes ClientMessage::Input
+        // (enum variant index 1) with a forged Vec<u8> length of 2 GiB.
+        let mut forged_payload = Vec::new();
+        forged_payload.extend_from_slice(
+            &bincode::serde::encode_to_vec(1u32, bincode::config::standard()).unwrap(),
+        );
+        forged_payload.extend_from_slice(
+            &bincode::serde::encode_to_vec(2u64 * 1024 * 1024 * 1024, bincode::config::standard())
+                .unwrap(),
+        );
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(forged_payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&forged_payload);
+
+        let mut cursor = io::Cursor::new(frame);
+        let err = read_message::<_, ClientMessage>(&mut cursor, MAX_FRAME_SIZE)
+            .expect_err("forged 2 GiB bincode length must fail fast");
+        assert!(matches!(err, FramingError::Bincode(_)));
     }
 
     // ---- Helper: chunked reader for simulating partial reads ----

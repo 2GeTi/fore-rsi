@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -129,6 +131,8 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
         revision := workflow.task.current_task
     ):
         maintainer = await workflow.ensure_lead_member(workspace_id)
+        if maintainer.active_candidate_id != workflow.checkpoint.active_candidate_id:
+            maintainer.active_candidate_id = workflow.checkpoint.active_candidate_id
         if queued := tuple(workflow.checkpoint.pending_wake_reasons):
             wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
             workflow.checkpoint.pending_wake_reasons.clear()
@@ -147,6 +151,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 "workspaces_directory": workflow.workspaces_directory,
                 "wake_reasons": wake_reasons,
                 "feedback": feedback,
+                "compaction_reanchor_due": maintainer.compaction_reanchor_due,
                 "create_tool": create_maintenance_candidate.__name__,
                 "tool": MaintenanceTurnDecision.tool_name,
             }
@@ -166,7 +171,6 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 ),
                 retry_prompt=f"Call `{MaintenanceTurnDecision.tool_name}` directly now.",
             )
-            transient_failures = 0
             workflow.checkpoint.review_number += 1
             workflow.save_checkpoint()
             workflow.request_report_refresh()
@@ -177,6 +181,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 workspace_id=workspace_id,
                 maintainer=maintainer,
             )
+            transient_failures = 0
             completed_turn = True
         except AgentKickedTurnError:
             workflow.save_checkpoint()
@@ -187,7 +192,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
             if transient_failures >= workflow.config.max_attempts:
                 raise
             logger.warning(
-                "Maintainer transient error ({}/{}): {}",
+                "Maintenance cycle transient error ({}/{}): {}",
                 transient_failures,
                 workflow.config.max_attempts,
                 err,
@@ -302,36 +307,58 @@ async def execute_maintenance_decision(
     if maintainer is not None:
         maintainer.awaiting_blind_check, maintainer.blind_check_candidate_id = True, target_cid
     workflow.publish_agent_states()
+    active_checker: CheckerAgent | None = None
+    after_fp: str | None = None
     try:
         before_fp = (
             await asyncio.to_thread(compute_workspace_fingerprint, wt_path)
             if wt_path.is_dir()
             else None
         )
-        active_checker, verdict = await workflow.run_resilient_checker_turn(
-            workspace_id,
-            lambda ch: run_blind_check(ch, revision, decision=decision, candidate=cand),
-            explicit_checker=checker,
-            retry_delay_seconds=10.0,
-        )
-        after_fp = (
-            await asyncio.to_thread(compute_workspace_fingerprint, wt_path)
-            if wt_path.is_dir()
-            else None
-        )
-        if before_fp is not None and after_fp != before_fp:
+        if (
+            decision.action == "finish"
+            and cand.verified_workspace_fingerprint
+            and before_fp != cand.verified_workspace_fingerprint
+        ):
             verdict = MaintenanceCheckDecision(
                 inspected_files=[str(wt_path)],
                 approved=False,
                 rejection_kind="premise_or_bloat",
-                reason=f"Worktree git fingerprint mutated during blind review (`before={before_fp}` -> `after={after_fp}`); rejecting unreviewed edits.",
+                reason=(
+                    f"Worktree git fingerprint changed after promotion "
+                    f"(`verified={cand.verified_workspace_fingerprint}` -> `current={before_fp}`); "
+                    "re-promote a clean verified candidate before calling `finish`."
+                ),
             )
+        else:
+            active_checker, verdict = await workflow.run_resilient_checker_turn(
+                workspace_id,
+                lambda ch: run_blind_check(ch, revision, decision=decision, candidate=cand),
+                explicit_checker=checker,
+                retry_delay_seconds=10.0,
+            )
+            after_fp = (
+                await asyncio.to_thread(compute_workspace_fingerprint, wt_path)
+                if wt_path.is_dir()
+                else None
+            )
+            if before_fp is not None and after_fp != before_fp:
+                verdict = MaintenanceCheckDecision(
+                    inspected_files=[str(wt_path)],
+                    approved=False,
+                    rejection_kind="premise_or_bloat",
+                    reason=f"Worktree git fingerprint mutated during blind review (`before={before_fp}` -> `after={after_fp}`); rejecting unreviewed edits.",
+                )
     except BaseException:
         if decision.action == "promote_candidate":
-            workflow.exploration_pool.update(
-                target_cid,
-                status=prior_status if prior_status != "pending_confirmation" else "exploring",
-            )
+            with suppress(FileNotFoundError):
+                if workflow.exploration_pool.get(target_cid).status == "pending_confirmation":
+                    workflow.exploration_pool.update(
+                        target_cid,
+                        status=prior_status
+                        if prior_status != "pending_confirmation"
+                        else "exploring",
+                    )
         raise
     finally:
         workflow.checkpoint.blind_check_candidate_id, workflow.checkpoint.current_stage = (
@@ -342,6 +369,19 @@ async def execute_maintenance_decision(
         if maintainer is not None:
             maintainer.awaiting_blind_check, maintainer.blind_check_candidate_id = False, None
         workflow.publish_agent_states()
+
+    current_cand: ExplorationItem | None = None
+    with suppress(FileNotFoundError):
+        current_cand = workflow.exploration_pool.get(target_cid)
+    if current_cand is None or current_cand.status == "retired":
+        if workflow.checkpoint.active_candidate_id == target_cid:
+            workflow.checkpoint.active_candidate_id = None
+        if maintainer is not None and maintainer.active_candidate_id == target_cid:
+            maintainer.active_candidate_id = None
+        workflow.checkpoint.pending_feedback = (
+            f"Candidate #{target_cid} was retired during blind review; start a fresh candidate."
+        )
+        return False, ("candidate_retired_continue",)
 
     if not verdict.approved:
         if decision.action == "promote_candidate":
@@ -362,6 +402,7 @@ async def execute_maintenance_decision(
                     parent_base=parent_wt,
                     git_base=base_rev,
                 )
+            assert active_checker is not None
             workflow.exploration_pool.update(
                 target_cid,
                 status="exploring",
@@ -376,6 +417,7 @@ async def execute_maintenance_decision(
         return False, ("checker_rework_requested",)
 
     if decision.action == "promote_candidate":
+        assert active_checker is not None
         workflow.exploration_pool.update(
             target_cid,
             status="mature",
@@ -427,14 +469,37 @@ async def run_blind_check(
         _, _, ledger = await asyncio.to_thread(
             compute_candidate_change_ledger, workflow, audit_base, candidate
         )
+        author_claim_path: Path | None = None
+        cleaned_summary = (decision.analysis_summary or "").strip()
+        cleaned_stop_claim = (decision.confirmed_stop_condition or "").strip()
+        if cleaned_summary or cleaned_stop_claim:
+            claim_dir = workflow.workflow_runtime_directory / "checker_claims"
+            claim_slug = (
+                f"candidate_{candidate.exploration_id}"
+                if decision.action != "finish"
+                else "finish_signoff"
+            )
+            author_claim_path = (claim_dir / f"{claim_slug}.md").resolve()
+            claim_sections = [
+                f"# Author Unverified Claims ({claim_slug})",
+                "",
+                "Inspect the candidate worktree, complete modules, and verification evidence "
+                "BEFORE opening this file.",
+            ]
+            if cleaned_stop_claim:
+                claim_sections.extend(["", f"Claimed stop condition: `{cleaned_stop_claim}`"])
+            if cleaned_summary:
+                claim_sections.extend(["", cleaned_summary])
+            await asyncio.to_thread(
+                write_private_text, author_claim_path, "\n".join(claim_sections) + "\n"
+            )
         ctx = {
             **_shared_prompt_ctx(workflow, revision, principle_root=audit_base),
             "change_ledger_headline": ledger.format_headline(),
             "candidate": candidate,
             "worktree_path": str(audit_base),
             "is_finish": decision.action == "finish",
-            "confirmed_stop_condition": decision.confirmed_stop_condition,
-            "author_summary": decision.analysis_summary,
+            "author_claim_path": author_claim_path,
             "tool": MaintenanceCheckDecision.tool_name,
         }
         return await checker.ask(

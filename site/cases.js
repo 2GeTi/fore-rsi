@@ -15,7 +15,7 @@ window.FORERSI_SITE_COPY = {
     heroEyebrow: "The best user of AI is AI itself",
     heroTitleHtml: 'Recursive self-improvement<br class="desk-br" /> for agent teams',
     heroDesc:
-      "Model weights stay frozen while ForeRSI coordinates your local Claude Code, Codex, Antigravity, and Pi in isolated Git worktrees. Agents research primary sources, run real benchmarks, pass blind review, and evolve task code, Python workflows, and infrastructure overnight.",
+      "You get a good night's sleep while the agent team does the research. ForeRSI directs them through the night to come up with ideas, write code, run experiments, and even improve themselves, pushing hard problems to their limit.",
     copy: "Copy",
     copied: "Copied",
     btnStart: "Get started",
@@ -56,7 +56,7 @@ window.FORERSI_SITE_COPY = {
     wd2: "◈ Watchdog #2 / Trunk merge note",
     whyTitle: "Verified gains across real tasks",
     whyDesc:
-      "Isolated Git worktrees, read-only evaluator locks, and fresh zero-context blind reviews keep every promoted result honest under full-length benchmarks.",
+      "Parallel branches explore independently, benchmark on shared environments, and merge only verified wins.",
     tr1Tag: "SGLang / GLM-5.3-Flash (Disaggregated)",
     tr1Title: "SGLang throughput",
     tr1Delta: "1.78×",
@@ -201,7 +201,7 @@ forersi stop --session sglang-throughput`,
     heroEyebrow: "最好的 AI 使用者，是 AI 自己",
     heroTitleHtml: '面向 Agent 团队的<br class="desk-br" />递归自我改进框架',
     heroDesc:
-      "模型权重保持固定不变，ForeRSI 在隔离的 Git 工作树里协同本机 Claude Code、Codex、Antigravity 与 Pi 组成研发团队。成员自动深读一手源码、跑真机基准、过零上下文审查，并持续演进任务代码、Python 工作流与基础设施。",
+      "你负责养好身体睡大觉，Agent 团队负责做研究。ForeRSI 指挥它们连夜提想法、写代码、跑实验，甚至提升自己，一路把难题推到极限。",
     copy: "复制",
     copied: "已复制",
     btnStart: "快速开始",
@@ -240,9 +240,9 @@ forersi stop --session sglang-throughput`,
     tabCost: "成本与用量",
     wd1: "◈ 巡查报告 #1 / 阶段进展审视",
     wd2: "◈ 巡查报告 #2 / 主干合流建议",
-    whyTitle: "经真机与审查核验的硬核实证",
+    whyTitle: "真实任务上的持续提升",
     whyDesc:
-      "隔离 Git 工作树、只读评测锁与零上下文全新会话审查，确保每一项晋升收益都在满量压测与独立复核下成立。",
+      "多分支独立探索，在统一环境下真实评测并盲审把关，只把验证有效的改动合入主干。",
     tr1Tag: "SGLang / GLM-5.3-Flash（分离式推理）",
     tr1Title: "SGLang 推理吞吐",
     tr1Delta: "1.78×",
@@ -593,7 +593,7 @@ window.FORERSI_SCENARIOS = [
             "后续 c=32 / c=64 / c=128 的吞吐与延迟指标均相对该冷启动 1,792 条 ShareGPT 满量基线归一化为 1.00×（GSM8K 29/30 = 96.67%）。",
           ],
         },
-        file: "explorations/0-baseline/record.md",
+        file: "explorations/0/record.md",
         diff: [
           ["h", "@@ #0 Cold-Start Strong Baseline (--hot-hook 0, #cached-token=0) @@"],
           ["a", "+ c=32  : 1.00× | TPOT 1.00× | TTFT 1.00×"],
@@ -615,7 +615,7 @@ window.FORERSI_SCENARIOS = [
             "通过连续页 RDMA 条带化与 DP16 解码均衡调度，将 c=128 相对吞吐推升至 1.19×（较 #0 +19.0%）。",
           ],
         },
-        file: "explorations/1-striped-rdma/record.md",
+        file: "explorations/1/record.md",
         diff: [
           ["h", "@@ Stage-1 Node #1 Relative Throughput @@"],
           ["a", "+ c=128 : 1.19× (+19.0% vs #0)"],
@@ -636,7 +636,7 @@ window.FORERSI_SCENARIOS = [
             "早期未对齐的 CP8 分块重叠方案受跨卡栅栏阻塞，未采纳即淘汰。",
           ],
         },
-        file: "explorations/2-naive-cp8/record.md",
+        file: "explorations/2/record.md",
         diff: [
           ["h", "@@ Retired Branch (#2) @@"],
           ["d", "- unaligned_cp8_overlap  # barrier stall"],
@@ -657,7 +657,7 @@ window.FORERSI_SCENARIOS = [
             "在 #0 之上独立验证了 DeepEP 低延迟分发通信重叠，作为正交垫脚石合入 #13 四父主干。",
           ],
         },
-        file: "explorations/4-deepep-overlap/record.md",
+        file: "explorations/4/record.md",
         diff: [
           ["h", "@@ Orthogonal Stepping Stone (#4) @@"],
           ["a", "+ deepep_ll_comm_overlap verified for #13 merge"],
@@ -678,7 +678,7 @@ window.FORERSI_SCENARIOS = [
             "将 #1 条带 RDMA 与 #4 DeepEP 重叠连同分段图捕获合流，c=128 升至 1.34×（+33.9%），c=32 TPOT 下降 7.2%（0.93×）。",
           ],
         },
-        file: "explorations/13-cp8-graph-merge/record.md",
+        file: "explorations/13/record.md",
         diff: [
           ["h", "@@ Stage-1 Merged Trunk (#13) @@"],
           ["a", "+ c=128 : 1.34× (+33.9% vs #0)"],
@@ -702,7 +702,7 @@ window.FORERSI_SCENARIOS = [
             "#87 同代码单网卡对照：单网卡 1.51× 对比四网卡 1.59×，证实四网卡在 c=128 净贡献 +5.10%，其余相对 #0 的 +51.1% 来自算子、静态图与调度优化。",
           ],
         },
-        file: "explorations/87-wy6-ffn-4nic/record.md",
+        file: "explorations/87/record.md",
         diff: [
           ["h", "@@ Matched-Code 1-NIC vs 4-NIC Ablation (#87) @@"],
           ["a", "+ 1-NIC c=128 : 1.51× (+51.1% kernels/graphs vs #0)"],
@@ -726,7 +726,7 @@ window.FORERSI_SCENARIOS = [
             "即时淘汰并归档进 target_profile.md，避免后续分支重复踩坑。",
           ],
         },
-        file: "shared/target_profile.md",
+        file: "target_profile.md",
         diff: [
           ["h", "@@ Verified Dead-End Archive (#81) @@"],
           ["d", "- cross_expert_l2_atomic_add  # 4.97x slower"],
@@ -750,7 +750,7 @@ window.FORERSI_SCENARIOS = [
             "在 --hot-hook 0 冷启动下与 #195 逐位一致（k3_kl_max = 3.350301，零漂移），承接自 #122 四卡头岛主干（1.65×）。",
           ],
         },
-        file: "explorations/217-dual-stream-doorbell/record.md",
+        file: "explorations/217/record.md",
         diff: [
           ["h", "@@ Stage-3 Node #217 Cold-Start Verification @@"],
           ["a", "+ c=32  throughput : 1.68× (+67.86% vs #0)"],
@@ -774,7 +774,7 @@ window.FORERSI_SCENARIOS = [
             "--hot-hook 0 冷启动计分：c=128 达 1.77×（较 #0 +77.42%），c=32 达 1.66×（+66.3%），GSM8K 29/30 持平，k3_kl_max = 3.350301 与 #195 一致。",
           ],
         },
-        file: "explorations/222-post-replay-double-buffer/record.md",
+        file: "explorations/222/record.md",
         diff: [
           ["h", "@@ Stage-3 Node #222 Cold-Start Verification @@"],
           ["a", "+ c=128 throughput : 1.77× (+77.42% vs #0)"],
@@ -822,7 +822,7 @@ window.FORERSI_SCENARIOS = [
             "单核四波前 WY6 融合突破 128 VGPR 导致驻留减半、栅栏膨胀 5.86 倍，c=128 从 #217 的 1.77× 回退至 1.76×。",
           ],
         },
-        file: "explorations/235-1kernel-wy6/record.md",
+        file: "explorations/235/record.md",
         diff: [
           ["h", "@@ Retired Branch (#235) @@"],
           ["d", "- single_kernel_4warp_wy6  # c=128 1.76× vs #217 1.77×"],
@@ -921,9 +921,9 @@ window.FORERSI_SCENARIOS = [
     },
     sidebar: [
       ["global", [["coordinator", false, "gpt-5.4"]]],
-      ["explorers", [["explorer-1", false, "#18"], ["explorer-2", false, "#29"], ["explorer-3", false, "#38"]]],
+      ["explorers", [["explorer-1", false, "#18"], ["explorer-2", false, "#29"], ["explorer-3", false, "#38"], ["explorer-4", false, "#14"]]],
       ["checkers", [["checker-1", false, "review"]]],
-      ["experimenters", [["experimenter-1", false, "cpu-4t"]]],
+      ["experimenters", [["experimenter-1", false, "slot-0"], ["experimenter-2", false, "slot-1"]]],
       ["watchdogs", [["watchdog-1", false, "4 rev"]]],
       ["knowledge", [["knowledge-1", false, "3 art"]]],
     ],
@@ -941,9 +941,11 @@ window.FORERSI_SCENARIOS = [
         ["✓ explorer-1", "gpt-5.4", { en: "Tower-field Bezout & piecewise QROM (#18, 12.9×)", zh: "塔域贝祖解码与分段查表编译 (#18, 12.9×)" }, "#1f6f43"],
         ["✓ explorer-2", "gpt-5.4", { en: "Pure-source 3-circuit unified merge (#29, 31.5×)", zh: "三电路纯源码实时编译合并 (#29, 31.5×)" }, "#1f6f43"],
         ["✓ explorer-3", "claude-opus-4-6", { en: "Programmatic IR cancellation trunk (#38, 33.6×)", zh: "程序化中间表示统一优化主干 (#38, 33.6×)" }, "#1f6f43"],
+        ["✓ explorer-4", "claude-opus-4-6", { en: "Tested small-angle pruning (#14, gated)", zh: "尝试小角度旋转截断 (#14，已拦截)" }, "#1f6f43"],
       ],
       c2: [
-        ["✓ experimenter-1", "local-cpu", { en: "Verified canonical & salted holdout", zh: "完成官方全量与加盐留出集精确验证" }, "#1f6f43"],
+        ["✓ experimenter-1", "slot-0", { en: "Canonical full-benchmark exact verifier", zh: "官方全量基准精确等价验证" }, "#1f6f43"],
+        ["✓ experimenter-2", "slot-1", { en: "Salted holdout zero-error verification", zh: "加盐留出集零错复核验证" }, "#1f6f43"],
       ],
     },
     nodes: [
@@ -962,7 +964,7 @@ window.FORERSI_SCENARIOS = [
             "跑通官方容错量子电路的全量校验与独立留出盐值验证基线（官方综合得分 1.00×）。",
           ],
         },
-        file: "explorations/0-baseline/progress.md",
+        file: "explorations/0/record.md",
         diff: [
           ["h", "@@ Official Canonical Baseline @@"],
           ["a", "+ overall_score = 1.00x (canonical + salted holdout PASS)"],
@@ -992,8 +994,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "14", kind: "rejected", x: 266, y: 210, w: 222, h: 74, parents: ["0"],
         card: {
-          en: ["#14 Small-angle pruning", "explorer-2 / approximate", "✕ Checker (exactness)"],
-          zh: ["#14 小角度旋转截断", "explorer-2 / 近似删门", "✕ 审查拦截（违背精确等价）"],
+          en: ["#14 Small-angle pruning", "explorer-4 / approximate", "✕ Checker (exactness)"],
+          zh: ["#14 小角度旋转截断", "explorer-4 / 近似删门", "✕ 审查拦截（违背精确等价）"],
         },
         title: { en: "#14: Blocked by Checker (Approximate Gate Pruning Failed Exactness)", zh: "#14：独立审查拦截（小角度截断破坏精确等价性）" },
         notes: {
@@ -1343,7 +1345,7 @@ window.FORERSI_SCENARIOS = [
         logs: [
           "✓ Audited prior sglang-throughput trajectory & registered baseline workflow #0",
           "✓ Retired verbose prompt checklist (#1); promoted Python validation hooks & warm harness (#2)",
-          "✓ Validated reusable workflow #3 on live inner run (load via forersi --workflow ./workspaces/3-refined-inference)",
+          "✓ Validated reusable workflow #3 on live inner run (load via forersi --workflow ./workspaces/3)",
         ],
       },
       zh: {
@@ -1351,7 +1353,7 @@ window.FORERSI_SCENARIOS = [
         logs: [
           "✓ 已复盘 sglang-throughput 前序轨迹并登记起始工作流 #0",
           "✓ 归档冗长提示词清单（#1），推进 Python 校验钩子与共享热环境（#2）",
-          "✓ 候选工作流 #3 经真实内层任务验证通过（可通过 forersi --workflow ./workspaces/3-refined-inference 复用）",
+          "✓ 候选工作流 #3 经真实内层任务验证通过（可通过 forersi --workflow ./workspaces/3 复用）",
         ],
       },
     },
@@ -1396,7 +1398,7 @@ window.FORERSI_SCENARIOS = [
             "将 workflow.py、prompts/ 与 README.md 登记为 #0，并通过分析前序运行记录定位冷启动重测与多改动混绑等共性耗时瓶颈。",
           ],
         },
-        file: "workspaces/0-inference-baseline/workflow.py",
+        file: "workspaces/0/workflow.py",
         diff: [
           ["h", "@@ Recurring Bottlenecks Identified Across Runs @@"],
           ["a", "+ 1. Heavy canonical benchmarks ran before cheap single-component checks."],
@@ -1418,7 +1420,7 @@ window.FORERSI_SCENARIOS = [
             "单纯拉长常驻提示词既增加上下文开销又缺乏确定性保障，因此在 #2 中改为简洁的 Python 校验钩子。",
           ],
         },
-        file: "explorations/1-verbose-prompts/conclusion.md",
+        file: "explorations/1/record.md",
         diff: [
           ["h", "@@ Replaced by Deterministic Python Hooks in #2 @@"],
           ["d", "- 110 lines of repetitive prompt reminders in system.j2"],
@@ -1427,24 +1429,24 @@ window.FORERSI_SCENARIOS = [
       {
         id: "2", kind: "mature", x: 300, y: 198, w: 234, h: 74, parents: ["0"],
         card: {
-          en: ["#2 Shared warm harness & hooks", "validate_experiment_report", "✓ faster screening"],
-          zh: ["#2 共享热环境与校验钩子", "validate_experiment_report", "✓ 加速分层验证"],
+          en: ["#2 Shared warm harness & hooks", "validate_exploration_submission", "✓ faster screening"],
+          zh: ["#2 共享热环境与校验钩子", "validate_exploration_submission", "✓ 加速分层验证"],
         },
         title: { en: "#2: Clean Validation Hooks & Shared Warm Evaluation Flow", zh: "#2：代码级校验钩子与共享热评测流程" },
         notes: {
           en: [
-            "Moved measurement parity checks into validate_experiment_report() and structured minute-0 shared warm harness preparation.",
+            "Moved benchmark spec and parity checks into validate_exploration_submission() and structured minute-0 shared warm harness preparation.",
           ],
           zh: [
-            "在 validate_experiment_report() 中落实简洁的数据完整性校验，并规范开局共享热评测环境准备。",
+            "在 validate_exploration_submission() 中落实简洁的评测规格与完整性校验，并规范开局共享热评测环境准备。",
           ],
         },
-        file: "workspaces/2-warm-harness-hooks/workflow.py",
+        file: "workspaces/2/workflow.py",
         diff: [
           ["h", "@@ class RefinedInferenceWorkflow(TaskInferenceWorkflow): @@"],
-          ["a", "+ def validate_experiment_report(self, item, report):"],
-          ["a", "+     verify_sample_parity(self.pool.baseline(), report)"],
-          ["a", "+     return super().validate_experiment_report(item, report)"],
+          ["a", "+ def validate_exploration_submission(self, item, **kwargs):"],
+          ["a", "+     verify_spec_parity(self.pool.baseline(), kwargs.get(\"experiment_spec\"))"],
+          ["a", "+     return super().validate_exploration_submission(item, **kwargs)"],
         ],
       },
       {
@@ -1464,11 +1466,11 @@ window.FORERSI_SCENARIOS = [
             "经 Checker 独立审查后保存为自包含的工作流目录，后续可直接通过 forersi --workflow <dir> 复用。",
           ],
         },
-        file: "workspaces/3-refined-inference/workflow.py",
+        file: "workspaces/3/workflow.py",
         diff: [
           ["h", "@@ Standalone Reuse Command @@"],
           ["a", "+ forersi --session next-run \\"],
-          ["a", "+   --workflow ./workspaces/3-refined-inference \\"],
+          ["a", "+   --workflow ./workspaces/3 \\"],
           ["a", "+   --task tasks/inference/sglang-throughput.md"],
         ],
       },
@@ -1481,13 +1483,13 @@ window.FORERSI_SCENARIOS = [
       en: [
         ["#0 workflows/task/inference", "Mature", "100% (baseline)", "Default", "Reference baseline", false],
         ["#1 Verbose prompt checklist", "Not adopted", "+58%", "None", "Skipped (superseded by #2)", false],
-        ["#2 Shared warm harness & hooks", "Mature", "-15%", "validate_experiment_report", "Local & smoke verified", false],
+        ["#2 Shared warm harness & hooks", "Mature", "-15%", "validate_exploration_submission", "Local & smoke verified", false],
         ["#3 Validated reusable workflow", "Mature", "-18%", "Parity + synthesis flow", "Faster convergence on live run", true],
       ],
       zh: [
         ["#0 内置 task-inference 工作流", "已成熟", "100% (起始基线)", "默认", "起始参考基线", false],
         ["#1 冗长提示词规则清单", "未采纳", "+58%", "无", "已由 #2 机制替代", false],
-        ["#2 共享热环境与校验钩子", "已成熟", "-15%", "validate_experiment_report", "本地加载与快筛通过", false],
+        ["#2 共享热环境与校验钩子", "已成熟", "-15%", "validate_exploration_submission", "本地加载与快筛通过", false],
         ["#3 实验定稿可复用工作流目录", "已成熟", "-18%", "数据完整性 + 合流机制", "真实会话验证收敛更快", true],
       ],
     },
@@ -1564,10 +1566,10 @@ window.FORERSI_CURVES = {
       { t: 0.89, val: 33.58, kind: "win", id: "38", label: "#38  33.6×" },
     ],
     lanes: [
-      ["explorer-1..3", [[0.03, 0.27, "#18", "mature"], [0.30, 0.44, "#14", "retired"], [0.50, 0.64, "#29", "mature"], [0.71, 0.84, "#38", "mature"]], { en: "6.4 hr", zh: "6.4 小时" }, "$52.8", "working"],
-      ["experimenter-1", [[0.04, 0.08, "#0", "lease"], [0.25, 0.32, "#18", "lease"], [0.61, 0.68, "#29", "lease"], [0.82, 0.89, "#38", "lease"]], { en: "3.2 hr", zh: "3.2 小时" }, "$14.1", "measuring"],
-      ["checker-1", [[0.32, 0.35, "#18"], [0.44, 0.49, "#14"], [0.68, 0.71, "#29"], [0.89, 0.94, "#38"]], { en: "28 min", zh: "28 分钟" }, "$7.20", "reviewing"],
-      ["watchdog-1", [[0.15, 0.17], [0.36, 0.39], [0.48, 0.51, "", "intv"], [0.64, 0.66], [0.76, 0.79], [0.94, 0.97]], { en: "24 checks, 1 intervention", zh: "巡检 24 次，干预 1 次" }, "$9.1", "oversight"],
+      ["explorer-1..4", [[0.03, 0.27, "#18", "mature"], [0.30, 0.44, "#14", "retired"], [0.50, 0.64, "#29", "mature"], [0.71, 0.84, "#38", "mature"]], { en: "6.4 hr", zh: "6.4 小时" }, "$41.80", "working"],
+      ["experimenter-1..2", [[0.04, 0.08, "#0", "lease"], [0.25, 0.32, "#18", "lease"], [0.61, 0.68, "#29", "lease"], [0.82, 0.89, "#38", "lease"]], { en: "3.2 hr", zh: "3.2 小时" }, "$12.60", "measuring"],
+      ["checker-1", [[0.32, 0.35, "#18"], [0.44, 0.49, "#14"], [0.68, 0.71, "#29"], [0.89, 0.94, "#38"]], { en: "28 min", zh: "28 分钟" }, "$3.50", "reviewing"],
+      ["watchdog-1", [[0.18, 0.21], [0.48, 0.51, "", "intv"], [0.72, 0.75], [0.94, 0.97]], { en: "4 reviews, 1 intervention", zh: "巡检 4 次，干预 1 次" }, "$2.40", "oversight"],
     ],
   },
   kaggle: {
@@ -1589,10 +1591,10 @@ window.FORERSI_CURVES = {
       { t: 0.89, val: 0.1142, kind: "win", id: "4", label: "#4  0.1142 (-21.9%)" },
     ],
     lanes: [
-      ["explorer-1..2", [[0.03, 0.25, "#1", "mature"], [0.28, 0.43, "#2", "retired"], [0.51, 0.63, "#3", "mature"], [0.72, 0.83, "#4", "mature"]], { en: "3.4 hr", zh: "3.4 小时" }, "$26.5", "working"],
-      ["experimenter-1", [[0.04, 0.08, "#0", "lease"], [0.24, 0.31, "#1", "lease"], [0.62, 0.69, "#3", "lease"], [0.82, 0.89, "#4", "lease"]], { en: "2.1 hr", zh: "2.1 小时" }, "$8.90", "measuring"],
-      ["checker-1", [[0.31, 0.34, "#1"], [0.44, 0.49, "#2"], [0.69, 0.72, "#3"], [0.89, 0.94, "#4"]], { en: "22 min", zh: "22 分钟" }, "$5.10", "reviewing"],
-      ["watchdog-1", [[0.18, 0.20], [0.48, 0.51, "", "intv"], [0.75, 0.77], [0.94, 0.97]], { en: "15 checks, 1 intervention", zh: "巡检 15 次，干预 1 次" }, "$4.9", "oversight"],
+      ["explorer-1..2", [[0.03, 0.25, "#1", "mature"], [0.28, 0.43, "#2", "retired"], [0.51, 0.63, "#3", "mature"], [0.72, 0.83, "#4", "mature"]], { en: "6.8 min", zh: "6.8 分钟" }, "$2.35", "working"],
+      ["experimenter-1", [[0.04, 0.08, "#0", "lease"], [0.24, 0.31, "#1", "lease"], [0.62, 0.69, "#3", "lease"], [0.82, 0.89, "#4", "lease"]], { en: "28s CPU", zh: "28 秒 CPU" }, "$0.55", "measuring"],
+      ["checker-1", [[0.31, 0.34, "#1"], [0.44, 0.49, "#2"], [0.69, 0.72, "#3"], [0.89, 0.94, "#4"]], { en: "1.4 min", zh: "1.4 分钟" }, "$0.30", "reviewing"],
+      ["watchdog-1", [[0.48, 0.52, "", "intv"], [0.94, 0.97]], { en: "2 reviews, 1 intervention", zh: "巡检 2 次，干预 1 次" }, "$0.15", "oversight"],
     ],
   },
   rsi: {
@@ -1613,10 +1615,9 @@ window.FORERSI_CURVES = {
       { t: 0.89, val: 82, kind: "win", id: "3", label: { en: "#3  -18% live verified", zh: "#3  -18% 实验通过" } },
     ],
     lanes: [
-      ["supervisor-1", [[0.03, 0.10, "#0", "supervising"], [0.14, 0.34, "#1", "retired"], [0.42, 0.60, "#2", "supervising"], [0.69, 0.83, "#3", "supervising"]], { en: "1.4 hr", zh: "1.4 小时" }, "$21.8", "supervising"],
-      ["inner-task", [[0.08, 0.24, "#0", "mature"], [0.56, 0.66, "#2", "mature"], [0.79, 0.89, "#3", "mature"]], { en: "2.9 hr", zh: "2.9 小时" }, "$46.0", "working"],
-      ["checker-1", [[0.34, 0.39, "#1"], [0.65, 0.69, "#2"], [0.89, 0.95, "#3"]], { en: "18 min", zh: "18 分钟" }, "$4.68", "reviewing"],
-      ["watchdog-1", [[0.21, 0.23], [0.38, 0.41, "", "intv"], [0.61, 0.63], [0.84, 0.86], [0.95, 0.98]], { en: "20 checks, 1 intervention", zh: "巡检 20 次，干预 1 次" }, "$8.2", "oversight"],
+      ["supervisor-1", [[0.03, 0.10, "#0", "supervising"], [0.14, 0.34, "#1", "retired"], [0.42, 0.60, "#2", "supervising"], [0.69, 0.83, "#3", "supervising"]], { en: "1.4 hr", zh: "1.4 小时" }, "$24.80", "supervising"],
+      ["inner-task", [[0.08, 0.24, "#0", "mature"], [0.56, 0.66, "#2", "mature"], [0.79, 0.89, "#3", "mature"]], { en: "2.9 hr", zh: "2.9 小时" }, { en: "3 live runs", zh: "3 轮实测" }, "working"],
+      ["checker-1", [[0.34, 0.39, "#1"], [0.65, 0.69, "#2"], [0.89, 0.95, "#3"]], { en: "18 min", zh: "18 分钟" }, "$1.92", "reviewing"],
     ],
   },
 };

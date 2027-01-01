@@ -23,18 +23,20 @@ from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
     resolve_session_knowledge_directory,
 )
+from forersi.workflow_runtimes.loader import read_active_workflow_state
 from forersi.workflow_runtimes.monitoring.budget_pacing import is_owned_by_outer_session
 from forersi.workflow_runtimes.subworkflows import SubworkflowBinding, discover_session_subworkflows
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
-    "RSI_CHECKPOINT_KEYS",
     "ChildSessionStatsCache",
     "InnerSessionSummary",
     "NodeInnerSession",
+    "clean_node_id",
     "extract_managed_checkpoint_refs",
     "file_stat_signature",
     "format_inner_session_catalog_token",
+    "parse_strict_int",
     "read_json_object",
     "resolve_node_inner_sessions",
     "resolve_session_ref_dir",
@@ -96,6 +98,16 @@ class CachedChildStats:
 
 
 type ChildSessionStatsCache = dict[Path, CachedChildStats]
+
+
+def parse_strict_int(raw: object) -> int | None:
+    """Return `raw` as an `int` only when it is a non-boolean integer."""
+    return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+
+def clean_node_id(raw: object) -> str:
+    """Normalize a raw exploration or candidate identifier by stripping whitespace and `#`."""
+    return "" if (raw is None or isinstance(raw, bool)) else str(raw).strip().lstrip("#")
 
 
 def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
@@ -368,7 +380,11 @@ def summarize_inner_sessions(
     owned_rm = [
         e
         for e in rm
-        if (cand := resolve_session_ref_dir(e, session_root=sroot, output_root=out_r, sub_root=sub_r))
+        if (
+            cand := resolve_session_ref_dir(
+                e, session_root=sroot, output_root=out_r, sub_root=sub_r
+            )
+        )
         is not None
         and is_owned_by_outer_session(cand, sroot)
     ]
@@ -549,12 +565,8 @@ def _classify_candidates(
         rwf, owf = cache.wf_pair(cdir)
         run = bool(owf and str(owf.get("state") or "") == "running")
         scid = _m(str(rwf.get("workflow_spec") or "")) if isinstance(rwf, Mapping) else None
-        acid: str | None = None
-        if isinstance(aw := read_json_object(cdir / "runtime" / "active_workflow.json"), Mapping):
-            eff = str(
-                aw.get("workflow_dir" if aw.get("status") == "active" else "fallback_dir") or ""
-            )
-            acid = _m(eff) if eff else None
+        _, eff_active_dir, _ = read_active_workflow_state(cdir)
+        acid = _m(eff_active_dir) if eff_active_dir else None
         curr = acid or scid
         if curr is None and (b := sub_map.get(cn)) is not None and b.node_id in nids:
             curr = b.node_id

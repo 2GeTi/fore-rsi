@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Every Hadamard-free `{CNOT, CZ, S, T}` subcircuit acts diagonally up to an invertible $\mathbb{F}_2$ linear basis permutation, mapping $|x\rangle \mapsto e^{i \frac{\pi}{4} f(x)} |A x\rangle$ for a $\mathbb{Z}_8$-weighted parity polynomial $f(x)$ [1, 2]. Because binary ZX gadget fusion merges only identical parity sets, applying weight-4 punctured Reed-Muller 15-term parity flips [1, 2] collapses up to 14 distinct $T$-parities down to 1 $T$-gate while re-synthesizing the residual parity map $A$ via Patel-Markov-Hayes block-LU elimination.
 
-## Motivation
+## Background and Motivation
 
 In fault-tolerant surface-code compilation, magic-state distillation makes non-Clifford $T$ gates 50x to 100x costlier in spacetime volume than Clifford operations ($\mathrm{CNOT}$, $H$, and $S$). While ZX phase teleportation ([zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md)) excels at fusing conjugate $T / T^\dagger$ gates across Hadamard barriers without altering CNOTs, its `merge_phase_gadgets` rule merges two gadgets only when their parity target sets match identically ($y_1(x) = y_2(x)$).
 

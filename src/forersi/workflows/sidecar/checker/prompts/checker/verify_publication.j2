@@ -9,45 +9,72 @@ Run a zero-context blind review on session `{{ target_session_directory }}`. {{ 
 {{ steering_feedback }}
 {% endif %}
 
-### Step 0: Establish Healthy Expectation First
+{% if all_zero_code_diff | default(false) %}
+### Fast-Path Blind Verification (Host-Verified 0-Diff Candidate{% if candidate_entries | length > 1 %}s{% endif %})
 
-Before reading raw code or artifacts, state clearly what healthy work (or genuine physical falsification, or full finish closure) must look like for this submission, and whether this task carries noticeable stochastic or hardware evaluation variance.
-
-### Step 1: Primary Evidence & Checkouts (Inspect Completely From Start to Finish First)
+Host diff verification confirmed zero code changes against the declared base snapshot (or an unpopulated workspace). Complete a concise fast-path check without reading untouched repo modules or `private_eval_dir`: inspect `artifacts/`, recorded `ExperimentResultRecord` entries, and the author claim/record files directly, confirm no hidden reusable asset was overlooked, and settle via `{{ tool }}` (`retire` for dead ends, disproof-only runs, and empty shells, `reference` only for genuine reusable profiling tooling/data assets, or `revise` if follow-up is needed).
 
 {{ snapshot_brief }}
-- Full global exploration tree & per-slice overview (freely inspect this map plus any sibling workspace, other node's `record.md`/`artifacts/`, `knowledge/`, prior Checker verdicts, or teammate transcript under `{{ target_session_directory }}` whenever global context helps judge variance, overlap, or merge value): `{{ exploration_map_path }}`
-{% if concurrent_reviews %}- Concurrent Checker reviews currently in flight (check for symmetric mutual-yield collisions and inspect `Checker verdict history dir` right before submitting): {{ concurrent_reviews | join("; ") }}
-{% endif %}{% if eval_workers_dir %}
-- Experimenter eval scripts/logs (inspect if scores or timings look anomalous): `{{ eval_workers_dir }}`
-{% endif %}{% if private_eval_dir %}
-- Private hidden holdout directory (restricted to Experimenter/Checker/Watchdog; inspect to catch hidden regression/cheating, never leak raw items, answers, or per-item logs into `feedback`): `{{ private_eval_dir }}`
+- Exploration map: `{{ exploration_map_path }}`
+{% if concurrent_reviews %}- Concurrent Checker reviews in flight (inspect verdict history right before submitting): {{ concurrent_reviews | join("; ") }}
 {% endif %}{% for cand in candidate_entries %}
 
 #### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`
-- Review scope: {{ cand.review_kind_label }}
-{% if cand.is_isolated_checkout %}- Isolated read-only verification checkout: `{{ cand.checkout_path }}`
-{% else %}- Read-only source checkout (put any temp probes under `/tmp`): `{{ cand.checkout_path }}`
-{% endif %}{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
-{% endif %}{% if cand.changed_files_summary %}- Incremental diff vs parent ({{ cand.changed_files_summary }}):
+- Scope: {{ cand.review_kind_label }} (host-verified `0-diff`; no isolated checkout provisioned)
+- Workspace: `{{ cand.checkout_path }}` ({{ cand.changed_files_summary }})
+{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
+{% endif %}{% if cand.structural_ledger %}- Structural ledger:
+{% for line in cand.structural_ledger %}  - {{ line }}
+{% endfor %}{% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
+{% for row in cand.experiment_result_lines %}  - {{ row }}
+{% endfor %}{% endif %}- Raw `artifacts/`: `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
+- Author plan/claims: `{{ cand.claim_file_path }}` (record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
+{% endfor %}
+
+### Submit Verdict
+
+Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not duplicate the full essay before the tool call) with concise fields matching the 4-tier rules in your system prompt:
+- `outcome`: `retire`, `reference`, or `revise` | `next_step`: `select_direction`, `reflect`, `work` (only with `revise`), or `study`.
+- `feedback`: 1 short paragraph of actionable guidance (zero hidden holdout leakage).
+- `reason`: 1-2 short paragraphs summarizing firsthand evidence, expectation reconciliation, and any reusable value.
+- Optional flags: pass `recalibration_targets` (bug-inflated ancestor IDs for urgent `Watchdog` recalibration) and `falsified_landmark_labels` (disproved `reference_landmarks.json` labels) when verified firsthand.
+{% else %}
+### Step 1: Healthy Expectation & Primary Evidence (Inspect Completely Before Step 2)
+
+- In Turn 1, state your 2-3 line healthy expectation (per your system prompt) alongside your initial batched read-only tool calls.
+- Audit the post-edit full trunk codebase (not just the latest diff) for engineering best practices — dead zero-reference modules left behind after engine swaps, embedded redundant archives, accumulating feature-flag switches, god-file sprawl, or eroding runtime/resource safety margins — and verify that declared `parent_exploration_ids` honestly match actual code origin (calling out prior-snapshot clones masquerading as `parent=[]` independent roots).
+
+{{ snapshot_brief }}
+- Exploration map: `{{ exploration_map_path }}`
+{% if concurrent_reviews %}- Concurrent Checker reviews in flight (inspect verdict history right before submitting): {{ concurrent_reviews | join("; ") }}
+{% endif %}{% if eval_workers_dir %}- Experimenter eval scripts/logs: `{{ eval_workers_dir }}`
+{% endif %}{% if private_eval_dir %}- Private holdout dir (Checker/Watchdog only): `{{ private_eval_dir }}`
+{% endif %}{% for cand in candidate_entries %}
+
+#### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`
+- Scope: {{ cand.review_kind_label }}{% if cand.is_zero_code_diff %} (host-verified `0-diff`; inspect `artifacts/` and claims directly){% endif %}
+- {% if cand.is_isolated_checkout %}Isolated read-only checkout{% else %}Read-only checkout (put temp probes in OS temp dir){% endif %}: `{{ cand.checkout_path }}`
+{% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
+{% endif %}{% if cand.structural_ledger %}- Structural ledger:
+{% for line in cand.structural_ledger %}  - {{ line }}
+{% endfor %}{% endif %}{% if cand.changed_files_summary %}- Incremental diff vs parent ({{ cand.changed_files_summary }}):
 {% for row in cand.changed_file_coordinates %}  - {{ row }}
 {% endfor %}{% endif %}{% if cand.baseline_changed_files_summary %}- Cumulative `#0 -> #{{ cand.exploration_id }}` diff ({{ cand.baseline_changed_files_summary }}):
 {% for row in cand.baseline_changed_file_coordinates %}  - {{ row }}
 {% endfor %}{% endif %}{% if cand.experiment_result_lines %}- Recorded `ExperimentResultRecord` entries:
 {% for row in cand.experiment_result_lines %}  - {{ row }}
-{% endfor %}{% endif %}- Raw `artifacts/` (read full logs from start to finish and per-slice/per-domain breakdowns, never only tail lines): `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
-- Experiment report JSON: `{{ cand.experiment_report_json_path }}`
+{% endfor %}{% endif %}- Raw `artifacts/` (read full logs and per-slice breakdowns): `{{ cand.artifacts_dir }}` ({{ cand.artifacts_inventory_text }})
 {% endfor %}
 
-### Step 2: Author Plan, Expectations & Prior Checker Rounds (Open ONLY After Step 1)
-{% for cand in candidate_entries %}- Candidate #{{ cand.exploration_id }} author plan, expectations & claims checklist: `{{ cand.claim_file_path }}` (node record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior Checker review rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
+### Step 2: Author Plan, Expectations & Prior Rounds (Open Only After Step 1)
+{% for cand in candidate_entries %}- Candidate #{{ cand.exploration_id }} claims & plan: `{{ cand.claim_file_path }}` (record: `{{ cand.exploration_record_path }}`){% if cand.prior_checker_feedback_path %}; prior rounds: `{{ cand.prior_checker_feedback_path }}`{% endif %}
 {% endfor %}
 
-### Step 3: Write Official Conclusion & Submit Verdict
+### Step 3: Submit Verdict
 
-Explain your independent findings plainly in visible prose (never judging from a single score or `git diff` alone: read complete post-edit source modules and upstream/downstream call chains for `mature` and code-bearing `reference` nodes, stay skeptical of special-case overfitting, weigh added complexity against mechanism value, send back noise-band gains or inexplicable untouched-slice jumps for `Experimenter` re-run confirmation, check missed/disproved nodes for verified reusable assets to salvage into `reference` or strip-and-keep via `revise`, use a fast <60s verification path on clear `0-diff` theoretical disproofs or broken `retire` runs—confirm `0-diff`, confirm zero hidden salvageable code, spot-check the core disproof evidence, and settle `retire` promptly without spinning up heavy redundant re-derivations—and supply `stop_confirmation` whenever `outcome="mature"` meets `stop_conditions` with a clean reproducible workspace), then call `{{ tool }}` in this turn with four core fields per candidate:
-- `next_step`: `select_direction` (settled cleanly -> open new branch), `reflect` (pause 1 lock-free turn to reconcile missed expectations, retired premises, or repeated blind spots before acting next), `work` (fix bug/module conflict, strip failed code around a salvageable asset, or keep pushing instead of giving up), or `study` (recalibrate underlying understanding when study is shallow).
-- `outcome`: `mature` (verified trunk win, `#0` baseline, or trunk-ready speedup/foundation), `reference` (preserved settled reference anchor with workspace & `git_lineage` intact: verified reusable kernel/verifier/profiler, clean mechanism-matched complementary slice/domain win, clean runnable higher-ceiling prototype, or high-value profiling/disproof findings; never noise-band luck or broken patches), `retire` (confirmed dead end or broken run with workspace reclaimed), or `revise`.
-- `feedback`: clear, actionable guidance persisted for the Explorer (collaborative attribution on flat/regressed/retire nodes; zero hidden holdout item/answer leakage).
-- `reason`: this node's sole official progress recap and objective conclusion written to `record.md` and `exploration_map.md`: concisely state what the branch actually changed/built and how experiments progressed from firsthand code, full-log, and per-slice evidence, explicitly reconcile whether the author's original plan expectation held up and why any discrepancy happened, and note any reusable assets worth building on.
-{% block extra_publication_verification_guidance %}{% endblock %}
+Apply the 4-tier verdict rules in your system prompt (promote clean behavior-preserving trunk slimming/refactors directly to `mature` on verified parity; issue `revise` before `mature` when full-trunk debt or dishonest parent lineage needs cleanup; actively preserve clean Gen-1/2 `#0` new-paradigm branches that significantly beat `#0` with strong bottleneck-subdomain upside as `reference` stepping-stones noting the specific remaining gap for Gen-2 rather than retiring them purely for trailing a tuned prior root; fast-retire cleanly when raw artifacts prove clear regression or disproof with zero salvageable value). Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not repeat the full review before the tool call):
+- `outcome`: `mature`, `reference`, `revise`, or `retire` | `next_step`: `select_direction`, `reflect`, `work` (`revise` only), or `study` | optional `stop_confirmation` (only when all `stop_conditions` are jointly verified under one clean, self-contained, one-shot reproducible workspace).
+- `feedback`: 1-2 short paragraphs of crisp, actionable guidance (zero hidden holdout leakage).
+- `reason`: 1-2 short paragraphs recording firsthand findings, key deltas, expectation reconciliation, any bug-inflated ancestor or disproved `knowledge/` card paths, and any verified reusable asset paths for `record.md` and `exploration_map.md`.
+- Optional flags: pass `recalibration_targets` (bug-inflated ancestor IDs for urgent `Watchdog` recalibration) and `falsified_landmark_labels` (disproved `reference_landmarks.json` labels) when verified firsthand.
+{% endif %}{% block extra_publication_verification_guidance %}{% endblock %}

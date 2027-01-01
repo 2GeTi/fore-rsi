@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Paper abstracts, docstrings, and static code snapshots routinely omit sign conventions, silent hyper-parameter guards, and the historical outage a strange conditional was written to prevent. Cross-checking full-text mathematical equations against upstream commit diffs (`git log -S` and `git log -L`) and live runtime outputs classifies every unfamiliar mechanism as an active physical invariant, an already-superseded historical workaround, or an undocumented upstream bug before a single line of production code is altered.
 
-## Motivation
+## Background and Motivation
 
 Two opposite errors waste weeks in systems and research engineering. The first error is Chesterton's Fence vandalism: an engineer sees a 15-line lock, cache flush, or parameter clamp in an inherited module, assumes it is dead bloat from a static snapshot, deletes it, and re-triggers the exact race condition or numerical overflow solved six months earlier. The second error is cargo-cult preservation: an engineer treats a temporary workaround for an old compiler bug or paper convention as sacred law, wrapping layer upon layer of compatibility shims around a constraint whose root cause disappeared two major versions ago.
 

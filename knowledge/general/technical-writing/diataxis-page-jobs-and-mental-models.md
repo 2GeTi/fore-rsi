@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Mixing newcomer tutorials, operational commands, architectural rationale, and exhaustive parameter tables on one page forces every reader to wade through three irrelevant modes to find one answer. Assigning each document a single Diátaxis job, opening every technical mechanism with a 2-to-4 sentence mental model or compact ASCII flow before equations and code, and keeping prose separate from executable blocks lets cold-start readers orient in ten seconds.
 
-## Motivation
+## Background and Motivation
 
 Technical documentation fails readers even when every sentence is factually true whenever its page structure ignores what job the reader came to accomplish. Daniele Procida's Diátaxis framework [1] and John Carroll's minimalist instruction studies [3] identify how distinct reader needs collide inside unfocused catch-all pages:
 

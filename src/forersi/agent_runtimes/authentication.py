@@ -40,7 +40,7 @@ from forersi.agent_runtimes.account_profiles import (
     write_active_profile_marker,
 )
 from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
@@ -423,15 +423,18 @@ async def cached_account_auth_probe(
 
     ok = await probe()
     if ok:
-        entries[cache_key] = {
-            "verified_at": time.time(),
-            "executable_mtime_ns": exec_mtime_ns,
-            "watched_mtimes": watched_mtimes,
-        }
-        _write_auth_probe_cache(cache_file, entries)
+        await asyncio.to_thread(
+            _mutate_auth_probe_cache,
+            cache_file,
+            cache_key,
+            {
+                "verified_at": time.time(),
+                "executable_mtime_ns": exec_mtime_ns,
+                "watched_mtimes": watched_mtimes,
+            },
+        )
     elif cache_key in entries:
-        entries.pop(cache_key, None)
-        _write_auth_probe_cache(cache_file, entries)
+        await asyncio.to_thread(_mutate_auth_probe_cache, cache_file, cache_key, None)
     return ok
 
 
@@ -761,9 +764,22 @@ def _stat_mtime_ns(path: Path) -> int:
         return -1
 
 
-def _write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
-    """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
+def _mutate_auth_probe_cache(
+    cache_file: Path,
+    cache_key: str,
+    entry: Mapping[str, object] | None,
+) -> None:
+    """Atomically update or remove `cache_key` in `auth_probe_cache.json` under an exclusive lock."""
+    lock_file = cache_file.parent / f".{cache_file.name}.lock"
     try:
-        write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))
-    except OSError as error:
+        with exclusive_file_lock(lock_file):
+            entries = dict(read_json_object(cache_file) or {})
+            if entry is not None:
+                entries[cache_key] = dict(entry)
+            elif cache_key in entries:
+                entries.pop(cache_key, None)
+            else:
+                return
+            write_private_text(cache_file, json.dumps(entries, separators=(",", ":")))
+    except (OSError, TimeoutError) as error:
         logger.debug("Failed to persist auth probe cache {}: {}", cache_file, error)

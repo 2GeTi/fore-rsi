@@ -12,6 +12,8 @@ the ForeRSI repository.
 from __future__ import annotations
 
 import functools
+import sys
+import sysconfig
 from collections.abc import Mapping
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, distribution
@@ -64,26 +66,44 @@ def discover_builtin_tasks() -> Mapping[str, Path]:
         if len(source_resolved) == len(BUILTIN_STARTER_TASKS):
             return source_resolved
 
-    try:
-        package = distribution("forersi")
-    except PackageNotFoundError:
-        return {}
-
-    expected_tails = {
-        ("share", "forersi", "tasks", *relative_parts): task_name
-        for task_name, relative_parts in BUILTIN_STARTER_TASKS.items()
-    }
     installed_resolved: dict[str, Path] = {}
-    for record in package.files or ():
-        for expected_tail, task_name in expected_tails.items():
+    with suppress(PackageNotFoundError, OSError):
+        package = distribution("forersi")
+        expected_tails = {
+            ("share", "forersi", "tasks", *relative_parts): task_name
+            for task_name, relative_parts in BUILTIN_STARTER_TASKS.items()
+        }
+        for record in package.files or ():
+            for expected_tail, task_name in expected_tails.items():
+                if task_name in installed_resolved:
+                    continue
+                if record.parts[-len(expected_tail) :] == expected_tail:
+                    located = Path(str(package.locate_file(record)))
+                    candidate = located.parent.resolve() / located.name
+                    if candidate.is_file():
+                        installed_resolved[task_name] = candidate
+                    break
+            if len(installed_resolved) == len(BUILTIN_STARTER_TASKS):
+                return installed_resolved
+
+    data_prefixes: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
+    if data_path := sysconfig.get_path("data"):
+        data_prefixes.append(Path(data_path))
+    seen_prefixes: set[Path] = set()
+    for prefix in data_prefixes:
+        resolved_prefix = prefix.resolve()
+        if resolved_prefix in seen_prefixes:
+            continue
+        seen_prefixes.add(resolved_prefix)
+        tasks_root = resolved_prefix / "share" / "forersi" / "tasks"
+        if not tasks_root.is_dir():
+            continue
+        for task_name, relative_parts in BUILTIN_STARTER_TASKS.items():
             if task_name in installed_resolved:
                 continue
-            if record.parts[-len(expected_tail) :] == expected_tail:
-                located = Path(str(package.locate_file(record)))
-                candidate = located.parent.resolve() / located.name
-                if candidate.is_file():
-                    installed_resolved[task_name] = candidate
-                break
+            candidate = tasks_root.joinpath(*relative_parts)
+            if candidate.is_file():
+                installed_resolved[task_name] = candidate.resolve()
         if len(installed_resolved) == len(BUILTIN_STARTER_TASKS):
             break
     return installed_resolved

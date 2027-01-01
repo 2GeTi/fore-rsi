@@ -8,24 +8,27 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% endif %}
 Supervision turn for task revision {{ revision }} (`{{ task_file }}`; woke on {{ (wake_reasons | default([])) | human_wake_reasons }}).
 - Active inner session: `{{ active_inner_session | default(none) or "none" }}` (observing candidate: `{{ ("#" ~ observing_candidate_id) if (observing_candidate_id is defined and observing_candidate_id) else "none (v0 active)" }}`).
-- Combined spend: {{ spend_telemetry | human_budget }}.
+{% if live_v0_ledger_headline is defined and live_v0_ledger_headline %}- Live inner workflow vs clean `v0` (`{{ live_inner_workflow_dir }}`): {{ live_v0_ledger_headline }}.
+{% endif %}{% if inner_exploration_map_path is defined and inner_exploration_map_path %}- Inner firsthand paths: exploration map `{{ inner_exploration_map_path }}`, live runtime checkpoint/overrides `{{ inner_checkpoint_path }}`.
+{% endif %}- Combined spend: {{ spend_telemetry | human_budget }}.
 {% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`.
 {% endif %}{% if upstream_issues_path is defined and upstream_issues_path %}- Platform bug list (`record_upstream_issue`): `{{ upstream_issues_path }}`.
 {% endif %}{% if inner_launch_defaults is defined and inner_launch_defaults %}- Inner launch flags: `{{ inner_launch_defaults.cli_flags }}`.
-{% endif %}{% if first_lap_hypothesis is defined and first_lap_hypothesis %}- Active hypothesis on `{{ first_lap_hypothesis.switched_workflow_dir }}`: mechanism `{{ first_lap_hypothesis.target_mechanism }}`, expected `{{ first_lap_hypothesis.expected_observable_delta }}`, falsified if `{{ first_lap_hypothesis.falsification_signal }}`.
+{% endif %}{% if first_lap_hypothesis is defined and first_lap_hypothesis %}- Active hypothesis on `{{ first_lap_hypothesis.switched_workflow_dir }}`{% if first_lap_hypothesis.switched_at_elapsed is defined and first_lap_hypothesis.switched_at_elapsed is not none %} (switched at `{{ first_lap_hypothesis.switched_at_elapsed | int }}s`{% if first_lap_hypothesis.verification_horizon_sec is defined and first_lap_hypothesis.verification_horizon_sec %}, horizon `{{ first_lap_hypothesis.verification_horizon_sec | int }}s`{% endif %}){% endif %}: mechanism `{{ first_lap_hypothesis.target_mechanism }}`, expected `{{ first_lap_hypothesis.expected_observable_delta }}`, falsified if `{{ first_lap_hypothesis.falsification_signal }}`.
 {% endif %}{% if feedback is defined and feedback %}
 Feedback:
 {{ feedback }}
 {% endif %}
+{% include "principles/periodic_principles_refresh.j2" -%}
 Workflow versions in pool:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, dir `{{ item.code_workspace_path }}`)
 {% else %}- None registered yet (seed `#0` v0 or cold-start `v1/` first).
 {% endfor %}
 
-1. If no `#0` baseline or inner session exists yet: seed `#0` (`create_workflow_candidate(..., source_workflow=...)`), optionally derive a clean cold-start `v1/` for domains needing a custom loop, pre-stage via `prepare_managed_inner_session`, launch the detached inner session with an explicit Task-layer `--workflow`, and bind it with `attach_inner_session`.
-2. Otherwise, inspect firsthand inner raw trajectories (`<inner>/runtime/harnesses/`), code under `<inner>/workspaces/`, raw `artifacts/`, `lineage.sqlite3`, and `runtime/workflow_archive/history.jsonl` FIRST:
-   - If the inner session is healthy, leave it untouched and call `{{ tool }}(action="observe")`.
-   - If you find a platform/runtime bug, log it via `record_upstream_issue` instead of patching around it in the workflow.
-   - If a recurring cross-node workflow flaw warrants a new version, delete superseded rules first, write a clean immutable directory (`{{ create_tool }}`), verify syntax/imports, and switch cleanly via `switch_inner_workflow` with an explicit behavioral expectation (`expected_observable_delta`). Roll back to clean `v0` (`switch_inner_workflow(candidate_id="0")`) anytime evolution gets messy.
-   - When an observed version proved its expected behavioral gain firsthand, submit `action="promote_candidate"` (including objective `measurements` if applicable); if falsified, roll back and submit `action="retire_candidate"`.
+1. If no `#0` baseline or inner session exists yet: seed `#0` (`create_workflow_candidate(..., source_workflow=...)`), optionally derive a clean cold-start `v1/` if needed, pre-stage via `prepare_managed_inner_session`, launch the detached inner session with an explicit Task-layer `--workflow`, and bind it with `attach_inner_session`.
+2. Otherwise, inspect the inner session's firsthand originals per your system prompt (`exploration_map.md`, raw `artifacts/`, `checkpoint.json`, raw trajectories, `workspaces/`, `lineage.sqlite3`, and `workflow_archive/history.jsonl`) and take one clean action:
+   - Healthy inner progress: call `{{ tool }}(action="observe")`.
+   - Platform or runtime bug: log via `record_upstream_issue` rather than patching around it.
+   - Recurring cross-node workflow flaw: create a clean immutable directory (`{{ create_tool }}`), verify syntax and imports, and switch cleanly via `switch_inner_workflow` passing concrete `target_mechanism`, `expected_observable_delta`, and `falsification_signal` (or roll back to `#0` `v0` anytime evolution drifts).
+   - Observed candidate verified or falsified: compare node start timestamps in `lineage.sqlite3` / transcripts against `active_workflow.json` (`switched_at_elapsed_seconds`) so pre-switch `v0` work is never credited to `vN`, then submit `action="promote_candidate"` (with objective `measurements`) or roll back and `action="retire_candidate"`.
 3. Explain your firsthand findings plainly, then call `{{ tool }}` in this same turn.{% block extra_bootstrap_instructions %}{% endblock %}

@@ -840,7 +840,7 @@ def update_incremental_jsonl_ledger(
                     cached is not None
                     and file_stat.st_ino != 0
                     and cached[0] == file_stat.st_ino
-                    and file_stat.st_size > cached[2]
+                    and file_stat.st_size >= cached[2]
                 ):
                     start_offset = cached[2]
                     ledger = cached[3]
@@ -1279,9 +1279,7 @@ def normalize_harness_usage_map(by_harness: Mapping[str, TokenUsage]) -> dict[st
     """Sum `by_harness` entries under canonical keys (`agy` -> `antigravity`, `claude_code` -> `claude`)."""
     aggregated: dict[str, TokenUsage] = defaultdict(TokenUsage)
     for raw_key, usage in by_harness.items():
-        if raw_key.startswith("ephemeral:"):
-            continue
-        canonical = normalize_budget_harness_key(raw_key)
+        canonical = normalize_budget_harness_key(raw_key.removeprefix("ephemeral:"))
         aggregated[canonical] = aggregated[canonical].add(usage)
     return sort_usage_map(aggregated)
 

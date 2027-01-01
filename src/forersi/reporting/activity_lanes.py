@@ -888,7 +888,7 @@ def _visual_digest(
             else max(7200, int(end_seconds // 600) * 600)
         )
     )
-    sq = 5.0 if end_seconds < 120 else (15.0 if end_seconds < 7200 else max(30.0, hb / 240.0))
+    sq = 5.0 if end_seconds < 120 else (60.0 if end_seconds < 7200 else max(60.0, hb / 120.0))
     payload = (
         is_zh,
         is_two_layer,
@@ -904,7 +904,7 @@ def _visual_digest(
                 ln.is_configured_idle,
                 ln.intervention_count,
                 round(ln.active_work_seconds / sq),
-                round(ln.cost_usd, 2),
+                round(ln.cost_usd),
                 tuple(
                     (
                         round(min(s.start_seconds, hb) / sq),

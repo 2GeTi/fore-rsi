@@ -73,14 +73,17 @@ pub(super) fn prepare_sidebar_bottom_chrome<'a>(
     area: Rect,
     active_snapshot: Option<&'a ClientShellSnapshot>,
     config: &ClientShellConfig,
+    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
 ) -> SidebarBottomChrome<'a> {
     let controls = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
-        active_snapshot.and_then(session_controls)
+        active_snapshot.and_then(|snapshot| session_controls(fore_rsi_sidebar, snapshot))
     } else {
         None
     };
     let has_budget_target = if config.fore_rsi && config.mouse_capture && area.height >= 5 {
-        active_snapshot.and_then(budget_button_target).is_some()
+        active_snapshot
+            .and_then(|snapshot| budget_button_target(fore_rsi_sidebar, snapshot))
+            .is_some()
     } else {
         false
     };
@@ -128,6 +131,7 @@ pub(super) fn render_sidebar_bottom_chrome(
     chrome: SidebarBottomChrome<'_>,
     sidebar_is_light: bool,
     config: &ClientShellConfig,
+    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
     hits: &mut ShellHitMap,
 ) {
     let footer_y = area.bottom() - 1;
@@ -149,6 +153,7 @@ pub(super) fn render_sidebar_bottom_chrome(
             ctrl,
             sidebar_is_light,
             config,
+            fore_rsi_sidebar,
             hits,
         );
     }
@@ -245,17 +250,25 @@ enum GlobalAlertKind {
     Fault,
 }
 
+/// Clear optimistic alert-resume state when `Work progress` is absent or cleared its alert token.
+pub(in crate::client::shell) fn sync_global_alert_state(
+    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
+    snapshot: &ClientShellSnapshot,
+) {
+    if progress_pane(snapshot).is_none()
+        || super::controls::active_alert_kind_token(snapshot).is_none()
+    {
+        super::controls::clear_resuming_alert(fore_rsi_sidebar);
+    }
+}
+
 /// Return `true` when an actionable session/child alert should float on a non-`progress` pane.
 pub(in crate::client::shell) fn has_non_progress_global_alert(
     snapshot: &ClientShellSnapshot,
 ) -> bool {
     let Some(progress) = progress_pane(snapshot) else {
-        super::controls::clear_resuming_alert();
         return false;
     };
-    if super::controls::active_alert_kind_token(snapshot).is_none() {
-        super::controls::clear_resuming_alert();
-    }
     if progress.focused {
         return false;
     }
@@ -280,6 +293,7 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     light_theme: bool,
     config: &ClientShellConfig,
     top_offset: u16,
+    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
     hits: &mut ShellHitMap,
 ) -> Rect {
     use ratatui::style::Color;
@@ -289,9 +303,7 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     hits.fore_rsi_alert_resume = Rect::default();
     hits.fore_rsi_alert_budget = Rect::default();
     let explicit_kind = super::controls::active_alert_kind_token(snapshot);
-    if explicit_kind.is_none() {
-        super::controls::clear_resuming_alert();
-    }
+    sync_global_alert_state(fore_rsi_sidebar, snapshot);
     if pane_surface.width < 22
         || pane_surface.height == 0
         || !has_non_progress_global_alert(snapshot)
@@ -302,10 +314,10 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         return Rect::default();
     };
     let is_zh = ui_language_is_chinese();
-    let root_dir = root_session_dir_for(snapshot).unwrap_or(Cow::Borrowed(""));
+    let root_dir = root_session_dir_for(fore_rsi_sidebar, snapshot).unwrap_or(Cow::Borrowed(""));
     let resuming = !root_dir.is_empty()
-        && (super::controls::is_alert_resuming(root_dir.as_ref(), explicit_kind)
-            || is_session_resuming(root_dir.as_ref()));
+        && (super::controls::is_alert_resuming(fore_rsi_sidebar, root_dir.as_ref(), explicit_kind)
+            || is_session_resuming(fore_rsi_sidebar, root_dir.as_ref()));
 
     let (glyph, pill_bg, pill_fg, primary_bg) = match (kind, light_theme) {
         (GlobalAlertKind::QuotaReady, true) => (
@@ -357,7 +369,7 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     let compact_alert = pane_surface.width < 64;
     let can_show_primary = config.mouse_capture
         && kind != GlobalAlertKind::Auth
-        && (from_explicit || resumable_session_dir(snapshot).is_some());
+        && (from_explicit || resumable_session_dir(fore_rsi_sidebar, snapshot).is_some());
     let primary_label = if !can_show_primary {
         None
     } else if resuming {
@@ -382,7 +394,8 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
             (_, false, false) => "[▶ Resume]",
         })
     };
-    let mut secondary_label = if config.mouse_capture && budget_button_target(snapshot).is_some() {
+    let has_budget_target = budget_button_target(fore_rsi_sidebar, snapshot).is_some();
+    let mut secondary_label = if config.mouse_capture && has_budget_target {
         Some(match (kind, compact_alert, is_zh) {
             (GlobalAlertKind::Auth, _, true) => "[去登录]",
             (GlobalAlertKind::Auth, _, false) => "[Sign in]",
@@ -467,7 +480,7 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         truncated_headline.as_ref(),
         base_style,
     );
-    if config.mouse_capture && headline_limit > rect.x && budget_button_target(snapshot).is_some() {
+    if config.mouse_capture && headline_limit > rect.x && has_budget_target {
         hits.fore_rsi_alert_detail = Rect::new(rect.x, rect.y, headline_limit - rect.x, 1);
     }
 
@@ -1382,6 +1395,7 @@ fn render_fore_rsi_control_bar(
     ctrl: ForeRsiControlBar<'_>,
     light_theme: bool,
     _config: &ClientShellConfig,
+    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
     hits: &mut ShellHitMap,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -1392,7 +1406,7 @@ fn render_fore_rsi_control_bar(
     let (inner_x, inner_w) = dock_inner_span(area);
     let full_rect = Rect::new(inner_x, area.y, inner_w, 1);
 
-    if is_session_resuming(ctrl.session_dir.as_ref()) {
+    if is_session_resuming(fore_rsi_sidebar, ctrl.session_dir.as_ref()) {
         let raw_label = if is_zh {
             RESUMING_LABEL_ZH
         } else {
@@ -1411,7 +1425,7 @@ fn render_fore_rsi_control_bar(
     }
     if let Some(finishing) = ctrl
         .stopping_status
-        .or_else(|| session_stopping_mode(ctrl.session_dir.as_ref()))
+        .or_else(|| session_stopping_mode(fore_rsi_sidebar, ctrl.session_dir.as_ref()))
     {
         let raw_label = match (finishing, is_zh) {
             (true, true) => FINISHING_LABEL_ZH,
@@ -1461,7 +1475,8 @@ fn render_fore_rsi_control_bar(
         None
     };
 
-    let confirming = ctrl.can_finish && is_confirming_finish(ctrl.session_dir.as_ref());
+    let confirming =
+        ctrl.can_finish && is_confirming_finish(fore_rsi_sidebar, ctrl.session_dir.as_ref());
     let right_btn = if ctrl.can_finish {
         let label = match (confirming, is_zh) {
             (true, true) => CONFIRM_FINISH_LABEL_ZH,

@@ -24,18 +24,6 @@ if TYPE_CHECKING:
 __all__ = ["TurnActiveWorkTracker"]
 
 
-def _sample_suspend_free_monotonic() -> float:
-    """Sample a monotonic clock in seconds that excludes host sleep/hibernate time."""
-    if sys.platform == "win32":
-        ticks = ctypes.c_uint64(0)
-        try:
-            if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
-                return float(ticks.value) / 10_000_000.0
-        except (AttributeError, OSError):
-            pass
-    return time.monotonic()
-
-
 @dataclass
 class TurnActiveWorkTracker:
     """Own live per-node active-work bindings across one agent step or multi-step cycle."""
@@ -248,7 +236,9 @@ class TurnActiveWorkTracker:
         now = workflow.sample_active_work_clock()
         pre_clock_seconds = 0.0
         if self.started_before_clock and self.attempt_started_clock == 0.0:
-            wall_elapsed = max(0.0, _sample_suspend_free_monotonic() - self.attempt_started_monotonic)
+            wall_elapsed = max(
+                0.0, _sample_suspend_free_monotonic() - self.attempt_started_monotonic
+            )
             clock_elapsed = max(0.0, now - self.attempt_started_clock)
             pre_clock_seconds = max(0.0, wall_elapsed - clock_elapsed)
         if now > self.activity_slice_start or pre_clock_seconds > 0.0:
@@ -287,3 +277,15 @@ class TurnActiveWorkTracker:
             self.step_unsynced_credited_by_node.clear()
         reported = {} if self.unbound_segments else credited_snapshot
         return reported, started_clock, now
+
+
+def _sample_suspend_free_monotonic() -> float:
+    """Sample a monotonic clock in seconds that excludes host sleep/hibernate time."""
+    if sys.platform == "win32":
+        ticks = ctypes.c_uint64(0)
+        try:
+            if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+                return float(ticks.value) / 10_000_000.0
+        except (AttributeError, OSError):
+            pass
+    return time.monotonic()

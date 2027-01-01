@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Adjacent peephole rules miss inverse gate pairs and mergeable rotations whenever commuting operations sit in between on shared wires. Tracking each wire's active Pauli commutation axis ($Z$-diagonal on CNOT controls and $R_z$, $X$-diagonal on CNOT targets and $R_x$) builds a true commutation quotient DAG that cancels non-adjacent `CNOT` pairs, folds separated single-qubit rotations in linear time, and exposes maximal two-qubit superblocks for 3-CNOT Cartan KAK consolidation.
 
-## Motivation
+## Background and Motivation
 
 After ZX phase teleportation ([zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md)), Toffoli macro expansion, or `SWAP` expansion during hardware routing, dozens of redundant CNOTs and $R_z$ gates remain separated solely by gates that commute past them. Consider $\mathrm{CNOT}(0, 1)$, followed by $\mathrm{CNOT}(0, 2)$ and $R_z(\theta)$ on wire 0, followed by $\mathrm{CNOT}(0, 1)$: every intervening operation acts diagonally in the $Z$ basis on wire 0 and leaves wire 1 untouched, so the two $\mathrm{CNOT}(0, 1)$ gates cancel identically to $I$, yet a sequential adjacent-pair scanner sees neither pair as neighbors.
 

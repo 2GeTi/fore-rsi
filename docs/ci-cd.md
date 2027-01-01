@@ -11,7 +11,7 @@ ForeRSI tests what users actually install. Every CI and release run builds a rea
 
 ## Testing philosophy
 
-- Maintain one simple practical real end-to-end closed loop without adding isolated unit tests: one cohesive session flow verifies package installation, `forersi-terminal` startup and teardown, loopback MCP tool calls, SQLite and Git lineage persistence, `.workflow-switch` fault rollback, report rendering, and `Work progress` UI views; routine development never adds isolated unit tests for internal functions or local classes to `tests/`, relying instead on ephemeral real-data probes during debugging (deleted before commit) plus full-module call-chain causal logic checks.
+- Maintain one simple practical real end-to-end closed loop without adding isolated unit tests: one cohesive session flow verifies package installation, `forersi-terminal` startup and teardown, loopback MCP tool calls, SQLite and Git lineage persistence, `runtime/active_workflow.json` fault rollback, report rendering, and `Work progress` UI views; routine development never adds isolated unit tests for internal functions or local classes to `tests/`, relying instead on ephemeral real-data probes during debugging (deleted before commit) plus full-module call-chain causal logic checks.
 - Real processes, zero mocks, zero API spend: automated tests run against real SQLite files, local sockets, and terminal daemons, and never call external paid LLM endpoints.
 - Test the built wheel outside the repo: editable installs (`-e .`) read straight from the Git checkout and can hide missing `package-data` files, so CI installs the built `.whl` into an isolated directory before running tests.
 
@@ -26,7 +26,7 @@ uv run pytest tests/
 Each test runs inside a short-path disposable OS sandbox (`tests/conftest.py`) with isolated home and XDG state directories so local sessions, SQLite bindings, and developer configs remain untouched:
 
 1. CLI, stores, and runtime contracts: checks `forersi --version` and CLI aliases, invalid-flag exit code `2`, built-in workflow discovery, loopback MCP tool calls, out-of-band mid-turn preemption and clean respawn, incremental `InFlightPulseMonitor` wakeups, `ExplorationPool` SQLite and Git snapshot lineage, relocation rebasing, and `--ssh` delta batching.
-2. Workflow state graphs, overlays, and reporting: verifies declarative multi-branch `StateGraph` transition guards, situational dynamic slot scaling, zero-prose physical telemetry headers and global Stigmergy snapshots, four-section `Turn1Briefing` synthesis, `--reference` frontier adoption, live `.workflow-switch` overlays with sub-millisecond fault rollback, `report.md` and progress charts, and headless `WorkProgressApp` rendering.
+2. Workflow state graphs, overlays, and reporting: verifies declarative multi-branch `StateGraph` transition guards, situational dynamic slot scaling, zero-prose physical telemetry headers and global Stigmergy snapshots, four-section `Turn1Briefing` synthesis, `--reference` frontier adoption, live `runtime/active_workflow.json` overlays with sub-millisecond fault rollback, `report.md` and progress charts, and headless `WorkProgressApp` rendering.
 3. Packaged terminal daemon lifecycle: verifies `forersi-terminal` server startup, socket unlinking self-exit, and clean process-tree teardown.
 
 ## Continuous integration (`ci.yaml`)

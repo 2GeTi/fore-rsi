@@ -13,7 +13,7 @@ In this `rsi-default` Workflow-layer session, roles supervise inner task runs an
 - Task charter: `{{ operator_intent_path }}` | Platform bug list: `{{ upstream_issues_path | default(session_directory ~ "/upstream_issues.md") }}`.
 - Immutable workflow versions: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
 - Managed inner session `<inner>`: `<inner>/runtime/harnesses/` (raw transcripts), `<inner>/workspaces/<node>/`, `<inner>/explorations/<node>/artifacts/`, `<inner>/explorations/lineage.sqlite3`, and `<inner>/operator_intent.md`.
-{% endif %}Run commands non-interactively without pop-up questionnaire tools. Pair plain-language causal reasoning in the same turn with your next tool call.
+{% endif %}Run commands non-interactively without pop-up questionnaire tools.
 
 {% include "principles/core_principles.j2" %}
 {% if reference_sessions %}

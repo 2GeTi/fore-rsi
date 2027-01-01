@@ -44,13 +44,15 @@ from forersi.agent_runtimes.usage.store import (
     workgroup_rank,
 )
 from forersi.agent_runtimes.usage.transcript_heritage import (
+    FORERSI_INJECTED_END,
+    FORERSI_INJECTED_START,
     TranscriptTurnRecord,
-    extract_human_dialogue_heritage,
-    extract_settled_step_heritage,
     inspect_transcript_principle_reads,
     is_synthetic_api_error_record,
     parse_transcript_turn_records,
     resolve_logical_seat_identity,
+    strip_codex_synthetic_user_boilerplate,
+    strip_injected_prompt_wrappers,
 )
 from forersi.agent_runtimes.usage.turn_attribution import (
     TurnAttributionIndex,
@@ -89,8 +91,6 @@ __all__ = [
     "count_member_tool_calls",
     "discover_saved_members",
     "encode_dormant_fold_marker",
-    "extract_human_dialogue_heritage",
-    "extract_settled_step_heritage",
     "format_cached_transcript_segment",
     "format_dormant_member_header",
     "format_dormant_member_transcript",
@@ -336,7 +336,7 @@ async def mount_saved_member_panes(
 
 async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
     """Hydrate focused dormant saved member panes on demand and evict oldest LRU panes back to stubs."""
-    from forersi.ui.tui.coordinator_attach import query_outer_pane_views
+    from forersi.utils.terminal import query_outer_pane_views
 
     hydrated_lru: OrderedDict[str, None] = OrderedDict()
 
@@ -1473,8 +1473,7 @@ def format_transcript_user_turn(
     non_empty = [ln.strip() for ln in full_lines if ln.strip()]
     if not non_empty:
         return ""
-    skip_task_header = raw_speaker in (None, "", "workflow", "system", "host")
-    head_line = _pick_user_turn_headline(full_lines, skip_task_header=skip_task_header)
+    head_line = _pick_user_turn_headline(full_lines)
     head = head_line[:140]
     colon = "：" if is_zh else ": "
     extra = ""
@@ -1492,36 +1491,25 @@ def format_transcript_user_turn(
     return f"{marker}\x1b[1;36m{speaker_label}{colon}\x1b[0m\x1b[1m{head}\x1b[0m{extra}"
 
 
-def _pick_user_turn_headline(lines: Sequence[str], *, skip_task_header: bool) -> str:
+def _pick_user_turn_headline(lines: Sequence[str]) -> str:
     """Select the primary human-readable headline for a collapsed turn summary row."""
     non_empty = [ln.strip() for ln in lines if ln.strip()]
     if not non_empty:
         return ""
-    start_idx = 0
-    if skip_task_header and non_empty[0].startswith("## Task Requirements ("):
-        for idx, raw_line in enumerate(lines):
-            stripped = raw_line.strip()
-            if idx > 0 and stripped.startswith(
-                (
-                    "Let's ",
-                    "Step ",
-                    "Before we jump",
-                    "[Coordinator Wakeup",
-                    "Read ",
-                )
-            ):
-                start_idx = idx
-                break
-    for raw_line in lines[start_idx:]:
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
+    stripped_body = strip_injected_prompt_wrappers("\n".join(lines))
+    candidate_lines = [ln.strip() for ln in stripped_body.splitlines() if ln.strip()]
+    if not candidate_lines:
+        candidate_lines = [
+            ln for ln in non_empty if ln not in (FORERSI_INJECTED_START, FORERSI_INJECTED_END)
+        ]
+    for stripped in candidate_lines:
         if stripped.startswith(("Read only the primary files", "Read only the task declaration")):
             continue
         cleaned = stripped.lstrip("# ").strip()
         if cleaned:
             return cleaned
-    return non_empty[0].lstrip("# ").strip() or non_empty[0]
+    fallback = candidate_lines[0] if candidate_lines else non_empty[0]
+    return fallback.lstrip("# ").strip() or fallback
 
 
 def _strip_leading_speaker_prefix(
@@ -1688,6 +1676,14 @@ def format_jsonl_messages(
                         tool_outputs_by_id[call_id] = clip_fold_tool_output(raw_out_str)
                     continue
                 msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
+                if (msg.get("role") or rec_type) == "toolResult":
+                    tool_call_id = str(
+                        msg.get("toolCallId") or msg.get("tool_use_id") or ""
+                    ).strip()
+                    out_txt = extract_plain_tool_output(msg.get("content"))
+                    if tool_call_id and out_txt:
+                        tool_outputs_by_id[tool_call_id] = clip_fold_tool_output(out_txt)
+                    continue
                 content_list = msg.get("content")
                 if isinstance(content_list, list):
                     kept_blocks: list[object] = []
@@ -1725,6 +1721,8 @@ def format_jsonl_messages(
                 ptype = payload.get("type")
                 if ptype == "message":
                     role = payload.get("role")
+                    if role not in ("user", "assistant", "agent"):
+                        continue
                     is_assistant = role in ("assistant", "agent")
                     text = extract_content_text(
                         payload.get("content"),
@@ -1732,6 +1730,8 @@ def format_jsonl_messages(
                         make_fold=next_fold,
                         render_prose_math=is_assistant,
                     )
+                    if role == "user":
+                        text = strip_codex_synthetic_user_boilerplate(text)
                     if not text:
                         continue
                     if role == "user":
@@ -1794,9 +1794,9 @@ def format_jsonl_messages(
 
             msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
             role = msg.get("role") or entry.get("type")
-            raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
-            if role == "toolResult" and isinstance(msg.get("toolCallId"), str):
+            if role not in ("user", "assistant", "agent"):
                 continue
+            raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
             is_assistant = role in ("assistant", "agent")
             text = extract_content_text(
                 raw_content,
@@ -2095,6 +2095,69 @@ def transcript_files_have_substantive_work(paths: Sequence[Path]) -> bool:
     return False
 
 
+_TRANSCRIPT_TOOL_COUNT_CACHE: dict[Path, tuple[int, int, int, int, int, int, int, int]] = {}
+_MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES = 1024
+
+
+def _iter_line_tool_calls(lines: Sequence[str]) -> Iterator[tuple[str, object]]:
+    """Yield `(tool_name, args_payload)` from already-split JSONL transcript lines."""
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            entry = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") in {"function_call", "tool_call"} and isinstance(
+            entry.get("name"), str
+        ):
+            yield entry["name"], entry.get("arguments") or entry.get("input")
+        if entry.get("type") == "PLANNER_RESPONSE":
+            for tc in entry.get("tool_calls") or entry.get("toolCalls") or ():
+                if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+                    yield (
+                        tc["name"],
+                        tc.get("arguments") or tc.get("argumentsJson") or tc.get("args"),
+                    )
+        for key in ("toolCall", "tool_info", "payload"):
+            obj = entry.get(key)
+            if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                if key == "payload":
+                    payload_type = obj.get("type")
+                    if payload_type is not None and payload_type not in (
+                        "function_call",
+                        "custom_tool_call",
+                        "tool_call",
+                    ):
+                        continue
+                yield (
+                    obj["name"],
+                    obj.get("parameters") or obj.get("arguments") or obj.get("input"),
+                )
+        planner = entry.get("plannerResponse") or entry.get("planner_response")
+        if isinstance(planner, dict):
+            for tc in planner.get("toolCalls") or planner.get("tool_calls") or ():
+                if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+                    yield (
+                        tc["name"],
+                        tc.get("arguments") or tc.get("argumentsJson") or tc.get("args"),
+                    )
+        msg = entry.get("message")
+        blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
+        if isinstance(blocks, list):
+            for blk in blocks:
+                if (
+                    isinstance(blk, dict)
+                    and blk.get("type")
+                    in {"tool_use", "server_tool_use", "toolCall", "function_call"}
+                    and isinstance(blk.get("name"), str)
+                ):
+                    yield blk["name"], blk.get("input") or blk.get("arguments")
+
+
 def iter_transcript_tool_calls(
     transcript_paths: Sequence[Path],
 ) -> Iterator[tuple[str, object]]:
@@ -2104,37 +2167,82 @@ def iter_transcript_tool_calls(
             text = tx_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                entry = json.loads(stripped)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("type") in {"function_call", "tool_call"} and isinstance(
-                entry.get("name"), str
-            ):
-                yield entry["name"], entry.get("arguments") or entry.get("input")
-            for key in ("toolCall", "tool_info", "payload"):
-                obj = entry.get(key)
-                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
-                    yield (
-                        obj["name"],
-                        obj.get("parameters") or obj.get("arguments") or obj.get("input"),
-                    )
-            msg = entry.get("message")
-            blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
-            if isinstance(blocks, list):
-                for blk in blocks:
-                    if (
-                        isinstance(blk, dict)
-                        and blk.get("type") in {"tool_use", "toolCall", "function_call"}
-                        and isinstance(blk.get("name"), str)
-                    ):
-                        yield blk["name"], blk.get("input") or blk.get("arguments")
+        yield from _iter_line_tool_calls(text.splitlines())
+
+
+def _count_tool_calls_in_text(text: str) -> tuple[int, int]:
+    total = 0
+    non_mcp = 0
+    for name, _ in _iter_line_tool_calls(text.splitlines()):
+        total += 1
+        lowered = name.lower()
+        if lowered != "call_mcp_tool" and not lowered.startswith(("mcp__", "mcp_frsi_", "forersi")):
+            non_mcp += 1
+    return total, non_mcp
+
+
+def _count_transcript_file_tool_breakdown(resolved: Path) -> tuple[int, int]:
+    """Incrementally count `(total, non_mcp)` tool calls per JSONL file by `(ino, mtime_ns, size)`."""
+    try:
+        st = resolved.stat()
+    except OSError:
+        _TRANSCRIPT_TOOL_COUNT_CACHE.pop(resolved, None)
+        return 0, 0
+    cached = _TRANSCRIPT_TOOL_COUNT_CACHE.get(resolved)
+    if (
+        cached is not None
+        and cached[0] == st.st_ino
+        and cached[1] == st.st_mtime_ns
+        and cached[2] == st.st_size
+    ):
+        return cached[6], cached[7]
+    if cached is not None and cached[0] == st.st_ino and st.st_size >= cached[3]:
+        start_offset = cached[3]
+        base_total, base_non_mcp = cached[4], cached[5]
+    else:
+        start_offset = 0
+        base_total, base_non_mcp = 0, 0
+    try:
+        with resolved.open("rb") as fh:
+            if start_offset:
+                fh.seek(start_offset)
+            chunk = fh.read()
+    except OSError:
+        return base_total, base_non_mcp
+    last_nl = chunk.rfind(b"\n")
+    if last_nl != -1:
+        committed_bytes = chunk[: last_nl + 1]
+        trailing_bytes = chunk[last_nl + 1 :]
+        dt, dn = _count_tool_calls_in_text(committed_bytes.decode("utf-8", errors="replace"))
+        base_total += dt
+        base_non_mcp += dn
+        committed_offset = start_offset + last_nl + 1
+    else:
+        trailing_bytes = chunk
+        committed_offset = start_offset
+    tt, tn = (
+        _count_tool_calls_in_text(trailing_bytes.decode("utf-8", errors="replace"))
+        if trailing_bytes
+        else (0, 0)
+    )
+    total = base_total + tt
+    non_mcp = base_non_mcp + tn
+    if (
+        len(_TRANSCRIPT_TOOL_COUNT_CACHE) >= _MAX_TRANSCRIPT_TOOL_COUNT_CACHE_ENTRIES
+        and resolved not in _TRANSCRIPT_TOOL_COUNT_CACHE
+    ):
+        _TRANSCRIPT_TOOL_COUNT_CACHE.clear()
+    _TRANSCRIPT_TOOL_COUNT_CACHE[resolved] = (
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_size,
+        committed_offset,
+        base_total,
+        base_non_mcp,
+        total,
+        non_mcp,
+    )
+    return total, non_mcp
 
 
 def count_member_tool_breakdown(
@@ -2158,10 +2266,10 @@ def count_member_tool_breakdown(
 
     total = 0
     non_mcp = 0
-    for name, _ in iter_transcript_tool_calls(seen_files):
-        total += 1
-        if not name.lower().startswith(("mcp__", "forersi")):
-            non_mcp += 1
+    for path in seen_files:
+        ft, fn = _count_transcript_file_tool_breakdown(path)
+        total += ft
+        non_mcp += fn
     return total, non_mcp
 
 

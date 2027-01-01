@@ -223,7 +223,6 @@ def derive_checker_sidecar_allocations(
     if (
         explorer_allocs
         and checker_allocs
-        and not all(a.elastic_slots is False for a in checker_allocs)
         and not any(a.quota == "unlimited" for a in checker_allocs)
     ):
         current_total = sum(int(a.quota) for a in checker_allocs)
@@ -368,17 +367,30 @@ def reconcile_checkpoint_seat_rosters(
 
         leased_owners: set[str] = set()
         leased_logical_seats: set[str] = set()
+
+        def _mark_leased_owner(raw_owner: object) -> None:
+            owner_str = str(raw_owner or "").strip()
+            if not owner_str:
+                return
+            owner_wg, bare_owner = split_member_reference(owner_str)
+            clean_owner = bare_owner or owner_str
+            leased_owners.add(clean_owner)
+            leased_logical_seats.add(resolve_logical_seat_identity(owner_wg or "", clean_owner)[0])
+
+        if isinstance(raw_claims := raw_checkpoint.get("experimenter_claims"), Mapping):
+            for seat_key, claimed_ids in raw_claims.items():
+                if isinstance(claimed_ids, list) and any(
+                    c is not None and str(c).strip() for c in claimed_ids
+                ):
+                    _mark_leased_owner(seat_key)
+        if isinstance(raw_checkins := raw_checkpoint.get("experimenter_checkins"), Mapping):
+            for seat_key, note in raw_checkins.items():
+                if isinstance(note, str) and note.strip():
+                    _mark_leased_owner(seat_key)
         if isinstance(raw_runs := raw_checkpoint.get("interrupted_runs"), Mapping):
             for run_entry in raw_runs.values():
                 if isinstance(run_entry, Mapping):
-                    raw_owner = str(run_entry.get("owner") or "").strip()
-                    if raw_owner:
-                        owner_wg, bare_owner = split_member_reference(raw_owner)
-                        clean_owner = bare_owner or raw_owner
-                        leased_owners.add(clean_owner)
-                        leased_logical_seats.add(
-                            resolve_logical_seat_identity(owner_wg or "", clean_owner)[0]
-                        )
+                    _mark_leased_owner(run_entry.get("owner"))
         unit_cap: int | None = None
         if (
             isinstance(raw_units := raw_checkpoint.get("experiment_resource_units"), Mapping)

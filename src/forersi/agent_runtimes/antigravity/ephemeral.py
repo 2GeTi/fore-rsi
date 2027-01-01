@@ -22,11 +22,13 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_host_home,
 )
 from forersi.agent_runtimes.antigravity.telemetry.usage import (
+    apply_agy_record,
     discover_agy_descendant_ids,
     find_agy_transcript,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
     iter_jsonl_dicts,
     run_headless_cli,
@@ -37,7 +39,13 @@ from forersi.agent_runtimes.isolation import (
     remove_isolated_agy_home,
     stage_isolated_agy_home,
 )
-from forersi.agent_runtimes.usage.pricing import float_field, int_field
+from forersi.agent_runtimes.usage.pricing import (
+    float_field,
+    int_field,
+    load_pricing_overrides,
+)
+from forersi.agent_runtimes.usage.store import IncrementalFileLedger, TokenUsage
+from forersi.agent_runtimes.usage.transcript_heritage import is_synthetic_api_error_record
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.sessions.manager import immediate_sqlite_transaction
 
@@ -52,7 +60,6 @@ from .native_status import stage_agy_script, stage_windows_runner
 from .turn_events import EPHEMERAL_DENY_REASON_ENV, EPHEMERAL_ID_FILE_ENV
 
 __all__ = [
-    "READ_ONLY_DENIED_TOOLS",
     "delete_agy_conversations",
     "format_agy_stream_user_input",
     "run_agy_ephemeral_subagent",
@@ -234,6 +241,7 @@ async def run_agy_ephemeral_subagent(
                 add_dir_args.extend(["--add-dir", str(directory)])
             cmd = [
                 str(executable),
+                "--no-server",
                 "--input-format",
                 "stream-json",
                 "--output-format",
@@ -273,6 +281,7 @@ async def run_agy_ephemeral_subagent(
             parsed, json_cid, error_detail = parse_agy_ephemeral_output(
                 stdout,
                 stderr=stderr,
+                returncode=code,
                 fallback_model=model,
                 hook_conversation_ids=tuple(session_ids),
             )
@@ -290,12 +299,18 @@ async def run_agy_ephemeral_subagent(
     if error_detail is not None:
         if is_agy_session_auth_error(error_detail):
             invalidate_agy_headless_auth(executable, environment=env)
-        raise ToolError(f"Ephemeral `agy -p` returned an error: {error_detail}")
+        raise EphemeralSubagentError(
+            f"Ephemeral `agy -p` returned an error: {error_detail}",
+            partial_result=parsed,
+        )
     if code != 0 and not parsed.output:
         detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
         if is_agy_session_auth_error(detail):
             invalidate_agy_headless_auth(executable, environment=env)
-        raise ToolError(f"Ephemeral `agy -p` failed: {detail}")
+        raise EphemeralSubagentError(
+            f"Ephemeral `agy -p` failed: {detail}",
+            partial_result=parsed,
+        )
     return parsed
 
 
@@ -371,6 +386,7 @@ def parse_agy_ephemeral_output(
     stdout: str,
     *,
     stderr: str = "",
+    returncode: int = 0,
     fallback_model: str | None = None,
     hook_conversation_ids: Sequence[str] = (),
 ) -> tuple[EphemeralSubagentResult, str | None, str | None]:
@@ -378,7 +394,11 @@ def parse_agy_ephemeral_output(
     raw_text = stdout.strip()
     parsed: dict[str, object] | None = None
     stream_init_model: str | None = None
+    json_cid: str | None = None
     for loaded_line in iter_jsonl_dicts(raw_text):
+        if json_cid is None and isinstance(raw_line_cid := loaded_line.get("conversation_id"), str):
+            with suppress(ValueError):
+                json_cid = str(UUID(raw_line_cid.strip()))
         if (
             loaded_line.get("event") == "init"
             and isinstance(init_obj := loaded_line.get("init"), dict)
@@ -397,37 +417,58 @@ def parse_agy_ephemeral_output(
         if isinstance(loaded, dict):
             if loaded.get("event") == "result" and isinstance(loaded.get("result"), dict):
                 parsed = loaded["result"]
-            else:
+                if json_cid is None and isinstance(
+                    raw_outer_cid := loaded.get("conversation_id"), str
+                ):
+                    with suppress(ValueError):
+                        json_cid = str(UUID(raw_outer_cid.strip()))
+                break
+            if "event" not in loaded:
                 parsed = loaded
-            break
+                break
 
-    json_cid: str | None = None
     if parsed is not None and isinstance(raw_cid := parsed.get("conversation_id"), str):
         with suppress(ValueError):
             json_cid = str(UUID(raw_cid.strip()))
 
     candidate_cids = tuple(dict.fromkeys(cid for cid in (json_cid, *hook_conversation_ids) if cid))
-    tp_model, tp_text, tp_in, tp_cr, tp_cw, tp_out = read_agy_ephemeral_transcripts(candidate_cids)
+    tp_model, tp_text, tp_in, tp_cr, tp_cw, tp_out, tp_cost, tp_is_priced = (
+        read_agy_ephemeral_transcripts(
+            candidate_cids,
+            fallback_model=stream_init_model or fallback_model,
+        )
+    )
 
     if parsed is None:
-        fallback_out = tp_text or (raw_text or stderr.strip())
+        fallback_out = tp_text or raw_text
+        missing_result_error = (
+            ((stderr or raw_text).strip()[-1200:] or f"exit status {returncode}")
+            if returncode != 0
+            else None
+        )
         return (
             EphemeralSubagentResult(
                 harness="agy",
-                model=tp_model or fallback_model,
+                model=tp_model or stream_init_model or fallback_model,
                 output=fallback_out,
                 input_tokens=tp_in,
                 cache_read_tokens=tp_cr,
                 cache_write_tokens=tp_cw,
                 output_tokens=tp_out,
+                accumulated_cost_usd=tp_cost,
+                is_priced=tp_is_priced,
             ),
             json_cid,
-            None,
+            missing_result_error,
         )
 
     status_str = str(parsed.get("status") or "").strip().upper()
     error_detail: str | None = None
-    if parsed.get("is_error") is True or status_str in {"ERROR", "FAILED"} or parsed.get("error"):
+    if (
+        parsed.get("is_error") is True
+        or (status_str and status_str != "SUCCESS")
+        or parsed.get("error")
+    ):
         error_detail = str(
             parsed.get("error") or parsed.get("response") or parsed.get("result") or raw_text
         ).strip()
@@ -442,7 +483,8 @@ def parse_agy_ephemeral_output(
 
     usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
     assert isinstance(usage, dict)
-    if (tp_in + tp_cr + tp_cw + tp_out) > 0:
+    used_transcript_ledger = (tp_in + tp_cr + tp_cw + tp_out) > 0
+    if used_transcript_ledger:
         inp, cr, cw, out = tp_in, tp_cr, tp_cw, tp_out
     else:
         # Both `transcript.jsonl` and `agy --print` JSON report non-cached `input_tokens`
@@ -466,6 +508,8 @@ def parse_agy_ephemeral_output(
             cache_write_tokens=max(0, cw),
             output_tokens=max(0, out),
             provider_cost_usd=raw_cost if raw_cost > 0.0 else None,
+            accumulated_cost_usd=tp_cost if used_transcript_ledger else None,
+            is_priced=tp_is_priced if used_transcript_ledger else True,
         ),
         json_cid,
         error_detail,
@@ -474,14 +518,14 @@ def parse_agy_ephemeral_output(
 
 def read_agy_ephemeral_transcripts(
     conversation_ids: Sequence[str],
-) -> tuple[str | None, str, int, int, int, int]:
-    """Read model, assistant text, and summed token counts from transient `agy` transcripts."""
+    *,
+    fallback_model: str | None = None,
+) -> tuple[str | None, str, int, int, int, int, float | None, bool]:
+    """Read model, assistant text, and deduplicated ledger usage from transient `agy` transcripts."""
+    pricing_overrides = load_pricing_overrides()
     detected_model: str | None = None
     texts: list[str] = []
-    inp = 0
-    cr = 0
-    cw = 0
-    out = 0
+    total_usage = TokenUsage()
     for cid in conversation_ids:
         tp = find_agy_transcript(cid)
         if tp is None:
@@ -490,18 +534,43 @@ def read_agy_ephemeral_transcripts(
             raw_content = tp.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        ledger = IncrementalFileLedger(
+            "agy",
+            pricing_overrides,
+            initial_model=fallback_model,
+            conversation_key=f"agy:{cid}",
+        )
+        step_texts: dict[object, str] = {}
         for entry in iter_jsonl_dicts(raw_content):
-            if entry.get("type") != "PLANNER_RESPONSE":
-                continue
-            if isinstance(entry.get("model"), str) and str(entry["model"]).strip():
-                detected_model = str(entry["model"]).strip()
-            if isinstance(entry.get("content"), str) and str(entry["content"]).strip():
-                texts.append(str(entry["content"]).strip())
-            inp += max(0, int_field(entry, "input_tokens"))
-            cr += max(0, int_field(entry, "cache_read_tokens"))
-            cw += max(0, int_field(entry, "cache_write_tokens"))
-            out += max(0, int_field(entry, "output_tokens"))
-    return (detected_model, "\n\n".join(texts), inp, cr, cw, out)
+            ledger.line_index += 1
+            apply_agy_record(ledger, entry)
+            if (
+                entry.get("type") == "PLANNER_RESPONSE"
+                and not is_synthetic_api_error_record(entry)
+                and isinstance(entry.get("content"), str)
+                and (clean_text := str(entry["content"]).strip())
+            ):
+                step_key = (
+                    entry.get("step_index", ledger.line_index),
+                    entry.get("created_at", ledger.line_index),
+                )
+                step_texts[step_key] = clean_text
+        if ledger.current_model:
+            detected_model = ledger.current_model
+        texts.extend(step_texts.values())
+        for model_usage in ledger.by_model.values():
+            total_usage = total_usage.add(model_usage)
+    has_ledger_usage = total_usage.total_tokens > 0 or total_usage.cost_usd > 0.0
+    return (
+        detected_model,
+        "\n\n".join(texts),
+        total_usage.input_tokens,
+        total_usage.cache_read_tokens,
+        total_usage.cache_write_tokens,
+        total_usage.output_tokens,
+        total_usage.cost_usd if has_ledger_usage else None,
+        total_usage.unpriced_tokens == 0,
+    )
 
 
 def read_hook_conversation_id(cid_file: Path) -> set[str]:

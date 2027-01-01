@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Programmatic explanatory animations degenerate into bare monochrome wireframes or garish neon collisions whenever authors bind geometric primitives to uncoordinated keyframes, linear zoom ramps, simultaneous equation cross-fades, and unverified label coordinates. Driving visual layers from a single analytical state kernel with multi-shade tonal fills, critically damped logarithmic camera staging, three-phase arc-lifted formula morphing, and bounding-box collision checks produces readable, visually rich frames across desktop and mobile viewports.
 
-## Motivation
+## Background and Motivation
 
 Code-driven animation engines such as Manim [1, 2], Motion Canvas [3], and React with Remotion [4] decouple vector geometry from manual timeline dragging, yet LLM-authored and first-draft programmatic videos routinely fail on four perceptual and spatial bottlenecks:
 
@@ -84,13 +84,13 @@ $$
 N_\sigma(u) - c_\sigma \sin(\pi u) \le 0 \quad \forall u \in [u_{x0}, u_{x1}], \qquad N_\sigma(u) = H_{\text{clear}} + \sigma \Delta y_{\text{lin}}(u) + p(u), \quad c_\sigma = \sigma(h_A - h_B)
 $$
 
-Because $p(u)$ is affine in $u$ and vanishes smoothly as $N_{\sigma,i}^{\text{raw}} \to 0^-$, $N_\sigma(u)$ remains strictly affine without $1 / \sin(\pi u)$ step singularities when grazing horizontal overlaps start at $0 < u_{x0} \ll 1$ or end at $0 < 1 - u_{x1} \ll 1$. When $c_\sigma \ge 0$, $N_\sigma(u) - c_\sigma \sin(\pi u)$ has second derivative $c_\sigma \pi^2 \sin(\pi u) \ge 0$ and is convex on $[u_{x0}, u_{x1}]$, so endpoint evaluation at $u_{x0}$ and $u_{x1}$ is both necessary and sufficient: any touched endpoint $u_e \in \{0, 1\}$ with $N_{\sigma,e}^{\text{raw}} > 0$ makes direction $\sigma$ topologically infeasible, whereas interior endpoints give $c_{\sigma,\min} = \max_{u_e \in \{u_{x0}, u_{x1}\} \cap (0, 1)} N_\sigma(u_e) / \sin(\pi u_e)$ (converging analytically to $\pm N'_\sigma / \pi$ at tangent endpoints $N_\sigma(u_e) = 0$; when $N_\sigma \le 0$ across $[u_{x0}, u_{x1}]$, quasiconvexity of $(-N_\sigma(u)) / \sin(\pi u)$ yields $c_{\sigma,\min} = -\inf_{[u_{x0}, u_{x1}]} (-N_\sigma(u)) / \sin(\pi u) \le 0$). Each obstacle carves out one open forbidden lift interval $(h_B - c_{-1,\min},\; h_B + c_{+1,\min})$. Locking conserved tracks in descending travel-distance order and selecting the smallest-magnitude boundary outside the union of forbidden intervals that stays within vertical stage margins $[M_y, H - M_y]$ (raising an explicit infeasibility error whenever topological pins or safe margins eliminate both directions, signaling a switch to group shift or camera zoom) handles multi-row fractions, diagonal extractions, counter-moving swaps, and same-direction overtakings without secondary collisions.
+Because $p(u)$ is affine and vanishes as $N_{\sigma,i}^{\text{raw}} \to 0^-$, $N_\sigma(u)$ stays free of $1 / \sin(\pi u)$ step singularities near grazing overlaps. For $c_\sigma \ge 0$, $N_\sigma(u) - c_\sigma \sin(\pi u)$ is convex on $[u_{x0}, u_{x1}]$, so endpoint checks suffice: any touched $u_e \in \{0, 1\}$ with $N_{\sigma,e}^{\text{raw}} > 0$ rules out direction $\sigma$, interior endpoints yield $c_{\sigma,\min} = \max_{u_e \in (0, 1)} N_\sigma(u_e) / \sin(\pi u_e)$, and when $N_\sigma \le 0$ throughout, quasiconvexity gives $c_{\sigma,\min} = -\inf_{[u_{x0}, u_{x1}]} (-N_\sigma(u)) / \sin(\pi u) \le 0$. Each obstacle carves out one forbidden lift interval $(h_B - c_{-1,\min},\; h_B + c_{+1,\min})$. Locking conserved tracks in descending travel order and picking the smallest-magnitude feasible lift within $[M_y, H - M_y]$ (raising an infeasibility error to fall back to group shifts or camera zoom when both sides close) eliminates secondary collisions across fractions, swaps, and overtakings (full solver in [choreography_and_layout.py](./layered-palette-damped-camera-and-collision-free-morphing/choreography_and_layout.py)).
 
 At every sampled keyframe, every visible text label and primary callout box $B_i = (x_{i,\min}, y_{i,\min}, x_{i,\max}, y_{i,\max})$ padded by gutter $g \ge 4\text{ px}$ must lie inside the stage safe rectangle $[M_x, W - M_x] \times [M_y, H - M_y]$ and satisfy $\mathrm{area}(B_i \cap B_j) = 0$ for all $i \ne j$ [6, 7].
 
 ## Method and Implementation
 
-The companion directory provides the palette hierarchy auditor, spring damping and perceptual camera calculator, three-phase arc-morph evaluator, and AABB layout verifier in [choreography_and_layout.py](./layered-palette-damped-camera-and-collision-free-morphing/choreography_and_layout.py), pinned upstream repository coordinates in [code_refs.md](./layered-palette-damped-camera-and-collision-free-morphing/code_refs.md), and a sub-second falsification probe in [verify_probe.py](./layered-palette-damped-camera-and-collision-free-morphing/verify_probe.py):
+The companion directory provides the palette hierarchy auditor, spring damping and perceptual camera calculator, three-phase arc-morph solver, and AABB layout verifier in [choreography_and_layout.py](./layered-palette-damped-camera-and-collision-free-morphing/choreography_and_layout.py), pinned upstream coordinates in [code_refs.md](./layered-palette-damped-camera-and-collision-free-morphing/code_refs.md), and a sub-second falsification probe in [verify_probe.py](./layered-palette-damped-camera-and-collision-free-morphing/verify_probe.py). The core primitives below compute harmonic damping, logarithmic perceptual zoom, and three-phase staggered arc trajectories (data structures `BoundingBox2D` and `MorphTermTrack` live in the companion module):
 
 ```python
 from __future__ import annotations
@@ -115,48 +115,18 @@ class SpringSpec:
     @property
     def peak_overshoot(self) -> float:
         zeta = self.damping_ratio
-        if zeta >= 1.0:
-            return 0.0
-        return math.exp((-math.pi * zeta) / math.sqrt(1.0 - zeta * zeta))
-
-
-@dataclass(frozen=True, slots=True)
-class BoundingBox2D:
-    """Axis-aligned 2D stage bounding box `(left, top, right, bottom)` in stage coordinates."""
-
-    label: str
-    left: float
-    top: float
-    right: float
-    bottom: float
-    opacity: float = 1.0
-
-
-@dataclass(frozen=True, slots=True)
-class MorphTermTrack:
-    """Equation sub-expression track; signed `arc_lift_px > 0` lifts upward (`-y`) and `< 0` downward (`+y`)."""
-
-    key: str
-    role: str
-    start_center: tuple[float, float]
-    end_center: tuple[float, float]
-    size: tuple[float, float]
-    arc_lift_px: float = 0.0
+        return 0.0 if zeta >= 1.0 else math.exp((-math.pi * zeta) / math.sqrt(1.0 - zeta * zeta))
 
 
 def perceptual_camera_zoom(z_start: float, z_end: float, eased_progress: float) -> float:
     """Interpolate camera zoom logarithmically so relative pixel velocity stays constant."""
-    u = min(1.0, max(0.0, eased_progress))
-    return z_start * math.pow(z_end / z_start, u)
+    return z_start * math.pow(z_end / z_start, min(1.0, max(0.0, eased_progress)))
 
 
 def staggered_arc_morph_state(
-    tracks: Sequence[MorphTermTrack],
-    progress: float,
-    *,
-    staggered: bool = True,
+    tracks: Sequence[MorphTermTrack], progress: float, *, staggered: bool = True
 ) -> tuple[BoundingBox2D, ...]:
-    """Evaluate active term bounding boxes across 3 staggered windows (`0..0.35`, `0.20..0.80`, `0.75..1.00`)."""
+    """Evaluate active term AABBs across 3 staggered windows (`0..0.35`, `0.20..0.80`, `0.75..1.00`)."""
     p = min(1.0, max(0.0, progress))
     boxes: list[BoundingBox2D] = []
     for item in tracks:
@@ -164,10 +134,8 @@ def staggered_arc_morph_state(
         if item.role == "removed":
             alpha, (cx, cy) = max(0.0, 1.0 - (p / 0.35 if staggered else p)), item.start_center
         elif item.role == "added":
-            alpha, (cx, cy) = (
-                (min(1.0, max(0.0, (p - 0.75) / 0.25)) if staggered else p),
-                item.end_center,
-            )
+            alpha = min(1.0, max(0.0, (p - 0.75) / 0.25)) if staggered else p
+            cx, cy = item.end_center
         elif item.role == "conserved":
             raw_u = min(1.0, max(0.0, (p - 0.20) / 0.60)) if staggered else p
             u = raw_u * raw_u * (3.0 - 2.0 * raw_u) if staggered else raw_u
@@ -178,15 +146,11 @@ def staggered_arc_morph_state(
         else:
             raise ValueError(f"Unknown MorphTermTrack role {item.role!r}")
         if alpha >= 0.15:
-            boxes.append(
-                BoundingBox2D(
-                    item.key, cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h, alpha
-                )
-            )
+            boxes.append(BoundingBox2D(item.key, cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h, alpha))
     return tuple(boxes)
 ```
 
-Run the standalone falsification probe under zero-bytecode mode to confirm that valid mineral-palette, critically damped, arc-lifted scenes pass across a 201-step trajectory grid while underdamped camera wobble, linear equation collisions, bare monochrome wireframes, and neon clutter are deterministically rejected in under 50 milliseconds:
+Run the standalone falsification probe under zero-bytecode mode to confirm valid mineral-palette, critically damped, arc-lifted scenes pass a 201-step trajectory grid while underdamped wobble, linear collisions, bare wireframes, and neon clutter fail in under 50 ms:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 uv run --no-sync python -B knowledge/general/visual-and-explanatory-media/layered-palette-damped-camera-and-collision-free-morphing/verify_probe.py
@@ -194,12 +158,12 @@ PYTHONDONTWRITEBYTECODE=1 uv run --no-sync python -B knowledge/general/visual-an
 
 ## Experimental Setup
 
-Upstream architectural provenance and quantitative baselines draw from four provenance tiers spanning production engines, verification benchmarks, and local probe execution:
+Upstream architectural provenance and quantitative baselines draw from four tiers:
 
-1. Production mathematical scenes in 3Blue1Brown (`blocks.py` collision state tracking and 5-shade mineral/botanical color ramps [1]) alongside Manim Community `TransformMatchingTex` [2].
-2. Motion Canvas 2D runtime (`SVG.tweenSvg` three-phase staggered choreography, orthographic camera staging, and Hooke's-law spring presets [3]) alongside Remotion 4.0.551 (`perceptual-scale` interpolation and container-scale DOM measurement compensation [4]).
-3. Code2Video (`MMMC` educational video benchmark across 117 multi-discipline topics with 6-by-6 visual anchor Critic refinement [6]) and MoVer / MotionGraphicsBench (SIGGRAPH 2025 first-order spatio-temporal predicate verification over rendered SVG/HTML trajectories [7]), contextualized by the 287-paper Code-to-Video survey [8].
-4. Local companion falsification probe executed on Python 3.13 (macOS arm64, CPU-only, under 15 ms wall time) testing palette contrast/richness invariants, harmonic oscillator overshoot equations, logarithmic zoom constancy, and mid-morph AABB overlap detection.
+1. 3Blue1Brown scenes (`blocks.py` collision tracking and 5-shade mineral ramps [1]) and Manim Community `TransformMatchingTex` [2].
+2. Motion Canvas (`SVG.tweenSvg` three-phase choreography, orthographic camera, Hooke spring presets [3]) and Remotion 4.0.551 (`perceptual-scale` and `useCurrentScale()` [4]).
+3. Code2Video (`MMMC` 117-topic benchmark with 6x6 visual anchor Critic [6]), MoVer / MotionGraphicsBench (SIGGRAPH 2025 spatio-temporal predicate verification [7]), and the 287-paper Code-to-Video survey [8].
+4. Local Python 3.13 probe (macOS arm64, CPU-only, <15 ms) testing WCAG palette richness, harmonic overshoot, log zoom constancy, and mid-morph AABB overlap.
 
 ## Results and Boundaries
 

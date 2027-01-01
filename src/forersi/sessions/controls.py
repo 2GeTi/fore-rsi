@@ -18,18 +18,19 @@ from pathlib import Path
 
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
-    collect_session_usage,
     normalize_harness_usage_map,
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
+from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.exploration_pool.task import (
     HarnessBudget,
     Task,
     TaskRevision,
     TaskSubmission,
 )
+from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.quota_recovery import (
     set_quota_auto_resume_enabled,
     spawn_detached_host_guardian,
@@ -41,8 +42,6 @@ from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-
-_LEGACY_OPERATOR_PAUSE_RECORD_NAME = "operator_pause.json"
 
 __all__ = [
     "extend_paused_session_budget",
@@ -70,11 +69,6 @@ def write_operator_pause_state(
     pause_at_cost_usd: float | None,
 ) -> _bp.OperatorPauseState | None:
     """Persist or clear the operator-only `--pause-after-cost` threshold under `<user_state_dir>`."""
-    legacy_path = (
-        WorkflowRunner.runtime_directory(session_directory) / _LEGACY_OPERATOR_PAUSE_RECORD_NAME
-    )
-    with suppress(OSError):
-        legacy_path.unlink(missing_ok=True)
     target = _parse_positive_usd(pause_at_cost_usd)
     if target is None:
         with suppress(OSError):
@@ -106,13 +100,27 @@ def write_operator_pause_state(
     )
 
 
-async def resume_child_session(target_directory: Path) -> bool:
+async def resume_child_session(
+    target_directory: Path,
+    *,
+    wake_running_host: bool = False,
+) -> bool:
     """Resume an independently actionable inner session via `.resume-request` or detached spawn."""
     resolved_target = target_directory.resolve()
     if resolve_enclosing_parent_session_dir(resolved_target) is not None:
         return False
     rec = await asyncio.to_thread(WorkflowRunner.read_workflow_session, resolved_target)
     if rec is not None and rec.get("state") == WorkflowState.RUNNING.value:
+        stop = (
+            None if wake_running_host else await asyncio.to_thread(read_task_stop, resolved_target)
+        )
+        if wake_running_host or (stop is not None and stop.is_budget_limit):
+            await asyncio.to_thread(
+                write_private_text,
+                WorkflowRunner.resume_request_path(resolved_target),
+                "resume\n",
+            )
+            return True
         return False
     if rec is not None and (rec.get("remote_ssh_target") or rec.get("standby_live")):
         await asyncio.to_thread(
@@ -129,10 +137,31 @@ async def resume_child_session(target_directory: Path) -> bool:
     return True
 
 
-async def resume_root_session(root_session_directory: Path, *, root_standby_live: bool) -> float:
+async def resume_root_session(
+    root_session_directory: Path,
+    *,
+    root_standby_live: bool,
+    wake_running_host: bool = False,
+) -> float:
     """Resume a paused or standby root workflow session and return the UI refresh delay in seconds."""
     existing = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
-    if root_standby_live or (existing is not None and bool(existing.get("remote_ssh_target"))):
+    existing_running = existing is not None and existing.get("state") == WorkflowState.RUNNING.value
+    existing_task_stop = (
+        await asyncio.to_thread(read_task_stop, root_session_directory)
+        if existing_running and not wake_running_host
+        else None
+    )
+    if (
+        root_standby_live
+        or (existing is not None and bool(existing.get("remote_ssh_target")))
+        or (
+            existing_running
+            and (
+                wake_running_host
+                or (existing_task_stop is not None and existing_task_stop.is_budget_limit)
+            )
+        )
+    ):
         await asyncio.to_thread(
             write_private_text,
             WorkflowRunner.resume_request_path(root_session_directory),
@@ -143,6 +172,7 @@ async def resume_root_session(root_session_directory: Path, *, root_standby_live
     from forersi.cli.parser import parse_args
     from forersi.sessions.host import start_interactive_host
     from forersi.sessions.manager import session_startup
+    from forersi.sessions.portability import rebase_relocated_session_directory
 
     session_name = root_session_directory.name
     workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or "w1"
@@ -152,6 +182,11 @@ async def resume_root_session(root_session_directory: Path, *, root_standby_live
     cfg.output_dir = output_dir
     record_path = WorkflowRunner.session_record_path(output_dir, session_name)
     with session_startup(session_name):
+        await asyncio.to_thread(
+            rebase_relocated_session_directory,
+            root_session_directory,
+            output_dir=output_dir,
+        )
         current = await asyncio.to_thread(
             WorkflowRunner.read_workflow_session, root_session_directory
         )
@@ -178,8 +213,19 @@ async def terminate_root_session(
 ) -> None:
     """Request terminal completion on a live root session or finalize a paused root session offline."""
     existing = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
-    is_live = root_workflow_state == WorkflowState.RUNNING or root_standby_live
-    if is_live or (existing is not None and bool(existing.get("remote_ssh_target"))):
+    is_live = (
+        root_workflow_state == WorkflowState.RUNNING
+        or root_standby_live
+        or (
+            existing is not None
+            and (
+                existing.get("state") == WorkflowState.RUNNING.value
+                or bool(existing.get("standby_live"))
+                or bool(existing.get("remote_ssh_target"))
+            )
+        )
+    )
+    if is_live:
         await asyncio.to_thread(
             write_private_text,
             WorkflowRunner.stop_request_path(root_session_directory),
@@ -340,9 +386,50 @@ def persist_session_budget_revision(
     intent_note: str = "",
 ) -> TaskRevision:
     """Sync usage, publish `updated_submission`, update `workflow.json`, `--pause-after-cost`, and intent."""
-    fresh_task = Task(session_directory, auto_start_clock=False)
-    sync_task_store_usage(fresh_task, collect_session_usage(session_directory))
-    revision = fresh_task.publish_task(updated_submission, allow_clear_stop=True)
+    resolved_session = session_directory.resolve()
+    eff = _bp.resolve_effective_session_budget_and_usage(resolved_session)
+    authoritative_dir = eff.authoritative_session_directory
+    fresh_task = Task(resolved_session, auto_start_clock=False)
+    sync_task_store_usage(fresh_task, eff.combined_usage)
+    allow_clear_stop = bool(
+        resume_after
+        or (
+            workflow_state != WorkflowState.RUNNING
+            and fresh_task.recorded_stop is not None
+            and fresh_task.recorded_stop.is_budget_limit
+        )
+    )
+    auth_stop_cleared = True
+    if eff.is_coupled and authoritative_dir != resolved_session:
+        auth_task = Task(authoritative_dir, auto_start_clock=False)
+        sync_task_store_usage(auth_task, eff.combined_usage)
+        if (auth_rev := auth_task.current_task) is not None:
+            cap_updates = {
+                "cost_budget": updated_submission.constraints.cost_budget,
+                "token_budget": updated_submission.constraints.token_budget,
+                "time_budget": updated_submission.constraints.time_budget,
+                "harness_budgets": dict(updated_submission.constraints.harness_budgets),
+            }
+            auth_sub = auth_rev.task_submission.model_copy(
+                update={
+                    "constraints": auth_rev.task_submission.constraints.model_copy(
+                        update=cap_updates
+                    )
+                }
+            )
+            auth_clear_stop = bool(
+                allow_clear_stop
+                or (auth_task.recorded_stop is not None and auth_task.recorded_stop.is_budget_limit)
+            )
+            auth_task.publish_task(auth_sub, allow_clear_stop=auth_clear_stop)
+            auth_stop_cleared = auth_task.recorded_stop is None
+    revision = fresh_task.publish_task(updated_submission, allow_clear_stop=allow_clear_stop)
+    if auth_stop_cleared and fresh_task.recorded_stop is None:
+        for inner_dir in eff.managed_inner_directories:
+            if inner_dir != resolved_session and inner_dir.is_dir():
+                inner_task = Task(inner_dir, auto_start_clock=False)
+                if inner_task.recorded_stop and inner_task.recorded_stop.is_budget_limit:
+                    inner_task.clear_stop()
     WorkflowRunner.update_session_record_fields(
         session_directory, record_updates, output_dir=output_dir
     )
@@ -350,11 +437,18 @@ def persist_session_budget_revision(
         session_directory,
         pause_at_cost_usd=pause_at_cost_usd,
     )
-    if intent_note:
+    if cleaned_intent := intent_note.strip():
         record_operator_intent(
             session_directory,
             source="Operator intent update (TUI)",
-            note=intent_note,
+            note=cleaned_intent,
+        )
+        enqueue_coordinator_event(
+            session_directory,
+            kind="intent_notice",
+            summary=cleaned_intent,
+            source="Operator intent update (TUI)",
+            relay_to_team=True,
         )
     if not is_remote_ssh:
         if auto_resume_on_quota:

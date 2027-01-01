@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -48,11 +49,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
-OVERSIGHT_ROLE_NAMES: frozenset[str] = frozenset(
+_OVERSIGHT_ROLE_NAMES: frozenset[str] = frozenset(
     {"coordinator", "watchdog", "auditor", "checker", "verifier", "supervisor"}
 )
-SIDECAR_KNOWLEDGE_ROLE_NAMES: frozenset[str] = frozenset({"knowledge"})
-NON_EXECUTION_ROLE_NAMES: frozenset[str] = OVERSIGHT_ROLE_NAMES | SIDECAR_KNOWLEDGE_ROLE_NAMES
+_SIDECAR_KNOWLEDGE_ROLE_NAMES: frozenset[str] = frozenset({"knowledge"})
 DEFAULT_COMBINED_COST_BUDGET_USD = 80.0
 PARENT_OUTER_SESSION_FILENAME = "parent_outer_session.json"
 OPERATOR_PAUSE_STATE_DIR_NAME = "operator_pause"
@@ -87,7 +87,6 @@ __all__ = [
     "read_operator_pause_state",
     "read_parent_outer_session_dir",
     "resolve_effective_session_budget_and_usage",
-    "resolve_session_reference_directory",
     "write_parent_outer_session_pointer",
 ]
 
@@ -780,7 +779,7 @@ def accumulate_role_spend_buckets(
     if summary.by_role:
         for role_name, role_usage in summary.by_role.items():
             role_low = role_name.strip().lower()
-            if role_low in OVERSIGHT_ROLE_NAMES:
+            if role_low in _OVERSIGHT_ROLE_NAMES:
                 oversight_usage = oversight_usage.add(role_usage)
                 canonical_label = canonicalize_oversight_role_label(
                     role_name,
@@ -790,7 +789,7 @@ def accumulate_role_spend_buckets(
                     canonical_label,
                     TokenUsage(),
                 ).add(role_usage)
-            elif role_low in SIDECAR_KNOWLEDGE_ROLE_NAMES:
+            elif role_low in _SIDECAR_KNOWLEDGE_ROLE_NAMES:
                 canonical_label = canonicalize_oversight_role_label(
                     role_name,
                     layer_prefix=layer_prefix,
@@ -860,6 +859,7 @@ def read_parent_outer_session_dir(
     inner_session_dir: Path,
     *,
     output_dir: Path | None = None,
+    prefer_sibling: bool = False,
 ) -> Path | None:
     """Read and relocate `<inner>/runtime/parent_outer_session.json` when present on disk."""
     resolved_inner = inner_session_dir.resolve()
@@ -876,7 +876,11 @@ def read_parent_outer_session_dir(
         for candidate_ref in (raw_dir, raw_name):
             if not candidate_ref:
                 continue
-            resolved_outer = resolve_session_reference_directory(default_out, candidate_ref)
+            resolved_outer = _resolve_session_reference_directory(
+                default_out,
+                candidate_ref,
+                prefer_sibling=prefer_sibling,
+            )
             if resolved_outer is not None and resolved_outer != resolved_inner:
                 return resolved_outer
     return None
@@ -940,7 +944,7 @@ def find_managed_inner_directories(
     resolved_dirs: list[Path] = []
     seen_resolved: set[Path] = set()
     for ref in raw_refs:
-        candidate = resolve_session_reference_directory(parent_dir, ref)
+        candidate = _resolve_session_reference_directory(parent_dir, ref)
         if (
             candidate is None
             or candidate in seen_resolved
@@ -1004,6 +1008,10 @@ def find_managed_inner_usage(
     return label, _merge_usage_summaries(summaries)
 
 
+_OUTER_SUPERVISOR_NEGATIVE_CACHE: dict[Path, float] = {}
+_OUTER_SUPERVISOR_NEGATIVE_TTL_SECONDS = 60.0
+
+
 def find_outer_supervisor_directory(
     inner_session_dir: Path,
     *,
@@ -1018,7 +1026,16 @@ def find_outer_supervisor_directory(
 
     pointer_outer = read_parent_outer_session_dir(inner_resolved)
     if pointer_outer is not None:
+        _OUTER_SUPERVISOR_NEGATIVE_CACHE.pop(inner_resolved, None)
         return pointer_outer
+
+    now_mono = time.monotonic()
+    cached_miss_at = _OUTER_SUPERVISOR_NEGATIVE_CACHE.get(inner_resolved)
+    if (
+        cached_miss_at is not None
+        and (now_mono - cached_miss_at) < _OUTER_SUPERVISOR_NEGATIVE_TTL_SECONDS
+    ):
+        return None
 
     search_roots: list[Path] = []
     if inner_resolved.parent.is_dir():
@@ -1056,9 +1073,11 @@ def find_outer_supervisor_directory(
                 for ref in refs:
                     if ref in (inner_name, inner_resolved_str) or Path(ref).name == inner_name:
                         return candidate.resolve()
-                    target_dir = resolve_session_reference_directory(candidate.parent, ref)
+                    target_dir = _resolve_session_reference_directory(candidate.parent, ref)
                     if target_dir is not None and target_dir == inner_resolved:
+                        _OUTER_SUPERVISOR_NEGATIVE_CACHE.pop(inner_resolved, None)
                         return candidate.resolve()
+    _OUTER_SUPERVISOR_NEGATIVE_CACHE[inner_resolved] = now_mono
     return None
 
 
@@ -1184,9 +1203,11 @@ def resolve_effective_session_budget_and_usage(
     )
 
 
-def resolve_session_reference_directory(
+def _resolve_session_reference_directory(
     default_output_dir: Path,
     raw_reference: str,
+    *,
+    prefer_sibling: bool = False,
 ) -> Path | None:
     """Resolve a session name or path reference to an existing on-disk session directory."""
     cleaned = raw_reference.strip()
@@ -1194,11 +1215,15 @@ def resolve_session_reference_directory(
         return None
     normalized = cleaned.replace("\\", "/").rstrip("/")
     foreign_path = is_foreign_os_path(cleaned)
+    leaf_name = normalized.rsplit("/", 1)[-1].strip()
+    if prefer_sibling and leaf_name and leaf_name not in {".", ".."}:
+        sibling_candidate = default_output_dir / leaf_name
+        if sibling_candidate.is_dir():
+            return sibling_candidate.resolve()
     if not foreign_path:
         direct_candidate = Path(cleaned).expanduser()
         if ("/" in normalized or direct_candidate.is_absolute()) and direct_candidate.is_dir():
             return direct_candidate.resolve()
-    leaf_name = normalized.rsplit("/", 1)[-1].strip()
     if not leaf_name or leaf_name in {".", ".."}:
         return None
     sibling_candidate = default_output_dir / leaf_name

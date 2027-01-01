@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 from forersi.utils.paths import safe_expanduser
 
 if TYPE_CHECKING:
-    from tyro.conf import Positional, arg
+    from tyro.conf import FlagCreatePairsOff, Positional, arg
 
 __all__ = [
     "AgentConfig",
@@ -231,11 +231,15 @@ class Config:
     # Shared reusable cache directory across branches and sessions (repos, builds, environments).
     cache_dir: Annotated[Path, arg(name="cache-dir", prefix_name=False)] = Path("./cache")
     # Start or resume a session in the background (also accepted as a no-op on `forersi check`).
-    detach: Annotated[bool, arg(prefix_name=False)] = False
+    detach: Annotated[bool, FlagCreatePairsOff, arg(prefix_name=False)] = False
     # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
-    static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
+    static_only: Annotated[bool, FlagCreatePairsOff, arg(name="static-only", prefix_name=False)] = (
+        False
+    )
     # Exit with status 0 instead of 3 when Layer-2 walkthrough reports RISK without BLOCKED (`forersi check` only).
-    allow_risk: Annotated[bool, arg(name="allow-risk", prefix_name=False)] = False
+    allow_risk: Annotated[bool, FlagCreatePairsOff, arg(name="allow-risk", prefix_name=False)] = (
+        False
+    )
     # Active runtime budget in seconds (`run` / `resume`) or Layer-2 cognitive walkthrough timeout (`forersi check`).
     timeout: Annotated[
         float | None,

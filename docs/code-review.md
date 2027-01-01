@@ -26,9 +26,11 @@ Inspect primary code, `git log -S/-L`, recent Issues/PRs, and run records upfron
 
 Verify that the change physically blocks the main failure mode without creating maintenance liability or defensive branches for hypothetical edge cases. If the root cause sits upstream in a prompt, external protocol, or environment setup, or no longer reproduces on `main`, stop with zero added code.
 
-### 2. Simplest state ownership and official framework idioms
+### 2. Expected working logic, simplest state ownership, and official framework idioms
 
-Compare three routes before adding new plumbing: simplifying upstream state ownership so extra wrappers vanish, giving agents primary context and positive causal expectations instead of hardcoded thresholds or ban walls, or writing deterministic code strictly for irreversible external actions, locks, persistence, billing, auth, read-only isolation, and exact syntax.
+Before editing or approving code, state transitions, or `.j2` prompts, write down the expected end-to-end working logic in plain words: what each step and role should do on the happy path, what must hold across pause/resume, compaction/rotation, retries, and concurrent peers, and where responsibilities divide across stages. Verify that the implementation and rendered prompts fulfill that expected logic cleanly without hidden step resets, seat mismatches, busy-polling loops, or contradictory rules fighting each other.
+
+Before adding new code or wrappers, verify whether simplifying the single upstream state owner removes the inconsistency outright, and sweep every downstream reader and writer together so no half-migrated state or conflicting layer remains.
 
 Check the current major version's official tutorial and architecture guide for every touched stack (see [docs/code-style.md](code-style.md)). Reject at Pass 0 any candidate that adds parallel state dicts, hand-rolls imperative glue that the framework solves declaratively, or monkey-patches private framework methods.
 
@@ -48,7 +50,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 - Read complete modified files along with their callers and readers on disk rather than diff hunks alone, tracing startup, concurrency locks and cancellation safety, SQLite transaction boundaries, timeouts, rollback recovery, and cleanup end to end.
 - When changing `.j2` prompts, tool schemas, or step transitions, read the rendered template alongside `base_agent.py` turn-start inbox delivery and step guards, asking what a model with zero outside context will do first.
-- Sweep related symmetric surfaces in the same cut: lifecycle commands, live panes vs offline replay, all 4 CLI backends, 3 workflow layers plus sidecars, all roles, Linux/macOS/Windows, packaging manifests, `1440px`/`375px` visual originals, and paired EN/ZH docs. Close asymmetric gaps left by prior patches and report only reachable bugs with concrete triggers.
+- Sweep related symmetric surfaces and every consumer of a changed rule in the same cut: whenever a lifecycle transition, status meaning, or data contract changes (such as retiring a node, pausing/stopping a run, or deprecating a field), search every producer, writer, reader, UI/report renderer, and cleanup hook that touches that state or field and align or delete them together so partial edits never leave conflicting residue fighting each other (for example, telling one role to ignore retired self-reported outputs while other layers still persist, display, or pin workspaces for them). Also sweep symmetric surfaces: lifecycle commands, live panes vs offline replay, all 4 CLI backends, 3 workflow layers plus sidecars, all roles, Linux/macOS/Windows, packaging manifests, `1440px`/`375px` visual originals, and paired EN/ZH docs. Close asymmetric gaps left by prior patches and report only reachable bugs with concrete triggers.
 
 ### Pass 2: Git history, single ownership, and dead-code deletion
 
@@ -70,6 +72,10 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 - Run `uv run --no-sync python scripts/verify_local.py` (see [docs/ci-cd.md](ci-cd.md)), read the raw output, and confirm no temporary build folders remain. Never treat green lint or exit codes alone as proof without verifying the full design and end-to-end journey directly.
 - For pull requests going to an independent reviewer or PR maintainer, Pass 0 through Pass 4 self-review plus `verify_local.py` is enough; do not spawn a duplicate blind-review subagent. Run one fresh read-only blind reviewer (with only the verbatim request, workspace path, base Git ref, and principle paths) only before delivering a major cross-module refactor directly without PR review.
+
+## Realistic blind behavioral checks for prompt and workflow edits
+
+When editing `.j2` templates, role principles, step routing, or oversight signals, verify the rendered prompts against realistic zero-context blind role-play (including multi-turn sunk-cost noise and post-compaction re-anchoring) using the per-role guides and 76 cross-domain check scenarios in [docs/role-expectations/](role-expectations/README.md).
 
 ## Pull request workflow
 

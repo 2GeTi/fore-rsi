@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,8 +21,12 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
-from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.handoffs.roster import (
+    KERNEL_INFERENCE_OR_RSI_KEYWORDS,
+    is_opus_model,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     is_outer_supervising_session,
     read_parent_outer_session_dir,
@@ -141,8 +146,14 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
         )
         if submission is None:
             if _is_supervised_by_outer_watchdog(parent):
-                with suppress(Exception):
+                try:
                     await consume_cross_process_watchdog_inbox(parent)
+                except (OSError, sqlite3.Error, ValueError, RuntimeError) as inbox_err:
+                    logger.opt(exception=True).warning(
+                        "Cross-process watchdog inbox poll failed on {}: {}",
+                        parent.session_directory,
+                        inbox_err,
+                    )
                 with suppress(TimeoutError):
                     await asyncio.wait_for(
                         parent.wait_for_first_signal(
@@ -293,6 +304,23 @@ def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
     )
 
 
+def _is_kernel_inference_or_rsi_task(
+    parent: TaskPoolWorkflow,
+    submission: TaskSubmission,
+) -> bool:
+    wf_low = (parent.workflow_name or "").strip().lower()
+    if "inference" in wf_low or "rsi" in wf_low:
+        return True
+    mounted_tokens = {
+        str(entry).strip().lower()
+        for entry in (*getattr(parent, "knowledge", ()), *getattr(parent, "skills", ()))
+    }
+    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
+        return True
+    haystack = " ".join((submission.goal, *submission.task_comments)).lower()
+    return any(keyword in haystack for keyword in KERNEL_INFERENCE_OR_RSI_KEYWORDS)
+
+
 def build_watchdog_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
@@ -301,57 +329,138 @@ def build_watchdog_sidecar_submission(
 ) -> TaskSubmission | None:
     """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled.
 
-    Preserves operator/config-specified `Watchdog` model allocations verbatim (compatible with
-    Pillar 1's zero-hardcoded-model rule) and skips spawning a duplicate inner Watchdog when an
-    enclosing Layer-2 `rsi-default` session already supervises both layers with one unified Watchdog.
+    Enforces cross-family `Watchdog` oversight when 2+ healthy model families exist (respecting
+    `avoid_opus` on kernel/inference/RSI tasks) even when `Coordinator` explicitly passes
+    `agent_team.roles`, and skips spawning a duplicate inner Watchdog when an enclosing Layer-2
+    `rsi-default` session already supervises both layers with one unified Watchdog.
     """
     if _is_supervised_by_outer_watchdog(parent) and not allow_zero_quota:
         return None
     parent_sub = revision.task_submission
     effective_roles = parent.effective_revision_team_roles(revision)
     raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
-    if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs) and not allow_zero_quota:
+    had_nonzero_watchdog = any(alloc.quota != 0 for alloc in raw_watchdog_allocs)
+    if not had_nonzero_watchdog and not allow_zero_quota:
         return None
 
-    watchdog_allocs = [
-        alloc.model_copy(
-            update={
-                "quota": 1 if alloc.quota != 0 else 0,
-                "specialty": "",
-                "skills": (),
-                "knowledge": (),
-            }
-        )
-        for alloc in raw_watchdog_allocs
-    ]
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
-    seen_models = {
-        (
-            canonical_harness_name(a.harness) if a.harness is not None else default_harness,
-            a.model,
-            a.effort,
+    avoid_opus = _is_kernel_inference_or_rsi_task(parent, parent_sub)
+
+    def _alloc_key(alloc: AgentAllocation) -> tuple[str, str | None, str | None]:
+        return (
+            canonical_harness_name(alloc.harness) if alloc.harness is not None else default_harness,
+            alloc.model,
+            alloc.effort,
         )
-        for a in watchdog_allocs
-    }
+
+    def _alloc_family(alloc: AgentAllocation) -> str:
+        harness = (
+            canonical_harness_name(alloc.harness) if alloc.harness is not None else default_harness
+        )
+        return infer_model_family(harness, alloc.model)
+
+    def _strip_alloc(alloc: AgentAllocation, *, quota: int) -> AgentAllocation:
+        return alloc.model_copy(
+            update={"quota": quota, "specialty": "", "skills": (), "knowledge": ()}
+        )
+
+    author_allocs = [
+        alloc
+        for author_role in ("Explorer", "Supervisor", "Maintainer", "Knowledge")
+        for alloc in effective_roles.get(author_role, ())
+        if alloc.quota != 0
+    ]
+    authorized_donors = [
+        alloc
+        for donor_role in (
+            "Explorer",
+            "Supervisor",
+            "Maintainer",
+            "Knowledge",
+            "Checker",
+            "Experimenter",
+        )
+        for alloc in effective_roles.get(donor_role, ())
+        if alloc.quota != 0
+    ]
+    eligible_donors = [
+        alloc for alloc in authorized_donors if not (avoid_opus and is_opus_model(alloc.model))
+    ] or authorized_donors
+    author_families = list(
+        dict.fromkeys(_alloc_family(alloc) for alloc in (author_allocs or eligible_donors))
+    )
+
+    active_watchdogs = [
+        _strip_alloc(alloc, quota=1) for alloc in raw_watchdog_allocs if alloc.quota != 0
+    ]
+    backup_watchdogs = [
+        _strip_alloc(alloc, quota=0) for alloc in raw_watchdog_allocs if alloc.quota == 0
+    ]
+
+    if avoid_opus and active_watchdogs:
+        non_opus_active = [alloc for alloc in active_watchdogs if not is_opus_model(alloc.model)]
+        if non_opus_active:
+            backup_watchdogs.extend(
+                _strip_alloc(alloc, quota=0)
+                for alloc in active_watchdogs
+                if is_opus_model(alloc.model)
+            )
+            active_watchdogs = non_opus_active
+        elif any(not is_opus_model(alloc.model) for alloc in eligible_donors):
+            backup_watchdogs.extend(_strip_alloc(alloc, quota=0) for alloc in active_watchdogs)
+            active_watchdogs = []
+
+    # Enforce cross-family oversight when all active Watchdogs match the sole author family and
+    # another healthy model family is authorized on the team.
+    if had_nonzero_watchdog:
+        if not active_watchdogs and eligible_donors:
+            primary_author = author_families[0] if author_families else None
+            cross = next(
+                (
+                    alloc
+                    for alloc in eligible_donors
+                    if primary_author is None or _alloc_family(alloc) != primary_author
+                ),
+                None,
+            )
+            chosen = cross or eligible_donors[0]
+            active_watchdogs = [_strip_alloc(chosen, quota=1)]
+        elif len(author_families) == 1 and active_watchdogs:
+            only_author_family = author_families[0]
+            if all(_alloc_family(alloc) == only_author_family for alloc in active_watchdogs):
+                cross = next(
+                    (
+                        alloc
+                        for alloc in eligible_donors
+                        if _alloc_family(alloc) != only_author_family
+                    ),
+                    None,
+                )
+                if cross is not None:
+                    backup_watchdogs = [
+                        *(_strip_alloc(alloc, quota=0) for alloc in active_watchdogs),
+                        *backup_watchdogs,
+                    ]
+                    active_watchdogs = [_strip_alloc(cross, quota=1)]
+
+    watchdog_allocs: list[AgentAllocation] = []
+    seen_models: set[tuple[str, str | None, str | None]] = set()
+    for alloc in (*active_watchdogs, *backup_watchdogs):
+        key = _alloc_key(alloc)
+        if key in seen_models:
+            continue
+        seen_models.add(key)
+        watchdog_allocs.append(alloc)
+
     for donor_role, donor_allocs in effective_roles.items():
         if donor_role in ("Coordinator", "Watchdog"):
             continue
         for donor in donor_allocs:
-            donor_key = (
-                canonical_harness_name(donor.harness)
-                if donor.harness is not None
-                else default_harness,
-                donor.model,
-                donor.effort,
-            )
+            donor_key = _alloc_key(donor)
             if donor_key in seen_models:
                 continue
             seen_models.add(donor_key)
-            watchdog_allocs.append(
-                donor.model_copy(
-                    update={"quota": 0, "specialty": "", "skills": (), "knowledge": ()}
-                )
-            )
+            watchdog_allocs.append(_strip_alloc(donor, quota=0))
     if not watchdog_allocs:
         fallback_model = parent.config.entry_model or default_harness_allocation_model(
             default_harness,

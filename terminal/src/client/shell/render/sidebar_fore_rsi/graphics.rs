@@ -4,13 +4,19 @@
 //! ForeRSI brand header graphics, subpixel fallback, and Kitty chart PNG overlay placements.
 
 use super::super::*;
-use super::controls::{progress_pane, root_session_dir_for, write_runtime_request};
+use super::controls::{
+    progress_pane, root_session_dir_for, root_session_dir_for_readonly, write_runtime_request,
+};
 
 pub(super) const BRAND_HEADER_ROWS: u16 = 3;
 const FORERSI_LOGO_DARK_PNG: &[u8] =
     include_bytes!("../../../../../../docs/assets/forersi-dark.png");
 const FORERSI_LOGO_LIGHT_PNG: &[u8] =
     include_bytes!("../../../../../../docs/assets/forersi-light.png");
+static FORERSI_LOGO_DARK_ARC: std::sync::OnceLock<std::sync::Arc<[u8]>> =
+    std::sync::OnceLock::new();
+static FORERSI_LOGO_LIGHT_ARC: std::sync::OnceLock<std::sync::Arc<[u8]>> =
+    std::sync::OnceLock::new();
 const BRAND_HEX_SUBPIXELS: [&str; 6] = [
     "..CCC..", ".CS.SC.", "CS.I.CN", ".NCCCN.", "..NNN..", ".......",
 ];
@@ -21,13 +27,23 @@ pub(in crate::client::shell) fn brand_logo_placement(
     light_theme: bool,
 ) -> crate::kitty_graphics::surface::ChromeGraphicPlacement {
     let (png_bytes, data_fingerprint) = if light_theme {
-        (FORERSI_LOGO_LIGHT_PNG, 2)
+        (
+            std::sync::Arc::clone(
+                FORERSI_LOGO_LIGHT_ARC.get_or_init(|| std::sync::Arc::from(FORERSI_LOGO_LIGHT_PNG)),
+            ),
+            2,
+        )
     } else {
-        (FORERSI_LOGO_DARK_PNG, 1)
+        (
+            std::sync::Arc::clone(
+                FORERSI_LOGO_DARK_ARC.get_or_init(|| std::sync::Arc::from(FORERSI_LOGO_DARK_PNG)),
+            ),
+            1,
+        )
     };
     crate::kitty_graphics::surface::ChromeGraphicPlacement {
         id: "forersi_brand_logo",
-        png_bytes: std::sync::Arc::from(png_bytes),
+        png_bytes,
         data_fingerprint,
         image_width: 1640,
         image_height: 414,
@@ -80,19 +96,15 @@ struct CachedOverlaySpec {
     spec: Option<ChartsOverlaySpec>,
 }
 
-thread_local! {
-    static LAST_KITTY_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
-        const { std::cell::RefCell::new(None) };
-    static LAST_SSH_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
-        const { std::cell::RefCell::new(None) };
-    static LAST_LIGHT_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
-        const { std::cell::RefCell::new(None) };
-    static LAST_CELL_SIZE_SIGNAL: std::cell::RefCell<Option<(String, u32, u32)>> =
-        const { std::cell::RefCell::new(None) };
-    static CACHED_OVERLAY_JSON: std::cell::RefCell<Option<CachedOverlaySpec>> =
-        const { std::cell::RefCell::new(None) };
-    static CACHED_CHART_PNGS: std::cell::RefCell<std::collections::HashMap<String, CachedChartPng>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+/// Per-client-shell ForeRSI Kitty/chart signal and PNG overlay cache.
+#[derive(Default)]
+pub(super) struct ForeRsiGraphicsState {
+    last_kitty_signal: Option<(String, bool)>,
+    last_ssh_signal: Option<(String, bool)>,
+    last_light_signal: Option<(String, bool)>,
+    last_cell_size_signal: Option<(String, u32, u32)>,
+    cached_overlay_json: Option<CachedOverlaySpec>,
+    cached_chart_pngs: std::collections::HashMap<String, CachedChartPng>,
 }
 
 fn charts_overlay_path(root_dir: &str) -> std::path::PathBuf {
@@ -103,6 +115,7 @@ fn charts_overlay_path(root_dir: &str) -> std::path::PathBuf {
 
 /// Return `true` when `.charts-overlay.json` changed on disk while `Work progress` is focused.
 pub(in crate::client::shell) fn charts_overlay_changed_on_disk(
+    state: &super::ForeRsiSidebarState,
     snapshot: Option<&ClientShellSnapshot>,
     kitty_active: bool,
 ) -> bool {
@@ -115,7 +128,7 @@ pub(in crate::client::shell) fn charts_overlay_changed_on_disk(
     if !progress_pane(snap).is_some_and(|pane| pane.focused) {
         return false;
     }
-    let Some(root_dir) = root_session_dir_for(snap) else {
+    let Some(root_dir) = root_session_dir_for_readonly(state, snap) else {
         return false;
     };
     let overlay_path = charts_overlay_path(root_dir.as_ref());
@@ -123,24 +136,22 @@ pub(in crate::client::shell) fn charts_overlay_changed_on_disk(
         Ok(meta) => (true, meta.modified().ok(), meta.len()),
         Err(_) => (false, None, 0),
     };
-    CACHED_OVERLAY_JSON.with(|slot| {
-        let guard = slot.borrow();
-        let Some(ref cached) = *guard else {
-            return exists;
-        };
-        if cached.path != overlay_path {
-            return exists
-                || cached
-                    .spec
-                    .as_ref()
-                    .is_some_and(|s| s.visible && !s.charts.is_empty());
-        }
-        cached.exists != exists || cached.mtime != mtime || cached.len != len
-    })
+    let Some(ref cached) = state.graphics.cached_overlay_json else {
+        return exists;
+    };
+    if cached.path != overlay_path {
+        return exists
+            || cached
+                .spec
+                .as_ref()
+                .is_some_and(|s| s.visible && !s.charts.is_empty());
+    }
+    cached.exists != exists || cached.mtime != mtime || cached.len != len
 }
 
 /// Return `true` when `PaneSurfacePatch` fast-path updates must fall back to full graphics composition.
 pub(in crate::client::shell) fn charts_overlay_blocks_surface_patch(
+    state: &super::ForeRsiSidebarState,
     snapshot: Option<&ClientShellSnapshot>,
     kitty_active: bool,
 ) -> bool {
@@ -153,17 +164,18 @@ pub(in crate::client::shell) fn charts_overlay_blocks_surface_patch(
     if !progress_pane(snap).is_some_and(|pane| pane.focused) {
         return false;
     }
-    let currently_visible = CACHED_OVERLAY_JSON.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .and_then(|cached| cached.spec.as_ref())
-            .is_some_and(|spec| spec.visible && !spec.charts.is_empty())
-    });
-    currently_visible || charts_overlay_changed_on_disk(snapshot, kitty_active)
+    let currently_visible = state
+        .graphics
+        .cached_overlay_json
+        .as_ref()
+        .and_then(|cached| cached.spec.as_ref())
+        .is_some_and(|spec| spec.visible && !spec.charts.is_empty());
+    currently_visible || charts_overlay_changed_on_disk(state, snapshot, kitty_active)
 }
 
 /// Sync `.client-kitty` / `.client-ssh` / `.client-light` / `.client-cell-size` markers and return active `Work progress` chart PNG placements.
 pub(in crate::client::shell) fn sync_and_collect_chart_placements(
+    state: &mut super::ForeRsiSidebarState,
     snapshot: Option<&ClientShellSnapshot>,
     pane_surface: Rect,
     kitty_active: bool,
@@ -173,57 +185,39 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     let Some(snap) = snapshot else {
         return Vec::new();
     };
-    let Some(root_dir) = root_session_dir_for(snap) else {
+    let Some(root_dir) = root_session_dir_for(state, snap).map(std::borrow::Cow::into_owned) else {
         return Vec::new();
     };
     let ssh_active = crate::client::host::terminal_setup::is_ssh_session();
-    LAST_SSH_SIGNAL.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let desired = (root_dir.as_ref().to_owned(), ssh_active);
-        if guard.as_ref() != Some(&desired) {
-            let payload = if ssh_active { b"1\n" } else { b"0\n" };
-            if write_runtime_request(root_dir.as_ref(), ".client-ssh", payload).is_ok() {
-                *guard = Some(desired);
-            }
+    let desired_ssh = (root_dir.clone(), ssh_active);
+    if state.graphics.last_ssh_signal.as_ref() != Some(&desired_ssh) {
+        let payload = if ssh_active { b"1\n" } else { b"0\n" };
+        if write_runtime_request(&root_dir, ".client-ssh", payload).is_ok() {
+            state.graphics.last_ssh_signal = Some(desired_ssh);
         }
-    });
-    LAST_KITTY_SIGNAL.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let desired = (root_dir.as_ref().to_owned(), kitty_active);
-        if guard.as_ref() != Some(&desired) {
-            let payload = if kitty_active { b"1\n" } else { b"0\n" };
-            if write_runtime_request(root_dir.as_ref(), ".client-kitty", payload).is_ok() {
-                *guard = Some(desired);
-            }
+    }
+    let desired_kitty = (root_dir.clone(), kitty_active);
+    if state.graphics.last_kitty_signal.as_ref() != Some(&desired_kitty) {
+        let payload = if kitty_active { b"1\n" } else { b"0\n" };
+        if write_runtime_request(&root_dir, ".client-kitty", payload).is_ok() {
+            state.graphics.last_kitty_signal = Some(desired_kitty);
         }
-    });
-    LAST_LIGHT_SIGNAL.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let desired = (root_dir.as_ref().to_owned(), light_theme);
-        if guard.as_ref() != Some(&desired) {
-            let payload = if light_theme { b"1\n" } else { b"0\n" };
-            if write_runtime_request(root_dir.as_ref(), ".client-light", payload).is_ok() {
-                *guard = Some(desired);
-            }
+    }
+    let desired_light = (root_dir.clone(), light_theme);
+    if state.graphics.last_light_signal.as_ref() != Some(&desired_light) {
+        let payload = if light_theme { b"1\n" } else { b"0\n" };
+        if write_runtime_request(&root_dir, ".client-light", payload).is_ok() {
+            state.graphics.last_light_signal = Some(desired_light);
         }
-    });
+    }
     if kitty_active && cell_size.width_px > 0 && cell_size.height_px > 0 {
-        LAST_CELL_SIZE_SIGNAL.with(|slot| {
-            let mut guard = slot.borrow_mut();
-            let desired = (
-                root_dir.as_ref().to_owned(),
-                cell_size.width_px,
-                cell_size.height_px,
-            );
-            if guard.as_ref() != Some(&desired) {
-                let payload = format!("{}x{}\n", cell_size.width_px, cell_size.height_px);
-                if write_runtime_request(root_dir.as_ref(), ".client-cell-size", payload.as_bytes())
-                    .is_ok()
-                {
-                    *guard = Some(desired);
-                }
+        let desired_cell = (root_dir.clone(), cell_size.width_px, cell_size.height_px);
+        if state.graphics.last_cell_size_signal.as_ref() != Some(&desired_cell) {
+            let payload = format!("{}x{}\n", cell_size.width_px, cell_size.height_px);
+            if write_runtime_request(&root_dir, ".client-cell-size", payload.as_bytes()).is_ok() {
+                state.graphics.last_cell_size_signal = Some(desired_cell);
             }
-        });
+        }
     }
     if !kitty_active || pane_surface.is_empty() {
         return Vec::new();
@@ -234,44 +228,47 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     if !progress.focused {
         return Vec::new();
     }
-    let overlay_path = charts_overlay_path(root_dir.as_ref());
+    let overlay_path = charts_overlay_path(&root_dir);
     let Ok(meta) = std::fs::metadata(&overlay_path) else {
-        CACHED_OVERLAY_JSON.with(|slot| {
-            *slot.borrow_mut() = Some(CachedOverlaySpec {
-                path: overlay_path,
-                exists: false,
-                mtime: None,
-                len: 0,
-                spec: None,
-            });
+        state.graphics.cached_overlay_json = Some(CachedOverlaySpec {
+            path: overlay_path,
+            exists: false,
+            mtime: None,
+            len: 0,
+            spec: None,
         });
         return Vec::new();
     };
     let mtime = meta.modified().ok();
     let len = meta.len();
-    let parsed = CACHED_OVERLAY_JSON.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if let Some(ref cached) = *guard {
-            if cached.path == overlay_path
+    let cache_hit = state
+        .graphics
+        .cached_overlay_json
+        .as_ref()
+        .is_some_and(|cached| {
+            cached.path == overlay_path
                 && cached.exists
                 && cached.mtime == mtime
                 && cached.len == len
-            {
-                return cached.spec.as_ref().map(|s| {
-                    (
-                        s.visible,
-                        s.charts
-                            .iter()
-                            .map(|c| (c.path.clone(), c.x, c.y, c.width, c.height))
-                            .collect::<Vec<_>>(),
-                    )
-                });
-            }
-        }
+        });
+    if !cache_hit {
         let spec: Option<ChartsOverlaySpec> = std::fs::read_to_string(&overlay_path)
             .ok()
             .and_then(|txt| serde_json::from_str(&txt).ok());
-        let out = spec.as_ref().map(|s| {
+        state.graphics.cached_overlay_json = Some(CachedOverlaySpec {
+            path: overlay_path,
+            exists: true,
+            mtime,
+            len,
+            spec,
+        });
+    }
+    let parsed = state
+        .graphics
+        .cached_overlay_json
+        .as_ref()
+        .and_then(|cached| cached.spec.as_ref())
+        .map(|s| {
             (
                 s.visible,
                 s.charts
@@ -280,15 +277,6 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
                     .collect::<Vec<_>>(),
             )
         });
-        *guard = Some(CachedOverlaySpec {
-            path: overlay_path.clone(),
-            exists: true,
-            mtime,
-            len,
-            spec,
-        });
-        out
-    });
     let Some((true, charts)) = parsed else {
         return Vec::new();
     };
@@ -308,7 +296,7 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
         if clipped_w < 4 || clipped_h < 3 {
             continue;
         }
-        let Some(png) = load_cached_chart_png(&path) else {
+        let Some(png) = load_cached_chart_png(&mut state.graphics.cached_chart_pngs, &path) else {
             continue;
         };
         out.push(crate::kitty_graphics::surface::ChromeGraphicPlacement {
@@ -434,20 +422,21 @@ fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-fn load_cached_chart_png(path_str: &str) -> Option<CachedChartPng> {
+fn load_cached_chart_png(
+    cache: &mut std::collections::HashMap<String, CachedChartPng>,
+    path_str: &str,
+) -> Option<CachedChartPng> {
     let meta = std::fs::metadata(path_str).ok()?;
     let mtime = meta.modified().ok();
     let len = meta.len();
     if len == 0 || len > 16 * 1024 * 1024 {
         return None;
     }
-    if let Some(hit) = CACHED_CHART_PNGS.with(|cache| {
-        cache
-            .borrow()
-            .get(path_str)
-            .filter(|entry| entry.mtime == mtime && entry.len == len)
-            .cloned()
-    }) {
+    if let Some(hit) = cache
+        .get(path_str)
+        .filter(|entry| entry.mtime == mtime && entry.len == len)
+        .cloned()
+    {
         return Some(hit);
     }
     let raw = std::fs::read(path_str).ok()?;
@@ -466,12 +455,9 @@ fn load_cached_chart_png(path_str: &str) -> Option<CachedChartPng> {
         height,
         fingerprint: hasher.finish(),
     };
-    CACHED_CHART_PNGS.with(|cache| {
-        let mut map = cache.borrow_mut();
-        if map.len() >= 8 {
-            map.clear();
-        }
-        map.insert(path_str.to_owned(), entry.clone());
-    });
+    if cache.len() >= 8 {
+        cache.clear();
+    }
+    cache.insert(path_str.to_owned(), entry.clone());
     Some(entry)
 }

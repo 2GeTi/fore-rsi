@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Mapping an arbitrary quantum circuit onto a restricted physical coupling graph is NP-complete, and exact $A^*$ layer search [4] blows up in memory and runtime past 10 to 15 qubits. SABRE (SWAP-based Bidirectional heuristic search) [1] pairs a decay-weighted two-tier lookahead heuristic with forward-reverse circuit traversal to jointly optimize initial qubit placement and `SWAP` insertion in $O(N_{\text{gates}} \cdot |E_{\text{chip}}|)$ time, while post-routing two-qubit fusion absorbs adjacent `CNOT + SWAP` pairs from 4 CNOTs down to 2 CNOTs.
 
-## Motivation
+## Background and Motivation
 
 Superconducting and neutral-atom processors restrict two-qubit gates to sparse hardware coupling graphs $G_{\text{chip}} = (V, E)$ such as heavy-hex lattices, rings, or 2D grids. Whenever a logical gate acts on logical qubits $(q_i, q_j)$ currently seated on non-adjacent physical qubits $(\pi(q_i), \pi(q_j)) \notin E$, the compiler must insert `SWAP` chains along $G_{\text{chip}}$ until the two logical qubits become neighbors. Each `SWAP` expands into 3 CNOTs, so naive shortest-path routing from an identity initial layout `[0, 1, ..., n-1]` routinely triples or quadruples total CNOT count.
 

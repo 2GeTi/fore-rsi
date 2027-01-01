@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import (
@@ -29,6 +30,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
+from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
@@ -38,15 +40,18 @@ from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.change_ledger import run_git_query
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
+from forersi.workflow_runtimes.workspaces.reclamation import provision_workspace_from_parent
 
 from .worktree import (
     compute_candidate_change_ledger,
     enforce_worktree_cleanliness,
     provision_candidate_git_worktree,
     prune_upstream_issue_lines,
+    remote_git_push_policy_env,
     require_maintenance_candidate_item,
     resolve_git_repository_root,
     slugify_candidate_name,
+    sync_remote_git_push_policy,
 )
 
 if TYPE_CHECKING:
@@ -68,9 +73,9 @@ __all__ = [
 ]
 
 REMOTE_PR_COMMAND_RE = re.compile(
-    r"(?:^|[;&|]\s*|\s)(?:git\s+(?:\S+\s+)*push\b"
-    r"|gh\s+pr\s+(?:create|edit|merge|review|comment|close|reopen|ready)\b"
-    r"|gh\s+api\b[^\n]*\s(?:-X|--method)\s*(?:POST|PUT|PATCH|DELETE)\b)",
+    r"(?:^|[;&|]\s*+|\s)(?:git\s++(?:(?!push\b|git\b)\S++\s++)*+push\b"
+    r"|gh\s++pr\s++(?:create|edit|merge|review|comment|close|reopen|ready)\b"
+    r"|gh\s++api\b[^\n]*?\s(?:-X|--method)\s*+(?:POST|PUT|PATCH|DELETE)\b)",
     re.IGNORECASE,
 )
 
@@ -149,6 +154,10 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         if allow_remote_pr_actions is not None:
             workflow.checkpoint.allow_remote_pr_actions = bool(allow_remote_pr_actions)
             workflow.save_checkpoint()
+        sync_remote_git_push_policy(
+            workflow.session_directory,
+            allow_remote_pr_actions=workflow.checkpoint.allow_remote_pr_actions,
+        )
         return {**result, "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions}
 
     async def authorize_remote_pr_actions(
@@ -157,6 +166,10 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         """Explicitly grant or revoke permission to run `git push` or GitHub PR mutations."""
         workflow.checkpoint.allow_remote_pr_actions = bool(authorized)
         workflow.save_checkpoint()
+        sync_remote_git_push_policy(
+            workflow.session_directory,
+            allow_remote_pr_actions=workflow.checkpoint.allow_remote_pr_actions,
+        )
         interpreted = (
             "User explicitly authorized remote Git push / GitHub PR actions."
             if authorized
@@ -186,6 +199,7 @@ class MaintainerAgent(BaseAgent):
     """Infrastructure-layer maintainer editing isolated Git worktrees with Pass-0 net subtraction."""
 
     role_name = "Maintainer"
+    enables_knowledge_search = True
     step_models = (MaintenanceTurnDecision,)
 
     def __init__(
@@ -198,7 +212,6 @@ class MaintainerAgent(BaseAgent):
     ) -> None:
         self.workflow = workflow
         self.reports = WatchdogReports(workflow.session_directory)
-        self.review_number = workflow.checkpoint.review_number
         self.active_candidate_id: str | None = workflow.checkpoint.active_candidate_id
         self.awaiting_blind_check, self.blind_check_candidate_id = False, None
         tools = [
@@ -206,6 +219,12 @@ class MaintainerAgent(BaseAgent):
             register_agent_tool(prune_upstream_issue, maintainer=self),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
+        self.agent_runtime.extra_env_overrides.update(
+            remote_git_push_policy_env(
+                workflow.session_directory,
+                allow_remote_pr_actions=workflow.checkpoint.allow_remote_pr_actions,
+            )
+        )
         self.refresh_system_prompt()
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
@@ -327,21 +346,54 @@ async def create_maintenance_candidate(
     wt_dir = (
         wf.workspaces_directory / f"{next_id}-{slugify_candidate_name(submission.name)}"
     ).resolve()
-    wf.workspaces_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    wf.workspaces_directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     parent = require_maintenance_candidate_item(wf, chosen_primary)
-    parent_ws = (
+    parent_live_ws = (
         Path(parent.code_workspace_path).resolve()
         if parent.code_workspace_path and Path(parent.code_workspace_path).is_dir()
-        else repo_root
+        else None
     )
-    await asyncio.to_thread(
-        provision_candidate_git_worktree,
-        repository_root=repo_root,
-        worktree_dir=wt_dir,
-        git_revision=clean_rev,
-        chosen_primary=chosen_primary,
-        parent_workspace=parent_ws,
-    )
+    restored_reclaimed_parent = False
+    reclaimed_parent_base_sha: str | None = None
+    if clean_rev == "HEAD" and chosen_primary != BASELINE_ID and parent_live_ws is None:
+        restored_reclaimed_parent = await asyncio.to_thread(
+            provision_workspace_from_parent,
+            wf.exploration_pool,
+            chosen_primary,
+            wt_dir,
+            overwrite_non_empty=True,
+        )
+        if not restored_reclaimed_parent:
+            raise ToolError(
+                f"Parent candidate #{chosen_primary} worktree is missing on disk and could not be "
+                "restored from its Git snapshot ref or archived patch; choose another mature "
+                "parent or pass an explicit `git_revision`."
+            )
+        parent_snap = await asyncio.to_thread(
+            resolve_node_snapshot_ref,
+            wf.exploration_pool,
+            chosen_primary,
+            exclude_workspace=wt_dir,
+        )
+        if parent_snap is not None:
+            verified_sha = (
+                await asyncio.to_thread(
+                    run_git_query,
+                    wt_dir,
+                    ["rev-parse", "--verify", f"{parent_snap.commit_sha}^{{commit}}"],
+                )
+            ).strip()
+            if verified_sha:
+                reclaimed_parent_base_sha = verified_sha
+    else:
+        await asyncio.to_thread(
+            provision_candidate_git_worktree,
+            repository_root=repo_root,
+            worktree_dir=wt_dir,
+            git_revision=clean_rev,
+            chosen_primary=chosen_primary,
+            parent_workspace=parent_live_ws or repo_root,
+        )
     cid = wf.exploration_pool.add(
         ExplorationItem(
             exploration_id=next_id,
@@ -358,17 +410,24 @@ async def create_maintenance_candidate(
         task_revision_number=rev.revision_number,
         record_entry=f"# Candidate #{next_id}: {submission.name}\n\n{submission.description}\n",
     )
-    if head_sha := (await asyncio.to_thread(run_git_query, wt_dir, ["rev-parse", "HEAD"])).strip():
-        wf.checkpoint.candidate_base_revisions[cid] = head_sha
+    base_sha = (
+        reclaimed_parent_base_sha
+        or (await asyncio.to_thread(run_git_query, wt_dir, ["rev-parse", "HEAD"])).strip()
+    )
+    if base_sha:
+        wf.checkpoint.candidate_base_revisions[cid] = base_sha
     maintainer.active_candidate_id = wf.checkpoint.active_candidate_id = cid
     wf.save_checkpoint()
-    return {
+    result: dict[str, object] = {
         "candidate_id": cid,
         "provisioned_from_parent_id": chosen_primary,
         "worktree_path": str(wt_dir),
         "repository_root": str(repo_root),
         "allow_remote_pr_actions": wf.checkpoint.allow_remote_pr_actions,
     }
+    if restored_reclaimed_parent:
+        result["restored_reclaimed_parent_workspace"] = True
+    return result
 
 
 async def prune_upstream_issue(
@@ -430,15 +489,29 @@ def commit_maintenance_turn(
             raise ToolError(
                 "Promote at least one verified candidate to `mature` before calling `finish`."
             )
-        cid = (
-            cid
+        cand = (
+            require_maintenance_candidate_item(wf, cid)
             if (
                 cid
                 and cid != BASELINE_ID
                 and require_maintenance_candidate_item(wf, cid).status == "mature"
             )
-            else mature[-1].exploration_id
+            else mature[-1]
         )
+        cid = cand.exploration_id
+        if cand.verified_workspace_fingerprint:
+            if not cand.code_workspace_path or not Path(cand.code_workspace_path).is_dir():
+                raise ToolError(
+                    f"Mature candidate #{cid} worktree directory is missing on disk; "
+                    "re-promote a verified candidate before calling `finish`."
+                )
+            before_fp = compute_workspace_fingerprint(Path(cand.code_workspace_path).resolve())
+            if before_fp != cand.verified_workspace_fingerprint:
+                raise ToolError(
+                    f"Mature candidate #{cid} worktree fingerprint changed since promotion "
+                    f"(`verified={cand.verified_workspace_fingerprint}` -> `current={before_fp}`); "
+                    "re-promote the updated candidate before calling `finish`."
+                )
     pub_report: str | None = None
     if decision.report_path and decision.report_path.strip():
         try:
@@ -446,8 +519,6 @@ def commit_maintenance_turn(
         except (OSError, ValueError) as error:
             raise ToolError(str(error)) from error
         pub_report = str(pub)
-        if pub.name not in wf.checkpoint.published_report_names:
-            wf.checkpoint.published_report_names.append(pub.name)
     return decision.model_copy(
         update={
             "candidate_id": cid,

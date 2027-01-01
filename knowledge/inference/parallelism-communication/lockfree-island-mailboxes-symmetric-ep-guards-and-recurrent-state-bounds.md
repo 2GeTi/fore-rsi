@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Scaling disaggregated MoE and hybrid linear-attention serving across multi-root PCIe islands and multi-host RDMA fabrics exposes three classes of silent distributed failure: hung or dropped cross-island P2P mailbox handoffs, asymmetric ping-pong RDMA offset corruption when heterogeneous DP batch buckets replay low-latency Expert Parallelism (EP) graphs, and long-horizon `bfloat16` precision drift on weak-decay recurrent state channels. Enforcing three-fence write-combining P2P visibility with reserve-before-clear extended mailboxes, phase-constant symmetric `LowLatencyLayout` strides with `per_ep_rank_max_reqs` capacity guards, and horizon-bounded recurrent state precision eliminates deadlocks, dropped requests, and silent state corruption.
 
-## Motivation
+## Background and Motivation
 
 Multi-GPU and multi-node serving clusters combine three tight coupling paths during low-latency decode:
 

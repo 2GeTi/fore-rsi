@@ -19,6 +19,7 @@ import psutil
 __all__ = [
     "BACKGROUND_PROCESS_FLAGS",
     "CloseableProcessJob",
+    "is_pid_alive",
     "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
@@ -37,19 +38,23 @@ class CloseableProcessJob(Protocol):
 
 
 def is_pid_alive(pid: int | None) -> bool:
-    """Return `True` when local `pid` exists and has not exited."""
+    """Return `True` when local `pid` exists and has not exited (treats POSIX zombies as dead)."""
     if pid is None or isinstance(pid, bool) or pid <= 0:
         return False
     try:
-        return psutil.pid_exists(pid)
-    except PermissionError:
+        proc = psutil.Process(pid)
+        return proc.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return False
+    except (psutil.AccessDenied, PermissionError):
         return True
-    except (OSError, ValueError, OverflowError):
+    except (psutil.Error, OSError, ValueError, OverflowError):
         return False
 
 
 async def _run_windows_taskkill_tree(pid: int, *, timeout: float = 2.5) -> None:
-    with suppress(OSError):
+    killer: asyncio.subprocess.Process | None = None
+    try:
         killer = await asyncio.create_subprocess_exec(
             "taskkill",
             "/T",
@@ -61,14 +66,33 @@ async def _run_windows_taskkill_tree(pid: int, *, timeout: float = 2.5) -> None:
             stderr=asyncio.subprocess.DEVNULL,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
-        with suppress(TimeoutError, OSError):
-            async with asyncio.timeout(timeout):
-                await killer.wait()
+        async with asyncio.timeout(timeout):
+            await killer.wait()
+    except (TimeoutError, OSError):
+        pass
+    finally:
+        if killer is not None and killer.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                killer.kill()
+            await _reap_process_shielded(killer, timeout=1.0)
 
 
-def _reap_direct_posix_child(pid: int) -> None:
+def _reap_direct_posix_child(
+    pid: int,
+    *,
+    proc: psutil.Process | None = None,
+) -> None:
     """Non-blockingly reap a direct POSIX child `pid` so zero `<defunct>` zombies linger."""
     if sys.platform == "win32" or pid <= 0:
+        return
+    host_pid = os.getpid()
+    try:
+        target = proc if proc is not None else psutil.Process(pid)
+        if proc is not None and not target.is_running():
+            return
+        if target.ppid() != host_pid:
+            return
+    except (psutil.Error, OSError):
         return
     with suppress(ChildProcessError, OSError):
         os.waitpid(pid, os.WNOHANG)
@@ -116,13 +140,31 @@ def terminate_local_pid_tree_sync(
 ) -> bool:
     """Synchronously terminate a detached local `pid` and its recursive children with zero zombies."""
     host_pid = os.getpid()
-    if pid is None or pid <= 0 or pid == host_pid or not is_pid_alive(pid):
+    if pid is None or pid <= 0 or pid == host_pid:
         return True
 
     host_pgid: int | None = None
+    is_safe_pgrp_leader = False
     if sys.platform != "win32":
         with suppress(ProcessLookupError, PermissionError, OSError):
             host_pgid = os.getpgid(host_pid)
+        if pid != host_pgid:
+            try:
+                is_safe_pgrp_leader = os.getpgid(pid) == pid
+            except ProcessLookupError:
+                # Leader already exited/reaped; still signal `pgid == pid` in case
+                # `start_new_session=True` left reparented grandchildren in its process group.
+                is_safe_pgrp_leader = True
+            except (PermissionError, OSError):
+                is_safe_pgrp_leader = False
+
+    if not is_pid_alive(pid):
+        if sys.platform != "win32":
+            if is_safe_pgrp_leader:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(pid, signal.SIGKILL)
+            _reap_direct_posix_child(pid)
+        return True
 
     seen_children: dict[int, psutil.Process] = {}
     root_proc: psutil.Process | None = None
@@ -131,11 +173,6 @@ def terminate_local_pid_tree_sync(
         for child in root_proc.children(recursive=True):
             if child.pid != host_pid:
                 seen_children.setdefault(child.pid, child)
-
-    is_safe_pgrp_leader = False
-    if sys.platform != "win32":
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            is_safe_pgrp_leader = os.getpgid(pid) == pid and os.getpgid(pid) != host_pgid
 
     if grace_seconds > 0:
         if sys.platform != "win32":
@@ -184,10 +221,45 @@ def terminate_local_pid_tree_sync(
                     psutil.wait_procs(wait_targets, timeout=1.0)
             if not is_pid_alive(pid) and not any(is_pid_alive(cid) for cid in seen_children):
                 break
-    _reap_direct_posix_child(pid)
-    for cid in seen_children:
-        _reap_direct_posix_child(cid)
+    elif sys.platform != "win32" and is_safe_pgrp_leader:
+        # Leader and tracked children exited during `SIGTERM`; still `SIGKILL` `pgid == pid`
+        # so reparented grandchildren spawned before exit cannot survive.
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+    _reap_direct_posix_child(pid, proc=root_proc)
+    for cid, child_proc in seen_children.items():
+        _reap_direct_posix_child(cid, proc=child_proc)
     return not is_pid_alive(pid)
+
+
+async def _reap_process_shielded(
+    process: asyncio.subprocess.Process,
+    *,
+    timeout: float = 5.0,
+) -> None:
+    """Reap `process` with a bounded shielded wait while preserving external `CancelledError`."""
+    if process.returncode is not None:
+        return
+    wait_task = asyncio.create_task(process.wait())
+    cancelled = False
+    try:
+        async with asyncio.timeout(timeout):
+            await asyncio.shield(wait_task)
+    except asyncio.CancelledError:
+        cancelled = True
+        with suppress(TimeoutError, OSError, asyncio.CancelledError):
+            async with asyncio.timeout(min(timeout, 2.0)):
+                await asyncio.shield(wait_task)
+    except (TimeoutError, OSError):
+        pass
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+        with suppress(asyncio.CancelledError, OSError):
+            await wait_task
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 async def terminate_process_tree(
@@ -216,16 +288,6 @@ async def terminate_process_tree(
         with suppress(ProcessLookupError, PermissionError, OSError):
             host_pgid = os.getpgid(host_pid)
 
-    if job is not None and timeout <= 0:
-        with suppress(OSError):
-            job.close()
-        if process.returncode is None:
-            with suppress(ProcessLookupError, OSError):
-                process.kill()
-        with suppress(BaseException):
-            await asyncio.shield(asyncio.wait_for(process.wait(), timeout=5.0))
-        return
-
     seen_children: dict[int, psutil.Process] = {}
 
     def snapshot_descendants() -> None:
@@ -241,10 +303,16 @@ async def terminate_process_tree(
 
     snapshot_descendants()
     is_pgrp_leader = False
-    if sys.platform != "win32":
-        with suppress(ProcessLookupError, PermissionError, OSError):
+    if sys.platform != "win32" and pid > 0 and pid != host_pgid:
+        try:
             leader_pgid = os.getpgid(pid)
-            is_pgrp_leader = leader_pgid == pid and leader_pgid != host_pgid
+            is_pgrp_leader = leader_pgid == pid
+        except ProcessLookupError:
+            # Leader already exited/reaped; still signal `pgid == pid` in case
+            # `start_new_session=True` left reparented grandchildren in its process group.
+            is_pgrp_leader = True
+        except (PermissionError, OSError):
+            is_pgrp_leader = False
 
     try:
         if process.returncode is None and timeout > 0:
@@ -263,9 +331,13 @@ async def terminate_process_tree(
         if job is not None:
             with suppress(OSError):
                 job.close()
+        cleanup_cancelled = False
         if sys.platform == "win32":
             if process.returncode is None or seen_children:
-                await _run_windows_taskkill_tree(pid, timeout=2.0)
+                try:
+                    await _run_windows_taskkill_tree(pid, timeout=2.0)
+                except asyncio.CancelledError:
+                    cleanup_cancelled = True
         else:
             if is_pgrp_leader:
                 with suppress(ProcessLookupError, PermissionError, OSError):
@@ -278,17 +350,25 @@ async def terminate_process_tree(
         if process.returncode is None:
             with suppress(ProcessLookupError, OSError):
                 process.kill()
-        with suppress(BaseException):
-            await asyncio.shield(asyncio.wait_for(process.wait(), timeout=5.0))
+        try:
+            await _reap_process_shielded(process, timeout=5.0)
+        except asyncio.CancelledError:
+            cleanup_cancelled = True
         if seen_children:
-            with suppress(psutil.Error, OSError):
-                await asyncio.to_thread(
-                    psutil.wait_procs,
-                    list(seen_children.values()),
-                    timeout=1.0,
-                )
-            for cid in seen_children:
-                _reap_direct_posix_child(cid)
+            if not cleanup_cancelled:
+                with suppress(psutil.Error, OSError):
+                    try:
+                        await asyncio.to_thread(
+                            psutil.wait_procs,
+                            list(seen_children.values()),
+                            timeout=1.0,
+                        )
+                    except asyncio.CancelledError:
+                        cleanup_cancelled = True
+            for cid, child_proc in seen_children.items():
+                _reap_direct_posix_child(cid, proc=child_proc)
+        if cleanup_cancelled:
+            raise asyncio.CancelledError
 
 
 def process_create_time(process: psutil.Process) -> float:
@@ -372,21 +452,30 @@ async def iter_stream_lines(
     *,
     read_timeout: float | None = None,
     chunk_size: int = 65_536,
+    max_line_bytes: int | None = 64 * 1024 * 1024,
 ) -> AsyncIterator[bytes]:
-    """Yield newline-delimited byte lines from `stream` without buffer caps, enforcing optional idle timeout.
+    """Yield newline-delimited byte lines from `stream`, enforcing optional idle timeout and max line cap.
 
-    Called by headless CLI adapters (`claude`, `agy`) to consume arbitrarily large NDJSON stdout
-    frames while aborting promptly if a subprocess stalls without emitting output for `read_timeout`
-    seconds. Yields any non-empty trailing partial line before EOF.
+    Called by headless CLI adapters (`claude`, `agy`) to consume large NDJSON stdout frames while
+    aborting promptly if a subprocess stalls without emitting output for `read_timeout` seconds or
+    emits a runaway newline-free burst past `max_line_bytes`. Yields any non-empty trailing partial
+    line before EOF.
     """
     buffer = bytearray()
     while True:
         read_coro = stream.read(chunk_size)
-        chunk = (
-            await asyncio.wait_for(read_coro, timeout=read_timeout)
-            if read_timeout is not None
-            else await read_coro
-        )
+        try:
+            chunk = (
+                await asyncio.wait_for(read_coro, timeout=read_timeout)
+                if read_timeout is not None
+                else await read_coro
+            )
+        except TimeoutError as error:
+            if buffer:
+                tail = bytes(buffer)
+                buffer.clear()
+                yield tail
+            raise error
         if not chunk:
             break
         buffer.extend(chunk)
@@ -394,5 +483,9 @@ async def iter_stream_lines(
             line = bytes(buffer[:newline_index])
             del buffer[: newline_index + 1]
             yield line
+        if max_line_bytes is not None and len(buffer) > max_line_bytes:
+            raise RuntimeError(
+                f"Stream line exceeded {max_line_bytes} bytes without newline terminator."
+            )
     if buffer:
         yield bytes(buffer)

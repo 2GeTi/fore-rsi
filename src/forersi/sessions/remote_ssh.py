@@ -16,7 +16,13 @@ from contextlib import suppress
 from forersi.config import Config
 from forersi.logging import setup_logging
 from forersi.sessions.host import reset_stopped_terminal_session
-from forersi.sessions.manager import bind_session_storage, session_startup, unbind_session_storage
+from forersi.sessions.manager import (
+    SessionLockedError,
+    bind_session_storage,
+    find_terminal_session,
+    session_startup,
+    unbind_session_storage,
+)
 from forersi.sessions.remote_mirror import (
     RemoteSessionMirror,
     prune_stale_remote_mirrors,
@@ -24,7 +30,7 @@ from forersi.sessions.remote_mirror import (
 )
 from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
 from forersi.ui.tui.tui_runner import TuiRunner, nested_forersi_blocked
-from forersi.utils.terminal import run_terminal
+from forersi.utils.terminal import run_terminal, terminal_attached_clients
 
 __all__ = ["dispatch_remote_ssh_command"]
 
@@ -75,6 +81,19 @@ async def _view_remote_ssh_session(
     storage_bound = False
     try:
         with session_startup(mirror.local_session_name):
+            existing_terminal = await find_terminal_session(mirror.local_session_name)
+            if (
+                existing_terminal is not None
+                and bool(existing_terminal.get("running"))
+                and existing_terminal.get("connection_error") is None
+                and (attached := await terminal_attached_clients(mirror.local_session_name))
+                is not None
+                and attached > 0
+            ):
+                raise SystemExit(
+                    f"forersi: Remote session {remote_name!r} on {config.ssh} is already open in "
+                    f"another local viewer ({attached} attached client(s)); close it first."
+                )
             print(f"Syncing {remote_name} from {config.ssh}...", file=sys.stderr, flush=True)
             await mirror.start(resume_remote=resume_remote)
             await reset_stopped_terminal_session(mirror.local_session_name)
@@ -85,27 +104,56 @@ async def _view_remote_ssh_session(
             mirror.entry_archive_path = terminal.progress_archive
         sync_task = asyncio.create_task(mirror.run_sync_loop())
         await terminal.run(progress=True, live=False)
+    except SessionLockedError as error:
+        raise SystemExit(f"forersi: {error}") from None
     finally:
-        if sync_task is not None:
-            sync_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await sync_task
-        await mirror.close()
-        if storage_bound:
-            with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
-                await run_terminal(
-                    ["session", "stop", "--", mirror.local_session_name], capture_output=True
-                )
-                await run_terminal(
-                    ["session", "delete", "--", mirror.local_session_name], capture_output=True
-                )
-            with suppress(OSError, sqlite3.Error, RuntimeError):
-                unbind_session_storage(mirror.local_session_name, mirror.mirror_output_dir)
-                if mirror.mirror_directory.is_dir():
-                    os.utime(mirror.mirror_directory, None)
-                await asyncio.to_thread(
-                    prune_stale_remote_mirrors, keep_directory=mirror.mirror_directory
-                )
+
+        async def _cleanup_viewer() -> None:
+            if sync_task is not None:
+                sync_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sync_task
+            await mirror.close()
+            if storage_bound:
+                with (
+                    suppress(
+                        OSError,
+                        SessionLockedError,
+                        subprocess.CalledProcessError,
+                        sqlite3.Error,
+                        RuntimeError,
+                    ),
+                    session_startup(mirror.local_session_name),
+                ):
+                    if await terminal_attached_clients(mirror.local_session_name) in (0, None):
+                        with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
+                            await run_terminal(
+                                ["session", "stop", "--", mirror.local_session_name],
+                                capture_output=True,
+                            )
+                        with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
+                            await run_terminal(
+                                ["session", "delete", "--", mirror.local_session_name],
+                                capture_output=True,
+                            )
+                        with suppress(OSError, sqlite3.Error, RuntimeError):
+                            unbind_session_storage(
+                                mirror.local_session_name, mirror.mirror_output_dir
+                            )
+                            if mirror.mirror_directory.is_dir():
+                                os.utime(mirror.mirror_directory, None)
+                            await asyncio.to_thread(
+                                prune_stale_remote_mirrors,
+                                keep_directory=mirror.mirror_directory,
+                            )
+
+        cleanup_task = asyncio.create_task(_cleanup_viewer())
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await cleanup_task
+            raise
 
 
 async def _list_remote_ssh_sessions(ssh_target: str, *, explicit_output_dir: str | None) -> None:

@@ -842,6 +842,7 @@ pub(crate) struct ClientShellState {
     pub(super) fore_rsi_stop_armed_until: Option<std::time::Instant>,
     pub(super) fore_rsi_language_is_zh: bool,
     pub(super) saw_fore_rsi_agents: bool,
+    pub(super) fore_rsi_sidebar: render::sidebar_fore_rsi::ForeRsiSidebarState,
 }
 
 #[derive(Clone, Copy)]
@@ -992,6 +993,7 @@ impl ClientShellState {
             fore_rsi_stop_armed_until: None,
             fore_rsi_language_is_zh,
             saw_fore_rsi_agents: false,
+            fore_rsi_sidebar: render::sidebar_fore_rsi::ForeRsiSidebarState::default(),
         }
     }
 
@@ -1747,10 +1749,14 @@ impl ClientShellState {
             repaint = true;
         }
         if self.config.fore_rsi {
-            if render::sidebar_fore_rsi::expire_optimistic_deadlines(now) {
+            if render::sidebar_fore_rsi::expire_optimistic_deadlines(
+                &mut self.fore_rsi_sidebar,
+                now,
+            ) {
                 repaint = true;
             }
             if render::sidebar_fore_rsi::charts_overlay_changed_on_disk(
+                &self.fore_rsi_sidebar,
                 self.snapshot.as_deref(),
                 self.kitty_brand_logo_active(),
             ) {
@@ -1768,7 +1774,7 @@ impl ClientShellState {
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = std::time::Duration::from_millis(100);
         let sidebar_deadline = if self.config.fore_rsi {
-            render::sidebar_fore_rsi::next_optimistic_deadline()
+            render::sidebar_fore_rsi::next_optimistic_deadline(&self.fore_rsi_sidebar)
         } else {
             None
         };

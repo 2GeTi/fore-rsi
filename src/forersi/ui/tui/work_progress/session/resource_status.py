@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from forersi import reporting as _rep
 from forersi.config import WorkflowConfig
+from forersi.reporting.task_report import build_report_comparison_groups
 from forersi.sessions.location import resolve_remote_ssh_mirror, session_logical_name
 from forersi.sessions.remote_responder import (
     REMOTE_HOST_RESOURCES_RELATIVE_PATH,
@@ -99,6 +100,8 @@ class InnerFrontierMetricRow:
     vs_floor_summary: str = ""
     vs_target_pct: float | None = None
     vs_target_summary: str = ""
+    best_item_reference: bool = False
+    best_new_reference: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +131,7 @@ class InnerExperimentPulse:
     comparable_groups: dict[_rep.ComparisonKey, list[_rep.Observation]]
     frontier_metrics: tuple[InnerFrontierMetricRow, ...]
     active_feed: tuple[InnerActiveItemRow, ...]
+    reference_count: int = 0
 
 
 def resolve_compute_owner_directory(
@@ -160,12 +164,12 @@ def build_resource_telemetry(
     configured_units: Mapping[str, str],
     online_units: Mapping[str, str],
     deployment_summary: str,
-    raw_states: Mapping[str, object] | None,
     raw_ckpt: Mapping[str, object] | None,
     fallback_items: Sequence[ExplorationItem],
     host: HostResourceSnapshot,
+    live: bool = True,
 ) -> ResourceTelemetrySnapshot:
-    leased, unmapped = _extract_unit_leases(raw_states, raw_ckpt, fallback_items)
+    leased, unmapped = _extract_unit_leases(raw_ckpt, fallback_items) if live else ({}, [])
     specs = {
         **configured_units,
         **{u: s or configured_units.get(u, "") for u, s in online_units.items()},
@@ -204,7 +208,6 @@ def read_resource_telemetry(
     items: Sequence[ExplorationItem] = (),
     *,
     outer_ckpt: Mapping[str, Any] | None = None,
-    raw_states: Mapping[str, object] | None = None,
     raw_ckpt: Mapping[str, object] | None = None,
     cached_host: HostResourceSnapshot | None = None,
 ) -> ResourceTelemetrySnapshot:
@@ -213,19 +216,13 @@ def read_resource_telemetry(
     rt = tdir / WorkflowConfig.RUNTIME_DIR_NAME
     remote_ssh, mirror = resolve_remote_ssh_mirror(root)
     conf, online, deploy = read_revision_resource_pools(tdir)
-    states = (
-        raw_states
-        if (raw_states is not None and not delegated)
-        else _sw.read_json_object(rt / "agent_states.json")
-    )
     ckpt = (
         raw_ckpt
         if (raw_ckpt is not None and not delegated)
         else _sw.read_json_object(rt / "workflow" / "checkpoint.json")
     )
     fb: Sequence[ExplorationItem] = () if delegated else items
-    has_auth = isinstance(states, Mapping) and isinstance(states.get("hardware_leases"), list)
-    if not fb and not has_auth and (tdir / "explorations" / "lineage.sqlite3").is_file():
+    if not fb and (tdir / "explorations" / "lineage.sqlite3").is_file():
         with suppress(OSError, sqlite3.Error, ValueError, TypeError):
             fb = ExplorationPool(tdir, read_only=True).list()
     if cached_host is not None:
@@ -235,16 +232,18 @@ def read_resource_telemetry(
         host = parse_host_resource_snapshot(raw_h, remote_ssh_target=remote_ssh)
     else:
         host = parse_host_resource_snapshot(sample_host_resources(tdir))
+    wf_rec = _sw.read_json_object(rt / "workflow.json")
+    target_live = wf_rec is None or wf_rec.get("state") == "running"
     return build_resource_telemetry(
         tdir,
         delegated=delegated,
         configured_units=conf,
         online_units=online,
         deployment_summary=deploy,
-        raw_states=states,
         raw_ckpt=ckpt,
         fallback_items=fb,
         host=host,
+        live=target_live,
     )
 
 
@@ -259,11 +258,10 @@ def build_inner_experiment_pulse(
     if not inner_items:
         return None
     items_l = list(inner_items)
-    base_idx, groups = _rep.group_measurements(items_l)
-    comp = _rep.comparable_groups(items_l, groups)
+    base_idx, comp = build_report_comparison_groups(items_l, include_stage_history=True)
     bases = {
         k: b
-        for k, obs in groups.items()
+        for k, obs in comp.items()
         if (b := _rep.comparison_baseline(obs, base_idx)) is not None
     }
 
@@ -276,10 +274,8 @@ def build_inner_experiment_pulse(
             else it.status
         )
         has_v = any(m.status == "valid" and m.value is not None for m in it.measurements)
-        if st in ("mature", "experimenting", "queued_for_experiment"):
+        if st in ("mature", "reference", "experimenting", "queued_for_experiment"):
             cnt[st] += 1
-        elif st == "reference":
-            cnt["mature"] += 1
         elif st == "pending_confirmation" or (st == "exploring" and has_v):
             cnt["review"] += 1
         elif st in ("retired", "rejected"):
@@ -340,6 +336,7 @@ def build_inner_experiment_pulse(
         comp,
         tuple(frontier),
         tuple(e[2] for e in feed[:6]),
+        reference_count=cnt["reference"],
     )
 
 
@@ -352,30 +349,31 @@ def _frontier_row(
 ) -> InnerFrontierMetricRow | None:
     cond, metric, unit, direction = key
     base_v = float(base.value) if base is not None else None
-    b_obs, b_gain, b_new = None, None, None
+    b_obs, b_gain, b_oriented = None, None, None
+    b_new, b_new_oriented = None, None
     for obs in obs_l:
+        own = by_id.get(obs.exploration_id)
         if (
             obs.exploration_id == _rep.BASELINE_ID
             or obs.measurement.status != "valid"
             or obs.measurement.value is None
+            or (own is not None and own.status in ("retired", "rejected"))
         ):
             continue
         v = float(obs.measurement.value)
-        if (
-            b_new is None
-            or b_new.measurement.value is None
-            or (
-                v > float(b_new.measurement.value)
-                if direction == "higher"
-                else v < float(b_new.measurement.value)
-            )
-        ):
-            b_new = obs
-        g = _rep.improvement_percent(obs.measurement, base)
-        if (g is not None and g > 0.0 and (b_gain is None or g > b_gain)) or (
-            base_v is None and b_obs is None
-        ):
-            b_obs, b_gain = obs, g
+        oriented = v if direction == "higher" else -v
+        if b_new_oriented is None or oriented > b_new_oriented:
+            b_new, b_new_oriented = obs, oriented
+        if base_v is None:
+            if b_oriented is None or oriented > b_oriented:
+                b_obs, b_gain, b_oriented = obs, None, oriented
+        elif base_v == 0.0:
+            if oriented > 0.0 and (b_oriented is None or oriented > b_oriented):
+                b_obs, b_gain, b_oriented = obs, None, oriented
+        else:
+            g = _rep.improvement_percent(obs.measurement, base)
+            if g is not None and g > 0.0 and (b_gain is None or g > b_gain):
+                b_obs, b_gain = obs, g
 
     if b_obs is not None and b_obs.measurement.value is not None:
         v, own = float(b_obs.measurement.value), by_id.get(b_obs.exploration_id)
@@ -384,8 +382,10 @@ def _frontier_row(
             b_gain,
             b_obs.exploration_id,
             bool(own and own.status == "mature"),
+            bool(own and own.status == "reference"),
             None,
             None,
+            False,
             False,
             v,
         )
@@ -401,14 +401,16 @@ def _frontier_row(
             None,
             _rep.BASELINE_ID,
             True,
+            False,
             b_new.exploration_id if (b_new and nv is not None) else None,
             nv,
             bool(no and no.status == "mature"),
+            bool(no and no.status == "reference"),
             nv if nv is not None else base_v,
         )
     else:
         return None
-    gaps = _rep.evaluate_landmark_gaps(key, vals[7], landmarks)
+    gaps = _rep.evaluate_landmark_gaps(key, vals[9], landmarks)
     vf, vt = gaps.vs_floor, gaps.vs_target
     return InnerFrontierMetricRow(
         cond,
@@ -419,13 +421,15 @@ def _frontier_row(
         vals[1],
         vals[2],
         vals[3],
-        vals[4],
         vals[5],
         vals[6],
+        vals[7],
         vf.relative_vs_anchor_pct if vf else None,
         vf.format_clause(include_label=True, is_zh=False) if vf else "",
         vt.relative_vs_anchor_pct if vt else None,
         vt.format_clause(include_label=True, is_zh=False) if vt else "",
+        best_item_reference=vals[4],
+        best_new_reference=vals[8],
     )
 
 
@@ -527,13 +531,12 @@ def _extract_revision_units(rev_path: Path) -> tuple[dict[str, str], str]:
 
 
 def _extract_unit_leases(
-    raw_states: Mapping[str, object] | None,
     raw_ckpt: Mapping[str, object] | None,
     fallback_items: Sequence[ExplorationItem],
 ) -> tuple[dict[str, tuple[str, str]], list[tuple[str, str]]]:
     leased: dict[str, tuple[str, str]] = {}
     unmapped: list[tuple[str, str]] = []
-    leases = _nt.extract_active_leases_from_snapshots(raw_states, raw_ckpt)
+    leases = _nt.extract_active_leases_from_snapshots(raw_ckpt)
     ordered = sorted(
         leases.items(),
         key=lambda kv: (1 if _nt.is_active_lease_standby(kv[0], leases) else 0, kv[1].order_index),
@@ -544,9 +547,7 @@ def _extract_unit_leases(
                 leased.setdefault(uid, (iid, lse.owner))
         elif not _nt.is_active_lease_standby(iid, leases):
             unmapped.append((iid, lse.owner))
-    if not leases and not (
-        isinstance(raw_states, Mapping) and isinstance(raw_states.get("hardware_leases"), list)
-    ):
+    if not leases:
         unmapped.extend(
             (it.exploration_id, it.experimenter_name or "")
             for it in fallback_items

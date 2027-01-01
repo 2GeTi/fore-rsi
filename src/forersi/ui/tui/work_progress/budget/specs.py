@@ -36,7 +36,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budg
 
 __all__ = [
     "ALL_HARNESS_KEYS",
-    "LEAD_REVIEW_ROLES",
     "adjust_allocations_concurrency",
     "append_standby_harness_spec",
     "build_backend_preset_role_spec",
@@ -85,6 +84,41 @@ _PI_LABELS = {
 _PI_KEY_ONLY = frozenset({"deepseek", "openrouter", "moonshot", "moonshotai", "moonshotai-cn"})
 
 
+def _match_prior_allocation_index(
+    prior_allocations: Sequence[AgentAllocation],
+    *,
+    used_prior: set[int],
+    chunk_index: int,
+    canonical_harness: str,
+    resolved_model: str | None,
+    default_harness: str,
+) -> int | None:
+    if not prior_allocations:
+        return None
+    if chunk_index < len(prior_allocations) and chunk_index not in used_prior:
+        cand = prior_allocations[chunk_index]
+        if (
+            canonical_harness_name(cand.harness or default_harness) == canonical_harness
+            and cand.model == resolved_model
+        ):
+            return chunk_index
+    for i, cand in enumerate(prior_allocations):
+        if i in used_prior:
+            continue
+        if (
+            canonical_harness_name(cand.harness or default_harness) == canonical_harness
+            and cand.model == resolved_model
+        ):
+            return i
+    if resolved_model is not None:
+        for i, cand in enumerate(prior_allocations):
+            if i not in used_prior and cand.model == resolved_model:
+                return i
+    if chunk_index < len(prior_allocations) and chunk_index not in used_prior:
+        return chunk_index
+    return None
+
+
 def parse_role_allocations_spec(
     raw: str, *, default_harness: str, prior_allocations: list[AgentAllocation]
 ) -> list[AgentAllocation]:
@@ -93,8 +127,10 @@ def parse_role_allocations_spec(
     if not chunks:
         raise ValueError("Each role requires at least one model allocation.")
     def_sub = prior_allocations[0].max_subagents if prior_allocations else None
+    def_elastic = prior_allocations[0].elastic_slots if prior_allocations else None
+    used_prior: set[int] = set()
     out: list[AgentAllocation] = []
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks):
         if (m := _ALLOC_RE.match(chunk)) is None:
             raise ValueError(
                 f"Cannot parse allocation {chunk!r} (expected e.g. codex@medium x 3 or claude/model@medium x 2)"
@@ -109,13 +145,29 @@ def parse_role_allocations_spec(
         badge = display_harness_badge(rh or default_harness)
         canon = canonical_harness_name("agy" if badge == "agy" else badge)
         hval: AgentHarness = "agy" if canon == "antigravity" else canon
-        peff = next(
-            (
-                p.effort
-                for p in prior_allocations
-                if canonical_harness_name(p.harness or default_harness) == canon
-            ),
-            None,
+        matched_idx = _match_prior_allocation_index(
+            prior_allocations,
+            used_prior=used_prior,
+            chunk_index=idx,
+            canonical_harness=canon,
+            resolved_model=resolved_model,
+            default_harness=default_harness,
+        )
+        matched_prior = prior_allocations[matched_idx] if matched_idx is not None else None
+        if matched_idx is not None:
+            used_prior.add(matched_idx)
+        peff = (
+            matched_prior.effort
+            if matched_prior is not None
+            and canonical_harness_name(matched_prior.harness or default_harness) == canon
+            else next(
+                (
+                    p.effort
+                    for p in prior_allocations
+                    if canonical_harness_name(p.harness or default_harness) == canon
+                ),
+                None,
+            )
         )
         eff = (reff or peff or default_harness_effort(canon)).strip().lower()
         if eff not in _EFFORTS:
@@ -123,18 +175,31 @@ def parse_role_allocations_spec(
         quota: int | str = (
             1 if rq is None else ("unlimited" if rq.lower() in ("unlimited", "∞") else int(rq))
         )
-        sub = next(
-            (p.max_subagents for p in prior_allocations if p.model == resolved_model), def_sub
-        )
-        out.append(
-            AgentAllocation(
-                harness=hval,
-                model=resolved_model,
-                effort=cast("ReasoningEffort", eff),
-                quota=cast("Any", quota),
-                max_subagents=sub,
+        if matched_prior is not None:
+            out.append(
+                matched_prior.model_copy(
+                    update={
+                        "harness": hval,
+                        "model": resolved_model,
+                        "effort": cast("ReasoningEffort", eff),
+                        "quota": cast("Any", quota),
+                    }
+                )
             )
-        )
+        else:
+            sub = next(
+                (p.max_subagents for p in prior_allocations if p.model == resolved_model), def_sub
+            )
+            out.append(
+                AgentAllocation(
+                    harness=hval,
+                    model=resolved_model,
+                    effort=cast("ReasoningEffort", eff),
+                    quota=cast("Any", quota),
+                    max_subagents=sub,
+                    elastic_slots=def_elastic,
+                )
+            )
     return out
 
 

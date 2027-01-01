@@ -25,29 +25,19 @@ if TYPE_CHECKING:
     from forersi.ui.tui.work_progress.app import WorkProgressApp
 
 __all__ = [
-    "ANIMATION_INTERVAL_SECONDS",
     "ARROWHEAD",
     "ARROWHEAD_DOWN",
     "ARROWHEAD_LEFT",
-    "BOX_LINE_GLYPHS",
-    "BRIDGE_CROSS_GLYPH",
     "HORIZONTAL_WHEEL_CELLS",
     "LINE_DOWN",
     "LINE_LEFT",
     "LINE_RIGHT",
     "LINE_UP",
-    "SPINNER_FRAMES",
-    "AnimatedCanvasCard",
     "BakedCometBox",
     "CanvasPanScrollView",
-    "CanvasSurfaceProxy",
-    "HasCanvasRows",
     "VirtualizedCardCanvas",
     "WireGrid",
-    "active_comet_styles",
     "bake_comet_box",
-    "coalesce_styled_cells",
-    "comet_border_cell",
     "compose_box_and_wire_row",
     "format_left_right_card_line",
     "format_ruled_banner",
@@ -61,7 +51,7 @@ ARROWHEAD_LEFT = "◄"
 ARROWHEAD_DOWN = "▼"
 BRIDGE_CROSS_GLYPH = "╪"
 SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-ANIMATION_INTERVAL_SECONDS = 0.07
+ANIMATION_INTERVAL_SECONDS = 0.20
 HORIZONTAL_WHEEL_CELLS = 6
 LINE_LEFT = 1
 LINE_RIGHT = 2

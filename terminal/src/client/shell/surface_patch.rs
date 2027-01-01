@@ -82,6 +82,7 @@ fn fast_path_blocker(
         Some("client_surface_patch.fallback.fore_rsi_alert")
     } else if state.config.fore_rsi
         && render::sidebar_fore_rsi::charts_overlay_blocks_surface_patch(
+            &state.fore_rsi_sidebar,
             state.snapshot.as_deref(),
             state.kitty_brand_logo_active(),
         )

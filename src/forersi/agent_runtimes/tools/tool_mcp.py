@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import (
@@ -21,6 +22,8 @@ from pathlib import Path
 from secrets import token_urlsafe
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+from forersi.config import user_state_dir
+from forersi.sessions.location import MCP_ADDRESS_DIR_NAME
 from forersi.utils.paths import write_private_text
 
 if TYPE_CHECKING:
@@ -117,20 +120,28 @@ class ToolMcpHost:
         """Mount `server` on a capability URL, optionally write `address_file`, and return the URL.
 
         Called by `AgentRuntime.start()` before launching the member's CLI pane. Serialized by
-        `self.host_lock`; idempotent if `server` is already published.
+        `self.host_lock`; idempotent if `server` is already published and healthy. If `server` is
+        mid-`unpublish()`, waits for the dying endpoint to finish closing before publishing fresh.
         """
-        async with self.host_lock:
-            if self.task_group is None:
-                raise RuntimeError("The workflow's MCP host is not running.")
-            if server in self.tool_endpoints:
-                return self.tool_endpoints[server].url
-            if self.server_origin is None:
-                self.server_origin = await self.task_group.start(
-                    create_local_mcp_server(self.mcp_router).listen
-                )
-            return await self.task_group.start(
-                self.serve_tools, server, self.server_origin, address_file
-            )
+        while True:
+            dying_endpoint: ToolServerEndpoint | None = None
+            async with self.host_lock:
+                if self.task_group is None:
+                    raise RuntimeError("The workflow's MCP host is not running.")
+                existing = self.tool_endpoints.get(server)
+                if existing is not None:
+                    if not existing.stop_event.is_set():
+                        return existing.url
+                    dying_endpoint = existing
+                else:
+                    if self.server_origin is None:
+                        self.server_origin = await self.task_group.start(
+                            create_local_mcp_server(self.mcp_router).listen
+                        )
+                    return await self.task_group.start(
+                        self.serve_tools, server, self.server_origin, address_file
+                    )
+            await dying_endpoint.closed_event.wait()
 
     async def unpublish(self, server: MCPServer) -> None:
         """Unmount `server`'s route and wait for its MCP session manager to close cleanly.
@@ -203,6 +214,7 @@ class ToolMcpHost:
                     self.tool_endpoints[server] = endpoint
                     try:
                         if address_file is not None:
+                            _ensure_private_address_directories(address_file)
                             write_private_text(address_file, endpoint.url)
                         task_status.started(endpoint.url)
                         await endpoint.stop_event.wait()
@@ -410,6 +422,19 @@ def local_mcp_server_class() -> type:
     return LocalMcpServer
 
 
+def _ensure_private_address_directories(address_file: Path) -> None:
+    """Ensure `0o700` permissions on `user_state_dir()/mcp/` and its session subdirectory."""
+    mcp_root = (user_state_dir() / MCP_ADDRESS_DIR_NAME).resolve()
+    parent = address_file.parent.resolve()
+    if parent != mcp_root and parent.is_relative_to(mcp_root):
+        mcp_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != "nt":
+            with suppress(OSError):
+                os.chmod(mcp_root, 0o700)
+                os.chmod(parent, 0o700)
+
+
 def create_local_mcp_server(router: Router) -> LoopbackListener:
     """Create a loopback `LocalMcpServer` bound to `router`, importing `uvicorn` lazily."""
     import uvicorn
@@ -422,6 +447,7 @@ def create_local_mcp_server(router: Router) -> LoopbackListener:
         ws="none",
         access_log=False,
         log_config=None,
+        timeout_graceful_shutdown=3,
     )
     server_cls = local_mcp_server_class()
     return server_cls(config)

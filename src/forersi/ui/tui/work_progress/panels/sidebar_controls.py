@@ -25,13 +25,13 @@ from forersi.agent_runtimes.usage.summary import SessionUsageSummary, format_tok
 from forersi.config import Config, UiLanguage, WorkflowConfig
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.ui.tui.work_progress.budget.modal import BudgetHarnessModal, load_budget_modal_snapshot
-from forersi.ui.tui.work_progress.graphs.agent_team_graph import CoordinatorRefreshModal
 from forersi.ui.tui.work_progress.i18n import (
     ACTIVE_STATUSES,
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
+    COLOR_ROSE,
     COLOR_SKY,
     DisplayStatus,
     PauseDiagnostic,
@@ -42,6 +42,7 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     display_cell_len,
     format_action_button,
 )
+from forersi.ui.tui.work_progress.panels.modals import CoordinatorRefreshModal
 from forersi.ui.tui.work_progress.session.pause_recovery import (
     PauseAlertTarget,
     build_pause_bar_spec,
@@ -73,6 +74,9 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, TaskStop
 from forersi.workflow_runtimes.handoffs.quota_recovery import effective_quota_auto_resume_enabled
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_effective_session_budget_and_usage,
+)
 from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
 
@@ -163,8 +167,10 @@ def format_sidebar_workflow_status(
 ) -> str:
     if stopping_mode == "finish":
         return "stopping"
+    if stopping_mode == "pause":
+        return "pausing"
     if workflow_state == WorkflowState.RUNNING and task_stop is None:
-        return "pausing" if stopping_mode == "pause" else "running"
+        return "running"
     if pause_diagnostic is not None:
         return pause_diagnostic.sidebar_token
     return _WORKFLOW_TOKENS.get(workflow_state, "") if workflow_state is not None else ""
@@ -357,7 +363,7 @@ async def query_terminal_viewer_active(root_session_directory: Path) -> bool | N
             attached = (
                 int(clients) > 0
                 if (isinstance(clients, int) and not isinstance(clients, bool))
-                else True
+                else False
             )
             viewed = snap.get("viewed_pane_ids")
             return attached and (not isinstance(viewed, list) or hp in viewed)
@@ -447,7 +453,13 @@ async def build_budget_settings_modal(
 ) -> BudgetHarnessModal:
     target = await asyncio.to_thread(resolve_root_owning_session_dir, active_target)
     if target == viewed_session_directory.resolve():
-        usage, state, diag = viewed_usage_summary, viewed_workflow_state, viewed_pause_diag
+        eff = await asyncio.to_thread(
+            resolve_effective_session_budget_and_usage,
+            target,
+            own_usage=viewed_usage_summary,
+        )
+        usage = eff.combined_usage if eff.is_coupled else viewed_usage_summary
+        state, diag = viewed_workflow_state, viewed_pause_diag
         notices = team_snapshot.quota_notices if viewed_live_progress else ()
     else:
         t_auto = await asyncio.to_thread(
@@ -623,8 +635,7 @@ def sync_masthead_tab_labels(
     for tid, full, short in lower_pairs:
         app.query_one(f"#{tid}", Tab).label = translate(short if narrow_l else full, language)
     with suppress(NoMatches, WrongType):
-        gt = app.query_one("#graph-tabs", Tabs)
-        gt.call_after_refresh(gt._highlight_active)
+        app.query_one("#graph-tabs", Tabs).refresh(layout=True)
     return sig
 
 
@@ -876,16 +887,39 @@ def render_masthead_cost_badge(
     pause_at_cost_usd: float | None = None,
     pause_effective_spent_usd: float | None = None,
     pause_segment_usd: tuple[float, float] | None = None,
+    effective_usage_summary: SessionUsageSummary | None = None,
+    effective_elapsed_seconds: float | None = None,
 ) -> None:
-    tot, act_s = usage_summary.total, float(usage_summary.active_seconds or 0.0)
+    eff_usage = effective_usage_summary
+    eff_budgets = task_budgets
+    eff_elapsed = effective_elapsed_seconds
+    if eff_usage is None:
+        eff_snap = getattr(
+            getattr(getattr(badge_widget, "app", None), "read_model", None),
+            "effective_budget",
+            None,
+        )
+        if eff_snap is not None and getattr(eff_snap, "is_coupled", False):
+            eff_usage = eff_snap.combined_usage
+            eff_budgets = eff_snap.budgets
+            if eff_elapsed is None:
+                eff_elapsed = eff_snap.effective_elapsed_seconds
+    budget_usage = eff_usage if eff_usage is not None else usage_summary
+    tot = budget_usage.total
+    act_s = (
+        float(eff_elapsed)
+        if eff_elapsed is not None
+        else float(budget_usage.active_seconds or usage_summary.active_seconds or 0.0)
+    )
     has_cap = (
-        task_budgets.cost_budget is not None
-        or task_budgets.token_budget is not None
+        eff_budgets.cost_budget is not None
+        or eff_budgets.token_budget is not None
         or pause_at_cost_usd is not None
     )
-    has_rt = act_s >= 1.0 or task_budgets.time_budget is not None
+    has_rt = act_s >= 1.0 or eff_budgets.time_budget is not None
     if (
         tot.total_tokens <= 0
+        and budget_usage.experiment_seconds <= 0
         and usage_summary.experiment_seconds <= 0
         and not has_cap
         and not has_rt
@@ -898,22 +932,77 @@ def render_masthead_cost_badge(
     pause_spent = (
         pause_effective_spent_usd if pause_effective_spent_usd is not None else tot.cost_usd
     )
-    pause_rem = (
-        max(0.0, pause_at_cost_usd - pause_spent) if pause_at_cost_usd is not None else None
-    )
+    pause_rem = max(0.0, pause_at_cost_usd - pause_spent) if pause_at_cost_usd is not None else None
     seg_used, seg_cap = (
         pause_segment_usd
         if pause_segment_usd is not None
         else ((pause_spent, pause_at_cost_usd) if pause_at_cost_usd is not None else (0.0, 0.0))
     )
+    has_unpriced = bool(usage_summary.unpriced_models or budget_usage.unpriced_models)
 
-    def _usd_clean(val: float, compact: bool, *, partial: bool = False, strip_zero: bool = False) -> str:
+    def _usd_clean(
+        val: float, compact: bool, *, partial: bool = False, strip_zero: bool = False
+    ) -> str:
         if (compact or narrow) and val >= 100.0:
             return f"{'~$' if partial else '$'}{round(val):,}"
         formatted = format_usd(val, partial=partial)
         if strip_zero and formatted.endswith(".00"):
             return formatted[:-3]
         return formatted
+
+    cost_exhausted = eff_budgets.cost_budget is not None and tot.cost_usd >= eff_budgets.cost_budget
+    cost_warning = (
+        not cost_exhausted
+        and eff_budgets.cost_budget is not None
+        and eff_budgets.cost_budget > 0.0
+        and tot.cost_usd >= 0.9 * eff_budgets.cost_budget
+    )
+    token_exhausted = (
+        eff_budgets.token_budget is not None and tot.total_tokens >= eff_budgets.token_budget
+    )
+    token_warning = (
+        not token_exhausted
+        and eff_budgets.token_budget is not None
+        and eff_budgets.token_budget > 0
+        and tot.total_tokens >= 0.9 * eff_budgets.token_budget
+    )
+    time_exhausted = eff_budgets.time_budget is not None and act_s >= eff_budgets.time_budget
+    time_warning = (
+        not time_exhausted
+        and eff_budgets.time_budget is not None
+        and eff_budgets.time_budget > 0.0
+        and act_s >= 0.9 * eff_budgets.time_budget
+    )
+    any_exhausted = cost_exhausted or token_exhausted or time_exhausted
+    bracket_style = (
+        Style(color=COLOR_ROSE, bold=True, meta=ck)
+        if any_exhausted
+        else Style(color=COLOR_BLUE, dim=True, meta=ck)
+    )
+    cost_val_style = Style(
+        color=COLOR_ROSE if cost_exhausted else (COLOR_AMBER if cost_warning else COLOR_GREEN),
+        bold=True,
+        meta=ck,
+    )
+    cost_cap_style = (
+        Style(color=COLOR_ROSE, bold=True, meta=ck) if cost_exhausted else Style(dim=True, meta=ck)
+    )
+    tok_val_style = Style(
+        color=COLOR_ROSE if token_exhausted else (COLOR_AMBER if token_warning else COLOR_SKY),
+        bold=True,
+        meta=ck,
+    )
+    tok_cap_style = (
+        Style(color=COLOR_ROSE, bold=True, meta=ck) if token_exhausted else Style(dim=True, meta=ck)
+    )
+    time_val_style = Style(
+        color=COLOR_ROSE if time_exhausted else (COLOR_AMBER if time_warning else COLOR_SKY),
+        bold=True,
+        meta=ck,
+    )
+    time_cap_style = (
+        Style(color=COLOR_ROSE, bold=True, meta=ck) if time_exhausted else Style(dim=True, meta=ck)
+    )
 
     def _cand(
         *,
@@ -923,19 +1012,13 @@ def render_masthead_cost_badge(
         show_rt: bool,
         compact: bool = False,
     ) -> Text:
-        out, wrote = Text("[", Style(color=COLOR_BLUE, dim=True, meta=ck), no_wrap=True), False
+        out, wrote = Text("[", bracket_style, no_wrap=True), False
         unlim = "∞" if (compact or narrow) else translate("Unlimited", language)
         show_pause_active = show_pause and pause_at_cost_usd is not None and seg_cap > 0.0
         if show_pause_active:
-            ps_used = _usd_clean(
-                seg_used, compact, partial=bool(usage_summary.unpriced_models), strip_zero=True
-            )
+            ps_used = _usd_clean(seg_used, compact, partial=has_unpriced, strip_zero=True)
             ps_cap = _usd_clean(seg_cap, compact, strip_zero=True)
-            p_lbl = (
-                ("暂停" if (compact or narrow) else "花满暂停")
-                if language == "zh"
-                else "Pause"
-            )
+            p_lbl = ("暂停" if (compact or narrow) else "花满暂停") if language == "zh" else "Pause"
             out.append(f"{p_lbl} ", Style(color=COLOR_AMBER, meta=ck))
             out.append(ps_used, Style(color=COLOR_AMBER, bold=True, meta=ck))
             out.append(
@@ -943,7 +1026,7 @@ def render_masthead_cost_badge(
                 Style(dim=True, meta=ck),
             )
             wrote = True
-        if tot.has_cost or task_budgets.cost_budget is not None or pause_at_cost_usd is not None:
+        if tot.has_cost or eff_budgets.cost_budget is not None or pause_at_cost_usd is not None:
             if wrote:
                 out.append(" " if compact else "  ", Style(dim=True, meta=ck))
             if show_pause_active and not (compact or narrow):
@@ -951,17 +1034,22 @@ def render_masthead_cost_badge(
                     "累计 " if language == "zh" else "Total ",
                     Style(dim=True, meta=ck),
                 )
-            cs = _usd_clean(tot.cost_usd, compact, partial=bool(usage_summary.unpriced_models))
-            out.append(cs, Style(color=COLOR_GREEN, bold=True, meta=ck))
+            cs = _usd_clean(tot.cost_usd, compact, partial=has_unpriced)
+            out.append(cs, cost_val_style)
             if show_ccap:
                 cap_s = (
-                    _usd_clean(task_budgets.cost_budget, compact, strip_zero=True)
-                    if task_budgets.cost_budget is not None
+                    _usd_clean(eff_budgets.cost_budget, compact, strip_zero=True)
+                    if eff_budgets.cost_budget is not None
                     else unlim
                 )
-                out.append(f" / {cap_s}", Style(dim=True, meta=ck))
+                out.append(
+                    f" / {cap_s}",
+                    cost_cap_style
+                    if eff_budgets.cost_budget is not None
+                    else Style(dim=True, meta=ck),
+                )
             wrote = True
-        elif tot.total_tokens > 0 or task_budgets.token_budget is not None:
+        elif tot.total_tokens > 0 or eff_budgets.token_budget is not None:
             if wrote:
                 out.append(" " if compact else "  ", Style(dim=True, meta=ck))
             base_tok = (
@@ -971,17 +1059,22 @@ def render_masthead_cost_badge(
                     tokens=format_token_count(tot.total_tokens)
                 )
             )
-            out.append(base_tok, Style(color=COLOR_SKY, bold=True, meta=ck))
+            out.append(base_tok, tok_val_style)
             if show_ccap:
                 tcap_s = (
-                    format_token_count(task_budgets.token_budget)
-                    if task_budgets.token_budget is not None
+                    format_token_count(eff_budgets.token_budget)
+                    if eff_budgets.token_budget is not None
                     else unlim
                 )
-                out.append(f" / {tcap_s}", Style(dim=True, meta=ck))
+                out.append(
+                    f" / {tcap_s}",
+                    tok_cap_style
+                    if eff_budgets.token_budget is not None
+                    else Style(dim=True, meta=ck),
+                )
             wrote = True
         elif not has_rt:
-            ed = format_seconds(usage_summary.experiment_seconds)
+            ed = format_seconds(budget_usage.experiment_seconds or usage_summary.experiment_seconds)
             out.append(
                 ed if (compact or narrow) else f"{translate('Experiment compute', language)} {ed}",
                 Style(color=COLOR_AMBER, meta=ck),
@@ -991,18 +1084,17 @@ def render_masthead_cost_badge(
             if wrote:
                 out.append(" " if compact else "  ", Style(dim=True, meta=ck))
             rs = format_seconds(round(act_s))
-            out.append(
-                rs.replace(" ", "") if compact else rs, Style(color=COLOR_SKY, bold=True, meta=ck)
-            )
+            out.append(rs.replace(" ", "") if compact else rs, time_val_style)
             if show_tcap:
-                if task_budgets.time_budget is not None:
-                    cs = format_seconds(round(task_budgets.time_budget))
+                if eff_budgets.time_budget is not None:
+                    cs = format_seconds(round(eff_budgets.time_budget))
                     out.append(
-                        f" / {cs.replace(' ', '') if compact else cs}", Style(dim=True, meta=ck)
+                        f" / {cs.replace(' ', '') if compact else cs}",
+                        time_cap_style,
                     )
                 else:
                     out.append(f" / {unlim}", Style(dim=True, meta=ck))
-        out.append("]", Style(color=COLOR_BLUE, dim=True, meta=ck))
+        out.append("]", bracket_style)
         return out
 
     cands = (
@@ -1028,16 +1120,16 @@ def render_masthead_cost_badge(
         )
     if has_rt:
         tb_label = (
-            format_seconds(round(task_budgets.time_budget))
-            if task_budgets.time_budget is not None
+            format_seconds(round(eff_budgets.time_budget))
+            if eff_budgets.time_budget is not None
             else translate("Unlimited", language)
         )
         tip.append(f"{translate('Active runtime', language)}: {tb_label}")
-    if usage_summary.by_role:
+    if budget_usage.by_role:
         role_bits = [
             f"{localize_role_noun(r, language)} {format_token_count(u.total_tokens)}"
             + (f" ({format_usd(u.cost_usd, partial=u.unpriced_tokens > 0)})" if u.has_cost else "")
-            for r, u in usage_summary.by_role.items()
+            for r, u in budget_usage.by_role.items()
         ]
         tip.append(", ".join(role_bits))
     badge_widget.tooltip = Text("\n".join(tip))

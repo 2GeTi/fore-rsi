@@ -183,6 +183,8 @@ pub(crate) fn prepare_socket_path(
         return Ok(());
     }
 
+    let identity = socket_file_identity(path).ok();
+
     match connect_local_stream(path) {
         Ok(_) => {
             return Err(io::Error::new(io::ErrorKind::AddrInUse, busy_message(path)));
@@ -194,10 +196,8 @@ pub(crate) fn prepare_socket_path(
         Err(err) => return Err(err),
     }
 
-    if let Err(err) = fs::remove_file(path) {
-        if err.kind() != io::ErrorKind::NotFound {
-            return Err(err);
-        }
+    if let Some(identity) = identity {
+        remove_socket_file_if_owned(path, &identity)?;
     }
 
     Ok(())

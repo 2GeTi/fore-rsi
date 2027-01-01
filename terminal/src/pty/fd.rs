@@ -6,15 +6,6 @@ use std::{
 };
 
 #[cfg(unix)]
-pub(crate) fn duplicate_fd(fd: RawFd) -> std::io::Result<RawFd> {
-    let duplicated = unsafe { libc::dup(fd) };
-    if duplicated < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(duplicated)
-}
-
-#[cfg(unix)]
 pub(crate) fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 {
@@ -40,10 +31,9 @@ pub(crate) fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn duplicate_cloexec_fd(fd: RawFd) -> std::io::Result<RawFd> {
-    let duplicated = duplicate_fd(fd)?;
-    if let Err(err) = set_cloexec(duplicated) {
-        let _ = unsafe { libc::close(duplicated) };
-        return Err(err);
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicated < 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(duplicated)
 }
@@ -85,12 +75,18 @@ pub(crate) struct WakePipe {
 #[cfg(unix)]
 pub(crate) fn create_wake_pipe() -> std::io::Result<WakePipe> {
     let mut fds = [-1; 2];
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
     if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
 
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    #[cfg(not(target_os = "linux"))]
     for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
         set_cloexec(fd).and_then(|_| set_nonblocking(fd))?;
     }
@@ -238,4 +234,38 @@ pub(crate) fn resize_pty_fd(
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn has_cloexec(fd: RawFd) -> bool {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        (flags & libc::FD_CLOEXEC) != 0
+    }
+
+    fn has_nonblocking(fd: RawFd) -> bool {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        (flags & libc::O_NONBLOCK) != 0
+    }
+
+    #[test]
+    fn duplicate_cloexec_fd_sets_cloexec_atomically() {
+        let pipe = create_wake_pipe().expect("wake pipe");
+        let dup_raw = duplicate_cloexec_fd(pipe.read_fd.as_raw_fd()).expect("duplicate cloexec");
+        let dup = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+        assert!(has_cloexec(dup.as_raw_fd()));
+    }
+
+    #[test]
+    fn create_wake_pipe_sets_cloexec_and_nonblocking() {
+        let pipe = create_wake_pipe().expect("wake pipe");
+        assert!(has_cloexec(pipe.read_fd.as_raw_fd()));
+        assert!(has_nonblocking(pipe.read_fd.as_raw_fd()));
+        assert!(has_cloexec(pipe.writer.fd.as_raw_fd()));
+        assert!(has_nonblocking(pipe.writer.fd.as_raw_fd()));
+    }
 }

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 from collections.abc import Collection, Sequence
 from contextlib import ExitStack, suppress
@@ -23,9 +22,8 @@ from typing import NamedTuple
 from pydantic import ValidationError
 
 from forersi.sessions.location import rebase_workspace_path_string
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
-    EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
     StageEvaluationRecord,
 )
@@ -61,7 +59,6 @@ __all__ = [
     "row_values",
     "sync_rebased_exploration_files",
     "sync_record_file",
-    "sync_report_json_measurements",
     "validate_exploration_schema",
     "validate_parent_links",
 ]
@@ -120,7 +117,6 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("experimenter_name", "TEXT"),
     ("experimenter_model", "TEXT"),
     ("workflow_source", "TEXT"),
-    ("mechanism_family", "TEXT NOT NULL DEFAULT ''"),
     ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
     ("knowledge_refs", "TEXT NOT NULL DEFAULT '[]'"),
     ("probe_command", "TEXT NOT NULL DEFAULT ''"),
@@ -146,7 +142,6 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "verified_workspace_fingerprint": "TEXT",
     "active_work_seconds": "REAL",
     "active_work_started_at_seconds": "REAL",
-    "mechanism_family": "TEXT NOT NULL DEFAULT ''",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
     "knowledge_refs": "TEXT NOT NULL DEFAULT '[]'",
     "probe_command": "TEXT NOT NULL DEFAULT ''",
@@ -164,6 +159,7 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
     {
         "adopted_conditions",
+        "mechanism_family",
         "prior_stage_durations",
         "prior_stage_unit_durations",
     }
@@ -205,8 +201,6 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "knowledge_refs",
     "reusable_contributions",
 )
-
-_ARCHIVED_ATTEMPT_FILE_RE = re.compile(r"^experiment_report\.attempt-(\d+)(?:-(\d+)s)?\.json$")
 
 
 class DatabaseCommitToken(NamedTuple):
@@ -456,7 +450,6 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "experimenter_name": item.experimenter_name,
         "experimenter_model": item.experimenter_model,
         "workflow_source": item.workflow_source,
-        "mechanism_family": item.mechanism_family,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
         "knowledge_refs": json.dumps(item.knowledge_refs, ensure_ascii=False),
         "probe_command": item.probe_command,
@@ -480,8 +473,6 @@ def item_from_row(
             fields[key] = json.loads(fields[key])
     if fields.get("expected_outcome") is None:
         fields["expected_outcome"] = ""
-    if fields.get("mechanism_family") is None:
-        fields["mechanism_family"] = ""
     if fields.get("external_refs") is None:
         fields["external_refs"] = []
     if fields.get("knowledge_refs") is None:
@@ -508,18 +499,6 @@ def item_from_row(
         fields["direction_committed"] = bool(fields["direction_committed"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
-    if (
-        not fields["prior_retry_evaluations"]
-        and session_directory is not None
-        and fields.get("exploration_id") is not None
-        and isinstance(fields.get("name"), str)
-    ):
-        fields["prior_retry_evaluations"] = _backfill_legacy_retry_evaluations(
-            session_directory,
-            exploration_id=str(fields["exploration_id"]),
-            name=fields["name"],
-            required_units=max(1, int(fields["required_units"])),
-        )
     if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):
         fields["execution_mode"] = None
     raw_topo = str(fields.get("topology_key") or "").strip()
@@ -547,77 +526,6 @@ def item_from_row(
             exploration_id=str(raw_exploration_id) if raw_exploration_id is not None else None,
         )
     return ExplorationItem.model_validate(fields, context={"from_storage": True})
-
-
-def _backfill_legacy_retry_evaluations(
-    session_directory: Path,
-    *,
-    exploration_id: str,
-    name: str,
-    required_units: int,
-) -> list[dict[str, object]]:
-    """Hydrate `prior_retry_evaluations` from legacy `experiment_report.attempt-*.json` files."""
-    item_dir = exploration_item_directory(
-        session_directory / EXPLORATIONS_DIR_NAME,
-        exploration_id,
-        name,
-    )
-    if not item_dir.is_dir():
-        return []
-    try:
-        attempt_files = sorted(item_dir.glob("experiment_report.attempt-*.json"))
-    except OSError:
-        return []
-    records: list[dict[str, object]] = []
-    for idx, report_path in enumerate(attempt_files, start=1):
-        match = _ARCHIVED_ATTEMPT_FILE_RE.match(report_path.name)
-        attempt_num = int(match.group(1)) if match is not None else idx
-        dur_secs = int(match.group(2)) if (match is not None and match.group(2) is not None) else 0
-        meas_at: float | None = None
-        if dur_secs <= 0:
-            with suppress(OSError, ValueError, TypeError):
-                payload = json.loads(report_path.read_text(encoding="utf-8"))
-                if isinstance(payload, dict):
-                    raw_direct = payload.get("experiment_duration_seconds") or payload.get(
-                        "duration_seconds"
-                    )
-                    if (
-                        isinstance(raw_direct, int | float)
-                        and not isinstance(raw_direct, bool)
-                        and float(raw_direct) > 0.0
-                    ):
-                        dur_secs = max(1, round(float(raw_direct)))
-                    if dur_secs <= 0:
-                        load_s = payload.get("startup_load_seconds")
-                        act_s = payload.get("active_eval_seconds")
-                        span = (
-                            float(load_s)
-                            if isinstance(load_s, int | float) and not isinstance(load_s, bool)
-                            else 0.0
-                        ) + (
-                            float(act_s)
-                            if isinstance(act_s, int | float) and not isinstance(act_s, bool)
-                            else 0.0
-                        )
-                        if span > 0.0:
-                            dur_secs = max(1, round(span))
-                    raw_mat = payload.get("measured_at_seconds")
-                    if (
-                        isinstance(raw_mat, int | float)
-                        and not isinstance(raw_mat, bool)
-                        and float(raw_mat) >= 0.0
-                    ):
-                        meas_at = float(raw_mat)
-        if dur_secs > 0 or meas_at is not None:
-            records.append(
-                {
-                    "attempt": max(1, attempt_num),
-                    "duration_seconds": max(0, dur_secs),
-                    "unit_seconds": max(0, dur_secs) * required_units if dur_secs > 0 else None,
-                    "measured_at_seconds": meas_at,
-                }
-            )
-    return records
 
 
 def read_items(
@@ -652,14 +560,14 @@ def require_record_file(path: Path) -> None:
 def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: ExitStack) -> Path:
     """Create `<workspace_root>/<directory_name>` matching an item's `explorations/` directory."""
     root = workspace_root.resolve()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     candidate = root / directory_name
     suffix = 2
     while candidate.exists() and (not candidate.is_dir() or any(candidate.iterdir())):
         candidate = root / f"{directory_name}--{suffix}"
         suffix += 1
     created = not candidate.exists()
-    candidate.mkdir(mode=0o755, parents=True, exist_ok=True)
+    candidate.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     if created:
         undo.callback(candidate.rmdir)
     return candidate.resolve()
@@ -741,6 +649,8 @@ def sync_record_file(
         before_text = ""
 
     parsed_before = parse_exploration_record(before_text, before_item)
+    if not parsed_before.is_structured and after_item != before_item:
+        parsed_before = parse_exploration_record(before_text, after_item)
     new_supplement = _normalize_supplemental_entry(after_item, extra_entry)
     if parsed_before.is_structured:
         parts: list[str] = []
@@ -803,7 +713,6 @@ def sync_rebased_exploration_files(
             item_dir = exploration_item_directory(
                 explorations_dir,
                 rebased_item.exploration_id,
-                rebased_item.name,
             )
             if not item_dir.is_dir():
                 continue
@@ -877,37 +786,3 @@ def downgrade_measurements_to_failed(
         else:
             new_prior_evals.append(stage_record)
     return new_measurements, new_prior_evals, affected_conditions, active_changed, prior_changed
-
-
-def sync_report_json_measurements(
-    directory: Path,
-    new_measurements: Sequence[ExperimentMetricResult],
-    new_prior_evals: Sequence[StageEvaluationRecord],
-    *,
-    active_changed: bool,
-    prior_changed: bool,
-    undo: ExitStack,
-) -> None:
-    """Synchronize downgraded `measurements` into `experiment_report.json` and `stage-*.json` files."""
-
-    def rewrite_json_file(json_path: Path, rows: Sequence[ExperimentMetricResult]) -> None:
-        if not json_path.is_file():
-            return
-        with suppress(OSError, ValueError):
-            before_json = json_path.read_text(encoding="utf-8")
-            parsed = json.loads(before_json)
-            if isinstance(parsed, dict):
-                parsed["measurements"] = [metric.model_dump(mode="json") for metric in rows]
-                after_json = json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
-                if after_json != before_json:
-                    write_private_text(json_path, after_json)
-                    undo.callback(write_private_text, json_path, before_json)
-
-    if active_changed:
-        rewrite_json_file(directory / EXPERIMENT_REPORT_FILENAME, new_measurements)
-    if prior_changed:
-        for stage_record in new_prior_evals:
-            for stage_file in sorted(
-                directory.glob(f"experiment_report.stage-{stage_record.stage}-*.json")
-            ):
-                rewrite_json_file(stage_file, stage_record.measurements)

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Capturing CUDA, HIP, or MACA Graphs across dense linear batch sizes wastes gigabytes of HBM and tens of seconds of startup time, while coarse power-of-two buckets pad 35-request batches up to 64 and burn up to 45% extra matrix-engine compute. Optimizing bucket boundaries by dynamic programming over the empirical batch-size distribution, chaining buckets onto one descending shared memory pool, and precapturing folded metadata glue graphs before releasing unreserved allocator cache minimize padding waste, mid-traffic stalls, and HBM reservation.
 
-## Motivation
+## Background and Motivation
 
 Decode steps in large language model serving execute hundreds of small kernels (RMSNorm, RoPE, quantized projections, MoE routers, and Custom AllReduce) per token. At small to medium batch sizes ($B \in [1, 128]$), CPU launch latency (3 to 8 $\mu$s per kernel) exceeds actual GPU execution time unless the decode step is captured into a static device graph replayed via one driver call [1, 4].
 

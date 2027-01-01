@@ -5,11 +5,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # State a Parameterized Mechanism and Verified Payoff in the Title
 
-Write one or two plain sentences summarizing the problem, core mechanism, and applicability boundary so `rebuild_knowledge_index()` can build `<category>/index.md` and top-level `index.md` directly from this opening paragraph.
+Write one or two plain sentences stating the task or problem context, core mechanism, and applicability boundary so any reader with zero session context gets the gist immediately and `rebuild_knowledge_index()` can build `<category>/index.md` and top-level `index.md` directly from this opening paragraph.
 
-## Motivation
+## Background and Motivation
 
-Explain why this problem matters in real workloads, where naive or prior approaches stall, and how much headroom sits in this bottleneck.
+Open with two to four crisp sentences grounding the problem or task setting, key inputs, outputs, constraints, and primary metric definition with unit and optimization direction (higher or lower is better) before explaining where prior approaches stall and what headroom sits in the bottleneck. Keep the entire card readable on its own by someone with no session context: explain what problem and metric it addresses, how the approach works, and under what premises it succeeds or fails rather than writing a session diary or issuing bans. Define every metric (unit and direction), abbreviation, internal module codename, and math symbol on first use, and use mechanism names rather than bare session node IDs as narrative subjects (keeping node IDs strictly as parenthetical provenance or inside `Experimental Setup` and `code_refs.md`).
 
 ## Applicability
 
@@ -21,7 +21,7 @@ Open with a two-to-four-sentence mental model before introducing equations, fact
 
 ## Method and Implementation
 
-State module integration boundaries, hard correctness invariants, and a concise core interface skeleton of roughly 60 to 80 lines (exposing hardware or scale quantities as explicit parameters rather than hardcoded single-machine literals) without dumping multi-hundred-line production source files into this article. Store structured code coordinates in optional `./<slug>/code_refs.md` (always overwritten in place, never appended) with pinned commits, relative paths, and symbol names on public packages, or workspace-relative paths on private or session packages. Use `./<slug>/` optionally when a card benefits from real multi-module reference code, kernels, or standalone examples (with Apache-2.0 SPDX headers on public source files, zero filler stubs, and zero OS symlinks), and place private local companion files for a public card under Git-ignored `local/knowledge/<pkg>/<category>/<slug>/`.
+State module integration boundaries, interface contracts and implementation assumptions, and a concise core interface skeleton of roughly 60 to 80 lines (exposing hardware or scale quantities as explicit parameters rather than hardcoded single-machine literals) without dumping multi-hundred-line production source files into this article. Describe what each interface contract requires and what operating assumptions the implementation relies on, leaving exploration choices to the reader. Store structured code coordinates in optional `./<slug>/code_refs.md` (always overwritten in place, never appended) with pinned commits, relative paths, and symbol names on public packages, or workspace-relative paths on private or session packages. Use `./<slug>/` optionally when a card benefits from real multi-module reference code, kernels, or standalone examples (with Apache-2.0 SPDX headers on public source files, zero filler stubs, and zero OS symlinks), and place private local companion files for a public card under Git-ignored `local/knowledge/<pkg>/<category>/<slug>/`.
 
 ```python
 def tiled_prefix_sum(values: list[float], tile_size: int) -> list[float]:
@@ -42,7 +42,7 @@ Record the bounded empirical provenance where reported numbers were actually mea
 
 ## Results and Boundaries
 
-Report quantitative deltas against strong baselines (distinguishing local empirical measurements from upstream paper or benchmark figures [1]), overhead costs, parameter recalibration rules across hardware or scale shifts, and crossover bounds. State every failure boundary strictly as a conditioned hypothesis ("Under premise P, observed failure X because of mechanism Y; re-probe if P changes"), never as a permanent dead wall.
+Report quantitative deltas against strong baselines (distinguishing local empirical measurements from upstream paper or benchmark figures [1], with units and optimization direction explicit), overhead costs, parameter recalibration rules across hardware or scale shifts, and crossover bounds. Describe every failure boundary in plain descriptive causal prose ("Under premise P and model or setup M, mechanism X produces behavior Y because of mechanism Z; re-probe if premise P or model fidelity changes") so readers know the exact operating premise rather than reading a blanket prohibition.
 
 ## Pitfalls and Troubleshooting
 

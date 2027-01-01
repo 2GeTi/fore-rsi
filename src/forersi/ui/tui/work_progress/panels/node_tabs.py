@@ -149,7 +149,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.append(Text(""))
 
     mc = ProseText()
-    if item.reusable_contributions:
+    if item.reusable_contributions and item.status in ("mature", "reference"):
         _append_meta(mc, tr("Reusable contributions"), "; ".join(item.reusable_contributions))
     if item.branch_stop_reason and (cs := _branch_stop_reason(item)):
         _append_meta(mc, tr("Branch stop reason"), clean_inline_latex(cs), f"bold {COLOR_AMBER}")
@@ -210,8 +210,6 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             )
         )
         pm = ProseText()
-        if item.mechanism_family:
-            _append_meta(pm, tr("Mechanism family"), item.mechanism_family, "dim", COLOR_BLUE)
         if item.external_refs:
             rp = ", ".join(item.external_refs[:6]) + (
                 f" (+{len(item.external_refs) - 6})" if len(item.external_refs) > 6 else ""
@@ -940,8 +938,17 @@ def _render_measurements(details: ProgressDetails, item: ExplorationItem) -> lis
     )
     if not me:
         return [mh]
-    bar = render_header_bar(
-        mh, build_measurement_color_legend(tr, max_width=max(16, aw - mh.cell_len - 2)), width=aw
+    sub_b = max(16, aw - 2)
+    rem_w = aw - mh.cell_len - 2
+    legend = build_measurement_color_legend(tr, max_width=rem_w if rem_w > 0 else sub_b)
+    inline_legend = rem_w > 0 and mh.cell_len + 2 + legend.cell_len <= aw
+    header_blocks: list[RenderableType] = (
+        [render_header_bar(mh, legend, width=aw)]
+        if inline_legend
+        else [
+            mh,
+            Text.assemble("  ", build_measurement_color_legend(tr, max_width=sub_b), no_wrap=True),
+        ]
     )
     hdrs = [
         _t(tr("Metric"), "bold dim"),
@@ -984,7 +991,7 @@ def _render_measurements(details: ProgressDetails, item: ExplorationItem) -> lis
             else []
         )
         groups.append((hd, rows))
-    blocks: list[RenderableType] = [bar, *_aligned_comparison_tables(hdrs, groups, aw)]
+    blocks: list[RenderableType] = [*header_blocks, *_aligned_comparison_tables(hdrs, groups, aw)]
     if ctrls:
         blocks.extend((Text(""), *_collapsible_controls(details, ctrls)))
     return blocks

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Summing per-operator kernel durations in an asynchronous or multi-stream system double-counts overlapped work and sends engineers chasing off-critical-path operators whose 2x speedup yields 0% end-to-end gain. Projecting each stage onto the hardware Roofline ceiling $\min(\pi_{\text{peak}}, \beta_{\text{mem}} \cdot I)$ and attributing end-to-end latency strictly along the critical-path DAG interval union bounds the exact maximum wall-clock speedup before implementation begins.
 
-## Motivation
+## Background and Motivation
 
 Two attribution errors derail performance campaigns across compilers, databases, training loops, and inference engines. First, profilers often print a flat table sorting operators by cumulative GPU or CPU time across all threads and streams. When a 12 ms communication collective on stream B runs concurrently behind a 15 ms dense matrix multiplication on stream A, summing the flat table reports 27 ms of work and tempts an engineer to cut the 12 ms collective in half, only to watch wall-clock step latency stay frozen at 15 ms [2].
 

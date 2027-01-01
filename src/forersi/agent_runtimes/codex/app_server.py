@@ -66,10 +66,10 @@ class CodexAppServer:
             --> RPC `config/read` [+ `configRequirements/read` if `web_search` unset]
             --> `thread/resume` | `thread/start` | `thread/fork` --> CodexThread
         submit_message(client_id, mode)
-            +-- "queue" --> `thread/queue/add` (`item/started` later maps `client_id -> turnId`)
-            +-- "start" --> `turn/start` on an idle private worker
-            +-- "steer" --> `turn/start` on an active workflow turn
+            +-- "queue" / "start" --> wait for idle thread, then `turn/start`
+            +-- "steer"           --> `turn/steer` with `expectedTurnId` on an active workflow turn
         read_messages()
+            +-- `mcpServer/startupStatus/updated` --> fail fast if `"forersi"` MCP fails to start
             +-- `turn/completed` / non-retrying `error` --> clear matching `pending_inputs`, wake `settled`
             +-- ForeRSI MCP tool approval --> let the attached Codex pane respond
             +-- other unattended requests --> decline via `unattended_reply()`
@@ -113,6 +113,7 @@ class CodexAppServer:
         self.completed_step_turns: set[str] = set()
         self.preempted_turns: set[str] = set()
         self.in_flight_items: dict[str, str] = {}
+        self.compacting: bool = False
         self.reconciled_turns: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
         self.native_config: dict[str, Any] | None = None
@@ -121,6 +122,7 @@ class CodexAppServer:
         self.known_subagent_threads: set[str] = set()
         self.settled = asyncio.Condition()
         self.turn_failure: CodexAppServerError | None = None
+        self.mcp_startup_error: CodexAppServerError | None = None
 
     def active_subagents_count(self) -> int:
         """Return the number of distinct child subagent threads currently running inside this server."""
@@ -307,6 +309,7 @@ class CodexAppServer:
         """
         cwd = str((working_directory or Path.cwd()).expanduser().resolve())
         self.active_turn_ids.clear()
+        self.compacting = False
         native = (await self.request("config/read", {"cwd": cwd}))["config"]
         self.native_config = dict(native) if isinstance(native, dict) else None
         active_model = await self.resolve_active_model(
@@ -378,6 +381,8 @@ class CodexAppServer:
         result = await self.request(method, parameters)
         allocated_id = result["thread"]["id"]
         self.thread_id = allocated_id
+        if self.mcp_startup_error is not None:
+            raise self.mcp_startup_error
         if self.on_model_selection is not None:
             self.on_model_selection(result.get("model"), result.get("reasoningEffort"))
         sqlite_home = (
@@ -416,6 +421,8 @@ class CodexAppServer:
                 raise CodexAppServerError(
                     f"Codex thread {thread.id} has no persisted rollout after reading its history."
                 )
+        if self.mcp_startup_error is not None:
+            raise self.mcp_startup_error
 
     @asynccontextmanager
     async def register_input(self) -> AsyncGenerator[str]:
@@ -440,26 +447,44 @@ class CodexAppServer:
         message: str,
         mode: Literal["queue", "start", "steer"],
     ) -> None:
-        """Start an idle private turn, queue a follow-up or steer an active turn."""
-        if mode != "steer":
-            async with self.settled:
-                self.turn_failure = None
+        """Start a turn once the thread is idle (`"queue"` / `"start"`) or steer an active turn."""
+        if self.mcp_startup_error is not None:
+            raise self.mcp_startup_error
         parameters = {
             "threadId": self.thread_id,
             "clientUserMessageId": client_id,
             "input": [{"type": "text", "text": message}],
         }
-        if mode == "queue":
-            await self.request("thread/queue/add", parameters)
-        else:
-            if mode == "steer" and len(self.pending_inputs) <= 1:
+        if mode == "steer":
+            if len(self.pending_inputs) <= 1:
                 raise RuntimeError("Codex member has no active workflow turn to steer.")
-            response = await self.request("turn/start", parameters)
-            # Guard against fast turns where `read_messages` already observed `turn/completed`.
+            expected_turn_id = next(
+                (tid for cid, tid in self.pending_inputs.items() if cid != client_id and tid),
+                None,
+            ) or next(iter(self.active_turn_ids), None)
+            if not expected_turn_id:
+                raise RuntimeError("Codex member has no active workflow turn to steer.")
+            steer_params = {**parameters, "expectedTurnId": expected_turn_id}
+            response = await self.request("turn/steer", steer_params)
+            raw_turn_id = response.get("turnId") if isinstance(response, dict) else None
+            bound_turn_id = (
+                raw_turn_id if isinstance(raw_turn_id, str) and raw_turn_id else expected_turn_id
+            )
             if client_id in self.pending_inputs:
-                self.pending_inputs[client_id] = response["turn"]["id"]
-                if mode == "start" and self.on_prompt_accepted is not None:
-                    self.on_prompt_accepted()
+                self.pending_inputs[client_id] = bound_turn_id
+            return
+
+        async with self.settled:
+            self.turn_failure = None
+        if mode == "queue" or self.has_active_turn(exclude_client_id=client_id):
+            await self.wait_for_idle_turn(exclude_client_id=client_id)
+        response = await self.request("turn/start", parameters)
+        # Guard against fast turns where `read_messages` already observed `turn/completed`.
+        if client_id in self.pending_inputs:
+            already_bound = self.pending_inputs[client_id] is not None
+            self.pending_inputs[client_id] = response["turn"]["id"]
+            if not already_bound and self.on_prompt_accepted is not None:
+                self.on_prompt_accepted()
 
     async def preempt_and_steer_turn(self, message: str) -> str:
         """Interrupt active foreground Codex turns/subagents immediately and start a steered turn.
@@ -468,6 +493,8 @@ class CodexAppServer:
         `turn/interrupt` so `wait_for_settle()` stays continuously blocked across the mid-turn
         interruption and only resolves once the steered continuation turn completes.
         """
+        if self.mcp_startup_error is not None:
+            raise self.mcp_startup_error
         thread_id = self.thread_id
         if thread_id is None or self.connection is None or not self.pending_inputs:
             raise RuntimeError("Codex member has no active workflow turn to preempt.")
@@ -599,14 +626,41 @@ class CodexAppServer:
         self.pending_inputs[client] = turn_id
         reply = self.dispatch_replies.get(client)
         if reply is not None and not reply.done():
-            reply.set_result({"turn": {"id": turn_id}})
+            reply.set_result({"turn": {"id": turn_id}, "turnId": turn_id})
         if self.on_prompt_accepted is not None:
             self.on_prompt_accepted()
+
+    def has_active_turn(self, *, exclude_client_id: str | None = None) -> bool:
+        """Return whether `self.thread_id` has an active workflow/manual turn or compaction."""
+        other_pending = any(cid != exclude_client_id for cid in self.pending_inputs)
+        return (
+            bool(self.active_turn_ids)
+            or bool(self.in_flight_items)
+            or self.compacting
+            or other_pending
+        )
+
+    async def wait_for_idle_turn(self, *, exclude_client_id: str | None = None) -> None:
+        """Block until `self.thread_id` has no preceding active turn or compaction."""
+        async with self.settled:
+            await self.settled.wait_for(
+                lambda: (
+                    self.connection is None
+                    or self.mcp_startup_error is not None
+                    or not self.has_active_turn(exclude_client_id=exclude_client_id)
+                )
+            )
+            if self.mcp_startup_error is not None:
+                raise self.mcp_startup_error
+            if self.connection is None:
+                raise CodexAppServerError("Codex app-server is not connected.")
 
     def has_manual_active_turn(self) -> bool:
         """Return whether a non-workflow operator turn is currently executing on `self.thread_id`."""
         workflow_turns = {tid for tid in self.pending_inputs.values() if tid}
-        return bool(self.active_turn_ids - workflow_turns) and None not in self.pending_inputs
+        return bool(self.active_turn_ids - workflow_turns) and (
+            None not in self.pending_inputs.values()
+        )
 
     async def wait_for_manual_turns(self) -> None:
         """Block until any running manual operator turn on `self.thread_id` settles."""
@@ -616,14 +670,20 @@ class CodexAppServer:
             )
 
     async def wait_for_settle(self) -> None:
-        """Block until `pending_inputs` is empty or `turn_failure` is latched by `read_messages`."""
+        """Block until `pending_inputs` is empty or a turn/MCP failure is latched by `read_messages`."""
         async with self.settled:
             await self.settled.wait_for(
-                lambda: not self.pending_inputs or self.turn_failure is not None
+                lambda: (
+                    not self.pending_inputs
+                    or self.turn_failure is not None
+                    or self.mcp_startup_error is not None
+                )
             )
             if self.turn_failure is not None:
                 failure, self.turn_failure = self.turn_failure, None
                 raise failure
+            if self.mcp_startup_error is not None:
+                raise self.mcp_startup_error
 
     async def close(self) -> None:
         """Close the WebSocket, stop the `app-server` process tree within bounded time, and await tasks.
@@ -708,6 +768,7 @@ class CodexAppServer:
             self.connection = None
             self.in_flight_items.clear()
             self.active_turn_ids.clear()
+            self.compacting = False
             self.active_subagent_turns.clear()
             self.collab_running_threads.clear()
             for response in self.requests.values():
@@ -720,14 +781,61 @@ class CodexAppServer:
                     self.turn_failure = failure
                 self.settled.notify_all()
 
+    async def _handle_mcp_startup_status(self, parameters: dict[str, Any]) -> None:
+        """Track ForeRSI loopback MCP startup health and fail fast if it cannot start."""
+        if self.connection is None or parameters.get("name") != "forersi":
+            return
+        event_tid = parameters.get("threadId")
+        if (
+            isinstance(event_tid, str)
+            and event_tid
+            and self.thread_id is not None
+            and event_tid != self.thread_id
+        ):
+            return
+        status = parameters.get("status")
+        if status == "ready":
+            async with self.settled:
+                self.mcp_startup_error = None
+            logger.debug(
+                "Codex app-server MCP server 'forersi' ready (thread={})",
+                event_tid or self.thread_id or "server",
+            )
+            return
+        if status not in {"failed", "cancelled"}:
+            return
+        detail_parts = [
+            part.strip()
+            for part in (parameters.get("error"), parameters.get("failureReason"))
+            if isinstance(part, str) and part.strip()
+        ]
+        detail = ": ".join(detail_parts) or str(status)
+        logger.error(
+            "Codex app-server MCP server 'forersi' startup {} (thread={}): {}",
+            status,
+            event_tid or self.thread_id or "server",
+            detail,
+        )
+        failure = CodexAppServerError(f"Codex MCP server 'forersi' startup {status}: {detail}")
+        async with self.settled:
+            self.mcp_startup_error = failure
+            if self.pending_inputs:
+                self.pending_inputs.clear()
+                self.turn_failure = failure
+            self.settled.notify_all()
+
     async def record_event(self, method: str, parameters: dict[str, Any]) -> None:
         """Correlate `item/started` user messages with `turnId` and settle completed/failed turns.
 
         Event correlation flow:
-            `item/started` (`userMessage`)  --> bind `pending_inputs[client_id] = turnId`
-            `item/started` / `completed`    --> track `in_flight_items` & stream activity
-            `turn/completed`                --> pop matching `pending_inputs`, latch error if failed, notify `settled`
+            `mcpServer/startupStatus/updated` --> fail fast on `"forersi"` MCP startup failure
+            `item/started` (`userMessage`)    --> bind `pending_inputs[client_id] = turnId`
+            `item/started` / `completed`      --> track `in_flight_items`, `compacting` & activity
+            `turn/completed`                  --> pop matching `pending_inputs`, latch error if failed, notify `settled`
         """
+        if method == "mcpServer/startupStatus/updated":
+            await self._handle_mcp_startup_status(parameters)
+            return
         event_tid = parameters.get("threadId")
         if event_tid != self.thread_id:
             if self.thread_id is not None and isinstance(event_tid, str) and event_tid:
@@ -768,11 +876,19 @@ class CodexAppServer:
                 async with self.settled:
                     self.settled.notify_all()
             return
+        if method == "thread/compacted":
+            if self.compacting:
+                self.compacting = False
+                async with self.settled:
+                    self.settled.notify_all()
+            return
         if method == "item/started":
             if isinstance(started_tid := parameters.get("turnId"), str) and started_tid:
                 self.active_turn_ids.add(started_tid)
             item = parameters["item"]
             item_type = item.get("type")
+            if item_type == "contextCompaction":
+                self.compacting = True
             if item_type == "collabAgentToolCall":
                 self.sync_collab_agent_states(item)
             if item_type == "agentMessage":
@@ -789,12 +905,22 @@ class CodexAppServer:
             return
         if method == "item/completed":
             item = parameters.get("item") or {}
+            notify_settled = False
+            if item.get("type") == "contextCompaction" and self.compacting:
+                self.compacting = False
+                notify_settled = True
             if item.get("type") == "collabAgentToolCall":
                 self.sync_collab_agent_states(item)
             if item.get("id"):
+                had_items = bool(self.in_flight_items)
                 self.in_flight_items.pop(str(item["id"]), None)
+                if had_items and not self.in_flight_items:
+                    notify_settled = True
             if self.on_activity is not None:
                 self.on_activity(item.get("type") == "agentMessage")
+            if notify_settled:
+                async with self.settled:
+                    self.settled.notify_all()
             return
         is_agent_message = method.startswith("item/agentMessage")
         if is_agent_message:
@@ -832,6 +958,7 @@ class CodexAppServer:
             return
 
         self.active_turn_ids.discard(turn_id)
+        self.compacting = False
         self.clear_turn_items(turn_id)
         completed = [client for client, target in self.pending_inputs.items() if target == turn_id]
         if (
@@ -991,7 +1118,11 @@ async def read_codex_effective_config(
     resolved_cwd = cwd.expanduser().resolve()
     server = CodexAppServer()
     try:
-        await server.start(executable, [], codex_home=str(resolved_home))
+        await server.start(
+            executable,
+            ["-c", "allow_symlinked_codex_home=true"],
+            codex_home=str(resolved_home),
+        )
         native = (await server.request("config/read", {"cwd": str(resolved_cwd)}))["config"]
         if isinstance(native, dict):
             return dict(native)

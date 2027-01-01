@@ -251,8 +251,9 @@ def packaged_builtin_knowledge_roots() -> tuple[Path, ...]:
     data_prefixes = {
         Path(sys.prefix),
         Path(sys.base_prefix),
-        Path(sysconfig.get_path("data")),
     }
+    if data_path := sysconfig.get_path("data"):
+        data_prefixes.add(Path(data_path))
     for prefix in sorted(data_prefixes, key=str):
         installed = (prefix / "share" / "forersi" / PUBLIC_KNOWLEDGE_DIR_NAME).resolve()
         if installed.is_dir():
@@ -286,24 +287,13 @@ def candidate_knowledge_roots(
     git_root = resolve_enclosing_git_root(cwd)
     builtin_roots = packaged_builtin_knowledge_roots()
     builtin_set = set(builtin_roots)
-    repo_root_candidate = BUILTIN_KNOWLEDGE_DIR.parent
-    source_repo_root = (
-        repo_root_candidate if (repo_root_candidate / "pyproject.toml").is_file() else None
-    )
 
-    search_bases: list[Path] = []
-    for base in (cwd, git_root, source_repo_root):
-        if base is not None:
-            resolved_base = base.resolve()
-            if resolved_base not in search_bases:
-                search_bases.append(resolved_base)
-
-    project_bases: list[Path] = []
+    workspace_bases: list[Path] = []
     for base in (cwd, git_root):
         if base is not None:
             resolved_base = base.resolve()
-            if resolved_base not in project_bases:
-                project_bases.append(resolved_base)
+            if resolved_base not in workspace_bases:
+                workspace_bases.append(resolved_base)
 
     ordered: list[tuple[KnowledgeOrigin, Path]] = []
     seen: set[Path] = set()
@@ -316,9 +306,9 @@ def candidate_knowledge_roots(
             seen.add(resolved)
             ordered.append((origin, resolved))
 
-    for base in search_bases:
+    for base in workspace_bases:
         add_root("local", base / LOCAL_DIR_NAME / PUBLIC_KNOWLEDGE_DIR_NAME)
-    for base in project_bases:
+    for base in workspace_bases:
         proj_kbs = (base / PUBLIC_KNOWLEDGE_DIR_NAME).resolve()
         if proj_kbs not in builtin_set:
             add_root("project", proj_kbs)
@@ -1414,7 +1404,12 @@ def _discover_package_companion_overlays(
                 tier_candidates.append(resolved_cand)
 
     candidates: list[Path] = []
-    if sibling_ov is not None and sibling_ov != canonical_dir and sibling_ov not in tier_candidates:
+    if (
+        origin != "builtin"
+        and sibling_ov is not None
+        and sibling_ov != canonical_dir
+        and sibling_ov not in tier_candidates
+    ):
         candidates.append(sibling_ov)
     candidates.extend(tier_candidates)
 

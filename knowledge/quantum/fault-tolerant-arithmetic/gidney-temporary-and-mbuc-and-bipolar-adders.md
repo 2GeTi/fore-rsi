@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Replacing symmetric 7-$T$ unitary Toffoli pairs with Craig Gidney's temporary logical-AND (4 $T$ gates forward plus 0 $T$ gates via $X$-basis measurement and classically conditioned `CZ` fixup) halves ripple-carry addition to $n - 1$ Toffolis ($4n - 4$ $T$ gates), while target-`CX` conjugation turns controlled add-or-subtract into a single $(n - 1)$-Toffoli uncontrolled adder. Under spacetime objectives $Q^\alpha \cdot C_{\text{gate}}$, zero-Toffoli measurement uncomputation applies strictly to out-of-place wires whose parent inputs remain unmutated, whereas overwritten in-place accumulators obey a spooky-pebble carry-restoration floor that inflates reverse gate cost when ancilla pebbles starve.
 
-## Motivation
+## Background and Motivation
 
 Fault-tolerant integer, modular, and fixed-point arithmetic pipelines spend 60% to 90% of their non-Clifford gate budget propagating and uncomputing ripple carries across additions, controlled partial-product accumulations, and polynomial Horner evaluations [1, 3, 4]. Naive reversible designs hit three compounding walls:
 

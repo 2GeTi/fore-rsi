@@ -149,7 +149,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         goal,
         diag,
         tuple(app.report_paths),
-        tuple(items),
+        (app.pool_version, len(items)) if items is app.items else tuple(items),
         tuple((k, b.value, b.source.exploration_id) for k, b in sorted(app.baselines.items())),
         (
             app.team_snapshot.oauth_pools,
@@ -529,16 +529,28 @@ def _render_inner_pulse(
             tr("Active workflow #{cid}").format(cid=pulse.observing_candidate_id),
             style=Style(
                 color=COLOR_BLUE,
-                meta={"@click": f"app.jump_to_node({pulse.observing_candidate_id!r}, 'proposal')"},
+                meta={
+                    "@click": f"app.jump_to_node({pulse.observing_candidate_id!r}, 'proposal-tab')"
+                },
             ),
         )
     sb = [
-        tr(tpl).format(count=n)
-        for n, tpl in (
-            (pulse.mature_count, "{count} mature"),
-            (pulse.experimenting_count, "{count} running"),
-            (pulse.pending_review_count, "{count} awaiting review"),
-            (pulse.queued_count, "{count} queued"),
+        lbl
+        for n, lbl in (
+            (pulse.mature_count, tr("{count} mature").format(count=pulse.mature_count)),
+            (
+                pulse.reference_count,
+                (f"{pulse.reference_count} 参考" if zh else f"{pulse.reference_count} reference"),
+            ),
+            (
+                pulse.experimenting_count,
+                tr("{count} running").format(count=pulse.experimenting_count),
+            ),
+            (
+                pulse.pending_review_count,
+                tr("{count} awaiting review").format(count=pulse.pending_review_count),
+            ),
+            (pulse.queued_count, tr("{count} queued").format(count=pulse.queued_count)),
         )
         if n
     ]
@@ -585,15 +597,24 @@ def _render_inner_pulse(
             if r.best_item_id == BASELINE_ID:
                 nc.append("#0", style="dim")
                 if r.best_new_item_id and r.best_new_value is not None:
+                    glyph = "✓" if r.best_new_mature else ("◆" if r.best_new_reference else "◌")
+                    col = (
+                        COLOR_BLUE
+                        if r.best_new_mature
+                        else (COLOR_AMBER if r.best_new_reference else COLOR_SKY)
+                    )
                     nc.append(
-                        f"  {tr('new')} {'✓' if r.best_new_mature else '◌'} #{r.best_new_item_id} ({format_overview_number(r.best_new_value)})",
-                        style=Style(
-                            color=(COLOR_BLUE if r.best_new_mature else COLOR_SKY), meta=om
-                        ),
+                        f"  {tr('new')} {glyph} #{r.best_new_item_id} ({format_overview_number(r.best_new_value)})",
+                        style=Style(color=col, meta=om),
                     )
             elif r.best_item_mature:
                 nc.append(
                     f"✓ #{r.best_item_id}", style=Style(color=COLOR_GREEN, bold=True, meta=om)
+                )
+            elif r.best_item_reference:
+                nc.append(
+                    f"◆ #{r.best_item_id} ({'参考' if zh else 'reference'})",
+                    style=Style(color=COLOR_AMBER, bold=True, meta=om),
                 )
             else:
                 nc.append(
@@ -881,7 +902,7 @@ def _render_measurements(
         getattr(app, "is_root_view", True),
         app.language,
         aw,
-        tuple(items),
+        (app.pool_version, len(items)) if items is app.items else tuple(items),
         tuple((k, b.value, b.source.exploration_id) for k, b in sorted(app.baselines.items())),
         app.active_nodes_timing_signature(include_minutes=False),
     )
@@ -1099,6 +1120,10 @@ def _build_bench_skel(
                     for o in obs
                     if o.exploration_id != BASELINE_ID
                     and o.measurement.status == "valid"
+                    and not (
+                        (o_item := by_id.get(o.exploration_id)) is not None
+                        and o_item.status in ("retired", "rejected")
+                    )
                     and (g := improvement_percent(o.measurement, base)) is not None
                     and g >= 0.5
                 ),
@@ -1145,6 +1170,7 @@ def _build_bench_skel(
                     cells[eid] = _PreCell("static", static_cell=_t(vs, COLOR_SKY), has_obs=True)
                     continue
                 it_obj = by_id.get(eid)
+                is_excluded = it_obj is not None and it_obj.status in ("retired", "rejected")
                 tier = (
                     classify_measurement_gain(it_obj, m, baselines=app.baselines, items_by_id=by_id)
                     if it_obj
@@ -1156,7 +1182,12 @@ def _build_bench_skel(
                     vs,
                     format_improvement_percent(g),
                     tier=tier,
-                    is_winner=(best_g is not None and tier == "parent" and abs(g - best_g) < 1e-6),
+                    is_winner=(
+                        not is_excluded
+                        and best_g is not None
+                        and tier == "parent"
+                        and abs(g - best_g) < 1e-6
+                    ),
                     has_obs=True,
                 )
             rows.append((k, omap, cells))

@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Any linear reversible parity transform $y = A x \pmod 2$ on $n$ qubits corresponds to an invertible matrix $A \in GL(n, \mathbb{F}_2)$, and every graph-like ZX-diagram reduces its frontier extraction step to eliminating a Boolean biadjacency matrix over $\mathbb{F}_2$ [2]. Partitioning $A$ into blocks of width $m = \lfloor \alpha \log_2 n \rfloor$ via Patel-Markov-Hayes (PMH) sub-row deduplication [1] cuts asymptotic CNOT count from naive Gaussian elimination's $O(n^2)$ down to $O(n^2 / \log_2 n)$ while preserving exact unitary equivalence.
 
-## Motivation
+## Background and Motivation
 
 Two compilation bottlenecks repeatedly generate dense $\mathbb{F}_2$ parity matrices. First, running aggressive ZX-calculus `full_reduce` eliminates interior Pauli and Clifford spiders via local complementation and pivoting, leaving a graph-like ZX-diagram whose remaining Hadamard edges form a dense bipartite graph between interior vertices and output boundaries. Naive row-by-row Gaussian extraction across that biadjacency matrix emits huge CNOT fans that frequently exceed the original circuit's two-qubit gate count. Second, phase-polynomial optimizers ([phase-polynomial-todd-third-order-t-reduction](../exact-and-equality-saturation/phase-polynomial-todd-third-order-t-reduction.md)) resynthesize the residual linear output parity map $A \in GL(n, \mathbb{F}_2)$ at the end of every `{CNOT, T}` block.
 

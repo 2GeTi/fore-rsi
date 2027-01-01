@@ -7,18 +7,19 @@ Reflection step (`REFLECT`, lock-free; task charter: `{{ operator_intent_path }}
 {% if active_item is defined and active_item %}{% if active_item.direction_committed %}- Active committed branch preserved across `REFLECT <-> WORK`: `#{{ active_item.exploration_id }}` ({{ active_item.name }}, workspace `{{ active_workspace_path or active_item.code_workspace_path }}`).
 {% else %}- Active pre-commit node `#{{ active_item.exploration_id }}` (`status={{ active_item.status }}`, workspace `{{ active_workspace_path or active_item.code_workspace_path }}`).
 {% endif %}{% endif %}{% if feedback is defined and feedback %}- Trigger / Checker feedback: {{ feedback }}
-{% endif %}- Global exploration map: `{{ exploration_map_path }}` | Knowledge store: `{{ knowledge_store.directory }}`.
-{% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
-{% endif %}
-
-`REFLECT` is a single-pass cognitive turn, NEVER a waiting room: never call `schedule` timers to idle-poll teammates or wait for another node to finish (every timer wakeup burns a full LLM turn; true `$0` passive waits exist only in `AWAIT_EXPERIMENT` and `BLIND_CHECK`).
-
-Pause briefly before coding or pitching the next branch (do not edit workspace files in this step):
-1. Compare what actually happened against what you originally expected by inspecting actual raw outputs, failed examples, and profiles under `explorations/<id>-<slug>/artifacts/` (not just headline metrics): which assumption turned out false, incomplete, or untested before you committed to the branch?
-2. Distill what concrete shift in understanding or verification habit you will apply next (if you disproved a `knowledge/` card or uncovered a trap a teammate is about to hit, notify `knowledge/knowledge-1` or that teammate directly via `send_team_message(scope="member", ...)` right now).
-3. Call `complete_reflection(summary=..., next_step=...)` with a concise plain-language takeaway:
-{% if active_item is defined and active_item and active_item.direction_committed %}   - `next_step="work"`: return to `#{{ active_item.exploration_id }}` with a clear structural fix or submit it to `BLIND_CHECK`.
-   - `next_step="study"`: step into lock-free `STUDY` first to verify missing underlying principles or inspect primary sources.
-{% else %}   - `next_step="select_direction"`: move to `SELECT_DIRECTION` with updated judgment.
-   - `next_step="study"`: step into lock-free `STUDY` first to ground key assumptions before pitching the next direction.
+{% endif %}- Global exploration map: `{{ exploration_map_path }}`{% if knowledge_index_exists | default(false) %} | Knowledge index: `{{ knowledge_store.directory }}/index.md`{% endif %}.
+{% if lineage_concentration is defined and lineage_concentration %}- Lineage concentration: {{ lineage_concentration }}.
+{% endif %}{% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
+{% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores vs `#0` and landmarks: {{ comparison_catalog | human_catalog }}.
+{% endif %}{% include "principles/periodic_principles_refresh.j2" %}
+Pause briefly for a focused root-cause and technical-selection audit before coding or pitching next (do not edit workspace files in this step):
+1. Root-cause diagnosis from raw `artifacts/` and failed cases (not headline scores alone): classify clearly whether the missed expectation or stall stemmed from an implementation bug, proxy/eval mismatch, problem-method selection mismatch (wrong inductive bias, capacity, or library fit), a shared architectural assumption hitting a ceiling, or repetitive local micro-tweaking without fresh motivation evidence.
+2. First-principles de-anchoring and option reset: step outside the current shell to list unspoken non-rule assumptions shared by the trunk and public baselines; compare multiple structurally distinct alternative routes (cross-domain mechanisms, representation or training/formulation shifts, best-fit clean parent reuse, and allowed mature community libraries), optionally running one round of contrasting critique with read-only subagents on a major pivot, and name the exact motivation check (profiling, motivating experiment, or logical derivation) you will run first next.
+3. Carry the structural shift directly into your next step (message `knowledge/knowledge-1` or an affected teammate via `send_team_message(scope="member", ...)` right now if you disproved a card or uncovered a shared trap), then exit `REFLECT`:
+{% if active_item is defined and active_item and active_item.direction_committed %}   - `complete_reflection(summary=..., next_step="work")`: return to `#{{ active_item.exploration_id }}` with a clear structural fix.
+   - `complete_reflection(summary=..., next_step="study")`: enter lock-free `STUDY` first to survey alternative implementations, community discussions, and primary specs before pivoting or fixing.
+   - `submit_for_check(exploration_id="{{ active_item.exploration_id }}", ...)`: settle `#{{ active_item.exploration_id }}` directly via `BLIND_CHECK` without an extra `WORK` turn if the branch mechanism is disproved or already ready to settle.
+{% else %}   - `complete_reflection(summary=..., next_step="select_direction")`: move to `SELECT_DIRECTION` with updated judgment (or call `submit_exploration_item` directly with `queue_experiment=true` if your next mechanism is already verified).
+   - `complete_reflection(summary=..., next_step="study")`: enter lock-free `STUDY` first to survey multiple independent implementations, community discussions, and primary specs before pitching the next direction.
+   - `submit_for_check(...)`: settle a pre-commit probe node directly via `BLIND_CHECK` when it already has verified findings or artifacts worth preserving as `reference` or retiring.
 {% endif %}

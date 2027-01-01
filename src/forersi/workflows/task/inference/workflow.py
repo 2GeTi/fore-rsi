@@ -31,7 +31,7 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     Specialization architecture:
         Coordinator            --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
                                    targets into versioned `TaskSubmission`s and `operator_intent.md`
-        Explorers              --> 5-step nonlinear StateGraph (`STUDY <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`
+        Explorers              --> 6-step nonlinear StateGraph (`STUDY <-> REFLECT <-> SELECT_DIRECTION <-> WORK <-> AWAIT_EXPERIMENT`
                                    and unique `WORK -> BLIND_CHECK` exit) scaling `1 -> K -> 1` across orthogonal
                                    kernel/runtime tracks (with read-only `--reference` session directories)
         Experimenter           --> inspect live chip SKU, interconnect (`topo`), NUMA, & caches in parallel
@@ -47,6 +47,12 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
 
     workflow_name = "task-inference"
     skills: ClassVar[tuple[str | Path, ...]] = ("inference",)
+    default_high_reasoning_roles: ClassVar[tuple[str, ...]] = (
+        "Explorer",
+        "Experimenter",
+        "Checker",
+        "Watchdog",
+    )
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, DEFAULT_PROMPTS_DIR)
     knowledge: ClassVar[tuple[str | Path, ...]] = ("general", "inference")
     knowledge_dirs: ClassVar[tuple[Path, ...]] = (
@@ -56,11 +62,16 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
 
     @property
     def inference_cache_directory(self) -> Path:
-        """Return the persistent per-workflow inference compiler cache directory."""
+        """Return the persistent per-workflow inference compiler and weight cache directory."""
         return self.shared_cache.workflow_dir(self.workflow_name).resolve()
 
+    @property
+    def inference_captures_directory(self) -> Path:
+        """Return the session-scoped directory for 1-device sublayer captures."""
+        return (self.runtime_directory / "captures").resolve()
+
     def extra_prompt_context(self) -> dict[str, object]:
-        """Expose session `target_profile.md` and persistent inference compiler cache paths."""
+        """Expose session `target_profile.md`, captures, and persistent inference cache paths."""
         snap_inf = next(
             (
                 kb.directory
@@ -72,5 +83,6 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
         return {
             **super().extra_prompt_context(),
             "inference_cache_dir": self.inference_cache_directory,
+            "inference_captures_dir": self.inference_captures_directory,
             "inference_kb_dir": snap_inf,
         }

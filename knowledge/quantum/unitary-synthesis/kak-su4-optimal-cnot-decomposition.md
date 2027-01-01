@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Cartan KAK decomposition factors any two-qubit operator in $U(4)$ into four single-qubit rotations surrounding a canonical Weyl interaction $\exp(i(a X \otimes X + b Y \otimes Y + c Z \otimes Z))$. Inspecting the Weyl chamber coordinates $(a, b, c)$ selects the exact 0, 1, 2, or 3 CNOT circuit minimum without numerical search, collapsing long two-qubit gate chains to at most 3 CNOTs within $10^{-14}$ Frobenius error.
 
-## Motivation
+## Background and Motivation
 
 Peephole optimization, Trotterized Hamiltonian simulation, and routing-induced `SWAP` cascades routinely leave back-to-back gates acting on the same pair of qubits. A naive sequence of controlled-phase gates, `SWAP` expansions, and basis changes can spend 8 to 20 CNOTs on a single two-qubit wire pair. Because two-qubit gates dominate both physical gate error on superconducting or trapped-ion hardware and two-qubit gate count on compilation leaderboards, leaving multi-gate two-qubit subblocks unmerged wastes a direct analytical ceiling.
 

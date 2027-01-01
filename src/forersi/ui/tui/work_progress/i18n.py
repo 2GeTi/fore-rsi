@@ -38,9 +38,9 @@ __all__ = [
     "COLOR_SLATE",
     "STATUS_STYLES",
     "DisplayStatus",
-    "GainTier",
     "LiveItemSubphase",
     "PauseDiagnostic",
+    "bilingual_text",
     "classify_measurement_gain",
     "clean_model_label",
     "collect_session_account_peer_labels",
@@ -243,6 +243,7 @@ _AUDIT_NODES_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
 _IDX_SFX_RE = re.compile(r"^(.+?)((?:[-_]\d+)+)$")
 _AUTO_WG_RE = re.compile(r"^workgroup-\d+$")
 _FAULT_SPLIT_RE = re.compile(r"(?m)^(?=\[\d+/\d+\]\s)")
+_BUDGET_FIGURES_RE = re.compile(r"\(([^()]*\d[^()]*)\)")
 _ACTOR_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])([a-z][a-z0-9_-]{1,31})/([a-z][a-z0-9_]*(?:-\d+)*)(?![A-Za-z0-9_./-])"
 )
@@ -361,12 +362,10 @@ def resolve_node_display_color(
     baselines: Mapping[_rep.ComparisonKey, _rep.MeasuredBaseline],
     items_by_id: Mapping[str, ExplorationItem],
 ) -> str:
-    if (
-        item is None
-        or status is None
-        or (item.exploration_id == _rep.BASELINE_ID and status in ("mature", "approved"))
-    ):
+    if item is None or status is None:
         return "default"
+    if item.exploration_id == _rep.BASELINE_ID and status in ("mature", "approved"):
+        return COLOR_LAVENDER
     if status not in ("mature", "approved"):
         return STATUS_STYLES[status][1]
     valids = [m for m in item.measurements if m.status == "valid" and m.value is not None]
@@ -385,6 +384,11 @@ def resolve_node_display_color(
 
 def translate(text: str, language: UiLanguage) -> str:
     return ZH_TRANSLATIONS.get(text, text) if language == "zh" else text
+
+
+def bilingual_text(is_zh: bool, zh: str, en: str) -> str:
+    """Return `zh` when `is_zh` is True, otherwise `en`."""
+    return zh if is_zh else en
 
 
 def display_harness_badge(harness_name: str) -> str:
@@ -776,7 +780,7 @@ def summarize_pause_reason(
     zh = language == "zh"
     if ssh_disconnect_error and (ss := ssh_disconnect_error.strip()):
         return _diagnose_ssh(ss, zh)
-    if state_value in (None, "running", "unknown"):
+    if task_stop_cause is None and state_value in (None, "running", "unknown"):
         return None
 
     prim = task_stop_reason or stop_reason or ""
@@ -838,25 +842,30 @@ def summarize_pause_reason(
         )
 
     if task_stop_cause == "deadline":
+        figs = _extract_budget_figures(clean_raw)
         t = "运行时间已达上限" if zh else "Time budget reached"
-        return _mk(
-            "deadline",
-            "stopped_deadline",
-            t,
-            t,
-            "已达到设定的运行时间上限。" if zh else (clean_raw or "Configured time limit reached."),
-        )
-    if task_stop_cause == "budget":
-        t = "预算已达上限" if zh else "Cost / token budget reached"
-        return _mk(
-            "budget",
-            "stopped_budget",
-            "预算已达上限" if zh else "Budget limit reached",
-            t,
-            "已达到设定的费用或 Token 上限。"
+        sh = f"{t} ({figs})" if figs else t
+        dt = (
+            (f"已达到设定的运行时间上限（{figs}）。" if figs else "已达到设定的运行时间上限。")
             if zh
-            else (clean_raw or "Configured cost or token budget reached."),
+            else (clean_raw or "Configured time limit reached.")
         )
+        return _mk("deadline", "stopped_deadline", sh, t, dt)
+    if task_stop_cause == "budget":
+        figs = _extract_budget_figures(clean_raw)
+        t = "预算已达上限" if zh else "Cost / token budget reached"
+        base_sh = "预算已达上限" if zh else "Budget limit reached"
+        sh = f"{base_sh} ({figs})" if figs else base_sh
+        dt = (
+            (
+                f"已达到设定的费用或 Token 上限（{figs}）。"
+                if figs
+                else "已达到设定的费用或 Token 上限。"
+            )
+            if zh
+            else (clean_raw or "Configured cost or token budget reached.")
+        )
+        return _mk("budget", "stopped_budget", sh, t, dt)
     if task_stop_cause == "condition":
         t = "已达标停止" if zh else "Stop condition met"
         return _mk("condition", "stopped_condition", t, t, clean_raw or t)
@@ -1224,6 +1233,13 @@ def _actor_zh(raw_member: str) -> str:
     return f"{rz} {ag}" if (rz and rz != rt) else ag
 
 
+def _extract_budget_figures(clean_raw: str) -> str:
+    if not clean_raw:
+        return ""
+    match = _BUDGET_FIGURES_RE.search(clean_raw)
+    return match.group(1).strip() if match else ""
+
+
 def strip_raw_json_diagnostics(raw: str) -> str:
     return " ".join(_clean_multiline(raw).split()).strip(" :;,-")
 
@@ -1293,31 +1309,20 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Details →": "详情 →",
     "{count} nodes": "共 {count} 个",
     "Node": "节点",
-    "Adopted {conditions}": "已采纳：{conditions}",
     "control #{source}": "对照 #{source}",
     "Experiment cleanup unconfirmed": "待确认资源清理",
     "Verify jobs stopped before reusing resources: {nodes}": "复用设备前请核实作业已停止并释放资源：{nodes}",
     "Cost & usage": "成本与用量",
-    "Pause checkpoint": "复盘暂停点",
     "Message space": "消息空间",
-    "Global shared": "全局共享",
     "Global messages": "全局消息",
     "Workgroup {name}": "同组可见：{name}",
     "Direct messages": "定向消息",
-    "Shared benchmarks": "基准与验证",
-    "Shared profiles": "性能画像",
-    "Shared tools": "共享工具",
-    "Shared simulators": "模拟与重放",
-    "Shared scripts": "运行脚本",
-    "Shared fixtures": "测试样本",
-    "Shared module {name}": "共享模块：{name}",
     "Team broadcast": "全局广播",
     "Group channel": "组内频道",
     "{count} msgs": "{count} 条消息",
     "latest {time}": "最新 {time}",
     "No messages in message space yet": "消息空间暂无内容",
     "Knowledge": "知识",
-    "Knowledge Index": "知识索引",
     "Knowledge pool": "知识池",
     "Session knowledge": "本场知识",
     "Mounted knowledge": "挂载知识包",
@@ -1342,7 +1347,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Unpriced": "未定价",
     "Total tokens": "总 Token",
     "Cache hit": "缓存命中率",
-    "cache": "缓存",
     "Active runtime": "活跃运行时长",
     "Experiment compute": "实验算力耗时",
     "{wall} ({units} unit-time)": "{wall}（设备单元时长 {units}）",
@@ -1396,9 +1400,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Review": "审查",
     "Reviewing": "审查中",
     "Running (est. {duration})": "实验中（预计 {duration}）",
-    "Adopted conditions": "采纳工况",
     "Reusable contributions": "可复用产出",
-    "Mechanism family": "机制类别",
     "External references": "外部引用",
     "Knowledge references": "知识引用",
     "Fast probe (<15s)": "快速探针 (<15s)",
@@ -1444,8 +1446,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Verified T{turn}": "第 {turn} 轮已核验",
     "Checker verified": "审查已核验",
     "{count} linked": "关联 {count} 篇",
-    "Adopted": "已通过",
-    "Stepping stone": "垫脚石",
     "Not passed": "未通过",
     "Knowledge verified": "知识已核验",
     "Pool repair": "池校准回退",
@@ -1586,7 +1586,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Commands": "执行命令",
     "Parent controls": "父节点实验对照",
     "Measurements": "测量指标",
-    "Default config OOM (see child control)": "默认参数显存不足（由子分支补测基线）",
     "Baseline failed ({count})": "默认配置评测失败（{count}项）",
     "Evaluation failed ({count})": "评测失败（{count}项）",
     "Revising for retry": "修复重试实现中",
@@ -1696,6 +1695,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cancel [Esc]": "取消 [Esc]",
     "Refreshing {agent} conversation in place…": "正在原位刷新 {agent} 对话窗口…",
     "Details": "详情",
+    "▶ Resume": "▶ 恢复运行",
+    "○ Auto-resume": "○ 自动续跑",
     "Details [d]": "详情 [d]",
     "Pause & fault diagnostics": "异常与暂停诊断",
     "Collapse": "收起",

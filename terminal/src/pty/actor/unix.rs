@@ -12,11 +12,12 @@ use tracing::{debug, warn};
 
 use crate::pty::fd;
 
-// Actor handle methods must call wake_actor() after queuing work. The idle
-// timeout is only a fallback for missed wakes; PTY and wake readiness drive
-// normal responsiveness.
-const ACTOR_IDLE_POLL_MS: i32 = 1000;
 const ACTOR_COMMAND_BUFFER: usize = 1024;
+const MAX_TERMINAL_RESPONSES: usize = 4096;
+const MAX_TERMINAL_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+const MAX_PENDING_WRITES: usize = 4096;
+const MAX_PENDING_WRITE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const SUBMISSION_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActorState {
@@ -58,6 +59,35 @@ struct PtyResizeRequest {
 struct SharedPtyControls {
     resize: Option<PtyResizeRequest>,
     terminal_responses: Vec<Bytes>,
+    terminal_response_bytes: usize,
+}
+
+impl SharedPtyControls {
+    fn push_terminal_response(&mut self, bytes: Bytes) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let next_bytes = self.terminal_response_bytes.saturating_add(bytes.len());
+        if self.terminal_responses.len() >= MAX_TERMINAL_RESPONSES
+            || next_bytes > MAX_TERMINAL_RESPONSE_BYTES
+        {
+            warn!(
+                queued = self.terminal_responses.len(),
+                queued_bytes = self.terminal_response_bytes,
+                incoming_bytes = bytes.len(),
+                "dropping terminal response: PTY response queue limit reached"
+            );
+            return false;
+        }
+        self.terminal_response_bytes = next_bytes;
+        self.terminal_responses.push(bytes);
+        true
+    }
+
+    fn take_terminal_responses(&mut self) -> Vec<Bytes> {
+        self.terminal_response_bytes = 0;
+        std::mem::take(&mut self.terminal_responses)
+    }
 }
 
 pub(crate) struct PtyIoActorConfig {
@@ -183,12 +213,14 @@ impl PtyIoActorHandle {
             return;
         };
         if !bytes.is_empty() {
-            self.controls
+            let queued = self
+                .controls
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .terminal_responses
-                .push(bytes);
-            self.wake_actor();
+                .push_terminal_response(bytes);
+            if queued {
+                self.wake_actor();
+            }
         }
     }
 
@@ -291,6 +323,7 @@ impl PtyIoActor {
                 ActorState::Running
             },
             pending_writes: VecDeque::new(),
+            pending_write_bytes: 0,
             current_write_offset: 0,
             active_submission: None,
             wake_read_fd: wake_pipe.read_fd,
@@ -324,6 +357,7 @@ struct PtyIoActorRunner {
     control_rx: std_mpsc::Receiver<PtyIoControlCommand>,
     state: ActorState,
     pending_writes: VecDeque<PendingWrite>,
+    pending_write_bytes: usize,
     current_write_offset: usize,
     active_submission: Option<ActiveSubmission>,
     wake_read_fd: OwnedFd,
@@ -354,28 +388,55 @@ enum SubmissionBoundary {
 }
 
 enum SubmissionPhase {
-    WritingText,
+    WritingText { stall_deadline: Instant },
     WaitingUntil(Instant),
-    WritingEnter,
+    WritingEnter { stall_deadline: Instant },
 }
 
 impl PtyIoActorRunner {
     fn enqueue_write(&mut self, bytes: Bytes) {
-        if !bytes.is_empty() {
-            self.pending_writes.push_back(PendingWrite {
-                bytes,
-                boundary: None,
-            });
+        if bytes.is_empty() {
+            return;
         }
+        let next_bytes = self.pending_write_bytes.saturating_add(bytes.len());
+        if self.pending_writes.len() >= MAX_PENDING_WRITES || next_bytes > MAX_PENDING_WRITE_BYTES {
+            warn!(
+                pane = self.pane_id,
+                queued = self.pending_writes.len(),
+                queued_bytes = self.pending_write_bytes,
+                incoming_bytes = bytes.len(),
+                "dropping PTY write: pending write queue limit reached"
+            );
+            return;
+        }
+        self.pending_write_bytes = next_bytes;
+        self.pending_writes.push_back(PendingWrite {
+            bytes,
+            boundary: None,
+        });
     }
 
-    fn enqueue_submission_write(&mut self, bytes: Bytes, boundary: SubmissionBoundary) {
-        if !bytes.is_empty() {
-            self.pending_writes.push_back(PendingWrite {
-                bytes,
-                boundary: Some(boundary),
-            });
+    fn enqueue_submission_write(&mut self, bytes: Bytes, boundary: SubmissionBoundary) -> bool {
+        if bytes.is_empty() {
+            return true;
         }
+        let next_bytes = self.pending_write_bytes.saturating_add(bytes.len());
+        if self.pending_writes.len() >= MAX_PENDING_WRITES || next_bytes > MAX_PENDING_WRITE_BYTES {
+            warn!(
+                pane = self.pane_id,
+                queued = self.pending_writes.len(),
+                queued_bytes = self.pending_write_bytes,
+                incoming_bytes = bytes.len(),
+                "rejecting PTY submission write: pending write queue limit reached"
+            );
+            return false;
+        }
+        self.pending_write_bytes = next_bytes;
+        self.pending_writes.push_back(PendingWrite {
+            bytes,
+            boundary: Some(boundary),
+        });
+        true
     }
 
     fn run(&mut self) {
@@ -517,11 +578,19 @@ impl PtyIoActorRunner {
                 reply,
             } => {
                 if self.state == ActorState::Running {
+                    let now = Instant::now();
                     let phase = if text.is_empty() {
-                        SubmissionPhase::WaitingUntil(Instant::now() + delay)
+                        SubmissionPhase::WaitingUntil(now + delay)
+                    } else if self.enqueue_submission_write(text, SubmissionBoundary::Text) {
+                        SubmissionPhase::WritingText {
+                            stall_deadline: now + SUBMISSION_WRITE_STALL_TIMEOUT,
+                        }
                     } else {
-                        self.enqueue_submission_write(text, SubmissionBoundary::Text);
-                        SubmissionPhase::WritingText
+                        let _ = reply.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "pty pending write queue is full",
+                        )));
+                        return false;
                     };
                     self.active_submission = Some(ActiveSubmission {
                         enter,
@@ -558,10 +627,7 @@ impl PtyIoActorRunner {
                 .controls
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                controls.resize.take(),
-                std::mem::take(&mut controls.terminal_responses),
-            )
+            (controls.resize.take(), controls.take_terminal_responses())
         };
         if let Some(request) = resize {
             self.resize(request.resize);
@@ -586,19 +652,21 @@ impl PtyIoActorRunner {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let result = (self.on_read)(&buf[..n]);
-                self.controls
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .terminal_responses
-                    .extend(result.terminal_responses);
-                drop(_order);
-                let terminal_responses = std::mem::take(
-                    &mut self
+                {
+                    let mut controls = self
                         .controls
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .terminal_responses,
-                );
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for response in result.terminal_responses {
+                        controls.push_terminal_response(response);
+                    }
+                }
+                drop(_order);
+                let terminal_responses = self
+                    .controls
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take_terminal_responses();
                 self.enqueue_terminal_responses(terminal_responses);
                 true
             }
@@ -617,53 +685,116 @@ impl PtyIoActorRunner {
                 let Some(submission) = self.active_submission.as_mut() else {
                     return;
                 };
-                debug_assert!(matches!(submission.phase, SubmissionPhase::WritingText));
+                debug_assert!(matches!(
+                    submission.phase,
+                    SubmissionPhase::WritingText { .. }
+                ));
                 submission.phase = SubmissionPhase::WaitingUntil(Instant::now() + submission.delay);
             }
             SubmissionBoundary::Enter => {
                 let Some(submission) = self.active_submission.take() else {
                     return;
                 };
-                debug_assert!(matches!(submission.phase, SubmissionPhase::WritingEnter));
+                debug_assert!(matches!(
+                    submission.phase,
+                    SubmissionPhase::WritingEnter { .. }
+                ));
                 let _ = submission.reply.send(Ok(()));
             }
         }
     }
 
+    fn refresh_submission_write_stall_deadline(&mut self) {
+        if let Some(submission) = self.active_submission.as_mut() {
+            match &mut submission.phase {
+                SubmissionPhase::WritingText { stall_deadline }
+                | SubmissionPhase::WritingEnter { stall_deadline } => {
+                    *stall_deadline = Instant::now() + SUBMISSION_WRITE_STALL_TIMEOUT;
+                }
+                SubmissionPhase::WaitingUntil(_) => {}
+            }
+        }
+    }
+
+    fn drop_active_submission_writes(&mut self) {
+        if self
+            .pending_writes
+            .front()
+            .is_some_and(|write| write.boundary.is_some())
+        {
+            self.current_write_offset = 0;
+        }
+        self.pending_writes.retain(|write| {
+            if write.boundary.is_some() {
+                self.pending_write_bytes =
+                    self.pending_write_bytes.saturating_sub(write.bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn schedule_submission_enter(&mut self) {
-        let Some(ActiveSubmission {
-            enter,
-            phase: SubmissionPhase::WaitingUntil(deadline),
-            ..
-        }) = self.active_submission.as_ref()
-        else {
+        let Some(phase) = self.active_submission.as_ref().map(|sub| &sub.phase) else {
             return;
         };
-        if Instant::now() >= *deadline {
-            let enter = enter.clone();
-            if enter.is_empty() {
-                let submission = self.active_submission.take().unwrap();
-                let _ = submission.reply.send(Ok(()));
-            } else {
-                self.active_submission.as_mut().unwrap().phase = SubmissionPhase::WritingEnter;
-                self.enqueue_submission_write(enter, SubmissionBoundary::Enter);
+        let now = Instant::now();
+        match *phase {
+            SubmissionPhase::WaitingUntil(deadline) => {
+                if now < deadline {
+                    return;
+                }
+                let enter = self
+                    .active_submission
+                    .as_ref()
+                    .map(|sub| sub.enter.clone())
+                    .unwrap_or_default();
+                if enter.is_empty() {
+                    if let Some(submission) = self.active_submission.take() {
+                        let _ = submission.reply.send(Ok(()));
+                    }
+                } else if self.enqueue_submission_write(enter, SubmissionBoundary::Enter) {
+                    if let Some(submission) = self.active_submission.as_mut() {
+                        submission.phase = SubmissionPhase::WritingEnter {
+                            stall_deadline: now + SUBMISSION_WRITE_STALL_TIMEOUT,
+                        };
+                    }
+                } else {
+                    self.fail_active_submission(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "pty pending write queue is full",
+                    ));
+                }
+            }
+            SubmissionPhase::WritingText { stall_deadline }
+            | SubmissionPhase::WritingEnter { stall_deadline } => {
+                if now >= stall_deadline {
+                    self.drop_active_submission_writes();
+                    self.fail_active_submission(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for PTY to accept input",
+                    ));
+                }
             }
         }
     }
 
     fn poll_timeout_ms(&self) -> i32 {
-        let Some(ActiveSubmission {
-            phase: SubmissionPhase::WaitingUntil(deadline),
-            ..
-        }) = self.active_submission.as_ref()
-        else {
-            return ACTOR_IDLE_POLL_MS;
+        let deadline = match self.active_submission.as_ref().map(|sub| &sub.phase) {
+            Some(SubmissionPhase::WaitingUntil(deadline))
+            | Some(SubmissionPhase::WritingText {
+                stall_deadline: deadline,
+            })
+            | Some(SubmissionPhase::WritingEnter {
+                stall_deadline: deadline,
+            }) => *deadline,
+            None => return -1,
         };
         deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
-            .max(1)
-            .min(ACTOR_IDLE_POLL_MS as u128) as i32
+            .clamp(1, i32::MAX as u128) as i32
     }
 
     fn fail_active_submission(&mut self, err: std::io::Error) {
@@ -684,8 +815,12 @@ impl PtyIoActorRunner {
 
     fn flush_pending_writes_once(&mut self) -> std::io::Result<Option<SubmissionBoundary>> {
         while let Some(write) = self.pending_writes.front() {
-            let chunk = &write.bytes[self.current_write_offset..];
-            match self.file.as_ref().write(chunk) {
+            let write_len = write.bytes.len();
+            let write_result = self
+                .file
+                .as_ref()
+                .write(&write.bytes[self.current_write_offset..]);
+            match write_result {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,
@@ -693,13 +828,18 @@ impl PtyIoActorRunner {
                     ));
                 }
                 Ok(written) => {
+                    self.refresh_submission_write_stall_deadline();
                     self.current_write_offset += written;
-                    if self.current_write_offset >= write.bytes.len() {
-                        let completed = self.pending_writes.pop_front().unwrap();
+                    if self.current_write_offset >= write_len {
                         self.current_write_offset = 0;
-                        if let Some(boundary) = completed.boundary {
-                            self.file.as_ref().flush()?;
-                            return Ok(Some(boundary));
+                        if let Some(completed) = self.pending_writes.pop_front() {
+                            self.pending_write_bytes = self
+                                .pending_write_bytes
+                                .saturating_sub(completed.bytes.len());
+                            if let Some(boundary) = completed.boundary {
+                                self.file.as_ref().flush()?;
+                                return Ok(Some(boundary));
+                            }
                         }
                     }
                 }
@@ -708,6 +848,7 @@ impl PtyIoActorRunner {
                 Err(err) => {
                     warn!(pane = self.pane_id, err = %err, "PTY actor write failed");
                     self.pending_writes.clear();
+                    self.pending_write_bytes = 0;
                     self.current_write_offset = 0;
                     return Err(err);
                 }
@@ -811,6 +952,7 @@ mod tests {
             control_rx,
             state: ActorState::Running,
             pending_writes: VecDeque::new(),
+            pending_write_bytes: 0,
             current_write_offset: 0,
             active_submission: None,
             wake_read_fd: wake_pipe.read_fd,
@@ -1271,6 +1413,7 @@ mod tests {
             control_rx,
             state: ActorState::Running,
             pending_writes: VecDeque::new(),
+            pending_write_bytes: 0,
             current_write_offset: 0,
             active_submission: None,
             wake_read_fd: wake_pipe.read_fd,
@@ -1344,5 +1487,63 @@ mod tests {
             .expect("peer receives resize response");
         assert_eq!(Bytes::from(buf), response);
         handle.shutdown();
+    }
+
+    #[test]
+    fn idle_actor_poll_blocks_until_wake_or_io() {
+        let (runner, _peer) = actor_runner_for_unit_test();
+        assert_eq!(runner.poll_timeout_ms(), -1);
+    }
+
+    #[test]
+    fn terminal_responses_and_pending_writes_are_bounded() {
+        let mut controls = SharedPtyControls::default();
+        for _ in 0..MAX_TERMINAL_RESPONSES {
+            assert!(controls.push_terminal_response(Bytes::from_static(b"x")));
+        }
+        assert!(!controls.push_terminal_response(Bytes::from_static(b"x")));
+        assert_eq!(
+            controls.take_terminal_responses().len(),
+            MAX_TERMINAL_RESPONSES
+        );
+        assert!(
+            controls.push_terminal_response(Bytes::from(vec![b'y'; MAX_TERMINAL_RESPONSE_BYTES]))
+        );
+        assert!(!controls.push_terminal_response(Bytes::from_static(b"z")));
+
+        let (mut runner, _peer) = actor_runner_for_unit_test();
+        for _ in 0..MAX_PENDING_WRITES {
+            runner.enqueue_write(Bytes::from_static(b"a"));
+        }
+        runner.enqueue_write(Bytes::from_static(b"overflow"));
+        assert_eq!(runner.pending_writes.len(), MAX_PENDING_WRITES);
+    }
+
+    #[test]
+    fn stalled_submission_times_out_and_drops_pending_write() {
+        let (mut runner, _peer) = actor_runner_for_unit_test();
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        assert!(
+            runner.enqueue_submission_write(Bytes::from_static(b"stuck"), SubmissionBoundary::Text)
+        );
+        runner.active_submission = Some(ActiveSubmission {
+            enter: Bytes::from_static(b"\r"),
+            delay: Duration::ZERO,
+            phase: SubmissionPhase::WritingText {
+                stall_deadline: Instant::now() - Duration::from_secs(1),
+            },
+            reply: reply_tx,
+        });
+
+        runner.schedule_submission_enter();
+
+        assert!(runner.active_submission.is_none());
+        assert!(runner.pending_writes.is_empty());
+        assert_eq!(runner.pending_write_bytes, 0);
+        let err = reply_rx
+            .try_recv()
+            .expect("submission timeout delivered")
+            .expect_err("stalled submission returns TimedOut");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

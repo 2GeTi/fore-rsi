@@ -22,14 +22,7 @@ from forersi.ui.tui.macos_bundle import (
 )
 from forersi.ui.tui.tui_runner import inside_forersi_pane
 
-__all__ = [
-    "detect_active_host_terminal",
-    "format_workspace_handoff_notice",
-    "maybe_handoff_to_gpu_terminal",
-    "resolve_linux_gpu_terminal",
-    "resolve_macos_gpu_terminal_app",
-    "resolve_windows_gpu_terminal",
-]
+__all__ = ["maybe_handoff_to_gpu_terminal"]
 
 PREFERRED_MACOS_GPU_TERMINALS = (
     ("ghostty", "Ghostty.app"),

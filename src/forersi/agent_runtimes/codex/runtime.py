@@ -16,10 +16,9 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, ClassVar
 
 from loguru import logger
-from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes.account_profiles import (
@@ -70,6 +69,7 @@ from forersi.agent_runtimes.codex.threads import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    EphemeralSubagentError,
     EphemeralSubagentResult,
     iter_jsonl_dicts,
     run_headless_cli,
@@ -88,7 +88,7 @@ __all__ = [
 
 SHIM_CODEX_PACKAGE_RE = re.compile(
     r'(?:"([^"\r\n]*?@openai[\\/]+codex)(?:[\\/][^"\r\n]*)?"|'
-    r"([^\s\"'\r\n]*?@openai[\\/]+codex)(?:[\\/][^\s\"'\r\n]*)?)",
+    r"(?:^|(?<=[\s\"'\r\n]))([^\s\"'\r\n]*?@openai[\\/]+codex)(?:[\\/][^\s\"'\r\n]*)?)",
     re.IGNORECASE,
 )
 
@@ -107,12 +107,13 @@ class CodexAgentRuntime(AgentRuntime):
             --> server.open_member() with developer instructions --> register thread in SQLite index
             --> name thread & persist empty history
             --> attach TUI pane (`codex --remote ... resume <thread_id>`)
-        send_message(mode) --> register_input(client_id) --> `thread/queue/add` or `turn/start`
+        send_message(mode) --> wait for idle + `turn/start` ("queue") or `turn/steer` ("steer")
         wait_for_settle()  --> wait until `CodexAppServer` clears all `pending_inputs`
         stop_agent_runtime --> stop the TUI pane --> close `CodexAppServer` and its process tree
     """
 
     harness_name = "codex"
+    has_native_web_fetch: ClassVar[bool] = True
     supports_ephemeral_subagent = True
     DISPATCH_TIMEOUT_SECONDS = 30.0
     NON_INTERACTIVE_SETTINGS = (
@@ -330,6 +331,10 @@ class CodexAgentRuntime(AgentRuntime):
     # Core member lifecycle (thread open, dispatch, app-server teardown)
     # -------------------------------------------------------------------------
 
+    async def release_headless_for_pane_attach(self) -> None:
+        """Close the headless `CodexAppServer` cleanly before `attach_live_pane_runtime` opens a live TUI pane."""
+        await self.close_app_server()
+
     async def open_conversation(self) -> None:
         """Start the member-private app-server, then create or resume its Codex thread.
 
@@ -376,13 +381,23 @@ class CodexAgentRuntime(AgentRuntime):
         member_home_root = (
             self.harness_dir(self.workflow_directory) / "homes" / self.get_agent_file_path("").name
         )
-        isolated_home = stage_merged_codex_home(
-            profile_home,
-            member_home_root,
-            self.skill_directories,
-            isolate_skills=True,
-            cwd=self.agent_working_directory,
+        # Removing stale plugins can block other members' listener handshakes on slow disks.
+        staging = asyncio.create_task(
+            asyncio.to_thread(
+                stage_merged_codex_home,
+                profile_home,
+                member_home_root,
+                self.skill_directories,
+                isolate_skills=True,
+                cwd=self.agent_working_directory,
+            )
         )
+        try:
+            isolated_home = await asyncio.shield(staging)
+        except asyncio.CancelledError:
+            # Keep lifecycle ownership until the worker stops writing to this member's home.
+            await staging
+            raise
         resolved_profile_home = profile_home.resolve()
         self.last_profile_home = resolved_profile_home
         self._prepare_cross_workspace_resume_if_needed(
@@ -393,6 +408,10 @@ class CodexAgentRuntime(AgentRuntime):
             *self.NON_INTERACTIVE_SETTINGS,
             "-c",
             "allow_symlinked_codex_home=true",
+            *_codex_project_doc_isolation_args(
+                self.agent_working_directory,
+                self.context_scope_root,
+            ),
             *self.permission_settings(),
             *self.subagent_settings(),
             *self.tool_mcp_args(),
@@ -416,13 +435,16 @@ class CodexAgentRuntime(AgentRuntime):
             ).items()
             if k != "CODEX_HOME"
         }
+        session_key_overrides = {
+            k: v for k, v in self.member_session_key_overrides().items() if k != "CODEX_HOME"
+        }
         await server.start(
             await self.ensure_installed(),
             settings,
             codex_home=str(isolated_home),
             cwd=self.agent_working_directory,
             skill_roots=self.skill_directories,
-            env_overrides={**profile_env_overrides, **self.member_session_key_overrides()},
+            env_overrides={**profile_env_overrides, **session_key_overrides},
         )
         return server
 
@@ -513,24 +535,21 @@ class CodexAgentRuntime(AgentRuntime):
 
     def has_live_headless_process(self) -> bool:
         """Return whether the codex daemon can accept another turn."""
-        return self.app_server is not None and self.app_server.connection is not None
+        return (
+            self.app_server is not None
+            and self.app_server.connection is not None
+            and self.app_server.mcp_startup_error is None
+        )
 
     async def open_headless_turn(self) -> bool:
         """Start `CodexAppServer` directly without spawning a `codex --remote` PTY client."""
-        if self.app_server is not None and self.app_server.connection is None:
+        if self.app_server is not None and (
+            self.app_server.connection is None or self.app_server.mcp_startup_error is not None
+        ):
             await self.close_app_server()
         if self.app_server is None:
             await self.open_conversation()
         return True
-
-    def read_persisted_system_prompt_prefix(self) -> str | None:
-        """Return the frozen `.instructions.md` prefix persisted when this Codex thread started."""
-        instructions = self.get_agent_file_path(".instructions.md")
-        if not instructions.is_file():
-            return None
-        with suppress(OSError, UnicodeDecodeError):
-            return instructions.read_text(encoding="utf-8", errors="replace").strip()
-        return None
 
     def _clear_thread_handles(self) -> None:
         self.thread = None
@@ -683,8 +702,10 @@ class CodexAgentRuntime(AgentRuntime):
         if self.dormant and mode == "steer":
             raise RuntimeError("Codex member has no active workflow turn to steer.")
         if mode == "queue":
-            # EOF may arrive after the previous wait_for_settle returned.
-            if self.app_server is not None and self.app_server.connection is None:
+            # EOF or MCP startup failure may arrive after the previous wait_for_settle returned.
+            if self.app_server is not None and (
+                self.app_server.connection is None or self.app_server.mcp_startup_error is not None
+            ):
                 await self.recover_idle_server(self.app_server)
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
@@ -692,21 +713,26 @@ class CodexAgentRuntime(AgentRuntime):
         if server is None:
             raise RuntimeError("Start the Codex member before sending a message.")
         try:
-            async with server.register_input() as client_id, self.message_lock:
-                if not self.headless_active and await self.get_agent() is None:
-                    raise RuntimeError("The Codex member is no longer running.")
-                if mode == "steer":
+            if mode == "steer":
+                async with server.register_input() as client_id, self.message_lock:
+                    if not self.headless_active and await self.get_agent() is None:
+                        raise RuntimeError("The Codex member is no longer running.")
                     # The workflow already bounds steering and queues undelivered notices.
-                    await server.submit_message(client_id, message, mode)
+                    await server.submit_message(client_id, message, "steer")
                     return
-                # An interrupted private worker may have a paused native queue.
-                direct = (
-                    self.headless_active
-                    and len(server.pending_inputs) == 1
-                    and not server.in_flight_items
-                )
-                async with asyncio.timeout(self.DISPATCH_TIMEOUT_SECONDS):
-                    await server.submit_message(client_id, message, "start" if direct else "queue")
+            async with asyncio.timeout(self.DISPATCH_TIMEOUT_SECONDS):
+                while True:
+                    # Wait for any preceding active/manual turn outside `message_lock` so
+                    # concurrent steers or lifecycle recovery cannot deadlock.
+                    await server.wait_for_idle_turn()
+                    async with self.message_lock:
+                        if server.has_active_turn():
+                            continue
+                        if not self.headless_active and await self.get_agent() is None:
+                            raise RuntimeError("The Codex member is no longer running.")
+                        async with server.register_input() as client_id:
+                            await server.submit_message(client_id, message, "start")
+                            return
         except BaseException as error:
             if mode == "queue":
                 timed_out = isinstance(error, TimeoutError)
@@ -728,7 +754,7 @@ class CodexAgentRuntime(AgentRuntime):
                 return
             if self.headless_active:
                 await self.suspend_to_dormant_pane()
-            elif timed_out:
+            elif timed_out or server.mcp_startup_error is not None:
                 await self.close_app_server()
 
     @property
@@ -741,7 +767,12 @@ class CodexAgentRuntime(AgentRuntime):
         """Return whether `CodexAppServer` currently has queued or running workflow/operator items."""
         return self.turn_in_progress or (
             self.app_server is not None
-            and (bool(self.app_server.pending_inputs) or bool(self.app_server.in_flight_items))
+            and (
+                bool(self.app_server.pending_inputs)
+                or bool(self.app_server.in_flight_items)
+                or self.app_server.compacting
+                or self.app_server.has_manual_active_turn()
+            )
         )
 
     def mark_prompt_accepted(self) -> None:
@@ -766,12 +797,16 @@ class CodexAgentRuntime(AgentRuntime):
                 self.reset_step_completion()
             with suppress(OSError):
                 await asyncio.to_thread(self.snapshot_active_thread)
-            if self.headless_active and server.connection is None:
+            if self.headless_active and (
+                server.connection is None or server.mcp_startup_error is not None
+            ):
                 await self.recover_idle_server(server)
 
     def has_active_foreground_work(self) -> bool:
-        """Return whether `CodexAppServer` currently has an in-flight tool or command item."""
-        return self.app_server is not None and bool(self.app_server.in_flight_items)
+        """Return whether `CodexAppServer` currently has an in-flight tool, command, or compaction."""
+        return self.app_server is not None and (
+            bool(self.app_server.in_flight_items) or self.app_server.compacting
+        )
 
     def is_operator_turn_busy(self) -> bool:
         """Return whether Codex is executing a workflow turn or an interactive manual operator turn."""
@@ -861,6 +896,7 @@ class CodexAgentRuntime(AgentRuntime):
         return (
             self.app_server is not None
             and self.app_server.connection is not None
+            and self.app_server.mcp_startup_error is None
             and await super().is_healthy()
         )
 
@@ -1180,31 +1216,6 @@ class CodexAgentRuntime(AgentRuntime):
             else resolve_profile_config_dir("codex", effective_profile)
         )
         resolved_codex_home = codex_home.resolve()
-        native = await read_codex_effective_config(
-            executable,
-            codex_home=resolved_codex_home,
-            cwd=resolved_cwd,
-        )
-        context_overrides = codex_context_config_overrides(
-            native,
-            codex_home,
-            configured_codex_model(native, model),
-            auto_compact_tokens=auto_compact_tokens,
-        )
-        context_args: list[str] = []
-        for key, value in context_overrides.items():
-            context_args.extend(["-c", f"{key}={value}"])
-        scoped_dirs = [
-            directory
-            for directory in (resolved_cwd, *resolved_cwd.parents)
-            if directory.is_relative_to(resolved_scope)
-        ]
-        if not any((directory / ".git").exists() for directory in scoped_dirs) and not any(
-            (directory / doc_name).is_file()
-            for directory in scoped_dirs
-            for doc_name in ("AGENTS.md", "AGENTS.override.md")
-        ):
-            context_args.extend(["-c", "project_doc_max_bytes=0"])
         with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
             tmp_path = Path(tmp)
             last_msg_file = tmp_path / "last_message.txt"
@@ -1217,6 +1228,23 @@ class CodexAgentRuntime(AgentRuntime):
                 cwd=resolved_cwd,
             )
             env_overrides["CODEX_HOME"] = str(merged_home)
+            native = await read_codex_effective_config(
+                executable,
+                codex_home=merged_home,
+                cwd=resolved_cwd,
+            )
+            context_overrides = codex_context_config_overrides(
+                native,
+                merged_home,
+                configured_codex_model(native, model),
+                auto_compact_tokens=auto_compact_tokens,
+            )
+            context_args: list[str] = []
+            for key, value in context_overrides.items():
+                context_args.extend(["-c", f"{key}={value}"])
+            context_args.extend(_codex_project_doc_isolation_args(resolved_cwd, resolved_scope))
+            if read_only:
+                context_args.extend(["-c", 'web_search="disabled"'])
             context_args.extend(["-c", "allow_symlinked_codex_home=true"])
             if "CODEX_SQLITE_HOME" not in os.environ:
                 resolved_codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1226,6 +1254,7 @@ class CodexAgentRuntime(AgentRuntime):
                 "exec",
                 "--ephemeral",
                 "--json",
+                "--ignore-rules",
                 "--skip-git-repo-check",
                 "-C",
                 str(cwd),
@@ -1267,8 +1296,29 @@ class CodexAgentRuntime(AgentRuntime):
             return replace(parsed, timed_out=True)
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
-            raise ToolError(f"Ephemeral `codex exec` failed: {detail}")
+            raise EphemeralSubagentError(
+                f"Ephemeral `codex exec` failed: {detail}",
+                partial_result=parsed,
+            )
         return parsed
+
+
+def _codex_project_doc_isolation_args(cwd: Path, scope_root: Path) -> tuple[str, ...]:
+    """Return `-c project_doc_max_bytes=0` when `cwd` lacks its own doc/git root inside `scope_root`."""
+    resolved_cwd = cwd.expanduser().resolve()
+    resolved_scope = scope_root.expanduser().resolve()
+    scoped_dirs = [
+        directory
+        for directory in (resolved_cwd, *resolved_cwd.parents)
+        if directory.is_relative_to(resolved_scope)
+    ]
+    if not any((directory / ".git").exists() for directory in scoped_dirs) and not any(
+        (directory / doc_name).is_file()
+        for directory in scoped_dirs
+        for doc_name in ("AGENTS.md", "AGENTS.override.md")
+    ):
+        return ("-c", "project_doc_max_bytes=0")
+    return ()
 
 
 def unwrap_windows_codex_shim(executable: Path, *, machine: str | None = None) -> Path | None:

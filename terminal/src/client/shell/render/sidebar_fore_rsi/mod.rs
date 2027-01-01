@@ -17,7 +17,8 @@ use std::{
 };
 
 pub(in crate::client::shell) use chrome::{
-    global_alert_uses_view_request, has_non_progress_global_alert, render_fore_rsi_global_alert_bar,
+    global_alert_uses_view_request, has_non_progress_global_alert,
+    render_fore_rsi_global_alert_bar, sync_global_alert_state,
 };
 use chrome::{prepare_sidebar_bottom_chrome, render_sidebar_bottom_chrome};
 #[cfg(test)]
@@ -32,16 +33,24 @@ pub(in crate::client::shell) use controls::{
     toggle_ui_language, ui_language_is_chinese, workflow_status_token, workflow_workspace_id,
 };
 use controls::{
-    effective_viewed_inner_session, parse_inner_catalog, root_session_dir_for, token,
-    InnerCatalogEntry, AGENT_STATE_METADATA_KEY, AGENT_WAIT_TARGET_METADATA_KEY, ENTRY_TOKEN,
-    GROUP_ORDER_TOKEN, GROUP_TOKEN, INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY,
-    INNER_SESSION_TOKEN, LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
+    effective_viewed_inner_session, parse_inner_catalog, root_session_dir_for,
+    root_session_dir_for_readonly, token, InnerCatalogEntry, AGENT_STATE_METADATA_KEY,
+    AGENT_WAIT_TARGET_METADATA_KEY, ENTRY_TOKEN, GROUP_ORDER_TOKEN, GROUP_TOKEN,
+    INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY, INNER_SESSION_TOKEN,
+    LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
     brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
     sync_and_collect_chart_placements,
 };
 use graphics::{render_brand_header_cells, BRAND_HEADER_ROWS};
+
+/// Single-owner ForeRSI sidebar state owned by `ClientShellState`.
+#[derive(Default)]
+pub(in crate::client::shell) struct ForeRsiSidebarState {
+    controls: controls::ForeRsiControlsState,
+    graphics: graphics::ForeRsiGraphicsState,
+}
 
 use super::agent_sidebar::ordered_agent_pane_ids;
 use super::sidebar::{
@@ -249,7 +258,8 @@ pub(crate) fn render_sidebar(
         return;
     }
     let palette = &config.palette;
-    let bottom_chrome = prepare_sidebar_bottom_chrome(area, Some(snapshot), config);
+    let bottom_chrome =
+        prepare_sidebar_bottom_chrome(area, Some(snapshot), config, state.fore_rsi_sidebar);
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
     hits.sidebar_resume = Rect::default();
@@ -270,7 +280,13 @@ pub(crate) fn render_sidebar(
     hits.agent_scroll_metrics = None;
     hits.workspace_max_scroll = 0;
 
-    let rows = navigation_rows(snapshot, config, state.collapsed_groups, workflow_sidebar);
+    let rows = navigation_rows(
+        snapshot,
+        config,
+        state.collapsed_groups,
+        state.fore_rsi_sidebar,
+        workflow_sidebar,
+    );
     let heights = rows
         .iter()
         .map(|row| match row {
@@ -388,6 +404,7 @@ pub(crate) fn render_sidebar(
             snapshot,
             config,
             collapsed_groups: state.collapsed_groups,
+            fore_rsi_sidebar: state.fore_rsi_sidebar,
             navigating: state.selected_workspace_id.is_some(),
             selected_workspace,
             dragged_workspace,
@@ -428,6 +445,7 @@ pub(crate) fn render_sidebar(
         bottom_chrome,
         state.sidebar_is_light,
         config,
+        state.fore_rsi_sidebar,
         hits,
     );
 }
@@ -452,13 +470,15 @@ pub(crate) fn render_endpoint_sidebar(
         state.collapsed_groups,
         state.remote_collapsed_groups,
         config,
+        state.fore_rsi_sidebar,
     );
     let active_snapshot = state
         .endpoints
         .iter()
         .find(|endpoint| &endpoint.endpoint_id == state.active_endpoint_id)
         .and_then(|endpoint| endpoint.snapshot.as_deref());
-    let bottom_chrome = prepare_sidebar_bottom_chrome(area, active_snapshot, config);
+    let bottom_chrome =
+        prepare_sidebar_bottom_chrome(area, active_snapshot, config, state.fore_rsi_sidebar);
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
     hits.sidebar_resume = Rect::default();
@@ -642,6 +662,7 @@ pub(crate) fn render_endpoint_sidebar(
                     snapshot,
                     config,
                     collapsed_groups,
+                    fore_rsi_sidebar: state.fore_rsi_sidebar,
                     navigating: state.selected_workspace_id.is_some(),
                     selected_workspace: selected,
                     dragged_workspace: false,
@@ -679,6 +700,7 @@ pub(crate) fn render_endpoint_sidebar(
         bottom_chrome,
         state.sidebar_is_light,
         config,
+        state.fore_rsi_sidebar,
         hits,
     );
 }
@@ -687,12 +709,14 @@ pub(crate) fn render_endpoint_sidebar(
 ///
 /// Focus actions use this same projection path as rendering so a pane hidden by a
 /// collapsed endpoint or worktree group becomes visible before its row is revealed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reveal_endpoint_pane(
     endpoints: &[ClientShellEndpoint],
     collapsed_endpoints: &mut HashSet<ClientEndpointId>,
     collapsed_groups: &mut HashSet<String>,
     remote_collapsed_groups: &mut HashMap<ClientEndpointId, HashSet<String>>,
     config: &ClientShellConfig,
+    fore_rsi_sidebar: &mut ForeRsiSidebarState,
     endpoint_id: &ClientEndpointId,
     pane_id: &str,
 ) -> Option<usize> {
@@ -729,6 +753,7 @@ pub(crate) fn reveal_endpoint_pane(
         collapsed_groups,
         remote_collapsed_groups,
         config,
+        fore_rsi_sidebar,
     )
     .iter()
     .position(|row| {
@@ -747,13 +772,13 @@ pub(super) fn render_progress_shortcuts(
     mut area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
-    state: &ShellRenderState<'_>,
+    state: &mut ShellRenderState<'_>,
     hits: &mut ShellHitMap,
     workflow_sidebar: bool,
 ) -> Rect {
     let pane = progress_pane(snapshot);
-    let viewed_inner = effective_viewed_inner_session(snapshot);
-    let root_dir = root_session_dir_for(snapshot);
+    let viewed_inner = effective_viewed_inner_session(state.fore_rsi_sidebar, snapshot);
+    let root_dir = root_session_dir_for(state.fore_rsi_sidebar, snapshot);
     if config.fore_rsi && !state.sidebar_collapsed && area.width >= 16 && area.height >= 10 {
         render_sidebar_background(
             buffer,
@@ -882,6 +907,7 @@ fn navigation_rows<'a>(
     snapshot: &'a ClientShellSnapshot,
     config: &ClientShellConfig,
     collapsed_groups: &HashSet<String>,
+    fore_rsi_sidebar: &mut ForeRsiSidebarState,
     workflow_sidebar: bool,
 ) -> Vec<NavigationRow<'a>> {
     let agents: HashMap<_, _> = snapshot
@@ -1050,7 +1076,7 @@ fn navigation_rows<'a>(
             }
         }
         if !catalog.is_empty() {
-            let viewed_inner = effective_viewed_inner_session(snapshot);
+            let viewed_inner = effective_viewed_inner_session(fore_rsi_sidebar, snapshot);
             let progress_focused = progress_pane(snapshot).is_some_and(|p| p.focused);
             rows.push(NavigationRow::Group {
                 label: INNER_SESSIONS_GROUP_KEY,
@@ -1129,6 +1155,7 @@ fn endpoint_navigation_rows<'a>(
     collapsed_groups: &HashSet<String>,
     remote_collapsed_groups: &HashMap<ClientEndpointId, HashSet<String>>,
     config: &ClientShellConfig,
+    fore_rsi_sidebar: &mut ForeRsiSidebarState,
 ) -> Vec<EndpointNavigationRow<'a>> {
     let empty_collapsed_groups = HashSet::new();
     let mut rows = Vec::new();
@@ -1148,7 +1175,7 @@ fn endpoint_navigation_rows<'a>(
                 .unwrap_or(&empty_collapsed_groups)
         };
         rows.extend(
-            navigation_rows(snapshot, config, endpoint_groups, false)
+            navigation_rows(snapshot, config, endpoint_groups, fore_rsi_sidebar, false)
                 .into_iter()
                 .map(|row| EndpointNavigationRow::Content { endpoint, row }),
         );
@@ -1163,6 +1190,7 @@ struct RowRenderContext<'a> {
     snapshot: &'a ClientShellSnapshot,
     config: &'a ClientShellConfig,
     collapsed_groups: &'a HashSet<String>,
+    fore_rsi_sidebar: &'a ForeRsiSidebarState,
     navigating: bool,
     selected_workspace: bool,
     dragged_workspace: bool,
@@ -1459,7 +1487,7 @@ fn render_row(
             }
             if let (Some(progress), Some(rdir)) = (
                 progress_pane(context.snapshot),
-                root_session_dir_for(context.snapshot),
+                root_session_dir_for_readonly(context.fore_rsi_sidebar, context.snapshot),
             ) {
                 let body_x = chevron_end.min(rect.right());
                 if rect.right() > body_x {
@@ -1529,7 +1557,7 @@ fn render_row(
             }
             if let (Some(progress), Some(rdir)) = (
                 progress_pane(context.snapshot),
-                root_session_dir_for(context.snapshot),
+                root_session_dir_for_readonly(context.fore_rsi_sidebar, context.snapshot),
             ) {
                 hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                     rect,

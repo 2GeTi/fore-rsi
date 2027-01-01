@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forersi"
-version = "0.1.0"
+version = "0.1.1"
 description = "Recursive self-improvement (RSI) framework for coding agent teams across tasks, workflows, and core runtime."
 dynamic = ["readme"]
 requires-python = ">=3.13"
@@ -44,8 +44,6 @@ dependencies = [
     "loguru>=0.8,<1",
     "matplotlib>=3.9,<4",
     "mcp>=2.3.0,<3",
-    "pillow>=10,<14",
-    "platformdirs>=4,<5",
     "psutil>=7,<8",
     "pydantic>=2.11,<3",
     "starlette>=0.48,<2",
@@ -103,10 +101,16 @@ namespaces = false
 ]
 "forersi" = ["py.typed"]
 "forersi.reporting" = ["templates/*.j2"]
-"forersi.ui.tui" = ["assets/*.png"]
+"forersi.ui.tui" = ["assets/*.png", "**/*.tcss"]
 "forersi.workflow_runtimes.knowledge" = ["templates/*.md"]
 "forersi.workflow_runtimes.standards" = ["*.j2", "*.md"]
-"forersi.agent_runtimes.pi" = ["context_window.ts", "ipc.ts", "login.ts", "tool_mcp.ts"]
+"forersi.agent_runtimes.pi" = [
+    "context_window.ts",
+    "herdr-agent-state.ts",
+    "ipc.ts",
+    "login.ts",
+    "tool_mcp.ts",
+]
 "forersi.agent_runtimes.claude_code" = [
     "turn_events/.claude-plugin/plugin.json",
     "turn_events/hooks/hooks.json",
@@ -135,7 +139,7 @@ ignore = [
 "knowledge/**/*.py" = ["E402"]
 
 [tool.ty.src]
-include = ["src/forersi", "tests"]
+include = ["src/forersi", "tests", "scripts/verify_local.py"]
 exclude = ["knowledge/**"]
 
 [tool.pytest.ini_options]

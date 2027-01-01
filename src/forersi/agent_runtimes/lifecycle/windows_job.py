@@ -6,7 +6,7 @@
 import ctypes
 import sys
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from typing import Any
 
@@ -19,6 +19,7 @@ PROCESS_TERMINATE = 0x0001
 PROCESS_SET_QUOTA = 0x0100
 THREAD_SUSPEND_RESUME = 0x0002
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 RESUME_THREAD_FAILED = 0xFFFFFFFF
 
@@ -55,12 +56,17 @@ class JobExtendedLimits(ctypes.Structure):
 class WindowsProcessJob:
     """Own a kill-on-close job for one headless invocation and its descendants."""
 
+    handle: int | None = None
+
     def __init__(self) -> None:
-        """Create and configure a Win32 kill-on-close Job Object for a headless CLI tree."""
+        """Create a Win32 kill-on-close Job Object that allows explicit breakaway eval workers."""
+        self.handle = None
         if sys.platform != "win32":
             raise OSError("WindowsProcessJob is only supported on Windows.")
         limits = JobExtendedLimits()
-        limits.basic_limits.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        limits.basic_limits.flags = (
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        )
         self.handle = kernel32.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -98,10 +104,20 @@ class WindowsProcessJob:
         """Release the job handle and terminate any members still running."""
         if sys.platform != "win32":
             return
-        if self.handle:
-            if not kernel32.CloseHandle(self.handle):
-                raise ctypes.WinError(ctypes.get_last_error())
-            self.handle = None
+        handle = self.handle
+        self.handle = None
+        if handle and not kernel32.CloseHandle(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def __del__(self) -> None:
+        """Best-effort fallback releasing a leaked Win32 job handle on garbage collection."""
+        if sys.platform != "win32":
+            return
+        handle = getattr(self, "handle", None)
+        self.handle = None
+        if handle and kernel32 is not None and suppress is not None:
+            with suppress(OSError, AttributeError, TypeError):
+                kernel32.CloseHandle(handle)
 
 
 @contextmanager

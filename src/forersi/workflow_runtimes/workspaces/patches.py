@@ -14,11 +14,13 @@ from contextlib import suppress
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
+from typing import Literal, overload
 
 from forersi.utils.paths import write_private_bytes
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     commit_workspace_snapshot_ref,
     node_snapshot_ref_name,
+    read_snapshot_base_head,
     resolve_git_ref_commit,
     restore_snapshot_base_head,
 )
@@ -81,6 +83,7 @@ class ArchivedPatchMetadata:
     git_parent_ref: str | None = None
     is_git_head_diff: bool = False
     is_clean_checkout: bool = False
+    is_unpopulated_workspace: bool = False
 
 
 # ------------------------------------------------------------------
@@ -99,6 +102,7 @@ def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
     git_parent_ref: str | None = None
     is_git_head_diff = False
     is_clean_checkout = False
+    is_unpopulated_workspace = False
     saw_diff_block = False
     saw_truncation = False
     try:
@@ -125,6 +129,8 @@ def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
                     is_git_head_diff = True
                 elif stripped == "# clean-checkout: true":
                     is_clean_checkout = True
+                elif stripped == "# unpopulated-workspace: true":
+                    is_unpopulated_workspace = True
     except OSError:
         return ArchivedPatchMetadata()
     return ArchivedPatchMetadata(
@@ -135,6 +141,9 @@ def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
         git_parent_ref=git_parent_ref,
         is_git_head_diff=is_git_head_diff,
         is_clean_checkout=is_clean_checkout and not saw_diff_block and not saw_truncation,
+        is_unpopulated_workspace=(
+            is_unpopulated_workspace and not saw_diff_block and not saw_truncation
+        ),
     )
 
 
@@ -205,20 +214,56 @@ def archive_retired_workspace(
     parent_snapshot_ref: str | None = None,
     snapshot_commit_sha: str | None = None,
     snapshot_namespace: str | None = None,
+    git_common_dir: Path | None = None,
 ) -> str | None:
     """Archive workspace diffs (`refs/forersi/.../node-<id>` + incremental `git diff`, or unified diffs) into `patch_file`."""
     with suppress(OSError, subprocess.SubprocessError):
         if checkout.is_symlink() or not checkout.is_dir():
             return None
-        checkout_is_populated = is_populated_checkout_directory(checkout)
         checkout_root = checkout.resolve()
+        has_git_marker = (checkout_root / ".git").exists()
+        verified_common_dir = (
+            git_common_dir.resolve()
+            if (
+                git_common_dir is not None
+                and not git_common_dir.is_symlink()
+                and git_common_dir.is_dir()
+            )
+            else None
+        )
+        verified_snapshot_sha = (
+            resolve_git_ref_commit(verified_common_dir, snapshot_commit_sha)
+            if (
+                exploration_id is not None
+                and snapshot_namespace is not None
+                and snapshot_commit_sha is not None
+                and verified_common_dir is not None
+            )
+            else None
+        )
+        has_verified_snapshot = verified_snapshot_sha is not None
+        checkout_is_populated = is_populated_checkout_directory(checkout)
+        if not checkout_is_populated and not has_verified_snapshot:
+            base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
+            assemble_and_write_patch(
+                checkout_root,
+                patch_file,
+                status_header=f"{base_prefix}# unpopulated-workspace: true\n",
+                diff_blocks=(),
+                untracked_rel_paths=(),
+            )
+            return None
 
         if (
             exploration_id is not None
             and snapshot_namespace is not None
-            and (checkout_root / ".git").exists()
+            and (has_git_marker or has_verified_snapshot)
         ):
-            common_dir = resolve_git_common_dir(checkout_root)
+            common_dir = (
+                verified_common_dir
+                if has_verified_snapshot
+                else resolve_git_common_dir(checkout_root)
+            )
             is_durable_common = common_dir is not None and (
                 exploration_id == BASELINE_ID
                 or (
@@ -228,11 +273,15 @@ def archive_retired_workspace(
             )
             if is_durable_common and common_dir is not None:
                 ref_name = node_snapshot_ref_name(exploration_id, namespace=snapshot_namespace)
-                committed_sha = snapshot_commit_sha or commit_workspace_snapshot_ref(
-                    checkout_root,
-                    ref_name=ref_name,
-                    parent_ref=parent_snapshot_ref,
-                    message=f"ForeRSI node #{exploration_id} snapshot",
+                committed_sha = (
+                    verified_snapshot_sha
+                    or snapshot_commit_sha
+                    or commit_workspace_snapshot_ref(
+                        checkout_root,
+                        ref_name=ref_name,
+                        parent_ref=parent_snapshot_ref,
+                        message=f"ForeRSI node #{exploration_id} snapshot",
+                    )
                 )
                 if committed_sha is not None:
                     write_git_snapshot_patch_file(
@@ -272,14 +321,18 @@ def archive_retired_workspace(
                 )
             )
 
+        skipped_diff_entry = False
         if (not (checkout_root / ".git").exists() or use_parent_dir_diff) and (
             valid_base_checkout is not None
         ):
-            status_header, dir_diffs, added_paths = collect_directory_fallback_diff(
-                checkout_root,
-                valid_base_checkout=valid_base_checkout,
-                base_parent_id=base_parent_id,
-                checkout_is_populated=checkout_is_populated,
+            status_header, dir_diffs, added_paths, skipped_diff_entry = (
+                collect_directory_fallback_diff(
+                    checkout_root,
+                    valid_base_checkout=valid_base_checkout,
+                    base_parent_id=base_parent_id,
+                    checkout_is_populated=checkout_is_populated,
+                    include_skipped=True,
+                )
             )
             diff_blocks.extend(dir_diffs)
             untracked_rel_paths.extend(added_paths)
@@ -298,6 +351,7 @@ def archive_retired_workspace(
             status_header=status_header,
             diff_blocks=diff_blocks,
             untracked_rel_paths=untracked_rel_paths,
+            force_truncated=skipped_diff_entry,
         )
     return None
 
@@ -450,6 +504,10 @@ def write_git_snapshot_patch_file(
         diff_base_commit = resolve_git_head(base_checkout.resolve())
     if diff_base_commit is None:
         diff_base_commit = resolve_git_head(checkout_root)
+    if diff_base_commit is None:
+        base_head = read_snapshot_base_head(common_dir, snapshot_sha)
+        if base_head is not None:
+            diff_base_commit = resolve_git_ref_commit(common_dir, base_head)
 
     header_lines: list[str] = [
         f"# git-snapshot-ref: {ref_name}",
@@ -642,24 +700,54 @@ def build_git_fallback_status_header(
     return ""
 
 
+@overload
 def collect_directory_fallback_diff(
     checkout_root: Path,
     *,
     valid_base_checkout: Path,
     base_parent_id: str | None,
     checkout_is_populated: bool,
-) -> tuple[str, list[bytes], list[str]]:
+    include_skipped: Literal[False] = False,
+) -> tuple[str, list[bytes], list[str]]: ...
+
+
+@overload
+def collect_directory_fallback_diff(
+    checkout_root: Path,
+    *,
+    valid_base_checkout: Path,
+    base_parent_id: str | None,
+    checkout_is_populated: bool,
+    include_skipped: Literal[True],
+) -> tuple[str, list[bytes], list[str], bool]: ...
+
+
+def collect_directory_fallback_diff(
+    checkout_root: Path,
+    *,
+    valid_base_checkout: Path,
+    base_parent_id: str | None,
+    checkout_is_populated: bool,
+    include_skipped: bool = False,
+) -> tuple[str, list[bytes], list[str]] | tuple[str, list[bytes], list[str], bool]:
     """Collect directory-to-directory unified diffs for non-Git or cross-repo checkouts."""
-    base_files = set(
+    base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
+    if not checkout_is_populated:
+        header = f"{base_prefix}# unpopulated-workspace: true\n"
+        return (header, [], [], False) if include_skipped else (header, [], [])
+    current_files = set(
         list_non_ignored_workspace_files(
-            valid_base_checkout,
+            checkout_root,
             skipped_dirs=SKIPPED_ARCHIVE_DIRS,
             ignored_suffixes=IGNORED_MANIFEST_SUFFIXES,
         )
     )
-    current_files = set(
+    if not current_files:
+        header = f"{base_prefix}# unpopulated-workspace: true\n"
+        return (header, [], [], False) if include_skipped else (header, [], [])
+    base_files = set(
         list_non_ignored_workspace_files(
-            checkout_root,
+            valid_base_checkout,
             skipped_dirs=SKIPPED_ARCHIVE_DIRS,
             ignored_suffixes=IGNORED_MANIFEST_SUFFIXES,
         )
@@ -714,13 +802,14 @@ def collect_directory_fallback_diff(
             parent_diffs.append(format_workspace_file_diff(rel_str, old_entry, new_entry))
 
     status_header = ""
-    base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
     if status_lines:
         status_header = (
             f"{base_prefix}# workspace diff vs parent\n" + "\n".join(status_lines) + "\n"
         )
     elif checkout_is_populated and not skipped_diff_entry and not parent_diffs and not added_paths:
         status_header = f"{base_prefix}# clean-checkout: true\n"
+    if include_skipped:
+        return status_header, parent_diffs, added_paths, skipped_diff_entry
     return status_header, parent_diffs, added_paths
 
 
@@ -731,12 +820,13 @@ def assemble_and_write_patch(
     status_header: str,
     diff_blocks: Sequence[bytes],
     untracked_rel_paths: Sequence[str],
+    force_truncated: bool = False,
 ) -> None:
     """Enforce the 512 KiB archive byte cap across tracked/untracked diffs and write `patch_file`."""
     truncation_marker = b"\n# [truncated]\n"
     header = status_header.encode("utf-8")
     reserved_bytes = (1 if header else 0) + len(truncation_marker)
-    truncated_early = False
+    truncated_early = bool(force_truncated)
     kept_blocks: list[bytes] = []
     budget_bytes = len(header)
 
@@ -759,9 +849,11 @@ def assemble_and_write_patch(
                 truncated_early = True
                 continue
         except OSError:
+            truncated_early = True
             continue
         entry_data = read_utf8_archive_file(checkout_root, rel_str)
         if entry_data is None:
+            truncated_early = True
             continue
         patch_entry = format_workspace_file_diff(rel_str, None, entry_data)
         if budget_bytes + len(patch_entry) + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
@@ -771,6 +863,8 @@ def assemble_and_write_patch(
         budget_bytes += len(patch_entry)
 
     if not header and not kept_blocks:
+        if truncated_early:
+            write_private_bytes(patch_file, b"# [truncated]\n")
         return
     separator = b"\n" if header and kept_blocks else b""
     combined = header + separator + b"".join(kept_blocks)

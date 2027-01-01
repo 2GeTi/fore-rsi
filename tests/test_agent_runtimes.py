@@ -26,7 +26,6 @@ from forersi.agent_runtimes import (
     get_agent_runtime_class,
 )
 from forersi.agent_runtimes.antigravity.native_status import stage_agy_script
-from forersi.agent_runtimes.antigravity.runtime import resolve_agy_model_args
 from forersi.agent_runtimes.claude_code.record_file import (
     session_directory as claude_session_directory,
 )
@@ -35,7 +34,11 @@ from forersi.agent_runtimes.usage.saved_transcript import format_dormant_member_
 from forersi.agent_runtimes.usage.summary import collect_session_usage
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    is_pid_alive,
+    terminate_process_tree,
+)
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -89,7 +92,6 @@ def test_agent_runtime_entrypoints_and_agy_launcher_staging() -> None:
         cls = get_agent_runtime_class(name)
         assert cls is not None
 
-    assert resolve_agy_model_args("gemini-4-neon", "high") == ["--model", "gemini-4-neon-high"]
     if os.name != "nt":
         staged = stage_agy_script("agy_launch.py")
         assert staged.is_file()
@@ -183,7 +185,7 @@ async def test_terminate_process_tree_reaps_grandchild_subprocesses(
     assert elapsed < 2.5
     assert proc.returncode is not None
     await wait_until_async(
-        lambda: not psutil.pid_exists(grandchild_pid),
+        lambda: not is_pid_alive(grandchild_pid),
         timeout=2.0,
         description="grandchild reaped",
     )
@@ -256,7 +258,8 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 calls = json.loads(invocations_log.read_text(encoding="utf-8"))
                 assert len(calls) == 2
                 assert calls[1]["cid"] == first_cid
-                assert calls[1]["is_resume"] is True
+                assert calls[1]["pid"] == calls[0]["pid"]
+                assert calls[1]["interrupted_prior"] is True
                 assert calls[1]["prompt"].startswith("Calibrated H100 SRAM tile limit is 228 KiB.")
                 assert "sidecar-watchdog/watchdog-1:" not in calls[1]["prompt"]
 
@@ -339,6 +342,7 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                 calls_after = json.loads(invocations_log.read_text(encoding="utf-8"))
                 respawn_call = calls_after[-1]
                 assert respawn_call["cid"] != first_cid
+                assert respawn_call["pid"] != calls[0]["pid"]
                 assert respawn_call["is_resume"] is False
                 assert (
                     "Fresh restart after a mid-turn reset (unprobed_wrapper_bloat):"
@@ -385,17 +389,17 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
 
 
 def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
-    """Create a local `claude` CLI script supporting slow turns, MCP submission, and `--resume`."""
+    """Create a local persistent `claude --input-format stream-json` CLI supporting `interrupt` and MCP."""
     script = bin_dir / "claude_driver.py"
     write_private_text(
         script,
-        "import asyncio, json, os, pathlib, sys, time\n"
+        "import asyncio, json, os, pathlib, queue, sys, threading\n"
         "from mcp.client.session import ClientSession\n"
         "from mcp.client.streamable_http import streamable_http_client\n"
         "from forersi.utils.paths import write_private_text\n"
         "args = sys.argv[1:]\n"
         "if '--version' in args:\n"
-        "    print('claude 1.0.0-test'); raise SystemExit(0)\n"
+        "    print('claude 2.1.358-test'); raise SystemExit(0)\n"
         "if len(args) >= 2 and args[0] == 'auth' and args[1] == 'status':\n"
         "    print(json.dumps({'loggedIn': True})); raise SystemExit(0)\n"
         "def flag(name):\n"
@@ -407,33 +411,97 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         "is_resume = flag('--resume') is not None\n"
         "if (flag('--output-format') or 'stream-json') == 'json':\n"
         "    print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True); raise SystemExit(0)\n"
-        "prompt = sys.stdin.read()\n"
+        "assert flag('--input-format') == 'stream-json', args\n"
         "cfg_dir = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or (pathlib.Path.home() / '.claude'))\n"
         "tx = cfg_dir / 'projects' / 'test' / f'{cid}.jsonl'\n"
         "tx.parent.mkdir(parents=True, exist_ok=True)\n"
         f"log_p = pathlib.Path({json.dumps(str(log_file))})\n"
-        "prev = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
-        "prev.append({'cid': cid, 'is_resume': is_resume, 'prompt': prompt})\n"
-        "if 'PRE_INIT_WAIT' in prompt and 'Early pre-init calibration fact.' not in prompt:\n"
-        "    write_private_text(log_p, json.dumps(prev))\n"
-        "    time.sleep(30)\n"
-        "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6'}), flush=True)\n"
-        "with tx.open('a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps({'type':'assistant','uuid':f'u-{len(prev)}','sessionId':cid,'message':{'id':f'm-{len(prev)}','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'tool_use','id':f'toolu-{len(prev)}','name':'Bash','input':{}}],'usage':{'input_tokens':500,'output_tokens':100}}}) + '\\n')\n"
-        "    f.flush()\n"
-        "write_private_text(log_p, json.dumps(prev))\n"
-        "if 'SLOW_WAIT' in prompt and '228 KiB' not in prompt and 'Fresh restart after a mid-turn reset' not in prompt:\n"
-        "    time.sleep(30)\n"
         "addr_raw = os.environ.get('FORERSI_MCP_ADDRESS_FILE', '').strip()\n"
         "if not addr_raw and (mcp_raw := flag('--mcp-config')):\n"
         "    mcp_obj = json.loads(pathlib.Path(mcp_raw).read_text(encoding='utf-8') if pathlib.Path(mcp_raw).is_file() else mcp_raw)\n"
         "    addr_raw = mcp_obj['mcpServers']['forersi']['env']['FORERSI_MCP_ADDRESS_FILE']\n"
-        "addr = pathlib.Path(addr_raw).read_text(encoding='utf-8').strip()\n"
-        "async def submit():\n"
+        "user_q: queue.Queue = queue.Queue()\n"
+        "interrupt_q: queue.Queue = queue.Queue()\n"
+        "interrupt_ev = threading.Event()\n"
+        "def reader() -> None:\n"
+        "    for raw in sys.stdin:\n"
+        "        line = raw.strip()\n"
+        "        if not line:\n"
+        "            continue\n"
+        "        try:\n"
+        "            frame = json.loads(line)\n"
+        "        except ValueError:\n"
+        "            continue\n"
+        "        if not isinstance(frame, dict):\n"
+        "            continue\n"
+        "        ftype = frame.get('type')\n"
+        "        if ftype == 'control_request':\n"
+        "            req = frame.get('request') or {}\n"
+        "            if req.get('subtype') == 'interrupt':\n"
+        "                interrupt_q.put(str(frame.get('request_id') or ''))\n"
+        "                interrupt_ev.set()\n"
+        "            continue\n"
+        "        if ftype == 'user':\n"
+        "            msg = frame.get('message') or {}\n"
+        "            content = msg.get('content', '')\n"
+        "            text = content if isinstance(content, str) else ''.join(b.get('text', '') for b in content if isinstance(b, dict))\n"
+        "            user_q.put(text)\n"
+        "    user_q.put(None)\n"
+        "    interrupt_ev.set()\n"
+        "threading.Thread(target=reader, daemon=True).start()\n"
+        "async def submit(call_count: int) -> None:\n"
+        "    addr = pathlib.Path(addr_raw).read_text(encoding='utf-8').strip()\n"
         "    async with streamable_http_client(addr) as (r, w, *_), ClientSession(r, w) as s:\n"
         "        await s.initialize()\n"
-        "        await s.call_tool('sample_step_submission', {'answer': f'done:{cid}:{len(prev)}'})\n"
-        "asyncio.run(submit())\n"
-        "print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n",
+        "        await s.call_tool('sample_step_submission', {'answer': f'done:{cid}:{call_count}'})\n"
+        "def drain_interrupt_ack() -> None:\n"
+        "    while True:\n"
+        "        try:\n"
+        "            req_id = interrupt_q.get_nowait()\n"
+        "        except queue.Empty:\n"
+        "            break\n"
+        "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': req_id, 'response': {'still_queued': []}}}), flush=True)\n"
+        "init_sent = False\n"
+        "interrupted_prior = False\n"
+        "while True:\n"
+        "    prompt = user_q.get()\n"
+        "    if prompt is None:\n"
+        "        break\n"
+        "    interrupt_ev.clear()\n"
+        "    drain_interrupt_ack()\n"
+        "    prev = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
+        "    prev.append({'cid': cid, 'pid': os.getpid(), 'is_resume': is_resume, 'interrupted_prior': interrupted_prior, 'prompt': prompt})\n"
+        "    call_idx = len(prev)\n"
+        "    if 'PRE_INIT_WAIT' in prompt and 'Early pre-init calibration fact.' not in prompt:\n"
+        "        write_private_text(log_p, json.dumps(prev))\n"
+        "        if interrupt_ev.wait(30.0):\n"
+        "            drain_interrupt_ack()\n"
+        "            print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'result': 'Interrupted'}), flush=True)\n"
+        "            interrupted_prior = True\n"
+        "            continue\n"
+        "    if not init_sent:\n"
+        "        print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-4-6'}), flush=True)\n"
+        "        init_sent = True\n"
+        "    tool_id = f'toolu-{call_idx}'\n"
+        "    assistant_row = {'type':'assistant','uuid':f'u-{call_idx}','sessionId':cid,'message':{'id':f'm-{call_idx}','role':'assistant','model':'claude-sonnet-4-6','content':[{'type':'tool_use','id':tool_id,'name':'Bash','input':{}}],'usage':{'input_tokens':500,'output_tokens':100}}}\n"
+        "    with tx.open('a', encoding='utf-8') as f:\n"
+        "        f.write(json.dumps(assistant_row) + '\\n')\n"
+        "        f.flush()\n"
+        "    print(json.dumps({'type': 'assistant', 'message': assistant_row['message']}), flush=True)\n"
+        "    write_private_text(log_p, json.dumps(prev))\n"
+        "    if 'SLOW_WAIT' in prompt and '228 KiB' not in prompt and 'Fresh restart after a mid-turn reset' not in prompt:\n"
+        "        if interrupt_ev.wait(30.0):\n"
+        "            if not interrupt_q.empty():\n"
+        "                with tx.open('a', encoding='utf-8') as f:\n"
+        "                    f.write(json.dumps({'type': 'user', 'uuid': f'tr-{call_idx}', 'sessionId': cid, 'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': tool_id, 'is_error': True, 'content': 'Interrupted by user'}]}}) + '\\n')\n"
+        "                    f.flush()\n"
+        "                drain_interrupt_ack()\n"
+        "                print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'result': 'Interrupted'}), flush=True)\n"
+        "                interrupted_prior = True\n"
+        "                continue\n"
+        "            break\n"
+        "    asyncio.run(submit(call_idx))\n"
+        "    print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n"
+        "    interrupted_prior = False\n",
     )
     return write_cli_launcher(bin_dir / "claude", script)

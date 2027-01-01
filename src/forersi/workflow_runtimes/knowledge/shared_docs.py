@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -527,19 +526,8 @@ def extract_target_profile_top_bottleneck(
     *,
     max_chars: int = 280,
 ) -> str:
-    """Extract the highest-signal unclosed bottleneck share summary from `findings.json` or `target_profile.md`."""
+    """Extract the highest-signal unclosed bottleneck share summary from `target_profile.md`."""
     session_root = session_directory.expanduser().resolve()
-    findings_path = resolve_session_brief_path(session_root, "findings.json")
-    if findings_path.is_file():
-        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
-            parsed = json.loads(findings_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                for key in ("top_bottleneck", "dominant_bottleneck", "primary_sink", "summary"):
-                    raw_val = parsed.get(key)
-                    if isinstance(raw_val, str) and raw_val.strip():
-                        cleaned = " ".join(raw_val.split())
-                        return cleaned[:max_chars]
-
     profile_path = resolve_session_brief_path(session_root, TARGET_PROFILE_FILENAME)
     if not profile_path.is_file():
         return ""
@@ -735,7 +723,7 @@ _SCHOLARLY_META_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _HTML_TAG_STRIP_RE = re.compile(
-    r"(?is)<(?:script|style|head)\b[^>]*>.*?</(?:script|style|head)>|<[^>]+>"
+    r"(?is)<(script|style|head)\b[^<>]*+>(?:[^<]++|<(?!/?\1\b))*+</\1\s*+>|<[^<>]++>"
 )
 
 
